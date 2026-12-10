@@ -32,12 +32,12 @@ use crate::peer::PeerMessage;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{NetworkError, RPCError, RaftError, Unreachable};
 use openraft::network::{Backoff, RPCOption};
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse};
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
 use openraft::type_config::alias::{LogIdOf, VoteOf};
 use openraft::{BasicNode, RaftNetworkFactory};
 use openraft_legacy::network_v1::{
-    Adapter, ChunkedSnapshotReceiver, InstallSnapshotError, InstallSnapshotRequest,
-    InstallSnapshotResponse, RaftNetwork,
+    Adapter, AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError,
+    InstallSnapshotRequest, InstallSnapshotResponse, RaftNetwork,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -461,11 +461,11 @@ mod tests {
     use crate::lease_store::LeaseStore;
     use crate::peer::{self, PeerMessage};
     use bytes::BytesMut;
-    use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse};
+    use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
     use openraft::type_config::alias::EntryOf;
     use openraft::{BasicNode, EntryPayload, Raft, ServerState, StoredMembership};
     use openraft_legacy::network_v1::{
-        InstallSnapshotRequest, InstallSnapshotResponse, SnapshotMeta,
+        AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse, SnapshotMeta,
     };
     use std::collections::BTreeMap;
     use std::time::Duration;

@@ -141,11 +141,11 @@ mod tests {
         RaftError, RemoteError, UncommittedLeaderLog, Unreachable,
     };
     use openraft::network::RPCOption;
-    use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse};
+    use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
     use openraft::{BasicNode, Raft, RaftNetworkFactory, ServerState};
     use openraft_legacy::network_v1::{
-        Adapter, ChunkedSnapshotReceiver, InstallSnapshotError, InstallSnapshotRequest,
-        InstallSnapshotResponse, RaftNetwork,
+        Adapter, AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError,
+        InstallSnapshotRequest, InstallSnapshotResponse, RaftNetwork,
     };
     use std::cell::Cell;
     use std::collections::BTreeMap;
