@@ -8,14 +8,14 @@ use super::*;
 use std::collections::BTreeSet;
 
 /// Two shards of one node over one store, with `elision_ms` as the write-elision window.
-fn start_shards(elision_ms: u32) -> HubTx {
+pub(super) fn start_shards(elision_ms: u32) -> HubTx {
     start_shards_with(elision_ms, false, None, None, None)
 }
 
 /// As [`start_shards`], with ADR 0093 D4's remote wake (the mailboxes and the mailman)
 /// when `remote_wake`, the node's ingress credit attached, the metrics attached, and
 /// the store given (an in-memory one otherwise).
-fn start_shards_with(
+pub(super) fn start_shards_with(
     elision_ms: u32,
     remote_wake: bool,
     ingress: Option<&Arc<crate::ingress::IngressCredit>>,
@@ -35,8 +35,12 @@ fn start_shards_with(
         (boxes, mailman)
     });
     let board = crate::hub::RoutingBoard::new(2);
+    // As the node gives them (ADR 0093 Amendment 5): one retained store for both.
+    let retained: Arc<dyn mqtt_storage::RetainedStore> =
+        Arc::new(mqtt_storage::MemoryRetainedStore::new());
     for (k, hub) in hubs.iter_mut().enumerate() {
         hub.set_shards(u8::try_from(k).unwrap(), txs.clone(), &board);
+        hub.attach_retained_store(retained.clone());
         hub.set_write_elision_ms(elision_ms);
         // As the node runs it (`cluster.shared_prefer_local`, on by default): the
         // `$share` fast path, where a shard deals among its own members (ADR 0093
@@ -72,7 +76,7 @@ fn shard_dispatches(metrics: &mqtt_observability::metrics::Metrics) -> u64 {
 }
 
 /// The `n`th client id (of the `prefix` family) that shard `shard` of two owns.
-fn client_on(shard: usize, prefix: &str, n: usize) -> String {
+pub(super) fn client_on(shard: usize, prefix: &str, n: usize) -> String {
     (0..100_000)
         .map(|i| format!("{prefix}{i}"))
         .filter(|id| crate::hub::shard_of(id, 2) == shard)
@@ -81,7 +85,7 @@ fn client_on(shard: usize, prefix: &str, n: usize) -> String {
 }
 
 /// A gated `QoS` 1 publish from `publisher`, routed to its shard as a connection's is.
-fn publish_from(
+pub(super) fn publish_from(
     tx: &HubTx,
     publisher: &str,
     topic: &str,
@@ -106,12 +110,12 @@ fn publish_from(
 
 /// Both shards have dispatched everything sent before, and everything the first barrier
 /// made them send each other (a subscribe's routing mirror): two joined flushes.
-async fn settle(tx: &HubTx) {
+pub(super) async fn settle(tx: &HubTx) {
     ping(tx).await;
     ping(tx).await;
 }
 
-async fn next_publish(rx: &mut crate::hub::OutboundRx) -> mqtt_codec::packet::Publish {
+pub(super) async fn next_publish(rx: &mut crate::hub::OutboundRx) -> mqtt_codec::packet::Publish {
     loop {
         let out = timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -308,7 +312,15 @@ async fn a_target_at_its_hand_off_cap_parks_the_origins_data_lane_until_it_answe
         a.next_command().is_none(),
         "the data lane waits while shard 1 is at its cap"
     );
-    a.shard_done(1, id, crate::hub::DurableOutcome::Ok, true);
+    a.shard_done(
+        1,
+        crate::hub::ShardAnswer {
+            id,
+            outcome: crate::hub::DurableOutcome::Ok,
+            reached: true,
+            gone: Vec::new(),
+        },
+    );
     assert_eq!(a.handoff_inflight[1], 1, "one answer fewer owed");
     assert!(
         matches!(a.next_command(), Some(HubCommand::Flush { .. })),
