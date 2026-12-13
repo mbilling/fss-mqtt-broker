@@ -335,8 +335,15 @@ pub fn error_policy(obj: Arc<MqttdCluster>, err: &Error, _ctx: Arc<Context>) -> 
 /// listener is unauthenticated HTTP on the ops network), so this client is built
 /// with an EMPTY root store: it never needs a trust anchor, and if anyone ever
 /// points it at `https` it fails closed instead of trusting something unexpected.
+/// The crypto provider is named, not taken from the process default (ADR 0053).
 fn status_http_client() -> reqwest::Client {
-    let tls = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let Ok(builder) =
+        rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()
+    else {
+        return reqwest::Client::default();
+    };
+    let tls = builder
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     reqwest::Client::builder()
