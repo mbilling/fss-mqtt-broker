@@ -399,6 +399,13 @@ jobs:
       # is not in CONFIGURATION.md is a CI failure, not a README drift.
       - name: CONFIGURATION.md matches the config code
         run: python3 scripts/gen-configuration.py --check
+      # ADR 0070, "generation over transcription": docs/TEST-EVIDENCE.md counts the tests,
+      # fuzz targets, benchmarks and workflow steps from the tree, and says which of them no
+      # workflow runs; the README's "Test evidence" row quotes three of its counts. A count
+      # that somebody types is wrong the day after a test is added, so nobody types these:
+      # adding or removing a test, a fuzz target or a step without regenerating fails here.
+      - name: TEST-EVIDENCE.md and the README's test evidence row match the tree
+        run: python3 scripts/gen-test-evidence.py --check
       # The delivery record must reflect the issue tracker, not run beside it:
       # gen-status enforces that every OPEN task names an issue (no network), and
       # this enforces that the issue agrees — open task/closed issue, or a done

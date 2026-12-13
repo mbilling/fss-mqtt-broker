@@ -52,6 +52,7 @@ A few checks are cheap locally and worth running if you touched what they cover:
 python3 scripts/gen-status.py --check       # delivery dashboard is current
 python3 scripts/check-issue-alignment.py    # every open delivery task names an open issue
 python3 scripts/check-readme-facts.py       # README's counts/crate table match the tree
+python3 scripts/gen-test-evidence.py --check  # test counts in docs/TEST-EVIDENCE.md match the tree
 ./scripts/quickstart-smoke.sh             # the README's own quickstarts still work
 ./scripts/interop/run.sh                  # mosquitto + paho conformance
 ```

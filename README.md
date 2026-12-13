@@ -213,6 +213,7 @@ Next: the secured setup, TLS 1.3 + mTLS + ACL and CI-tested, in
 | | |
 |---|---|
 | Evidence | [EVIDENCE.md](docs/benchmarks/EVIDENCE.md) · [docs/benchmarks/](docs/benchmarks/) · [COMPARISON.md](docs/COMPARISON.md) |
+| Test evidence | [TEST-EVIDENCE.md](docs/TEST-EVIDENCE.md): 3,200+ tests, 10 fuzz targets and 29 CI jobs, counted from the tree |
 | Hardening | [HARDENING.md](docs/HARDENING.md) · [THREAT-MODEL.md](docs/THREAT-MODEL.md) |
 | Observability | [shipped alerting](docs/OPERATIONS.md#shipped-alerting) · [`deploy/observability/`](deploy/observability/) |
 | Rule engine | [RULES.md](docs/RULES.md) · [RULES-COOKBOOK.md](docs/RULES-COOKBOOK.md) |
@@ -245,7 +246,7 @@ prose must not actively mislead.
 ```sh
 cargo build && cargo test && cargo clippy --all-targets && cargo deny check
 ./scripts/interop/run.sh     # foreign-client conformance
-mqttui --list                # There are 160 runnable scripts here: demos, smokes, migrations, benches
+mqttui --list                # There are 161 runnable scripts here: demos, smokes, migrations, benches
 ```
 
 ## License

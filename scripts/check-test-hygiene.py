@@ -2963,6 +2963,8 @@ def main() -> int:
             f"wrote {INVENTORY.relative_to(ROOT)} — {len(inv)} test binaries, "
             f"{sum(len(v[0]) for v in inv.values())} tests"
         )
+        # docs/TEST-EVIDENCE.md is counted from this file, and CI compares the two.
+        print("now run scripts/gen-test-evidence.py to recount docs/TEST-EVIDENCE.md from it")
         return 0
 
     if args.check_inventory:

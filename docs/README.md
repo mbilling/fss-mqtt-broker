@@ -53,7 +53,7 @@ The README's documentation table until 2026-10-25.
 | goal | doc |
 |---|---|
 | Everything, long form | [GUIDE.md](../GUIDE.md) — walkthroughs, Limitations, resizing, upgrades, hot reload |
-| Evaluate | [EVALUATION.md](EVALUATION.md) · [COMPARISON.md](COMPARISON.md) |
+| Evaluate | [EVALUATION.md](EVALUATION.md) · [COMPARISON.md](COMPARISON.md) · [TEST-EVIDENCE.md](TEST-EVIDENCE.md) |
 | Deploy | [SECURED-CLUSTER-TUTORIAL.md](SECURED-CLUSTER-TUTORIAL.md) · [KUBERNETES.md](KUBERNETES.md) |
 | Build clients | [CLIENT-GUIDE.md](CLIENT-GUIDE.md) |
 | Filter, transform, re-route messages | [RULES.md](RULES.md) · [RULES-COOKBOOK.md](RULES-COOKBOOK.md) |
@@ -69,6 +69,7 @@ The README's documentation table until 2026-10-25.
 |---|---|---|
 | [test-inventory.md](test-inventory.md) | Contributor / CI | Every test function the binaries contain; `check-test-hygiene.py` holds it. |
 | [test-settling-delays.md](test-settling-delays.md) | Contributor / CI | Deliberate wall-clock waits in tests, catalogued by the same gate. |
+| [TEST-EVIDENCE.md](TEST-EVIDENCE.md) | Evaluator / auditor | Tests, fuzz targets, benchmarks and CI steps counted from the tree, with what no workflow runs; `gen-test-evidence.py` holds it. |
 
 ## Directories
 

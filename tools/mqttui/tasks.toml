@@ -1396,6 +1396,19 @@ duration = "~1s"
 hidden = true
 
 [[task]]
+id = "gen-test-evidence"
+group = "Internal"
+name = "Regenerate the test evidence page"
+script = "scripts/gen-test-evidence.py"
+# Reads the test inventory, the workflows and the Cargo manifests; rewrites
+# docs/TEST-EVIDENCE.md and the README's "Test evidence" row.
+needs_checkout = true
+about = "Counts tests, fuzz targets, benchmarks and CI steps from the tree into docs/TEST-EVIDENCE.md and the README row; CI runs --check so neither can drift."
+requires = ["python3"]
+duration = "~10s"
+hidden = true
+
+[[task]]
 id = "check-reason-codes"
 group = "Internal"
 name = "Check every emittable reason code has a test"

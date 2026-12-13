@@ -12,9 +12,9 @@ Most start an **in-process broker over real TCP loopback** (`Hub::new()` +
 the **real `mqttd` binary** out of process (`proc_common/`). The workspace runs ~1,180
 test functions.
 
-> These counts drift. They are derivable from the tree
-> (`ls crates/mqttd/tests/*.rs | wc -l`), and until a checker enforces them the way
-> `scripts/check-readme-facts.py` does for the README, treat them as indicative.
+> These counts drift, and the ones above are old. The current ones are not typed anywhere:
+> [TEST-EVIDENCE.md](TEST-EVIDENCE.md) is counted from the tree by
+> `scripts/gen-test-evidence.py`, and CI fails when it is stale.
 
 | Area | Files |
 |---|---|
@@ -407,6 +407,7 @@ shape someone thought of, and this gate has three times been shown shapes its au
 two checks are not text rules at all. The first asks the compiled binaries what they contain:
 
     scripts/check-test-hygiene.py --write-inventory   # regenerate after adding a test
+    scripts/gen-test-evidence.py                      # then recount TEST-EVIDENCE.md from it
     scripts/check-test-hygiene.py --check-inventory   # CI, in the jobs that build
 
 `cargo test -- --list` reports the tests each binary really contains (and `--list --ignored` the
