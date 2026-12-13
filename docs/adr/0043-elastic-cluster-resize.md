@@ -132,14 +132,20 @@ dropping a member), on a tick where no member came or went in the node's own vie
 What this costs, and what it leaves:
 
 - A joiner vouches later: not before every member has been named to it and, for a first
-  stamp, has answered. To keep that short, a seed now answers a node coming in (one it has
-  not heard from before, or a new life of one it has) with its whole view, in as many
-  datagrams as the view has fanouts of members, instead of the first six. A member it
-  already knows that greets it again (the deaf-peer re-prime, a certificate request) is
-  still answered with one datagram: every member of a large cluster can send those at
-  once, and a whole view in answer to each would multiply that traffic by the cluster's
-  size. The reply is a shortcut and no more: a datagram can be lost, and the stamp rule
-  above is what holds when the view is partial. Without the whole reply a node learns the
+  stamp, has answered. To keep that short, a seed now answers a node coming in (one it
+  does not hold yet, or a new life of one it does) with its whole view, in as many
+  datagrams as the view has fanouts of members, instead of the first six. The answer is
+  bounded at eight datagrams (`JOIN_REPLY_DATAGRAMS`: 48 members at the default fanout);
+  what a larger view has left arrives by gossip, as before. The bound is there because
+  the answer goes to the address a greeting came from: where a cluster runs without a
+  gossip key that address can be forged, and an answer sized by the view would be a
+  stream of datagrams aimed at a third party, as long as the sender cared to make the
+  view. A member the seed already knows that greets it again (the deaf-peer re-prime, a
+  certificate request, a seed configured by name and greeted every period) is still
+  answered with one datagram: every member of a large cluster can send those at once,
+  and a whole view in answer to each would multiply that traffic by the cluster's size.
+  The reply is a shortcut and no more: a datagram can be lost, and the stamp rule above
+  is what holds when the view is partial. Without the whole reply a node learns the
   rest mostly as each member's own probe reaches it, one probe a second in a shuffled
   round over the members: up to about as many seconds as the cluster has members, which
   in a cluster of a dozen is longer than the 5 s a CONNECT waits. That is read from the

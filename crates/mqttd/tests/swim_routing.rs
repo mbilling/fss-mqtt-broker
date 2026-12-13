@@ -47,6 +47,7 @@ fn swim_cfg() -> SwimConfig {
         confirm_before_dead: true,
         period_from_schedule: true,
         check_relayed_dead: true,
+        whole_view_join_reply: true,
     }
 }
 

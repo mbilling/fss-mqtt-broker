@@ -196,7 +196,24 @@ pub struct Config {
     /// receiver, as every release sends. `false` is the rule of every release up to
     /// 1.2.0: the relayed `Dead` is adopted unchecked. **Not operator configuration.**
     pub check_relayed_dead: bool,
+    /// Answer a node coming in (a `Join` from a sender this node does not hold, or
+    /// from a new life of one it does) with the whole view, in up to
+    /// [`JOIN_REPLY_DATAGRAMS`] `Sync` replies of `gossip_fanout` updates each
+    /// (issue #1218). `false` is the rule before that issue, one reply naming at
+    /// most `gossip_fanout` members, kept so the formation simulation can run an
+    /// older release's node beside a current one. **Not operator configuration.**
+    pub whole_view_join_reply: bool,
 }
+
+/// The most `Sync` datagrams one `Join` is answered with (issue #1218). At the
+/// default fanout that names 48 members, more than any cluster this broker has
+/// been run at; a larger view's remainder reaches the joiner by gossip, as all of
+/// it but the first datagram did before. The bound is what keeps the answer from
+/// growing with the view: a datagram's source address can be forged where the
+/// cluster runs without a gossip key, and a reply sized by the view would then be
+/// a stream of datagrams aimed at whoever the greeting named, of a length the
+/// sender could set by gossiping members in first.
+pub const JOIN_REPLY_DATAGRAMS: usize = 8;
 
 impl Default for Config {
     fn default() -> Self {
@@ -219,6 +236,7 @@ impl Default for Config {
             confirm_before_dead: true,
             period_from_schedule: true,
             check_relayed_dead: true,
+            whole_view_join_reply: true,
         }
     }
 }
@@ -1852,10 +1870,11 @@ impl Swim {
         // just first contact — is what lets a record poisoned by an unroutable
         // relay heal the moment the member speaks to us directly (issue #396).
         let from_id = NodeId(msg.from.clone());
-        // Whether this is the first datagram this node has from the sender's
-        // current life: the sender is new to the view, or it carries a generation
-        // above the one on record. The `Join` arm below answers a node coming in
-        // and a member re-introducing itself differently.
+        // Whether the sender is a node coming in: it is new to this node's view,
+        // or it carries a generation above the one on record. A member this node
+        // learned of from another's gossip is already in the view when its own
+        // first datagram arrives, and is not one. The `Join` arm below answers a
+        // node coming in and a member re-introducing itself differently.
         let mut first_contact = false;
         if from_id != self.local {
             if let Some(m) = self.members.get_mut(&from_id) {
@@ -1980,29 +1999,33 @@ impl Swim {
     ///
     /// `first_contact`, a node coming in: name every member in the reply. One
     /// datagram carries `gossip_fanout` updates, so the view takes as many `Sync`
-    /// replies as it has fanouts of members. A single reply named the first handful
-    /// and left the rest to gossip, and for those seconds a node joining a cluster
-    /// larger than the fanout did not know who its members were, while it placed
-    /// groups, dialled peers and judged its own catch-up by that list (issue #1218).
-    /// A lost reply still leaves a partial view for gossip to fill, so nothing may
-    /// rely on the view being whole because a reply was sent.
+    /// replies as it has fanouts of members, up to [`JOIN_REPLY_DATAGRAMS`]. A
+    /// single reply named the first handful and left the rest to gossip, and for
+    /// those seconds a node joining a cluster larger than the fanout did not know
+    /// who its members were, while it placed groups, dialled peers and judged its
+    /// own catch-up by that list (issue #1218). A lost reply, or a view larger
+    /// than the bound, still leaves a partial view for gossip to fill, so nothing
+    /// may rely on the view being whole because a reply was sent.
     ///
     /// Otherwise, a member this node already knows re-introducing itself: the
     /// deaf-peer re-prime, a certificate request, a seed greeted again. It has a
     /// view, and what it wants is this node's answer (the driver seals a `Sync` with
-    /// the full certificate). One datagram, as before: every member of a large
-    /// cluster can send these at once (a certificate rotation), and a whole view in
-    /// answer to each would multiply that traffic by the cluster's size over the
-    /// fanout.
+    /// the full certificate). One datagram, as before. These greetings are not
+    /// rare: a node greets a configured seed it does not recognise as acquainted
+    /// every protocol period (`greet_unacquainted_seeds` matches the seed's
+    /// configured address against the address its datagrams come from, which
+    /// differ where seeds are given by name), and every member of a large cluster
+    /// can ask for a certificate at once (a rotation). A whole view in answer to
+    /// each would multiply that traffic by the cluster's size over the fanout.
     fn answer_join(&mut self, to: String, first_contact: bool, out: &mut Vec<Action>) {
         self.gossip_full_state();
-        if !first_contact {
+        if !first_contact || !self.cfg.whole_view_join_reply {
             let msg = self.message(Kind::Sync);
             out.push(Action::Send { to, msg });
             return;
         }
         let fanout = self.cfg.gossip_fanout.max(1);
-        for updates in self.full_state().chunks(fanout) {
+        for updates in self.full_state().chunks(fanout).take(JOIN_REPLY_DATAGRAMS) {
             out.push(Action::Send {
                 to: to.clone(),
                 msg: self.message_carrying(Kind::Sync, updates.to_vec()),
@@ -2086,7 +2109,7 @@ impl Swim {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Config, Kind, MemberState, Message, Swim, Update};
+    use super::{Action, Config, Kind, MemberState, Message, Swim, Update, JOIN_REPLY_DATAGRAMS};
     use crate::NodeId;
 
     /// Brisk timings, and the last direct probe before `Dead` OFF: the tests of the
@@ -2114,6 +2137,7 @@ mod tests {
             confirm_before_dead: false,
             period_from_schedule: true,
             check_relayed_dead: false,
+            whole_view_join_reply: true,
         }
     }
 
@@ -3159,13 +3183,14 @@ mod tests {
         (s, members)
     }
 
-    /// #1218: the reply to a node coming in names every member, however many
-    /// datagrams that takes. One datagram carries `gossip_fanout` updates. A seed
+    /// #1218: the reply to a node coming in names every member of a view that fits
+    /// its bound, in as many datagrams as that takes (the test below is the bound).
+    /// One datagram carries `gossip_fanout` updates. A seed
     /// with more members than that used to name the first fanout of them and leave
     /// the rest to gossip, and until it arrived the joiner placed groups and judged
     /// its own catch-up against a list that left members out.
     #[test]
-    fn a_join_reply_names_every_member_however_many_datagrams_that_takes() {
+    fn a_join_reply_names_every_member_of_a_view_within_its_bound() {
         let fanout = fast_cfg().gossip_fanout;
         let (mut s, members) = seed_with_members(2 * fanout + 3);
         let actions = s.handle(m("j", "j:1", Kind::Join, vec![]), 0);
@@ -3175,6 +3200,7 @@ mod tests {
             .flat_map(|reply| reply.gossip.iter().map(|u| u.id.as_str()))
             .collect();
         assert!(named.contains("a"), "the seed names itself");
+        assert!(named.contains("j"), "and the joiner it learned of just now");
         for id in &members {
             assert!(
                 named.contains(id.as_str()),
@@ -3187,6 +3213,62 @@ mod tests {
         );
         // The seed, its members, and the joiner it learned from the greeting.
         assert_eq!(replies.len(), (members.len() + 2).div_ceil(fanout));
+
+        // What the replies are for: the joiner that applies them holds every member.
+        let mut joiner = node("j", "j:1", &["a:1"]);
+        for reply in replies {
+            joiner.handle(reply.clone(), 1);
+        }
+        let held: std::collections::BTreeSet<String> =
+            joiner.members().into_iter().map(|m| m.id.0).collect();
+        assert!(held.contains("a"));
+        for id in &members {
+            assert!(held.contains(id), "the joiner does not hold {id}");
+        }
+    }
+
+    /// The answer to a join is bounded, whatever the size of the view. A reply that
+    /// grew with the view would be sized by whoever filled the view, and where the
+    /// cluster runs without a gossip key a greeting's source address can be forged:
+    /// the datagrams would go to a third party. Past the bound the joiner learns the
+    /// rest by gossip, as it learned all but the first datagram before #1218.
+    #[test]
+    fn a_join_reply_is_bounded_however_large_the_view() {
+        let fanout = fast_cfg().gossip_fanout;
+        let (mut s, _) = seed_with_members(JOIN_REPLY_DATAGRAMS * fanout + 3 * fanout);
+        let actions = s.handle(m("j", "j:1", Kind::Join, vec![]), 0);
+        let replies = sync_replies(&actions, "j:1");
+        assert_eq!(replies.len(), JOIN_REPLY_DATAGRAMS);
+        assert!(replies.iter().all(|reply| reply.gossip.len() <= fanout));
+    }
+
+    /// The rule before #1218, which the formation simulation runs its older
+    /// releases' nodes with: one reply to a node coming in, as to anyone.
+    #[test]
+    fn without_the_whole_view_rule_a_join_draws_one_reply() {
+        let cfg = Config {
+            whole_view_join_reply: false,
+            ..fast_cfg()
+        };
+        let fanout = cfg.gossip_fanout;
+        let mut s = Swim::new(
+            NodeId("a".to_string()),
+            "a:1".to_string(),
+            peer_addr_of("a:1"),
+            None,
+            1,
+            cfg,
+            Vec::new(),
+        );
+        let mut out = Vec::new();
+        for i in 0..2 * fanout + 3 {
+            let id = format!("m{i:02}");
+            s.apply_update(&alive_update(&id, &format!("{id}:1"), 1), 0, &mut out);
+        }
+        let actions = s.handle(m("j", "j:1", Kind::Join, vec![]), 0);
+        let replies = sync_replies(&actions, "j:1");
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].gossip.len() <= fanout);
     }
 
     /// The whole view is for a node coming in. A member the seed already knows that

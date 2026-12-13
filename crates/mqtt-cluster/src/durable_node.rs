@@ -401,9 +401,10 @@ struct Coverage {
     /// This node can name every member the lease group counts
     /// ([`Placement::observes_whole_roster`]). "Every live member" is only as good
     /// as this node's list of them, and that list comes from gossip: a seed's join
-    /// reply names some members, the rest arrive over the next seconds, and a node
-    /// that sorts before a member it has not heard of cannot even be dialled by
-    /// it. A newcomer to a large cluster can therefore start with a view in which
+    /// reply can be lost in part or cut off at its bound (it is a shortcut), the
+    /// rest then arrives over the next seconds, and a node that sorts before a
+    /// member it has not heard of cannot even be dialled by it. A newcomer to a
+    /// large cluster can therefore start with a view in which
     /// everyone it knows has answered and both holders of a group's history are
     /// missing. Stamping from that view certified an empty copy; the newcomer,
     /// holding the group's lease, then trusted it in its recovery read, and a
@@ -1850,9 +1851,10 @@ mod tests {
     }
 
     /// #1218: the members a newcomer has heard of are not the members there are. A
-    /// seed's join reply names a handful of them and gossip brings the rest over the
-    /// next seconds, so "every member answered" judged over the newcomer's own view
-    /// can leave out both holders of a group's history. A stamp earned that way
+    /// seed's join reply named a handful of them when the rig lost its sessions, and
+    /// can still be lost in part or cut off at its bound; gossip brings the rest
+    /// over the next seconds. So "every member answered" judged over the newcomer's
+    /// own view can leave out both holders of a group's history. A stamp earned that way
     /// certifies an empty copy; the newcomer, once it holds the group's lease, trusts
     /// it in its recovery read, and a resume is answered session present 0. The view
     /// is held against the lease group's committed membership instead: while that
@@ -1889,7 +1891,8 @@ mod tests {
             .find(|g| *g != group && whole.group_replica_set(*g).contains(&newcomer))
             .expect("a second group the newcomer replicates");
 
-        // The newcomer's view after the join reply: `mate`, and not `old`.
+        // The newcomer's view is partial, as after a join reply that lost a
+        // datagram: `mate`, and not `old`.
         let mut p = Placement::new(newcomer.clone(), 2);
         p.observe(&mate, MemberState::Alive, "mate:7000", None);
         let placement = Arc::new(RwLock::new(p));
@@ -2475,7 +2478,8 @@ mod tests {
             assert_eq!(state.lock().unwrap().entries(&mkey).len(), 1);
         }
 
-        // The newcomer, at epoch 7. Its view after the join reply: `mate` only. The
+        // The newcomer, at epoch 7. Its view is partial, as after a join reply that
+        // lost a datagram: `mate` only. The
         // lease group has admitted it and counts four members; it can name two.
         let mut p = observed(&newcomer, &[&mate]);
         p.set_durable_roster([&newcomer, &mate].into_iter().cloned().collect(), 2);

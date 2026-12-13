@@ -181,11 +181,13 @@ fn v1_1_cfg() -> Config {
 }
 
 /// v1.2.0's state-machine rules: what 0087-T10b changed is as it was — a relayed
-/// `Dead` adopted unchecked, and the window's floor at 1.5 s.
+/// `Dead` adopted unchecked, and the window's floor at 1.5 s — and a node coming in
+/// is answered with one datagram, not the whole view (issue #1218).
 fn v1_2_cfg() -> Config {
     Config {
         check_relayed_dead: false,
         suspicion_min_timeout_ms: 1500,
+        whole_view_join_reply: false,
         ..Config::default()
     }
 }
@@ -1380,9 +1382,11 @@ fn seeds(n: usize) -> u64 {
 }
 
 /// Formation must have settled — every node holding every other `Alive`, for good —
-/// within this long of the last process start. Formation time is linear in the size
-/// (the restarted founder re-learns one member a second or so; worst observed 10 s at
-/// N=10, 13 s at 14, 38 s at 30), so the bound is too.
+/// within this long of the last process start. Formation time was linear in the size
+/// when the bound was set (the restarted founder re-learned one member a second or so;
+/// worst observed 10 s at N=10, 13 s at 14, 38 s at 30), so the bound is too. Since
+/// issue #1218 a current node coming in is answered with the whole view and learns its
+/// members in one exchange; the times were not measured again and the bound was kept.
 fn settle_bound_ms(n: usize) -> u64 {
     10_000 + 2_000 * n as u64
 }

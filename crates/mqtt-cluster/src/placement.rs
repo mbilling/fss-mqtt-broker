@@ -474,9 +474,10 @@ impl Placement {
     /// Whether this node can name every member the lease group counts, itself
     /// included (issue #1218).
     ///
-    /// Membership reaches a node piecemeal: a seed's join reply names a handful of
-    /// members and gossip brings the rest over the next seconds. Until then "every
-    /// member I know of" is not "every member", and what follows from the first
+    /// Membership can reach a node piecemeal. A seed's join reply is a shortcut: it
+    /// can be lost in part, it is cut off at its bound, and a seed on an older
+    /// release names six members; gossip then fills the view over seconds. Until
+    /// then "every member I know of" is not "every member", and what follows from the first
     /// (nobody holds a key I lack) does not follow for the second. The committed
     /// roster is the list a view is held against, and it cannot vouch for a view
     /// while it is

@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 450 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 452 test(s)
 
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
@@ -639,7 +639,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim::tests::a_gracefully_left_node_is_readmitted_when_it_restarts`
 - `swim::tests::a_greeting_carries_only_our_own_claim_and_leaves_the_gossip_queue_alone`
 - `swim::tests::a_join_from_a_member_already_known_is_answered_with_one_datagram`
-- `swim::tests::a_join_reply_names_every_member_however_many_datagrams_that_takes`
+- `swim::tests::a_join_reply_is_bounded_however_large_the_view`
+- `swim::tests::a_join_reply_names_every_member_of_a_view_within_its_bound`
 - `swim::tests::a_leave_an_unknown_member_and_the_1_2_rule_adopt_a_dead_at_once`
 - `swim::tests::a_leaving_node_does_not_refute_its_own_dead`
 - `swim::tests::a_member_pruned_without_a_greeting_is_confirmed_gone_at_the_prune`
@@ -712,6 +713,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim::tests::the_probe_period_runs_from_when_a_round_was_due_not_from_a_late_tick`
 - `swim::tests::the_suspicion_window_grows_with_log_n_only_when_asked`
 - `swim::tests::with_the_v1_1_rule_a_rescued_probe_resets_the_regreet_count`
+- `swim::tests::without_the_whole_view_rule_a_join_draws_one_reply`
 - `swim_auth::first_contact_tests::a_rotated_signer_primes_every_destination_again`
 - `swim_auth::first_contact_tests::a_sequence_selects_the_sequenced_form_and_priming_applies_to_it_too`
 - `swim_auth::first_contact_tests::an_unprimed_destination_is_shown_the_certificate_once_more`
