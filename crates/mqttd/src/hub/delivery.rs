@@ -1041,7 +1041,10 @@ impl Hub {
     /// from a member that is GONE (ADR 0087), to any member the group has left — one
     /// that cannot be reached included, where it is owed and held, exactly as a
     /// first placement would be — and with none left, to the publisher's
-    /// acknowledgement ([`shared_placement_exhausted`](Self::shared_placement_exhausted)).
+    /// acknowledgement ([`shared_placement_exhausted`](Self::shared_placement_exhausted));
+    /// away from a member whose append lane is full (issue #1219), as from one that
+    /// refused, but to a bounded number of members
+    /// ([`SHARED_LANE_FULL_TRIES`](super::forwarding::SHARED_LANE_FULL_TRIES)).
     pub(super) fn reselect_shared(
         &mut self,
         id: u64,
@@ -1064,8 +1067,12 @@ impl Hub {
         else {
             return;
         };
+        let lane_full = matches!(why, Reselect::LaneFull);
         let mut last = match why {
             Reselect::Elsewhere(last) => Some(last),
+            // Nothing was stored and there is nothing to tell a publisher: if no
+            // member takes it, the acknowledgement is withheld.
+            Reselect::LaneFull => Some(DurableOutcome::Failed),
             Reselect::MemberGone => None,
         };
         // A member that is gone leaves the delivery free to be placed where a first
@@ -1088,31 +1095,14 @@ impl Hub {
             // member can still be listed: its node's refusal arrives before the
             // membership snapshot that drops it.)
             let others = group_has_others(&members, &gone_from, gone_here, &gone_member);
-            let candidates: Vec<SharedCandidate> = members
-                .into_iter()
-                .filter(|c| !tried.iter().any(|(n, cl)| *n == c.node && *cl == c.client))
-                // A delivery MOVES only to a member that can take it NOW. A member
-                // that cannot be reached — it stays in its group since ADR 0087 D1 —
-                // is where a publish is placed when its group has nobody else,
-                // never where one is moved to from a member that is still there:
-                // the member it would leave is not tried again, so the move could
-                // only strand it. With no member left that can take it, the pass is
-                // exhausted and the publisher hears the last answer, as it did when
-                // a lost link removed the member from the group.
-                .filter(|c| !only_now || self.shared_member_can_take_it_now(c))
-                // Nor to a member here whose append lane is full (issue #1219): the
-                // delivery would be rejected at submit and fail the publish closed,
-                // as a first placement no longer does while the group has a member
-                // with room.
-                .filter(|c| c.node.is_some() || self.lane_admits_delivery(&c.client))
-                .collect();
+            let candidates = self.reselect_candidates(members, &tried, only_now, lane_full);
             let Some(chosen) = self.select_shared(&key, &candidates) else {
                 debug!(
                     publish = id, group = %key.0,
                     "shared re-selection exhausted; answering the publisher"
                 );
                 match last {
-                    Some(last) => self.shared_exhausted(id, &key, &tried, last),
+                    Some(last) => self.shared_exhausted(id, &key, &tried, last, lane_full),
                     None => self.shared_placement_exhausted(id, &key, &tried, others),
                 }
                 return;
@@ -1177,6 +1167,39 @@ impl Hub {
         }
     }
 
+    /// The members a re-selected delivery may go to ([`reselect_shared`](Self::reselect_shared)).
+    fn reselect_candidates(
+        &self,
+        members: Vec<SharedCandidate>,
+        tried: &[(Option<NodeId>, ClientId)],
+        only_now: bool,
+        lane_full: bool,
+    ) -> Vec<SharedCandidate> {
+        // A delivery full lanes keep refusing stops moving after a few tries. Every
+        // member it was offered to counts, whatever the reason it left that member.
+        if lane_full && tried.len() >= super::forwarding::SHARED_LANE_FULL_TRIES {
+            return Vec::new();
+        }
+        members
+            .into_iter()
+            .filter(|c| !tried.iter().any(|(n, cl)| *n == c.node && *cl == c.client))
+            // A delivery MOVES only to a member that can take it NOW. A member
+            // that cannot be reached — it stays in its group since ADR 0087 D1 —
+            // is where a publish is placed when its group has nobody else,
+            // never where one is moved to from a member that is still there:
+            // the member it would leave is not tried again, so the move could
+            // only strand it. With no member left that can take it, the pass is
+            // exhausted and the publisher hears the last answer, as it did when
+            // a lost link removed the member from the group.
+            .filter(|c| !only_now || self.shared_member_can_take_it_now(c))
+            // Nor to a member here whose append lane is full (issue #1219): the
+            // delivery would be rejected at submit and fail the publish closed,
+            // as a first placement no longer does while the group has a member
+            // with room.
+            .filter(|c| c.node.is_some() || self.lane_admits_delivery(&c.client))
+            .collect()
+    }
+
     /// Every member of group `key` was tried for pending publish `id`; `last` is the
     /// final answer. A publish the hub gated itself during the drain (ADR 0083) has
     /// nobody to retry it, however the pass ended — members refusing it (their nodes in
@@ -1187,22 +1210,40 @@ impl Hub {
     /// node died may have delivered it first, so this path is at least once, even at
     /// `QoS` 2 (as the re-selection after a peer's death already is). Anything else
     /// answers the publisher.
+    ///
+    /// `lane_full`: the pass began with a member's node refusing the delivery for a
+    /// full append lane (issue #1219). That node counted nothing, because another
+    /// member might take the message; when none did and the acknowledgement is
+    /// withheld, the lost delivery is counted here, once, under the reason a full
+    /// lane has always been counted under.
     fn shared_exhausted(
         &mut self,
         id: u64,
         key: &SharedKey,
         tried: &[(Option<NodeId>, ClientId)],
         last: DurableOutcome,
+        lane_full: bool,
     ) {
         if self.drain_gated.contains(&id) {
             self.deliver_shared_plain(id, key, tried);
             self.try_complete_pending(id);
             return;
         }
-        match last {
-            DurableOutcome::Refused(r) => self.refuse_pending(id, r),
-            _ => self.drop_pending(id),
+        if let DurableOutcome::Refused(r) = last {
+            self.refuse_pending(id, r);
+            return;
         }
+        if lane_full {
+            warn!(
+                publish = id, group = %key.0, offered = tried.len(),
+                "no $share member this publish was offered to could take it: \
+                 append lanes full; ack withheld (the publisher retries)"
+            );
+            if let Some(m) = &self.metrics {
+                m.publish_dropped("append-backlog-full");
+            }
+        }
+        self.drop_pending(id);
     }
 
     /// The member a `$share` delivery of pending publish `id` was owed to is gone,
@@ -1802,7 +1843,10 @@ impl Hub {
     ) {
         let Some(chosen) = &plan.chosen else { return };
         if chosen.node.is_some() {
-            return; // Remote capacity is unknown: this is not a distributed credit scheme.
+            // Remote capacity is unknown: this is not a distributed credit scheme.
+            // A member's node says so after the fact, and the delivery moves then
+            // (`refuses_for_full_lane`).
+            return;
         }
         // One lookup on the common path of a `QoS` ≥ 1 delivery: a lane with room
         // and no outbound bound to check ends it.
@@ -1848,6 +1892,29 @@ impl Hub {
         self.append_lanes
             .get(client)
             .is_none_or(super::lanes::AppendLane::admits_delivery)
+    }
+
+    /// Whether a `$share` delivery `origin` dealt to `member` here is refused
+    /// because the member's append lane is full (issue #1219). Decided before
+    /// anything is done for the delivery, by the rule this node's own deal uses
+    /// ([`lane_admits_delivery`](Self::lane_admits_delivery)), and only on a link
+    /// whose far end moves the delivery on the refusal: an older origin would
+    /// withhold on a code it does not know, with the loss counted nowhere. A
+    /// browned-out node keeps the brownout's own answer.
+    ///
+    /// Only for a member that is HERE. A lane outlives its session: it is reaped
+    /// once idle, and a session released because its group moved, or discarded,
+    /// can leave a full one behind. That member is gone, not busy, and its
+    /// delivery keeps the answer that says so (ADR 0087), which lets the origin
+    /// place it as a first placement and acknowledge a group with nobody left.
+    pub(super) fn refuses_for_full_lane(&self, origin: &NodeId, member: &ClientId) -> bool {
+        !self.lane_admits_delivery(member)
+            && (self.online.contains_key(member) || self.is_persistent(member))
+            && self.plan_refusal(true).is_none()
+            && self
+                .peers
+                .get(origin)
+                .is_some_and(|p| p.proto >= mqtt_cluster::peer::PROTO_SHARED_LANE_FULL)
     }
 
     fn qos0_outbound_has_room(&self, tx: &Outbound, bytes: usize) -> bool {

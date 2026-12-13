@@ -221,7 +221,7 @@ spec:
           labels:
             severity: page
           annotations:
-            summary: New publishes are withheld because the append lane is at cap.
+            summary: New publishes are withheld because an append lane is at cap, on this node or, for a shared subscription, on the nodes of the members it was offered to.
             runbook: docs/OPERATIONS.md#alert-append-lane-saturating
         - alert: MqttdIngressCreditSaturated
           # The pool is always exported and never zero, so the ratio needs no guard.

@@ -123,6 +123,39 @@ re-selection after a peer refused a delivery (0041-T12) passes over such a membe
 With no member that can take it, the publish still fails closed and is counted. A
 member on a peer is not checked: its node answers `Failed`, and the publisher retries.
 
+**Amended (2026-12-13, issue #1219): a member on a peer.** That last sentence no longer
+holds between two nodes whose link negotiated peer protocol 15. The dealing node still
+knows nothing of a remote lane. The member's node checks the lane when the delivery
+arrives, by the rule the deal uses for its own members and before it does anything for
+the delivery. If the lane is full it refuses the delivery to the dealing node, with
+code 4 of `ForwardVerdict::Refused` (ADR 0087 D7), and counts nothing. The dealing node
+moves the delivery to a member that can take it now, as it does after a brownout
+refusal, with two differences: the delivery is offered to at most 8 members in all, and
+if none takes it the publish fails closed and is counted `append-backlog-full` once, on
+the dealing node. The member that refused never receives the moved message, so what it
+does receive stays in publish order; the moved message is unordered against the other
+member's deliveries, as any re-selected delivery is (ADR 0087).
+
+What this does not cover:
+
+- A link below protocol 15 (v1.3.0 speaks 14) behaves as before: the delivery is
+  rejected and counted on the member's node, answered `Failed`, and the publisher's ack
+  is withheld.
+- A `QoS` 0 delivery, or any other that is sent unanswered, is shed and counted on the
+  member's node as before.
+- A member on another hub shard of the dealing node is handed to its shard without the
+  check (ADR 0093). The refusal was not tested on a node that runs hub shards.
+- A member that is gone while its lane is still full (a lane is reaped only once idle)
+  is answered as gone, code 3, not as busy.
+- The check does not ask whether the write would have been elided (ADR 0089): a member
+  whose lane is full is refused either way, as the local deal passes it over either way.
+- Each delivery dealt to a full member costs one refused round trip, for as long as the
+  lane stays full. Nothing remembers the member as full between publishes.
+- This is tested with the two nodes' hubs in one process. It has not been measured on
+  the rig, and how many of run `h3-20261106T194402Z`'s 5,918 rejections were dealt by a
+  peer is not known: with the default locality a node deals to its own members first,
+  and the run kept no broker logs.
+
 The normal local-online path stays O(1) in group size; pressure triggers a bounded
 member scan. This is **not remote capacity credit or downstream flow control**:
 remote capacity is unknown, a forwarded QoS 0 message can still be dropped at its

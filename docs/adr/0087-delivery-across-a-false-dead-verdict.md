@@ -741,7 +741,30 @@ nothing of the peer: every build has always sent its interest snapshot, then its
 membership snapshot, first thing on a link, and again when a boot scan made them
 authoritative (within ten ticks at the latest).
 
+**A second code (2026-12-13, issue #1219).** "The named `$share` member's append lane is
+full" is code 4 of the same field. The member's node says it before doing anything for
+the delivery, and the origin moves the delivery to another member (ADR 0015). v1.3.0
+does not know the code and speaks proto 14, which was this build's ceiling too, so the
+code needed a number of its own: **proto 15 is a capability marker with no frame**, as 8
+and 9 are, and the code is said only on a link that negotiated 15. With a v1.3.0 node
+in the mesh:
+
+| Origin | Receiver | A `QoS` ≥ 1 `$share` delivery to a member whose append lane is full |
+|---|---|---|
+| this build | this build | refused with code 4 and not counted on the receiver. The origin moves it, each member at most once and at most 8 in all. If none takes it the origin withholds the ack and counts `append-backlog-full` once |
+| v1.3.0 | this build | as before: rejected at submit, counted on the receiver, answered `Failed`; the origin withholds |
+| this build | v1.3.0 | as before: the receiver counts it and answers `Failed`; this origin withholds and counts nothing |
+| v1.3.0 | v1.3.0 | as before |
+
+One count per withheld publish in every row. Code 4 has no `PublishRefusal`, like code
+3, and is never said to a publisher. An answer kept in the forward window and repeated
+over a link that has since negotiated below 15 is said as `Failed`.
+
 ### D8 — Interest that says whether the lease plane owns it (proto 15, additive)
+
+*Note (2026-12-13): proto 15 has since been taken as the marker for refusal code 4
+(above). D8's frame joins 15 if no release has shipped at 15 when it is built, as the
+fourth rule-state frame joined 14 (ADR 0085), and takes the next number otherwise.*
 
 Interest gossip carries filters only, so the hub cannot tell a durable session's filter
 (owed to the committed owner, wherever that is) from a clean session's (owed to that

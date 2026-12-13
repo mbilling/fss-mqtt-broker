@@ -4970,6 +4970,29 @@ impl Hub {
                     self.finish_peer_verdict(&node, seq, DurableOutcome::Ok, false, false);
                     return;
                 }
+                // The named member's append lane is full (issue #1219). What follows
+                // would be rejected at submit, counted as a loss and answered `Failed`,
+                // and the origin would withhold its publisher's ack though the group
+                // may have a member with room. Nothing has been done for the delivery
+                // yet, and it names one member, so no other append can have stored it
+                // (ADR 0061 §4): the origin is told so and places it with another
+                // member. Not counted here: nothing is lost unless the origin finds no
+                // member, and then the origin counts it. After the repeat check, so a
+                // retransmission is answered from the window, the same way.
+                if self.refuses_for_full_lane(&node, &client) {
+                    debug!(
+                        origin = %node.0, seq, member = %client.0,
+                        "shared delivery for a member whose append lane is full; refused"
+                    );
+                    self.answer_forward(
+                        &node,
+                        seq,
+                        ForwardVerdict::Refused {
+                            code: mqtt_cluster::peer::REFUSAL_SHARED_LANE_FULL,
+                        },
+                    );
+                    return;
+                }
                 // The answerable form of `RemoteSharedDeliver` (0041-T12, issue #238):
                 // the outcome is no longer discarded. A gated cross-node shared delivery
                 // is durability-gated on the OWNING node and answered, so the origin can

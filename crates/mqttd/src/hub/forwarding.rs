@@ -648,7 +648,22 @@ pub(super) enum Reselect {
     /// cannot be reached, where it is owed and held. A group with nobody left ends
     /// as a publish nobody subscribes to does: acknowledged.
     MemberGone,
+    /// The member's append lane is full (issue #1219): its node did nothing for the
+    /// delivery and said so. The member is still in its group and takes later
+    /// messages, so the delivery MOVES as for [`Elsewhere`](Self::Elsewhere) — only
+    /// to a member that can take it now — and is offered to at most
+    /// [`SHARED_LANE_FULL_TRIES`] members in all, counting every member it was
+    /// offered to before this refusal. With none, the publish fails closed and is
+    /// counted `append-backlog-full` on this node, once: the nodes that refused
+    /// counted nothing.
+    LaneFull,
 }
+
+/// The most members one publish is offered to once a full lane has refused it
+/// ([`Reselect::LaneFull`]). Each move is a round trip to a peer that carries the
+/// payload. Without a bound, a group whose every lane is full costs one per member
+/// for every publish, while the cluster is already behind.
+pub(super) const SHARED_LANE_FULL_TRIES: usize = 8;
 
 /// The two things a gated publish can owe a peer an answer for.
 #[derive(Debug, Clone)]
@@ -2004,6 +2019,19 @@ impl Hub {
                     code: PublishRefusal::Brownout.wire_code(),
                 }
             }
+            // And one older than proto 15 does not know "the named member's append
+            // lane is full" (issue #1219). The arm that refuses reads the link's proto
+            // first, so this is an answer kept in the forward window and said again
+            // over a link that has since negotiated lower. It is said as what such a
+            // peer was always told for a full lane: `Failed`, which claims nothing.
+            // Not as the brownout's code: an older origin whose group has no other
+            // member would tell its publisher `0x97` for it.
+            ForwardVerdict::Refused { code }
+                if code == mqtt_cluster::peer::REFUSAL_SHARED_LANE_FULL
+                    && peer.proto < mqtt_cluster::peer::PROTO_SHARED_LANE_FULL =>
+            {
+                ForwardVerdict::Failed
+            }
             verdict => verdict,
         };
         let frame = if peer.proto >= PROTO_FORWARD_VERDICT {
@@ -2066,6 +2094,19 @@ impl Hub {
             {
                 debug!(publish = id, seq, from = %node.0, "shared member gone; placing again");
                 self.reselect_shared(id, obligation, Reselect::MemberGone);
+            }
+            // The named member's append lane is full (issue #1219): its node did
+            // nothing for the delivery, and it moves to another member. Like the
+            // code above it has no `PublishRefusal`, so it arrives in this arm.
+            DurableOutcome::Failed
+                if matches!(obligation.kind, ForwardKind::Shared { .. })
+                    && verdict
+                        == (ForwardVerdict::Refused {
+                            code: mqtt_cluster::peer::REFUSAL_SHARED_LANE_FULL,
+                        }) =>
+            {
+                debug!(publish = id, seq, from = %node.0, "shared member's append lane is full; moving the delivery");
+                self.reselect_shared(id, obligation, Reselect::LaneFull);
             }
             DurableOutcome::Failed => {
                 // Includes an unknown refusal code — a NEWER peer refusing for a
@@ -3199,6 +3240,58 @@ mod zone_fwd_proofs {
             sent[2],
             PeerMessage::PublishAck { seq: 5, ok: true }
         ));
+    }
+
+    /// Issue #1219: "the named member's append lane is full" goes on the wire only
+    /// to a peer that moves the delivery on it. The arm that refuses reads the
+    /// link's proto first; this is the answer kept in the forward window and said
+    /// again over a link that has since negotiated lower. A peer that speaks 14
+    /// (v1.3.0) hears `Failed`, as it always did for a full lane, and a proto-6
+    /// peer `PublishAck { ok: false }`. Never a code such a peer would withhold on
+    /// with a warning, and never the brownout's, which it would tell its publisher.
+    #[test]
+    fn a_lane_full_refusal_is_said_as_failed_on_a_link_that_does_not_know_it() {
+        use mqtt_cluster::peer::{PROTO_SHARED_LANE_FULL, REFUSAL_SHARED_LANE_FULL};
+        let lane_full = ForwardVerdict::Refused {
+            code: REFUSAL_SHARED_LANE_FULL,
+        };
+        let mut h = hub();
+        let mut links: Vec<_> = [
+            ("new", PROTO_SHARED_LANE_FULL),
+            ("v1-3-0", PROTO_SHARED_LANE_FULL - 1),
+            ("six", PROTO_FORWARD_VERDICT - 1),
+        ]
+        .into_iter()
+        .map(|(name, proto)| attach_peer_at(&mut h, name, proto, "t/x"))
+        .collect();
+        for link in &links {
+            h.answer_forward(&link.node, 5, lane_full);
+        }
+        let sent: Vec<_> = links
+            .iter_mut()
+            .map(|l| l.rx.try_recv().expect("an answer was sent"))
+            .collect();
+        assert!(
+            matches!(sent[0], PeerMessage::PublishVerdict { seq: 5, verdict } if verdict == lane_full),
+            "{:?}",
+            sent[0]
+        );
+        assert!(
+            matches!(
+                sent[1],
+                PeerMessage::PublishVerdict {
+                    seq: 5,
+                    verdict: ForwardVerdict::Failed
+                }
+            ),
+            "{:?}",
+            sent[1]
+        );
+        assert!(
+            matches!(sent[2], PeerMessage::PublishAck { seq: 5, ok: false }),
+            "{:?}",
+            sent[2]
+        );
     }
 
     /// #738: a publish whose forward target died waits out the re-route grace for

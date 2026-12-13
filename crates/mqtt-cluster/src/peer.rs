@@ -123,7 +123,14 @@ pub const PROTO_MIN: u32 = 6;
 /// file declares `eventual` (the fourth only while its rules select the event), so a
 /// cluster without one puts none on the wire and its frames are byte for byte proto
 /// 13's. A proto-13 link is sent none: the node behind it holds no such state.
-pub const PROTO_MAX: u32 = 14;
+///
+/// Proto 15 (issue #1219) is a capability marker with no new frames, as 8 and 9
+/// are: a link that negotiated 15 is to a build that re-selects on
+/// [`REFUSAL_SHARED_LANE_FULL`]. The code rides [`ForwardVerdict::Refused`], which
+/// every proto ≥ 7 build decodes, but a build that does not know it withholds on it,
+/// and the last release that does not, v1.3.0, speaks 14 — the ceiling until this
+/// bump — so nothing but a new number tells the two apart.
+pub const PROTO_MAX: u32 = 15;
 
 /// The peer-bus proto at which a build computes durable ownership over all admitted
 /// members (ADR 0073). Purely a capability marker — see [`PROTO_MAX`].
@@ -166,6 +173,21 @@ pub const PROTO_SHARED_MEMBER_GONE: u32 = 13;
 /// with another member of the group. Never said to a publisher. Sent only on a
 /// link at [`PROTO_SHARED_MEMBER_GONE`] or above.
 pub const REFUSAL_SHARED_MEMBER_GONE: u16 = 3;
+
+/// The peer-bus proto from which a link's far end reads
+/// [`REFUSAL_SHARED_LANE_FULL`] (issue #1219). No frame: the code rides
+/// [`ForwardVerdict::Refused`]. Purely a capability marker — see [`PROTO_MAX`].
+/// Below it a delivery to a member whose append lane is full is answered as it
+/// always was: rejected, counted on the member's node, [`ForwardVerdict::Failed`].
+pub const PROTO_SHARED_LANE_FULL: u32 = 15;
+
+/// The [`ForwardVerdict::Refused`] code a node answers a
+/// [`SharedDeliverAcked`](PeerMessage::SharedDeliverAcked) with when the named
+/// member's append lane is full (issue #1219): nothing was stored or sent here for
+/// this delivery, the member is still in its group, and the origin places the
+/// delivery with another member. Never said to a publisher. Sent only on a link at
+/// [`PROTO_SHARED_LANE_FULL`] or above.
+pub const REFUSAL_SHARED_LANE_FULL: u16 = 4;
 
 /// The peer-bus proto at which a link carries rule state:
 /// [`StateKeys`](PeerMessage::StateKeys), [`StateDigest`](PeerMessage::StateDigest),
@@ -1184,7 +1206,9 @@ pub enum ForwardVerdict {
     /// refusal must never become the positive claim "nothing was stored".
     Refused {
         /// The stable refusal code (1 = brownout, 2 = retained quota, 3 = the named
-        /// `$share` member is gone — [`REFUSAL_SHARED_MEMBER_GONE`]; 0 reserved).
+        /// `$share` member is gone — [`REFUSAL_SHARED_MEMBER_GONE`], 4 = the named
+        /// `$share` member's append lane is full — [`REFUSAL_SHARED_LANE_FULL`];
+        /// 0 reserved).
         code: u16,
     },
     /// A terminal failure, or an answer this build cannot interpret: the origin
@@ -1502,7 +1526,8 @@ mod tests {
         PeerMessage, ReplicaEntryWire, RetainedWireEntry, SharedGroupWire, SharedMemberWire,
         WireAppProps, WireOrigin, MAX_FRAME, PROTO_FORWARD_REACHED, PROTO_MAX,
         PROTO_MESSAGE_ORIGIN, PROTO_MIN, PROTO_OWNERSHIP_DOMAIN, PROTO_PUBLISH_ORIGIN,
-        PROTO_REPLICATION_FACTOR, PROTO_REPLICA_READ_PAGED, PROTO_RULE_STATE, STATE_PARTS,
+        PROTO_REPLICATION_FACTOR, PROTO_REPLICA_READ_PAGED, PROTO_RULE_STATE,
+        PROTO_SHARED_LANE_FULL, REFUSAL_SHARED_LANE_FULL, REFUSAL_SHARED_MEMBER_GONE, STATE_PARTS,
     };
     use bytes::BytesMut;
 
@@ -2055,8 +2080,9 @@ mod tests {
     }
 
     /// Proto 14 (ADR 0085): the four rule-state frames round-trip, are APPENDED after
-    /// every earlier frame with their bytes pinned, and this build announces 14 — while
-    /// a proto-13 peer still negotiates 13 and is sent none of them.
+    /// every earlier frame with their bytes pinned, and a proto-14 peer negotiates 14
+    /// and with it the frames — while a proto-13 peer still negotiates 13 and is sent
+    /// none of them.
     #[test]
     fn the_rule_state_frames_are_appended_and_announced_at_proto_14() {
         let keys = PeerMessage::StateKeys {
@@ -2157,9 +2183,9 @@ mod tests {
 
         assert_eq!(PROTO_RULE_STATE, 14);
         assert_eq!(
-            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_MAX)),
+            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_RULE_STATE)),
             Some(PROTO_RULE_STATE),
-            "this build must announce the proto-14 rule-state frames"
+            "a proto-14 peer keeps negotiating 14, and with it the rule-state frames"
         );
         assert_eq!(
             negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_MESSAGE_ORIGIN)),
@@ -2312,6 +2338,49 @@ mod tests {
         out[..4].copy_from_slice(&u32::try_from(body_len + 1).unwrap().to_be_bytes());
         let mut buf = BytesMut::from(&out[..]);
         assert!(matches!(decode(&mut buf), Err(PeerCodecError::Serde(_))));
+    }
+
+    /// Proto 15 (issue #1219) adds a refusal code and nothing else. The code is a
+    /// value of a field every proto ≥ 7 build decodes, so the frame's bytes are the
+    /// proto-7 frame's; the number is what tells a build that re-selects on the code
+    /// from v1.3.0, which speaks 14 and would withhold on it.
+    #[test]
+    fn the_lane_full_refusal_is_announced_at_proto_15_with_no_new_frame() {
+        assert_eq!(REFUSAL_SHARED_LANE_FULL, 4);
+        assert_ne!(REFUSAL_SHARED_LANE_FULL, REFUSAL_SHARED_MEMBER_GONE);
+        assert_eq!(PROTO_SHARED_LANE_FULL, 15);
+        assert_eq!(
+            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_MAX)),
+            Some(PROTO_SHARED_LANE_FULL),
+            "this build must announce that it re-selects on the lane-full refusal"
+        );
+        assert_eq!(
+            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_RULE_STATE)),
+            Some(PROTO_RULE_STATE),
+            "a v1.3.0 peer keeps negotiating 14"
+        );
+        let refusal = PeerMessage::PublishVerdict {
+            seq: 0,
+            verdict: ForwardVerdict::Refused {
+                code: REFUSAL_SHARED_LANE_FULL,
+            },
+        };
+        roundtrip(&refusal);
+        let bytes = |m: &PeerMessage| {
+            let mut buf = Vec::new();
+            encode(m, &mut buf).unwrap();
+            buf
+        };
+        let brownout = bytes(&PeerMessage::PublishVerdict {
+            seq: 0,
+            verdict: ForwardVerdict::Refused { code: 1 },
+        });
+        let lane_full = bytes(&refusal);
+        // Same frame, same verdict tag; only the code's one byte differs.
+        assert_eq!(lane_full.len(), brownout.len());
+        assert_eq!(lane_full[..7], brownout[..7]);
+        assert_eq!((brownout[7], lane_full[7]), (1, 4));
+        assert_eq!(lane_full[8..], brownout[8..]);
     }
 
     /// ADR 0038: version negotiation picks the newest version both sides speak,

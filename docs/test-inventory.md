@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 453 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 454 test(s)
 
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
@@ -540,6 +540,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::queued_sampling_stamps_the_first_then_about_one_in_16_without_a_stride`
 - `peer::tests::roundtrips_all_variants`
 - `peer::tests::the_frozen_frames_encode_byte_for_byte_stably`
+- `peer::tests::the_lane_full_refusal_is_announced_at_proto_15_with_no_new_frame`
 - `peer::tests::the_message_event_frames_are_appended_and_announced_at_proto_13`
 - `peer::tests::the_reached_verdict_is_appended_and_announced_at_proto_11`
 - `peer::tests::the_rule_state_frames_are_appended_and_announced_at_proto_14`
@@ -1624,7 +1625,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 962 test(s)
+## `crates/mqttd/src/lib.rs` — 973 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -1873,6 +1874,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::forwarding::pending_bounds::the_sweep_retransmits_only_overdue_forwards`
 - `hub::forwarding::zone_fwd_proofs::a_forward_unanswered_when_its_target_is_declared_dead_stays_owed_until_the_peer_answers`
 - `hub::forwarding::zone_fwd_proofs::a_hold_at_the_pending_table_bound_evicts_the_oldest_and_withholds_its_ack`
+- `hub::forwarding::zone_fwd_proofs::a_lane_full_refusal_is_said_as_failed_on_a_link_that_does_not_know_it`
 - `hub::forwarding::zone_fwd_proofs::a_link_to_a_peer_confirmed_gone_that_stays_up_is_dropped_after_the_countdown`
 - `hub::forwarding::zone_fwd_proofs::a_link_under_a_dead_verdict_takes_its_interest_with_it_until_the_verdict_is_withdrawn`
 - `hub::forwarding::zone_fwd_proofs::a_peer_confirmed_gone_while_linked_is_resolved_when_that_link_ends`
@@ -2292,15 +2294,20 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::sharded::the_session_quota_counts_every_shard`
 - `hub::tests::share_obligations::a_drain_gated_share_delivery_behind_a_lost_link_does_not_hold_the_drain`
 - `hub::tests::share_obligations::a_drain_gated_share_delivery_with_nobody_to_hand_it_to_is_dropped_and_counted`
+- `hub::tests::share_obligations::a_lane_full_refusal_moves_only_a_share_delivery_and_is_never_said_to_a_publisher`
 - `hub::tests::share_obligations::a_node_whose_view_is_unsettled_does_not_call_a_share_member_gone`
 - `hub::tests::share_obligations::a_peer_silent_for_a_sweep_interval_is_sent_its_ordinary_forwards_oldest_first`
 - `hub::tests::share_obligations::a_publish_made_before_the_peer_announces_on_a_new_link_goes_out_behind_what_was_held`
+- `hub::tests::share_obligations::a_share_delivery_every_member_refused_for_a_full_lane_fails_closed_and_is_counted_once`
 - `hub::tests::share_obligations::a_share_delivery_follows_a_consumer_that_reconnected_through_another_node`
 - `hub::tests::share_obligations::a_share_delivery_held_for_a_member_that_left_during_the_outage_is_placed_again`
+- `hub::tests::share_obligations::a_share_delivery_is_offered_to_at_most_eight_members_when_lanes_refuse_it`
 - `hub::tests::share_obligations::a_share_delivery_is_withheld_when_the_only_members_left_already_refused_it`
 - `hub::tests::share_obligations::a_share_delivery_made_before_the_peers_membership_arrives_goes_out_behind_what_was_held`
 - `hub::tests::share_obligations::a_share_delivery_moves_to_a_member_on_a_kept_node_when_its_own_nodes_hold_runs_out`
 - `hub::tests::share_obligations::a_share_delivery_refused_because_its_member_is_gone_is_placed_with_another_member`
+- `hub::tests::share_obligations::a_share_delivery_refused_for_a_full_lane_is_moved_to_another_member`
+- `hub::tests::share_obligations::a_share_delivery_refused_for_a_full_lane_is_not_held_for_a_member_out_of_reach`
 - `hub::tests::share_obligations::a_share_delivery_the_peer_was_sent_is_left_for_it_to_answer_when_it_can`
 - `hub::tests::share_obligations::a_share_delivery_whose_group_has_nobody_left_is_acknowledged`
 - `hub::tests::share_obligations::a_share_delivery_whose_member_is_gone_is_held_for_a_member_out_of_reach`
@@ -2317,10 +2324,15 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::shared_capacity::qos0_shared_pressure_can_escape_locality_and_rotates_remote_members`
 - `hub::tests::shared_capacity::qos0_shared_uses_spare_local_capacity_at_both_outbound_bounds`
 - `hub::tests::shared_delivery_prefers_online_over_offline_member`
+- `hub::tests::shared_lanes::a_burst_a_peer_deals_to_a_stalled_member_is_taken_by_the_groups_other_member`
+- `hub::tests::shared_lanes::a_member_that_is_gone_is_called_gone_though_its_lane_is_still_full`
+- `hub::tests::shared_lanes::a_peer_refusing_for_a_full_lane_moves_the_delivery_to_the_member_here_with_room`
 - `hub::tests::shared_lanes::a_qos0_share_delivery_passes_over_a_member_whose_append_lane_is_full`
+- `hub::tests::shared_lanes::a_share_delivery_a_peer_dealt_to_a_member_whose_lane_is_full_is_refused_and_not_counted`
 - `hub::tests::shared_lanes::a_share_delivery_a_peer_refused_is_not_moved_onto_a_member_whose_lane_is_full`
 - `hub::tests::shared_lanes::a_share_group_whose_every_member_lane_is_full_still_fails_the_publish_closed`
 - `hub::tests::shared_lanes::a_share_member_whose_append_lane_is_full_passes_its_turn_to_one_with_room`
+- `hub::tests::shared_lanes::over_a_link_below_proto_15_a_full_lane_still_fails_the_publish_closed`
 - `hub::tests::shared_message_queues_for_offline_persistent_member`
 - `hub::tests::shared_selection_order_is_stable_across_two_peers`
 - `hub::tests::shared_selection_round_robins_local_and_remote_member`

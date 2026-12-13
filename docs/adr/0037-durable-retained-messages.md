@@ -332,7 +332,11 @@ doing one thing at a time:
 **7. Agreement and upgrades.**
 
 - **The wire.** Point 3's frames are new, at the next peer protocol (15), and additive.
-  `PROTO_MIN` stays 6 (ADR 0038, ADR 0039).
+  `PROTO_MIN` stays 6 (ADR 0038, ADR 0039). *Note (2026-12-13): protocol 15 has since
+  been taken as a marker for a `$share` refusal code (issue #1219, ADR 0087 D7). These
+  frames, and the test below that reads a member's negotiated protocol, use 15 only if
+  no release has shipped at 15 when they are built. Otherwise they take the next number:
+  a release that speaks 15 without them must not read as able to decode them.*
 - **The mode in force** is computed by every node on every sweep, the way ADR 0073 §4
   computes the ownership domain. It is `eventual` only while every placement member has
   negotiated protocol 15 and is configured `eventual`; otherwise it is `strong`. `/statusz`

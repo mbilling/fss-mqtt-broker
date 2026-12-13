@@ -101,6 +101,14 @@ the pre-drop gauge. `refuse_pending` additionally may not *speak* a refusal whil
 racing a peer refusal against its own in-flight append loses the actionable `0x97`;
 a false refusal would be a defect, a withhold is not).
 
+**Amended (2026-12-13, issue #1219).** "Not `Refused`" is about what a publisher is told,
+and stands. A `$share` delivery a peer dealt names one member, so on the member's node
+no sibling append can have stored it. Over a link at peer protocol 15 that node refuses
+such a delivery to the *peer*, before submit (code 4, ADR 0087 D7), and counts nothing;
+the peer places it with another member (ADR 0015). The publisher still hears an
+acknowledgement or nothing. The count is made where the delivery was dealt, once, when
+no member took it.
+
 ### 5. Order guards beyond the lane
 
 Any append-free send to a client whose lane has jobs in flight is routed through the

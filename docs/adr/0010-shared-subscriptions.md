@@ -129,7 +129,9 @@ same group. Local room is checked against the packet and byte limits; remote
 capacity remains unknown. No post-send retry or QoS 1/2 policy change. See
 [ADR 0015's pressure-admission note](0015-cluster-shared-subscriptions.md) for the
 exact boundary and remaining downstream-scaling work. Since issue #1219 a member
-whose durable-append lane is full is bypassed the same way, at any QoS.
+whose durable-append lane is full is bypassed the same way, at any QoS. Since
+2026-12-13 that reaches a member on a peer too, at `QoS` 1 and 2 over a link at peer
+protocol 15: its node refuses the delivery and the dealing node moves it (ADR 0015).
 
 ## Alternatives considered
 
