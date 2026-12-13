@@ -1403,8 +1403,8 @@ script = "scripts/gen-test-evidence.py"
 # Reads the test inventory, the workflows and the Cargo manifests; rewrites
 # docs/TEST-EVIDENCE.md and the README's "Test evidence" row.
 needs_checkout = true
-about = "Counts tests, fuzz targets, benchmarks and CI steps from the tree into docs/TEST-EVIDENCE.md and the README row; CI runs --check so neither can drift."
-requires = ["python3"]
+about = "Counts tests, fuzz targets, benchmarks and CI steps from the tree into docs/TEST-EVIDENCE.md and the README row; CI regenerates both with --check and fails on a difference."
+requires = ["python3", "git"]
 duration = "~10s"
 hidden = true
 

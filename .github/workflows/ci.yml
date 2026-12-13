@@ -401,9 +401,11 @@ jobs:
         run: python3 scripts/gen-configuration.py --check
       # ADR 0070, "generation over transcription": docs/TEST-EVIDENCE.md counts the tests,
       # fuzz targets, benchmarks and workflow steps from the tree, and says which of them no
-      # workflow runs; the README's "Test evidence" row quotes three of its counts. A count
-      # that somebody types is wrong the day after a test is added, so nobody types these:
-      # adding or removing a test, a fuzz target or a step without regenerating fails here.
+      # workflow runs; the README's "Test evidence" row is written from the same counts. A
+      # count that somebody types is wrong the day after a test is added, so nobody types
+      # these. This step regenerates both and fails when the result differs from what is
+      # committed. The generator reads these workflow files as text, so it also stops, and
+      # this step fails, on a workflow or cargo line written in a shape it does not read.
       - name: TEST-EVIDENCE.md and the README's test evidence row match the tree
         run: python3 scripts/gen-test-evidence.py --check
       # The delivery record must reflect the issue tracker, not run beside it:

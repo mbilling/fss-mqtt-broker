@@ -53,7 +53,7 @@ The README's documentation table until 2026-10-25.
 | goal | doc |
 |---|---|
 | Everything, long form | [GUIDE.md](../GUIDE.md) — walkthroughs, Limitations, resizing, upgrades, hot reload |
-| Evaluate | [EVALUATION.md](EVALUATION.md) · [COMPARISON.md](COMPARISON.md) · [TEST-EVIDENCE.md](TEST-EVIDENCE.md) |
+| Evaluate | [EVALUATION.md](EVALUATION.md) · [COMPARISON.md](COMPARISON.md) |
 | Deploy | [SECURED-CLUSTER-TUTORIAL.md](SECURED-CLUSTER-TUTORIAL.md) · [KUBERNETES.md](KUBERNETES.md) |
 | Build clients | [CLIENT-GUIDE.md](CLIENT-GUIDE.md) |
 | Filter, transform, re-route messages | [RULES.md](RULES.md) · [RULES-COOKBOOK.md](RULES-COOKBOOK.md) |
