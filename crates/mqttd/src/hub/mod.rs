@@ -5665,9 +5665,13 @@ impl Hub {
     /// (ADR 0017) so the possibly-seconds-long lease/quorum wait cannot freeze the
     /// single-threaded hub. Recovery completes back on the loop via `SessionRecovered`.
     fn attach(&mut self, pending: PendingAttach, clean_start: bool) {
-        // A reconnect cancels any pending expiry for this session (ADR 0009).
-        self.expiring.remove(&pending.client);
-
+        // A reconnect cancels any pending expiry for this session (ADR 0009), and it
+        // does so when it SUCCEEDS: `finish_attach` clears the clock, and until then
+        // the sweep leaves a session with an attach in flight alone. Clearing it here
+        // let a refused attach (store unavailable, another principal's CONNECT for
+        // this client id, a failed identity read) cancel the expiry of a session it
+        // never resumed, and a node that does not rescan its store never armed it
+        // again. A clean start discards the session below, clock included.
         if clean_start {
             // Clean Start: wipe the in-memory session immediately (fast), then discard
             // the *durable* prior state **off the loop** (ADR 0017). The durable
@@ -5948,6 +5952,13 @@ impl Hub {
         // The previous connection's session expiry, before this one replaces it: a
         // takeover ends a session of expiry 0, which the old Will's fate depends on.
         let prior_expiry = self.session_expiry.get(&client).copied().unwrap_or(0);
+        // The session is attached from here on, so no expiry clock may run against it
+        // (ADR 0009). Cleared here and not when the attach began: the previous
+        // connection's detach can land while this attach's recovery is in flight, and
+        // it arms the clock again. Left armed, the sweep discarded the session while
+        // its client was connected, and the client's next connect was answered
+        // session present 0 (found while tracing issue #1218).
+        self.expiring.remove(&client);
         // Record this session's retention: it survives disconnect iff the expiry
         // interval is non-zero. A zero interval (or v3.1.1 clean_session=1) means the
         // session is dropped at disconnect.
@@ -7169,8 +7180,14 @@ impl Hub {
             // persistent one is still here. Honour a DISCONNECT Session Expiry
             // override against that remainder before the parked will, so delay
             // is bounded by the revised lifetime [MQTT-3.14.2-2 / §3.1.3.2.2].
-            let still_here =
-                self.session_expiry.contains_key(client) || self.has_materialized_subs(client);
+            //
+            // Only when NO connection holds the session. If a newer one does, this
+            // one was taken over, and the terms in force are the ones the newer
+            // connection agreed at its CONNECT: an interval from this one's late
+            // DISCONNECT would end (0) or put a clock on a session that is online.
+            let taken_over = self.online.contains_key(client);
+            let still_here = !taken_over
+                && (self.session_expiry.contains_key(client) || self.has_materialized_subs(client));
             if still_here {
                 if let Some(secs) = session_expiry_override {
                     if secs == 0 {
@@ -7831,22 +7848,47 @@ impl Hub {
             self.broadcast_retained_digest().await;
         }
 
+        self.expire_due_sessions();
+    }
+
+    /// Discard every session whose expiry deadline has passed and whose client is
+    /// away (ADR 0009 §2). A session with a connection does not expire, and one
+    /// whose attach is in flight is left for the attach to settle.
+    fn expire_due_sessions(&mut self) {
         let now = self.clock.now_epoch_secs();
-        let expired: Vec<ClientId> = self
+        let due: Vec<ClientId> = self
             .expiring
             .iter()
             .filter(|(_, deadline)| **deadline <= now)
             .map(|(client, _)| client.clone())
             .collect();
-        if expired.is_empty() {
-            return;
-        }
-        for client in &expired {
+        let mut expired_any = false;
+        for client in &due {
+            // A session whose client is connected does not expire, whatever armed
+            // this clock: `finish_attach` clears it, so one found here is a defect,
+            // and discarding on it would wipe a session in use.
+            if self.online.contains_key(client) {
+                self.expiring.remove(client);
+                warn!(
+                    client = %client.0,
+                    "an expiry clock was running against a connected session; dropped it \
+                     and kept the session"
+                );
+                continue;
+            }
+            // An attach is in flight: it clears the clock if it succeeds, and the
+            // deadline stands, for the next tick, if it is refused.
+            if self.connecting.contains_key(client) {
+                continue;
+            }
             self.discard_session(client);
             info!(client = %client.0, "session expired and discarded");
+            expired_any = true;
         }
-        // Interest may have shrunk now that expired subscriptions are gone.
-        self.gossip_interest();
+        if expired_any {
+            // Interest may have shrunk now that expired subscriptions are gone.
+            self.gossip_interest();
+        }
     }
 
     /// Whether the periodic session scan runs (see its call site in
@@ -10755,6 +10797,7 @@ mod tests {
     mod cluster_shards;
     mod elision_behind;
     mod elision_late_ack;
+    mod expiry_reattach;
     mod forward_repeat;
     mod held_credit;
     mod message_events;

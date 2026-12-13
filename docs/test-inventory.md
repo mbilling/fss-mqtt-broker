@@ -1624,7 +1624,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 957 test(s)
+## `crates/mqttd/src/lib.rs` — 962 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2137,6 +2137,11 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::evicting_a_v311_client_closes_without_a_disconnect_packet`
 - `hub::tests::eviction_disconnects_the_target_and_leaves_others_undisturbed`
 - `hub::tests::expired_queued_message_is_dropped_at_replay`
+- `hub::tests::expiry_reattach::a_detach_during_an_attach_in_flight_arms_the_clock_until_the_attach_lands`
+- `hub::tests::expiry_reattach::a_detach_that_lands_during_the_next_attach_does_not_expire_the_resumed_session`
+- `hub::tests::expiry_reattach::a_refused_connect_does_not_cancel_the_sessions_expiry`
+- `hub::tests::expiry_reattach::a_taken_over_connections_disconnect_cannot_revise_the_session`
+- `hub::tests::expiry_reattach::the_sweep_never_expires_a_connected_session`
 - `hub::tests::fan_out_waits_for_the_slowest_session_and_backs_off_with_it`
 - `hub::tests::flow_control_backlog_is_bounded_drop_oldest`
 - `hub::tests::flush_waits_for_every_publish_sent_before_it`

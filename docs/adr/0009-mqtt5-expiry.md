@@ -122,6 +122,44 @@ the interval, with the same fallback. The guard is a verbatim copy of 1.2.0's de
 `mqtt-storage`'s tests. A backup (ADR 0062) does not carry the interval yet: a restored
 session without a deadline is kept until its client connects.
 
+**As delivered — the clock is cleared when the attach lands, not when it starts
+(2026-12-13, found while tracing issue #1218).** "Attach: any pending expiry deadline is
+cancelled (the client is back)" was done at the start of `attach`, before the store had
+answered. A persistent attach recovers the session off the hub's loop, and in a cluster
+that takes as long as the recovery read does. Three things could happen in that window,
+and each ended with a live session discarded, kept for ever, or revised by a connection
+that no longer held it:
+
+- *The previous connection's detach arrived.* A client that reconnects before its old
+  socket's close has been processed, which is what a rehome produces. The detach found
+  no connection online, armed `now + interval`, and nothing cleared that clock when the
+  attach then landed. The sweep discarded the session one interval later, under a
+  connected client: its subscriptions and queue were gone, publishes to it matched
+  nothing, and its next CONNECT was answered session present 0. [MQTT-4.1.0-1] forbids
+  discarding session state while the network connection is open.
+- *The CONNECT was refused* (the client id belongs to another user; the store
+  unavailable). The clock had already been cancelled, so a session whose client never
+  came back was kept until the node restarted.
+- *A connection that had been taken over sent its DISCONNECT late.* Its Session Expiry
+  Interval replaced the newer connection's, and an interval of 0 discarded the session
+  the newer connection was using.
+
+As delivered: the clock is cleared in `finish_attach`, when the session is granted (a
+clean start discards the session and its clock together, as before). The sweep skips a
+client whose attach is in flight, and never discards a session that has a connection:
+finding a clock against one, it drops the clock, keeps the session, and warns. Once
+another connection holds the client id, the old connection's detach revises nothing.
+
+*Not closed, and not this seam.* Two cross-node cases remain, both for a session with a
+finite interval that moves between nodes. (1) §2's inherit rule arms `now + interval +
+10 s` on the new owner, but the old owner can keep the client connected for longer than
+10 s: the rehome close is deferred by a 30 s per-session cooldown, by the per-tick close
+cap, and for an owner that is not relocatable, indefinitely. An interval shorter than
+that wait expires a session that is still connected elsewhere. (2) The write that clears
+the persisted deadline at CONNECT can fail, and its error is discarded; a stale deadline
+left in the record is then inherited verbatim by the next owner. Neither needs an attach
+to race a detach, so the change above does not reach them.
+
 ### 3. Message expiry rides in the stored queue entry; the deadline is absolute
 
 A queued message carries an **absolute expiry deadline** (not the original interval),
