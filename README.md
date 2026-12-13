@@ -77,12 +77,15 @@ fsync and a quorum copy on another node. It is the one we measure first.
 - **Grown under load.** The 5-, 8- and 12-node m6i.4xlarge clusters were built by joining
   nodes to a cluster carrying traffic (3 → 5, 5 → 8, 8 → 12) and measured after. The first
   two joins kept every session and every message. The 8 → 12 join lost 11 durable
-  sessions, a defect not yet fixed
-  ([#1218](https://github.com/mbilling/fss-mqtt-broker/issues/1218)). While its last
-  joiner formed, its brokers also refused deliveries, and the publishers sent those
-  messages again ([#1219](https://github.com/mbilling/fss-mqtt-broker/issues/1219)). That
-  is fixed in [#1220](https://github.com/mbilling/fss-mqtt-broker/pull/1220) but not yet
-  measured on the rig. No message went missing end to end.
+  sessions ([#1218](https://github.com/mbilling/fss-mqtt-broker/issues/1218)): a node
+  joining a large cluster could take its own empty copy of a group for the group's whole
+  history before it had heard of every member. That is fixed but not yet measured on the
+  rig, and the run kept no broker logs, so that it accounts for all 11 is not shown. While
+  its last joiner formed, its brokers also refused deliveries, and the publishers sent
+  those messages again
+  ([#1219](https://github.com/mbilling/fss-mqtt-broker/issues/1219)). That is fixed in
+  [#1220](https://github.com/mbilling/fss-mqtt-broker/pull/1220) but not yet measured on
+  the rig. No message went missing end to end.
 
 ![Ack p99 on a log scale by msg/s per node for every step of the six plant-shape ladders: the 3-, 5- and 8-node m6i.4xlarge ladders and the 12- and 18-node c6in.4xlarge ladders lie on one curve, about 1 ms at low load and 0.4–0.7 s at 165k a node; the 12-node m6i.4xlarge ladder leaves it at 110k a node, its network cards throttled](docs/benchmarks/img/rig2/plant-latency.svg)
 

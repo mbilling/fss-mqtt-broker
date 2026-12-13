@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 439 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 442 test(s)
 
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
@@ -420,8 +420,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `decommission::tests::a_solo_drain_completes_immediately`
 - `decommission::tests::a_successor_with_divergent_content_is_not_sufficient`
 - `decommission::tests::the_drain_hands_off_and_verifies_a_held_key`
+- `durable_node::tests::a_catch_up_stamp_waits_for_a_view_of_every_committed_member`
 - `durable_node::tests::a_catch_up_stamp_waits_for_every_member_not_only_the_set`
 - `durable_node::tests::a_founded_factor_is_adopted_and_outlives_a_different_setting`
+- `durable_node::tests::a_newcomer_with_a_partial_view_refuses_a_resume_it_cannot_vouch_for`
 - `durable_node::tests::a_persistent_durable_node_restarts_from_its_data_dir`
 - `durable_node::tests::a_stamp_is_cleared_on_leaving_the_set_and_never_revived_by_reentry`
 - `durable_node::tests::admit_desired_admits_local_and_reachable_members_only`
@@ -547,6 +549,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::a_memo_hit_does_not_recompute_the_hrw_pass`
 - `placement::tests::a_narrower_replica_set_is_a_prefix_of_a_wider_one`
 - `placement::tests::a_new_replication_factor_reshapes_sets_and_keeps_owners`
+- `placement::tests::a_view_covers_the_roster_only_when_it_names_every_member_and_this_node`
 - `placement::tests::alive_and_suspect_are_eligible_dead_is_removed`
 - `placement::tests::alone_this_node_owns_everything`
 - `placement::tests::an_empty_durable_roster_is_not_a_membership_witness`

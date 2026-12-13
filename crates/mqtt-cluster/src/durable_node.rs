@@ -399,6 +399,44 @@ struct CatchUp {
 }
 
 impl CatchUp {
+    /// What a full catch-up may conclude from one round of key discovery:
+    /// `(heard_everyone, whole_roster)`.
+    ///
+    /// `heard_everyone`: every other live member this node knows of answered. A
+    /// full catch-up may only conclude "nothing is hollow" once EVERY live member
+    /// has answered, not just the group's own set: after a grow onto data-less
+    /// nodes the new set can be all newcomers, and the only copies of the group's
+    /// history then sit on members outside it (#390). A newcomer that stamped from
+    /// its set's answers alone would certify an empty copy, and a recovery would
+    /// trust it (#755).
+    ///
+    /// `whole_roster`: this node can name every member the lease group counts
+    /// ([`Placement::observes_whole_roster`]). "Every live member" is only as good
+    /// as this node's list of them, and that list comes from gossip: a seed's join
+    /// reply names a handful of members, the rest arrive over the next seconds, and
+    /// a node that sorts before a member it has not heard of cannot even be dialled
+    /// by it. A newcomer to a large cluster therefore starts with a view in which
+    /// everyone it knows has answered and both holders of a group's history are
+    /// missing. Stamping from that view certified an empty copy; the newcomer,
+    /// holding the group's lease, then trusted it in its recovery read, and a
+    /// resume was answered session present 0 (#1218). So the view is first held
+    /// against the lease group's committed membership.
+    fn discovery_coverage(
+        &self,
+        placement: &Arc<RwLock<Placement>>,
+        responses: &BTreeMap<NodeId, Vec<String>>,
+    ) -> (bool, bool) {
+        let p = placement
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let heard_everyone = p
+            .members()
+            .iter()
+            .filter(|n| **n != self.node)
+            .all(|n| responses.contains_key(n));
+        (heard_everyone, p.observes_whole_roster())
+    }
+
     /// One sweep over every group this node replicates, driving each toward its
     /// durable **caught-up stamp** (the watermark recovery reads trust):
     ///
@@ -406,9 +444,11 @@ impl CatchUp {
     /// - stamped for a **superset** of the current set (a pure shrink — every
     ///   current member was in the cohort this node was already current with) →
     ///   re-stamp immediately, no data moved;
-    /// - otherwise (never stamped, or new cohort members) → full catch-up: every
-    ///   other live member must answer key discovery (not only the set's: the
-    ///   history may sit only on members outside it), every discovered key
+    /// - otherwise (never stamped, or new cohort members) → full catch-up: this
+    ///   node must be able to name every member the lease group counts (its own
+    ///   view of the membership fills in over seconds after a join, issue #1218),
+    ///   every other live member must answer key discovery (not only the set's:
+    ///   the history may sit only on members outside it), every discovered key
     ///   of the group must be locally gap-free (hollow keys are healed by asking
     ///   the owner to re-commit — or re-committing ourselves when we own the
     ///   group), and only then is the group stamped.
@@ -438,19 +478,7 @@ impl CatchUp {
                 .insert(key);
         }
 
-        // A full catch-up may only conclude "nothing is hollow" once EVERY live
-        // member has answered, not just the group's own set: after a grow onto
-        // data-less nodes the new set can be all newcomers, and the only copies of
-        // the group's history then sit on members outside it (#390). A newcomer
-        // that stamped from its set's answers alone would certify an empty copy,
-        // and a recovery would trust it (#755).
-        let heard_everyone = placement
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .members()
-            .iter()
-            .filter(|n| **n != self.node)
-            .all(|n| responses.contains_key(n));
+        let (heard_everyone, whole_roster) = self.discovery_coverage(placement, &responses);
 
         let mut pending = 0;
         let mut stamps: Vec<(GroupId, Vec<NodeId>)> = Vec::new();
@@ -478,8 +506,9 @@ impl CatchUp {
                 }
                 StampDecision::CatchUp => {}
             }
-            // Full catch-up: every other live member must have answered discovery.
-            if !heard_everyone {
+            // Full catch-up: this node's view must cover the committed roster, and
+            // every other live member must have answered discovery.
+            if !whole_roster || !heard_everyone {
                 pending += 1;
                 continue;
             }
@@ -510,6 +539,13 @@ impl CatchUp {
                     self.transport.request_catch_up(&owner, &key);
                 }
             }
+        }
+        if !whole_roster && pending > 0 {
+            debug!(
+                pending,
+                "catch-up sweep is holding its stamps: this node cannot name every member \
+                 the lease group counts yet (issue #1218)"
+            );
         }
         if !stamps.is_empty() {
             debug!(
@@ -602,6 +638,9 @@ async fn run_driver(
     // An adopted replication factor reshapes every group's set without any
     // membership event (ADR 0080), so it arms the sweep too.
     let mut prev_replicas: u8 = 0;
+    // Whether the last tick could name every member of the committed roster; the
+    // tick that first can arms the sweep (#1218).
+    let mut prev_whole_roster = false;
     let mut sweeps_left: u32 = 0;
     let mut ticks_to_sweep: u32 = 0;
     // Static-seed overrides already warned about, so the mismatch is loud once per
@@ -767,7 +806,7 @@ async fn run_driver(
         // cannot (a member this process has never observed still blocks the
         // tombstone reap). A crashed member stays here until decommissioned, which
         // is what lets the reap know who may still return holding pre-clear state.
-        {
+        let whole_roster = {
             let mut known = BTreeSet::new();
             let mut unknown = 0usize;
             for rid in &view.nodes {
@@ -778,11 +817,12 @@ async fn run_driver(
                     None => unknown += 1,
                 }
             }
-            placement
+            let mut p = placement
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .set_durable_roster(known, unknown);
-        }
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            p.set_durable_roster(known, unknown);
+            p.observes_whole_roster()
+        };
 
         let (members, live_domains): (Vec<RaftNodeId>, BTreeMap<RaftNodeId, FailureDomain>) = {
             let p = placement
@@ -844,7 +884,14 @@ async fn run_driver(
                 .desired_replicas(),
         )
         .unwrap_or(u8::MAX);
-        if member_set != prev_members || adopted_replicas != prev_replicas {
+        // The sweep stamps nothing while this node cannot name every member of the
+        // committed roster (#1218). The tick on which it first can is not always
+        // one on which a member came or went in its own view (the lease log can be
+        // what arrived), and by then the budget may be spent on sweeps that could
+        // only wait: that tick arms it too.
+        let roster_completed = whole_roster && !prev_whole_roster;
+        prev_whole_roster = whole_roster;
+        if member_set != prev_members || adopted_replicas != prev_replicas || roster_completed {
             prev_members = member_set;
             prev_replicas = adopted_replicas;
             sweeps_left = CATCH_UP_SWEEP_BUDGET;
@@ -1470,6 +1517,79 @@ mod tests {
         names.iter().map(|n| NodeId((*n).to_string())).collect()
     }
 
+    /// A catch-up source that heals nothing: the sweep tests below are about what
+    /// the sweep stamps, not about how a hollow key is back-filled.
+    struct NoSource;
+    #[async_trait::async_trait]
+    impl crate::durable_plane::CatchUpSource for NoSource {
+        async fn catch_up_key(&self, _key: &str) {}
+        async fn catch_up_key_to(&self, _key: &str, _target: &NodeId) {}
+    }
+
+    /// A peer's durable plane as a newcomer's sweep and recovery read see it: it
+    /// applies what is replicated to it, lists its keys, and answers a recovery read
+    /// with its copy and the verdict `vouches` (whether it is caught up for the set
+    /// it is asked about, which on a real plane its own stamp decides).
+    fn serve_replica(
+        transport: Arc<crate::repl_net::PeerReplicaTransport>,
+        state: Arc<std::sync::Mutex<crate::cluster_log::ReplicaState>>,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::peer::PeerMessage>,
+        vouches: bool,
+    ) {
+        use crate::peer::{PeerMessage, ReplicaEntryWire};
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    PeerMessage::Replicate {
+                        req_id, epoch, op, ..
+                    } => {
+                        let accepted = state.lock().unwrap().apply(epoch, &op);
+                        transport.complete_ack(req_id, accepted);
+                    }
+                    PeerMessage::ReplicaKeys { req_id } => {
+                        let keys = state.lock().unwrap().keys();
+                        transport.complete_keys(req_id, keys);
+                    }
+                    PeerMessage::ReplicaRead { req_id, key } => {
+                        let (watermark, complete, entries) = {
+                            let s = state.lock().unwrap();
+                            let entries = s
+                                .epoch_entries(&key)
+                                .into_iter()
+                                .map(|e| ReplicaEntryWire {
+                                    offset: e.offset,
+                                    epoch: e.epoch,
+                                    seq: e.seq,
+                                    record: e.record,
+                                })
+                                .collect();
+                            (s.watermark(&key), vouches && s.complete(&key), entries)
+                        };
+                        transport.complete_read(req_id, watermark, complete, entries);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Stand in for a peer's durable plane: answer every key-discovery request on
+    /// `rx` with the keys `state` holds.
+    fn answer_keys(
+        transport: Arc<crate::repl_net::PeerReplicaTransport>,
+        state: Arc<std::sync::Mutex<crate::cluster_log::ReplicaState>>,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::peer::PeerMessage>,
+    ) {
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if let crate::peer::PeerMessage::ReplicaKeys { req_id } = msg {
+                    let keys = state.lock().unwrap().keys();
+                    transport.complete_keys(req_id, keys);
+                }
+            }
+        });
+    }
+
     /// #755: after a grow onto data-less nodes, a group's history may sit only on a
     /// member OUTSIDE its new set. A newcomer whose set-mate answered key discovery
     /// but whose link to that old holder is not up yet must not stamp the group
@@ -1479,33 +1599,11 @@ mod tests {
     async fn a_catch_up_stamp_waits_for_every_member_not_only_the_set() {
         use super::CatchUp;
         use crate::cluster_log::{ReplOp, ReplicaState};
-        use crate::peer::PeerMessage;
         use crate::placement::group_of_key;
         use crate::repl_net::PeerReplicaTransport;
         use crate::swim::MemberState;
         use std::sync::Mutex;
         use tokio::sync::mpsc;
-
-        struct NoSource;
-        #[async_trait::async_trait]
-        impl crate::durable_plane::CatchUpSource for NoSource {
-            async fn catch_up_key(&self, _key: &str) {}
-            async fn catch_up_key_to(&self, _key: &str, _target: &NodeId) {}
-        }
-        fn answer_keys(
-            transport: Arc<PeerReplicaTransport>,
-            state: Arc<Mutex<ReplicaState>>,
-            mut rx: mpsc::UnboundedReceiver<PeerMessage>,
-        ) {
-            tokio::spawn(async move {
-                while let Some(msg) = rx.recv().await {
-                    if let PeerMessage::ReplicaKeys { req_id } = msg {
-                        let keys = state.lock().unwrap().keys();
-                        transport.complete_keys(req_id, keys);
-                    }
-                }
-            });
-        }
 
         let newcomer = NodeId("new".into());
         let (mate, old) = (NodeId("mate".into()), NodeId("old".into()));
@@ -1522,6 +1620,9 @@ mod tests {
             })
             .expect("a group led into {newcomer, mate}");
         let group = group_of_key(&key);
+        // The committed roster names all three and this node can name each (#1218):
+        // what holds the stamp back below is only that `old` has not answered.
+        p.set_durable_roster([&newcomer, &mate, &old].into_iter().cloned().collect(), 0);
         let placement = Arc::new(RwLock::new(p));
 
         let transport = Arc::new(PeerReplicaTransport::new());
@@ -1561,6 +1662,319 @@ mod tests {
         answer_keys(transport.clone(), old_state, rx);
         assert!(sweep.sweep(&placement).await > 0);
         assert!(replicas.lock().unwrap().caught_up_set(group).is_none());
+    }
+
+    /// #1218: the members a newcomer has heard of are not the members there are. A
+    /// seed's join reply names a handful of them and gossip brings the rest over the
+    /// next seconds, so "every member answered" judged over the newcomer's own view
+    /// can leave out both holders of a group's history. A stamp earned that way
+    /// certifies an empty copy; the newcomer, once it holds the group's lease, trusts
+    /// it in its recovery read, and a resume is answered session present 0. The view
+    /// is held against the lease group's committed membership instead: while that
+    /// roster is unknown, predates this node, or counts a member this node cannot
+    /// name, nothing is stamped. Once the view is whole the earlier rules decide.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_stamp_waits_for_a_view_of_every_committed_member() {
+        use super::CatchUp;
+        use crate::cluster_log::{ReplOp, ReplicaState};
+        use crate::placement::{group_of_key, NUM_GROUPS};
+        use crate::repl_net::PeerReplicaTransport;
+        use crate::swim::MemberState;
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+
+        let newcomer = NodeId("new".into());
+        let (mate, old) = (NodeId("mate".into()), NodeId("old".into()));
+        let roster =
+            |names: &[&NodeId]| names.iter().map(|n| (*n).clone()).collect::<BTreeSet<_>>();
+        // The whole cluster, to pick the groups from: one whose set still holds the
+        // newcomer once `old` is known and whose history sits on `old`, and one that
+        // nobody holds anything of.
+        let mut whole = Placement::new(newcomer.clone(), 2);
+        for peer in [&mate, &old] {
+            whole.observe(peer, MemberState::Alive, &format!("{}:7000", peer.0), None);
+        }
+        let key = (0..100_000)
+            .map(|i| format!("m/joined-{i}"))
+            .find(|k| whole.group_replica_set(group_of_key(k)).contains(&newcomer))
+            .expect("a group the newcomer replicates");
+        let group = group_of_key(&key);
+        let empty_group = (0..NUM_GROUPS)
+            .find(|g| *g != group && whole.group_replica_set(*g).contains(&newcomer))
+            .expect("a second group the newcomer replicates");
+
+        // The newcomer's view after the join reply: `mate`, and not `old`.
+        let mut p = Placement::new(newcomer.clone(), 2);
+        p.observe(&mate, MemberState::Alive, "mate:7000", None);
+        let placement = Arc::new(RwLock::new(p));
+
+        let transport = Arc::new(PeerReplicaTransport::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        transport.register(mate.clone(), tx);
+        answer_keys(
+            transport.clone(),
+            Arc::new(Mutex::new(ReplicaState::new())),
+            rx,
+        );
+        let old_state = Arc::new(Mutex::new(ReplicaState::new()));
+        assert!(old_state.lock().unwrap().apply(
+            3,
+            &ReplOp::Append {
+                key: key.clone(),
+                offset: 1,
+                seq: 1,
+                record: b"session".to_vec(),
+            }
+        ));
+        let replicas = Arc::new(Mutex::new(ReplicaState::new()));
+        let sweep = CatchUp {
+            node: newcomer.clone(),
+            transport: transport.clone(),
+            replicas: replicas.clone(),
+            source: Arc::new(NoSource),
+        };
+        let stamped = |group| replicas.lock().unwrap().caught_up_set(group).cloned();
+
+        // Every member the newcomer knows of has answered, and none holds a key of
+        // the group. With no roster to hold that view against, it proves nothing.
+        assert!(sweep.sweep(&placement).await > 0);
+        assert_eq!(stamped(group), None, "no roster has been pushed yet");
+
+        // A roster from before the lease group admitted this node is no better: it
+        // says nothing about who was a member when this node came in.
+        placement
+            .write()
+            .unwrap()
+            .set_durable_roster(roster(&[&mate]), 0);
+        assert!(sweep.sweep(&placement).await > 0);
+        assert_eq!(stamped(group), None, "the roster does not name this node");
+
+        // The lease group has admitted the newcomer and counts three members; the
+        // newcomer can name two. The third is `old`, which holds the history.
+        placement
+            .write()
+            .unwrap()
+            .set_durable_roster(roster(&[&newcomer, &mate]), 1);
+        assert!(sweep.sweep(&placement).await > 0);
+        assert_eq!(
+            stamped(group),
+            None,
+            "a committed member this node cannot name may hold the group's history"
+        );
+        assert_eq!(stamped(empty_group), None);
+
+        // Gossip names `old`. Its link is not up yet, so it has not answered (#755).
+        {
+            let mut p = placement.write().unwrap();
+            p.observe(&old, MemberState::Alive, "old:7000", None);
+            p.set_durable_roster(roster(&[&newcomer, &mate, &old]), 0);
+        }
+        assert!(sweep.sweep(&placement).await > 0);
+        assert_eq!(stamped(group), None);
+
+        // The link comes up and `old` answers: the session's key is discovered and
+        // this node's copy of it is hollow, so its group stays pending. A group
+        // nobody holds a key of is now stamped: the view is whole and was heard.
+        let (tx, rx) = mpsc::unbounded_channel();
+        transport.register(old.clone(), tx);
+        answer_keys(transport.clone(), old_state, rx);
+        assert!(sweep.sweep(&placement).await > 0);
+        assert_eq!(stamped(group), None);
+        let want: BTreeSet<NodeId> = placement
+            .read()
+            .unwrap()
+            .group_replica_set(empty_group)
+            .into_iter()
+            .collect();
+        assert_eq!(stamped(empty_group), Some(want));
+    }
+
+    /// #1218 at the store, as a resume drives it. A session's record sits on the two
+    /// members that held its group before a node joined. The newcomer now leads the
+    /// group, and gossip has not named either holder to it yet: the member it does
+    /// know holds nothing of the group. Its sweep, its recovery read and
+    /// `claim_session` run as they do behind a CONNECT. The claim must be refused
+    /// (the hub retries a refusal and at worst answers Server unavailable), never
+    /// granted as a fresh session: the fresh record written over the old one is the
+    /// session present 0 the rig counted. Once the newcomer can name the holders,
+    /// the same claim finds the session and its subscription.
+    // One scenario told in order (the holders' history, the newcomer's partial
+    // view, the refusal, the whole view, the resume): split, the second half would
+    // lose the state the first half built.
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_newcomer_with_a_partial_view_refuses_a_resume_it_cannot_vouch_for() {
+        use super::CatchUp;
+        use crate::cluster_log::ReplicaState;
+        use crate::cluster_store::{GroupRoutedLog, LeaseSource};
+        use crate::lease::Epoch;
+        use crate::lease_raft::GroupId;
+        use crate::placement::group_of;
+        use crate::repl_net::PeerReplicaTransport;
+        use crate::swim::MemberState;
+        use mqtt_storage::logged::ReplicatedSessionStore;
+        use mqtt_storage::repl::ReplError;
+        use mqtt_storage::SessionClaim;
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+
+        /// The lease this node holds for every group it is asked about.
+        struct Lease(Epoch);
+        #[async_trait::async_trait]
+        impl LeaseSource for Lease {
+            async fn epoch_for(&self, _group: GroupId) -> Result<Epoch, ReplError> {
+                Ok(self.0)
+            }
+        }
+        let observed = |local: &NodeId, peers: &[&NodeId]| {
+            let mut p = Placement::new(local.clone(), 2);
+            for peer in peers {
+                p.observe(peer, MemberState::Alive, &format!("{}:7000", peer.0), None);
+            }
+            p
+        };
+
+        let newcomer = NodeId("new".into());
+        let (mate, old1, old2) = (
+            NodeId("mate".into()),
+            NodeId("old1".into()),
+            NodeId("old2".into()),
+        );
+        // A client whose group the two old members held before the join, and which
+        // the newcomer leads after it.
+        let before = observed(&old1, &[&mate, &old2]);
+        let whole = observed(&newcomer, &[&mate, &old1, &old2]);
+        let client = (0..100_000)
+            .map(|i| ClientId(format!("plant-{i}").into()))
+            .find(|c| {
+                let group = group_of(&c.0);
+                let held = before.group_replica_set(group);
+                !held.contains(&mate) && whole.group_replica_set(group).first() == Some(&newcomer)
+            })
+            .expect("a group the old pair held and the newcomer now leads");
+        let group = group_of(&client.0);
+        let held = before.group_replica_set(group);
+        let (owner_before, follower_before) = (held[0].clone(), held[1].clone());
+        let subscription = mqtt_core::Subscription {
+            filter: "plant/#".into(),
+            max_qos: QoS::AtLeastOnce,
+            no_local: false,
+            sub_id: None,
+        };
+
+        // Before the join, at epoch 3: the session is created and subscribes. Both
+        // holders apply every write.
+        let owner_state = Arc::new(Mutex::new(ReplicaState::new()));
+        let follower_state = Arc::new(Mutex::new(ReplicaState::new()));
+        {
+            let placement = observed(&owner_before, &[&mate, &follower_before]);
+            owner_state
+                .lock()
+                .unwrap()
+                .mark_groups_current(&[(group, placement.group_replica_set(group))]);
+            let transport = Arc::new(PeerReplicaTransport::new());
+            let (tx, rx) = mpsc::unbounded_channel();
+            transport.register(follower_before.clone(), tx);
+            serve_replica(transport.clone(), follower_state.clone(), rx, true);
+            let store = ReplicatedSessionStore::new(GroupRoutedLog::new(
+                owner_before.clone(),
+                Arc::new(RwLock::new(placement)),
+                transport,
+                Lease(3),
+                owner_state.clone(),
+            ));
+            assert_eq!(
+                store.claim_session(&client, "alice").await.unwrap(),
+                SessionClaim::Granted { present: false }
+            );
+            store
+                .set_subscriptions(&client, std::slice::from_ref(&subscription))
+                .await
+                .unwrap();
+        }
+        let mkey = format!("m/{}", client.0);
+        for state in [&owner_state, &follower_state] {
+            assert_eq!(state.lock().unwrap().entries(&mkey).len(), 1);
+        }
+
+        // The newcomer, at epoch 7. Its view after the join reply: `mate` only. The
+        // lease group has admitted it and counts four members; it can name two.
+        let mut p = observed(&newcomer, &[&mate]);
+        p.set_durable_roster([&newcomer, &mate].into_iter().cloned().collect(), 2);
+        let placement = Arc::new(RwLock::new(p));
+        let transport = Arc::new(PeerReplicaTransport::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        transport.register(mate.clone(), tx);
+        // `mate` knows every member: by its view it is outside the group's set, so it
+        // holds no stamp for it and its copy vouches for nothing.
+        serve_replica(
+            transport.clone(),
+            Arc::new(Mutex::new(ReplicaState::new())),
+            rx,
+            false,
+        );
+        let replicas = Arc::new(Mutex::new(ReplicaState::new()));
+        let sweep = CatchUp {
+            node: newcomer.clone(),
+            transport: transport.clone(),
+            replicas: replicas.clone(),
+            source: Arc::new(NoSource),
+        };
+        let store = ReplicatedSessionStore::new(GroupRoutedLog::new(
+            newcomer.clone(),
+            placement.clone(),
+            transport.clone(),
+            Lease(7),
+            replicas.clone(),
+        ));
+
+        // The driver's sweep runs first, as it does on every membership change;
+        // what it leaves behind is what the claim below reads.
+        sweep.sweep(&placement).await;
+        let claim = store.claim_session(&client, "alice").await;
+        assert!(
+            claim
+                .as_ref()
+                .is_err_and(mqtt_storage::StorageError::is_transient),
+            "nobody the newcomer has heard from can vouch that the session does not exist: \
+             the resume must be refused for a retry, got {claim:?}"
+        );
+
+        // Gossip names the old pair and their links come up. The one the group's set
+        // now holds has the whole history and has stamped itself; the other is
+        // outside the set.
+        let set = whole.group_replica_set(group);
+        {
+            let mut p = placement.write().unwrap();
+            for peer in [&old1, &old2] {
+                p.observe(peer, MemberState::Alive, &format!("{}:7000", peer.0), None);
+            }
+            p.set_durable_roster(
+                [&newcomer, &mate, &old1, &old2]
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                0,
+            );
+        }
+        for (node, state) in [
+            (&owner_before, &owner_state),
+            (&follower_before, &follower_state),
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            transport.register(node.clone(), tx);
+            serve_replica(transport.clone(), state.clone(), rx, set.contains(node));
+        }
+        // The sweep finds the session's key on them: this node's copy is hollow, so
+        // the group stays unstamped and the read rests on the copy that vouches.
+        assert!(sweep.sweep(&placement).await > 0);
+        assert_eq!(replicas.lock().unwrap().caught_up_set(group), None);
+        assert_eq!(
+            store.claim_session(&client, "alice").await.unwrap(),
+            SessionClaim::Granted { present: true },
+            "the resume finds the session the old holders kept"
+        );
+        assert_eq!(store.subscriptions(&client).await.unwrap().len(), 1);
     }
 
     /// The rule behind the R=2 near-miss (ADR 0080 T3): a stamp must not outlive

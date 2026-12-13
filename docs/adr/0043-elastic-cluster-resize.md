@@ -87,6 +87,49 @@ timeout (5 s) before that merge. And the
 catch-up sweep stamps a copy current when it has no gap, even if it is stale. At the default
 R=2 every commit is on both copies, so neither the defect nor the change arises there.
 
+**Amended (2026-12-13, issue #1218): a catch-up stamp waits for a view of every committed
+member.** The sentence above, that at R=2 every commit is on both copies, holds for one
+node's view of a group's replica set. Replica sets are not committed: each node computes
+them from the members gossip has told it about, and a joining node's view starts partial.
+A seed's join reply names at most six members (`gossip_fanout`), the rest arrive over the
+next seconds, and a node whose id sorts before a member it has not heard of is not dialled
+by that member either. The catch-up sweep judged "every live member answered key
+discovery" over the node's own view. In a cluster of eight or more, a joiner's first view
+can leave out both nodes that held a group's history: every member it knew had answered,
+none held a key of the group, and the sweep stamped the joiner's empty copy caught up for
+a set made of the members it knew. Lease assignment does not wait for a stamp, so the
+joiner led the group; its recovery read trusted the stamped copy, found no session record,
+and `claim_session` wrote a fresh one. The resume was answered session present 0. The
+8 → 12 join on the rig lost 11 of 1,920 sessions this way, as far as can be told without
+its broker logs; the 3 → 5 and 5 → 8 joins, where a first view misses at most one member,
+lost none.
+
+The sweep now stamps nothing after a full catch-up until this node can name every member
+of the lease group's committed membership, itself included
+(`Placement::observes_whole_roster`): the same three conditions the roster fallback of
+`recover_key` already asks for. A roster that does not name the node predates its
+admission; a member the node has never observed may hold history. Until then the joiner's
+copy vouches for nothing, a read that finds no vouching copy goes to the roster fallback,
+and that refuses: the resume is retried and, past `ATTACH_RECOVERY_TIMEOUT`, answered
+Server unavailable (`0x88`), never as a new session. The driver re-arms the sweep on the
+tick the roster is first whole.
+
+What this costs, and what it leaves:
+
+- A joiner vouches later: not before gossip has named every member to it, which takes
+  seconds in a cluster larger than one join reply. Until then a resume for a group whose
+  other holder the joiner has not heard of is refused and retried. Naming the whole
+  membership in the join reply would shorten that to the time the lease group takes to
+  admit the node; it is not done here.
+- A member the lease group counts and this process never observed holds the node's
+  stamps back until it is seen alive or the leader drops it from the group, which the
+  membership reconcile does for a member gossip has buried.
+- Not closed: a member the lease group admitted after the membership this node last
+  applied is not on its roster yet, and a member this node's gossip buried while it was
+  alive is named but not asked. The first cannot hold history older than its own
+  admission; the second is as it was before this change.
+- The pure-shrink re-stamp is unchanged: it trusts a stamp earned earlier.
+
 ### 2. Ring changes migrate eagerly, not on first touch
 
 A membership change triggers the same eager materialization the harness forced for

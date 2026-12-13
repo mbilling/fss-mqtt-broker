@@ -471,6 +471,33 @@ impl Placement {
         self.durable_roster.as_ref()
     }
 
+    /// Whether this node can name every member the lease group counts, itself
+    /// included (issue #1218).
+    ///
+    /// Membership reaches a node piecemeal: a seed's join reply names a handful of
+    /// members and gossip brings the rest over the next seconds. Until then "every
+    /// member I know of" is not "every member", and what follows from the first
+    /// (nobody holds a key I lack) does not follow for the second. The committed
+    /// roster is the list a view is held against, and it cannot vouch for a view
+    /// while it is
+    ///
+    /// - not pushed yet;
+    /// - without this node: it predates this node's admission, so it says nothing
+    ///   about who was a member when this node came in (#755);
+    /// - counting a member this node has never observed: that member may hold
+    ///   history nobody this node has heard from holds.
+    ///
+    /// A member that died after this process observed it stays named for as long as
+    /// the process runs, so it does not hold this back. One this process never
+    /// observed does, until it is seen alive or the leader's reconcile drops it from
+    /// the lease group (which it does for a member gossip has buried).
+    #[must_use]
+    pub fn observes_whole_roster(&self) -> bool {
+        self.durable_roster
+            .as_ref()
+            .is_some_and(|(known, unknown)| *unknown == 0 && known.contains(&self.local))
+    }
+
     /// Record a change that can move a group's COMMITTED owner (or this node's ability to
     /// route to it). The single bump site for both versions, so the broader
     /// `ring_version` — the replica-set memo's invalidation key —
@@ -1904,6 +1931,31 @@ mod tests {
         let hard = Placement::new(node("a"), DEFAULT_REPLICAS).with_min_replicas(3);
         assert_eq!(hard.min_replicas(), 3, "an absolute floor stays absolute");
         assert!(!hard.write_floor_is_derived());
+    }
+
+    /// #1218: a view can stand for the membership only when the committed roster
+    /// has been pushed, names this node, and counts nobody this node cannot name.
+    #[test]
+    fn a_view_covers_the_roster_only_when_it_names_every_member_and_this_node() {
+        use std::collections::BTreeSet;
+        let roster = |ids: &[&str]| ids.iter().map(|i| node(i)).collect::<BTreeSet<_>>();
+        let mut p = Placement::new(node("a"), 2);
+        assert!(!p.observes_whole_roster(), "no roster pushed yet");
+        // The uninitialised lease group's roster: nobody, this node included.
+        p.set_durable_roster(BTreeSet::new(), 0);
+        assert!(!p.observes_whole_roster());
+        // A roster from before this node was admitted.
+        p.set_durable_roster(roster(&["b", "c"]), 0);
+        assert!(!p.observes_whole_roster());
+        // Admitted, with one member this node has not observed.
+        p.set_durable_roster(roster(&["a", "b"]), 1);
+        assert!(!p.observes_whole_roster());
+        // Every member named.
+        p.set_durable_roster(roster(&["a", "b", "c"]), 0);
+        assert!(p.observes_whole_roster());
+        // A founder alone is its own whole roster.
+        p.set_durable_roster(roster(&["a"]), 0);
+        assert!(p.observes_whole_roster());
     }
 
     /// An EMPTY durable roster is not a membership signal — a raft group cannot have zero
