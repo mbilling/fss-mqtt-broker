@@ -91,7 +91,7 @@ R=2 every commit is on both copies, so neither the defect nor the change arises 
 member.** The sentence above, that at R=2 every commit is on both copies, holds for one
 node's view of a group's replica set. Replica sets are not committed: each node computes
 them from the members gossip has told it about, and a joining node's view starts partial.
-A seed's join reply names at most six members (`gossip_fanout`), the rest arrive over the
+A seed's join reply named at most six members (`gossip_fanout`), the rest arrived over the
 next seconds, and a node whose id sorts before a member it has not heard of is not dialled
 by that member either. The catch-up sweep judged "every live member answered key
 discovery" over the node's own view. In a cluster of eight or more, a joiner's first view
@@ -116,11 +116,16 @@ tick the roster is first whole.
 
 What this costs, and what it leaves:
 
-- A joiner vouches later: not before gossip has named every member to it, which takes
-  seconds in a cluster larger than one join reply. Until then a resume for a group whose
-  other holder the joiner has not heard of is refused and retried. Naming the whole
-  membership in the join reply would shorten that to the time the lease group takes to
-  admit the node; it is not done here.
+- A joiner vouches later: not before every member has been named to it. Until then a
+  resume for a group whose other holder the joiner has not heard of is refused and
+  retried. To keep that short, a seed now answers a node coming in (one it has not heard
+  from before, or a new life of one it has) with its whole view, in as many datagrams as
+  the view has fanouts of members, instead of the first six. A member it already knows
+  that greets it again (the deaf-peer re-prime, a certificate request) is still answered
+  with one datagram: every member of a large cluster can send those at once, and a whole
+  view in answer to each would multiply that traffic by the cluster's size. The reply is
+  a shortcut and no more: a datagram can be lost, and the stamp rule above is what holds
+  when the view is partial.
 - A member the lease group counts and this process never observed holds the node's
   stamps back until it is seen alive or the leader drops it from the group, which the
   membership reconcile does for a member gossip has buried.

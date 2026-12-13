@@ -616,12 +616,13 @@ and while the fourth joiner formed the brokers refused 5,918 deliveries as
 missing: the group's other members took what the gone sessions would have had, which a
 durable subscriber outside a `$share` group has no claim to. The session loss is a broker
 defect ([#1218](https://github.com/mbilling/fss-mqtt-broker/issues/1218)). A seed's reply
-to a joining node names at most six members and gossip brings the rest over the next
+to a joining node named at most six members and gossip brought the rest over the next
 seconds. A joiner that came to lead a group before it had heard of either node that held
 the group's history found nothing missing among the members it knew, marked its own empty
 copy caught up, and answered the resume as a new session. A joiner now marks nothing
 caught up until it can name every member of the lease group's committed membership, and
-refuses the resume until then ([ADR 0043 §1](../adr/0043-elastic-cluster-resize.md)).
+refuses the resume until then; and a seed now names its whole membership to a node coming
+in ([ADR 0043 §1](../adr/0043-elastic-cluster-resize.md)).
 That cause was found by reading the code and is reproduced in unit tests. The run kept no
 broker logs, so that it is what took these 11 sessions is an inference, and the join has
 not been measured on the rig since.

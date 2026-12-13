@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 442 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 444 test(s)
 
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
@@ -632,6 +632,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim::tests::a_fully_removed_member_is_readmitted_on_direct_contact_and_a_refutation_sticks`
 - `swim::tests::a_gracefully_left_node_is_readmitted_when_it_restarts`
 - `swim::tests::a_greeting_carries_only_our_own_claim_and_leaves_the_gossip_queue_alone`
+- `swim::tests::a_join_from_a_member_already_known_is_answered_with_one_datagram`
+- `swim::tests::a_join_reply_names_every_member_however_many_datagrams_that_takes`
 - `swim::tests::a_leave_an_unknown_member_and_the_1_2_rule_adopt_a_dead_at_once`
 - `swim::tests::a_leaving_node_does_not_refute_its_own_dead`
 - `swim::tests::a_member_pruned_without_a_greeting_is_confirmed_gone_at_the_prune`
