@@ -489,8 +489,11 @@ impl Placement {
     ///
     /// A member that died after this process observed it stays named for as long as
     /// the process runs, so it does not hold this back. One this process never
-    /// observed does, until it is seen alive or the leader's reconcile drops it from
-    /// the lease group (which it does for a member gossip has buried).
+    /// observed does, until it is seen alive or the lease leader's reconcile drops
+    /// it from the group, which it does a few ticks after gossip buries a member.
+    /// That needs a leader: in a lease group that has lost its majority, a process
+    /// that starts cannot name the members that are gone, and this stays false
+    /// until the majority returns or they are seen alive.
     #[must_use]
     pub fn observes_whole_roster(&self) -> bool {
         self.durable_roster

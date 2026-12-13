@@ -9,8 +9,8 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 
 | | |
 |---|---|
-| Tests in the inventory | **3,218**: 2,468 unit, 750 integration in 83 suites |
-| of those, first run by `ci.yml` | 3,144 |
+| Tests in the inventory | **3,224**: 2,474 unit, 750 integration in 83 suites |
+| of those, first run by `ci.yml` | 3,150 |
 | of those, first run by `nightly.yml` | 5 |
 | of those, run by no workflow | **69** |
 | Feature-gated test functions outside the inventory | 17, each run by a workflow |
@@ -22,7 +22,7 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 
 ## Tests
 
-[test-inventory.md](test-inventory.md) names every test function in every test binary: **3,218** in 106 binaries. 2,468 are unit tests, built from a crate's `src/`; 750 are integration tests in 83 suites, one file under a crate's `tests/` each.
+[test-inventory.md](test-inventory.md) names every test function in every test binary: **3,224** in 106 binaries. 2,474 are unit tests, built from a crate's `src/`; 750 are integration tests in 83 suites, one file under a crate's `tests/` each.
 
 The inventory is held against the built binaries, so a test that is deleted, renamed or newly ignored without the inventory changing fails the job that checks it: `ci.yml` job `build, test, lint`; `ci.yml` job `mqttui (separate workspace)`, disabled.
 
@@ -31,7 +31,7 @@ The inventory is held against the built binaries, so a test that is deleted, ren
 | `history-check` | 13 | 0 | 0 | 13 | 0 | 0 |
 | `mqtt-auth` | 149 | 0 | 0 | 149 | 0 | 0 |
 | `mqtt-bridge` | 81 | 2 | 26 | 107 | 0 | 0 |
-| `mqtt-cluster` | 444 | 4 | 44 | 488 | 4 | 1 |
+| `mqtt-cluster` | 450 | 4 | 44 | 494 | 4 | 1 |
 | `mqtt-codec` | 62 | 1 | 1 | 63 | 0 | 0 |
 | `mqtt-config` | 53 | 0 | 0 | 53 | 0 | 0 |
 | `mqtt-core` | 66 | 0 | 0 | 66 | 0 | 0 |
@@ -44,7 +44,7 @@ The inventory is held against the built binaries, so a test that is deleted, ren
 | `mqttd` | 983 | 74 | 676 | 1,659 | 18 | 20 |
 | `mqttd-operator` | 37 | 0 | 0 | 37 | 0 | 0 |
 | `tools/mqttui` | 49 | 2 | 3 | 52 | 0 | 0 |
-| **All** | **2,468** | **83** | **750** | **3,218** | **22** | **21** |
+| **All** | **2,474** | **83** | **750** | **3,224** | **22** | **21** |
 
 5 binaries in the inventory hold no test: `crates/history-check/src/main.rs`, `crates/mqtt-bridge/src/main.rs`, `crates/mqttd-operator/src/bin/gen_crd.rs`, `crates/mqttd-operator/src/bin/render_sample.rs`, `crates/mqttd-operator/src/main.rs`.
 
@@ -56,7 +56,7 @@ Read from the `cargo test` lines in the workflow files. A row names the job that
 
 | Tests | Count | Run by |
 |---|---:|---|
-| The root workspace, every test that is not `#[ignore]`d | 3,144 | `ci.yml` job `build, test, lint` |
+| The root workspace, every test that is not `#[ignore]`d | 3,150 | `ci.yml` job `build, test, lint` |
 | The root workspace, `#[ignore]`d: `cluster_upgrade.rs` (2) | 2 | `nightly.yml` job `two-binary rolling upgrade` |
 | The root workspace, `#[ignore]`d: `swim_formation_proc.rs` (2) | 2 | `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody` |
 | The root workspace, `#[ignore]`d: `cluster_soak.rs` (1) | 1 | `nightly.yml` job `one-hour soak (drift watermarks)` |
@@ -65,7 +65,7 @@ Read from the `cargo test` lines in the workflow files. A row names the job that
 | `crates/mqtt-net/src/tls.rs`, outside the inventory: built only with feature `fips` (`cfg(all(test, feature = "fips"))`) | 3 | `ci.yml` job `fips variant (compile + posture tests)` |
 | `crates/mqtt-wasm-sandbox/tests/jq_module.rs`, outside the inventory: built only with feature `jq-module` (`required-features = ["jq-module"]`) | 14 | `ci.yml` job `wasm sandbox (jq module from pinned sources, EMQX oracle, limits)` |
 
-The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the source finds 3,235 test functions: 3,218 inventoried, 17 feature-gated.
+The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the source finds 3,241 test functions: 3,224 inventoried, 17 feature-gated.
 
 A test is listed once, under the workflow that reaches it first: a pull-request workflow before a scheduled one. These jobs also have `cargo test` lines; they run tests already counted above, again, under their own settings: `nightly.yml` job `out-of-process seed sweep`; `nightly.yml` job `in-process stress sweep`; `nightly.yml` job `cluster fault suites with two hub shards per node`; `nightly.yml` job `protocol suites against the fips binary`; `stress-repeat.yml` job `repeat ${{ inputs.filter }} × ${{ inputs.iterations }}`.
 

@@ -108,31 +108,67 @@ The sweep now stamps nothing after a full catch-up until this node can name ever
 of the lease group's committed membership, itself included
 (`Placement::observes_whole_roster`): the same three conditions the roster fallback of
 `recover_key` already asks for. A roster that does not name the node predates its
-admission; a member the node has never observed may hold history. Until then the joiner's
-copy vouches for nothing, a read that finds no vouching copy goes to the roster fallback,
-and that refuses: the resume is retried and, past `ATTACH_RECOVERY_TIMEOUT`, answered
-Server unavailable (`0x88`), never as a new session. The driver re-arms the sweep on the
-tick the roster is first whole.
+admission; a member the node has never observed may hold history.
+
+Naming a member is not hearing it. A member this node observed and has since buried (its
+own probes timing out under load, a partition) is still counted by the lease group and
+still named, but it is no longer among "every live member" and is not asked. It may be
+alive and hold the history. So a node's **first** stamp for a group also waits for an
+answer from every committed member: until the buried one answers, or the lease leader
+drops it from the group. A node that already holds a stamp for the group was current with
+a cohort and has been in the set since (the stamp is cleared on leaving), so its own copy
+carries the history; for it the live members' answers are enough, as before.
+
+Until a copy is stamped it vouches for nothing. A read that finds no vouching copy goes to
+the roster fallback, and while the view is partial or a committed member is silent that
+refuses. Every durable operation on the group is refused with it, not only a resume: a
+first-time persistent CONNECT (the node cannot show that the session does not exist) and a
+QoS 1 or 2 enqueue, whose acknowledgement is withheld. A refused CONNECT is retried and,
+past `ATTACH_RECOVERY_TIMEOUT` (5 s), answered Server unavailable (`0x88`), never as a new
+session. The sweep is armed again by every change to the roster as this node names it,
+because what ends either wait can be the lease log alone (an admission, or the leader
+dropping a member), on a tick where no member came or went in the node's own view.
 
 What this costs, and what it leaves:
 
-- A joiner vouches later: not before every member has been named to it. Until then a
-  resume for a group whose other holder the joiner has not heard of is refused and
-  retried. To keep that short, a seed now answers a node coming in (one it has not heard
-  from before, or a new life of one it has) with its whole view, in as many datagrams as
-  the view has fanouts of members, instead of the first six. A member it already knows
-  that greets it again (the deaf-peer re-prime, a certificate request) is still answered
-  with one datagram: every member of a large cluster can send those at once, and a whole
-  view in answer to each would multiply that traffic by the cluster's size. The reply is
-  a shortcut and no more: a datagram can be lost, and the stamp rule above is what holds
-  when the view is partial.
+- A joiner vouches later: not before every member has been named to it and, for a first
+  stamp, has answered. To keep that short, a seed now answers a node coming in (one it has
+  not heard from before, or a new life of one it has) with its whole view, in as many
+  datagrams as the view has fanouts of members, instead of the first six. A member it
+  already knows that greets it again (the deaf-peer re-prime, a certificate request) is
+  still answered with one datagram: every member of a large cluster can send those at
+  once, and a whole view in answer to each would multiply that traffic by the cluster's
+  size. The reply is a shortcut and no more: a datagram can be lost, and the stamp rule
+  above is what holds when the view is partial. Without the whole reply a node learns the
+  rest mostly as each member's own probe reaches it, one probe a second in a shuffled
+  round over the members: up to about as many seconds as the cluster has members, which
+  in a cluster of a dozen is longer than the 5 s a CONNECT waits. That is read from the
+  code, not measured. The next 8 → 12 run on the rig should expect some `0x88` answers and
+  withheld acknowledgements in each joiner's first seconds, and should not read them as a
+  new defect.
+- Members already in the cluster are held too, briefly: while the lease group counts a
+  joiner that a member has not observed yet, that member's own full catch-ups wait.
 - A member the lease group counts and this process never observed holds the node's
-  stamps back until it is seen alive or the leader drops it from the group, which the
-  membership reconcile does for a member gossip has buried.
-- Not closed: a member the lease group admitted after the membership this node last
-  applied is not on its roster yet, and a member this node's gossip buried while it was
-  alive is named but not asked. The first cannot hold history older than its own
-  admission; the second is as it was before this change.
+  stamps back until it is seen alive or the lease leader drops it, which the membership
+  reconcile does a few ticks after gossip buries it. Dropping needs a leader. A lease
+  group that has lost its majority drops nobody, and a process that starts in that state
+  cannot name the members that are gone: its full catch-ups are held until the majority
+  returns or those members are seen alive, where before this change it stamped once every
+  live member had answered. That is deliberate. Such a process cannot tell a member that
+  is gone from one it has not heard of yet, and the second is the defect. The driver
+  warns once when a sweep stands down held by the node's view.
+- Not closed, stamps already on disk. A read trusts a stored stamp that equals the set the
+  node computes from its current view, with no roster check. A node restarted with its
+  data directory and a partial view can therefore vouch for a copy that went stale while
+  it was down, when the set it computes from that view is the one it was stamped for. And
+  a stamp a version before this fix wrote wrongly stays: where the set of the joiner's
+  partial view was also the final set, the stamp is current and its empty copy keeps
+  vouching until the group's set next changes. Sessions already answered session
+  present 0 were overwritten by the fresh record and are not recovered by upgrading.
+- Not closed, the roster's own lag: a member the lease group admitted after the membership
+  this node last applied is not on its roster yet. It can hold a group's history, but
+  only as a copy of what a member on this node's roster still holds, so it is not the
+  only holder.
 - The pure-shrink re-stamp is unchanged: it trusts a stamp earned earlier.
 
 ### 2. Ring changes migrate eagerly, not on first touch
