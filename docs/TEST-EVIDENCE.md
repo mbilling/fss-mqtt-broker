@@ -53,7 +53,7 @@ Platform-gated tests are compiled only where a `cfg` holds. A scan of the source
 
 ### Where the tests run
 
-Read from the `cargo test` lines of the workflow files and of the local actions they use. A `cargo test` that a script starts is not read. A row names the job that is set up to run the tests; it does not say that a run passed. Every job with a `cargo test` line runs on an `ubuntu-*` runner.
+Read from the `cargo test` lines of the workflow files and of the local actions they use. A line is credited with the tests its flags select. A line with a name filter or with `--features` is credited with none of the inventory's tests: a filter runs a part of what the flags select, and `--features` builds other binaries than the inventory lists. This script stops on a cargo line it cannot read, and on a shell script that a step runs and that starts `cargo test` itself. What a Python script or a built binary starts is not read. A row names the job that is set up to run the tests; it does not say that a run passed. Every job with a `cargo test` line runs on an `ubuntu-*` runner.
 
 | Tests | Count | Run by |
 |---|---:|---|
@@ -68,7 +68,99 @@ Read from the `cargo test` lines of the workflow files and of the local actions 
 
 The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,287 test functions: 3,270 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
 
-A test is listed once, under the workflow that reaches it first: a pull-request workflow before a scheduled one. These jobs also have `cargo test` lines. They run tests already counted above, again, under their own settings: `nightly.yml` job `out-of-process seed sweep`; `nightly.yml` job `in-process stress sweep`; `nightly.yml` job `cluster fault suites with two hub shards per node`; `nightly.yml` job `protocol suites against the fips binary` (with feature `fips`); `stress-repeat.yml` job `repeat` (the tests a name filter picks).
+A test is listed once, under the workflow that reaches it first: a pull-request workflow before a scheduled one. These jobs also have `cargo test` lines. They run tests already counted above, again, under their own settings: `nightly.yml` job `out-of-process seed sweep`; `nightly.yml` job `in-process stress sweep`; `nightly.yml` job `cluster fault suites with two hub shards per node`; `nightly.yml` job `protocol suites against the fips binary` (with feature `fips`); `stress-repeat.yml` job `repeat` (only the tests a name filter picks).
+
+### Integration suites
+
+The 83 integration suites by name; a suite is the file `tests/<suite>.rs` of its crate. The counts are the inventory's, and the scan of the source finds the same test functions in each suite. A job is named by its workflow file and its id. "First" is as in the table above: the earliest-starting workflow with a `cargo test` line that reaches the tests.
+
+| Crate | Suite | Tests not `#[ignore]`d | First run by | `#[ignore]`d tests | Those are first run by |
+|---|---|---:|---|---:|---|
+| `mqtt-bridge` | `client` | 2 | `ci.yml` `test` | 0 |  |
+| `mqtt-bridge` | `engine` | 24 | `ci.yml` `test` | 0 |  |
+| `mqtt-cluster` | `durable_sim` | 4 | `ci.yml` `test` | 0 |  |
+| `mqtt-cluster` | `swim_cluster` | 15 | `ci.yml` `test` | 0 |  |
+| `mqtt-cluster` | `swim_formation_sim` | 16 | `ci.yml` `test` | 3 | **no workflow** |
+| `mqtt-cluster` | `swim_sim` | 6 | `ci.yml` `test` | 0 |  |
+| `mqtt-codec` | `perf_gate` | 1 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `acl` | 9 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `admin` | 21 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `admin_rules` | 29 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `audit` | 4 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `auth` | 8 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `backup_bench` | 0 |  | 1 | **no workflow** |
+| `mqttd` | `backup_restore` | 8 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `binary_smoke` | 14 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `brownout_ack` | 5 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `check_config` | 18 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `cluster` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `cluster_chaos` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `cluster_proc` | 8 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `cluster_soak` | 0 |  | 1 | `nightly.yml` `soak` |
+| `mqttd` | `cluster_stress` | 16 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `cluster_upgrade` | 0 |  | 2 | `nightly.yml` `upgrade` |
+| `mqttd` | `compose_env` | 2 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `config_watch` | 2 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `decommission` | 3 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `disk_watermark_poll` | 1 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `durable_bench` | 6 | `ci.yml` `test` | 5 | **no workflow** |
+| `mqttd` | `durable_sessions` | 13 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `end_to_end` | 5 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `false_dead_delivery` | 13 | `ci.yml` `test` | 2 | **no workflow** |
+| `mqttd` | `http_auth` | 7 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `inflight_durability` | 4 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `ingress_cost` | 1 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `ingress_credit` | 2 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `keepalive_lwt` | 7 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `loadgen` | 11 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `memory_watermark` | 3 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `outbound_ack_deadlock` | 3 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `outbound_batch` | 1 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `password_cli` | 3 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `peer_identity` | 9 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `peer_link_expiry` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `persistence` | 2 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `platform_coverage` | 4 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `probe` | 5 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `protocol_violations` | 15 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `qos1` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `qos2` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `quic` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `quotas` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `reload_acl` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `reload_auth` | 5 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `reload_peer_signer` | 1 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `reload_tls` | 2 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `replication_pause` | 0 |  | 4 | **no workflow** |
+| `mqttd` | `resource_limits` | 1 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `resume_expiry_zero_proc` | 1 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `retained` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `roll_cost` | 1 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules` | 26 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_binary` | 71 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_cookbook` | 13 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_demo` | 14 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_docs` | 7 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_message_events` | 19 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_proc_dict` | 10 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_sequence` | 27 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_state` | 9 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_state_cluster` | 7 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `rules_sys` | 18 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `session_expiry_restart` | 2 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `shared_membership` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `swim_formation_proc` | 1 | `ci.yml` `test` | 2 | `nightly.yml` `swim-stop` |
+| `mqttd` | `swim_routing` | 3 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `tls` | 17 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `tls_expiry` | 2 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `v5_protocol` | 28 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `wire` | 44 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `write_stall` | 5 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `ws` | 3 | `ci.yml` `test` | 0 |  |
+| `tools/mqttui` | `availability` | 2 | **no workflow** (only `ci.yml` `mqttui`, which does not run) | 0 |  |
+| `tools/mqttui` | `differential` | 1 | **no workflow** (only `ci.yml` `mqttui`, which does not run) | 0 |  |
+
+The jobs named in this table: `ci.yml` `test` is `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'`; `nightly.yml` `soak` is `nightly.yml` job `one-hour soak (drift watermarks)`; `nightly.yml` `upgrade` is `nightly.yml` job `two-binary rolling upgrade`; `nightly.yml` `swim-stop` is `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody`; `ci.yml` `mqttui` is `ci.yml` job `mqttui (separate workspace)`, disabled.
 
 ### Ignored tests
 
@@ -140,10 +232,10 @@ Suites whose size is not a count of test functions. Each size is read from the f
 
 | Suite | Size | Counted from | Run by |
 |---|---|---|---|
-| Admin API operator scenarios | 16 scenarios | files in `scripts/admin-e2e/scenarios/`, run by `scripts/admin-e2e.sh scenarios` | `nightly.yml` job `admin API operator scenarios (compose)` |
-| Will scenarios (how a connection ends, and what happens to its Will) | 16 scenarios | `Scenario(` entries in `demo/rules-live/feeds/wills.py`, which `scripts/wills-smoke.sh` runs with `--once`: "each scenario once; exit 1 if any failed" | `ci.yml` job `foreign-client interop (mosquitto + paho)`, only if `needs.changes.outputs.code == 'true'` |
-| `eclipse-paho/paho.mqtt.testing` at commit `9d7bb80bb8b9`, cloned by the driver, which makes "One correction to the pinned suite" | 27 tests (`EXPECTED_TESTS`); 2 listed in `EXPECTED`, "name -> why it does not pass": `test_subscribe_failure`, `test_server_keep_alive` | `scripts/interop/paho-testing.sh` | `ci.yml` job `foreign-client interop (mosquitto + paho)`, only if `needs.changes.outputs.code == 'true'` |
-| EMQX jq oracle: recorded answers that a test compares the jq module with | 285 cases: 187 tagged `ok`, 95 tagged `error`, 1 tagged `jq_err_compile`, 1 tagged `jq_err_parse`, 1 tagged `nodedown`. The test's `KNOWN` list has 6 entries, each "a word of the program, why it differs" | lines of `crates/mqtt-wasm-sandbox/tests/emqx-jq-oracle.txt`, read by `crates/mqtt-wasm-sandbox/tests/jq_module.rs` | the tests of `jq_module.rs`, a feature-gated row under [Where the tests run](#where-the-tests-run) |
+| Admin API scenarios, `scripts/admin-e2e.sh scenarios`: "each scenario on a FRESH cluster of its own (kill, partition, scale, decommission, durability, policy, drills), asserted through the admin API" | 16 scenarios | files in `scripts/admin-e2e/scenarios/`, run by `scripts/admin-e2e.sh scenarios` | `nightly.yml` job `admin API operator scenarios (compose)` |
+| Will scenarios: "each connection ends one way or another, and its Will is checked against what MQTT says must happen" | 16 scenarios | `Scenario(` entries in `demo/rules-live/feeds/wills.py`, which `scripts/wills-smoke.sh` runs with `--once`: "each scenario once; exit 1 if any failed". The driver runs it 2 times (`durable` and `memory`) and passes `--expect-fail`, "comma-separated scenarios expected to fail": no scenario in either. | `ci.yml` job `foreign-client interop (mosquitto + paho)`, only if `needs.changes.outputs.code == 'true'` |
+| `eclipse-paho/paho.mqtt.testing` at commit `9d7bb80bb8b9`: "The suite is cloned at a PINNED commit and run as an external process against the real mqttd binary". The driver makes "One correction to the pinned suite" | 27 tests (`EXPECTED_TESTS`); 2 listed in `EXPECTED`, "name -> why it does not pass": `test_subscribe_failure`, `test_server_keep_alive` | `scripts/interop/paho-testing.sh` | `ci.yml` job `foreign-client interop (mosquitto + paho)`, only if `needs.changes.outputs.code == 'true'` |
+| EMQX jq oracle: "what EMQX's jq NIF answered"; its reader "compares an answer of the jq module with it" | 285 cases; by the third field of a line: 187 `ok`, 97 `error`, 1 `nodedown`. The test's `KNOWN` list has 6 entries, each "a word of the program, why it differs" | lines of `crates/mqtt-wasm-sandbox/tests/emqx-jq-oracle.txt`, read by `crates/mqtt-wasm-sandbox/tests/jq_module.rs` through `crates/mqtt-wasm-sandbox/tests/oracle/mod.rs` | the tests of `jq_module.rs`, a feature-gated row under [Where the tests run](#where-the-tests-run) |
 
 ### Scripts named as tests
 
