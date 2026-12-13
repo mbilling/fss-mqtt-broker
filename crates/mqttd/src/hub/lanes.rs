@@ -208,6 +208,13 @@ pub(super) struct AppendLane {
     /// Jobs admitted and not yet completed. Maintained purely on-loop (submit
     /// increments, `AppendDone` decrements), so reads need no synchronization.
     pub(super) outstanding: usize,
+    /// Sweeps left in this lane's failing mark (issue #1219): [`LANE_FAILING_TICKS`]
+    /// after a failed append or outbound-id record job, zero once the store accepts
+    /// one (stored, or rejected by the session's queue cap), one less after every
+    /// sweep. For its first [`LANE_FAILING_HOLD_TICKS`] sweeps the session passes
+    /// every `$share` turn; for the rest it takes one only while nothing is
+    /// outstanding on the lane. On-loop only, like `outstanding`.
+    pub(super) failing: u8,
 }
 
 impl AppendLane {
@@ -218,6 +225,34 @@ impl AppendLane {
     /// full member's turn on before anything is enqueued (issue #1219).
     pub(super) fn admits_delivery(&self) -> bool {
         self.tx.capacity() > LANE_CONTROL_HEADROOM
+    }
+
+    /// Whether the `$share` deal gives this session a turn for a delivery that
+    /// needs the store (issue #1219): its lane has room, and it carries no failing
+    /// mark — or the mark is past its hold and nothing is outstanding on the lane,
+    /// so the turn is one probe. A write that stalls before it fails holds that
+    /// probe for as long as it stalls, and no second delivery joins it. Read by the
+    /// deal only. [`Hub::submit_lane_job`] admits by
+    /// [`admits_delivery`](Self::admits_delivery) alone, so a delivery with no
+    /// other member to go to still reaches the store and gets the store's answer.
+    pub(super) fn takes_share_turn(&self) -> bool {
+        self.admits_delivery()
+            && (self.failing == 0
+                || (self.failing <= LANE_FAILING_TICKS - LANE_FAILING_HOLD_TICKS
+                    && self.outstanding == 0))
+    }
+
+    /// Note what the store said to one of this lane's append or record jobs.
+    pub(super) fn note_outcome(&mut self, outcome: LaneOutcome) {
+        match outcome {
+            LaneOutcome::Failed => self.failing = LANE_FAILING_TICKS,
+            // The store accepted a write: stored, or rejected by the session's
+            // queue cap.
+            LaneOutcome::Stored(_) | LaneOutcome::Dropped => self.failing = 0,
+            // No write was made: `Held` answers a read (#784), and a passthrough
+            // owed no store call. Neither says whether writes land.
+            LaneOutcome::Held | LaneOutcome::Passed => {}
+        }
     }
 }
 
@@ -264,6 +299,26 @@ pub(super) struct RemoteAppendGate {
 /// jobs (issue #242 finding A) SHARE this cap with appends — a `QoS` 2-heavy
 /// session spends up to half its headroom on records.
 pub(super) const LANE_QUEUE_CAP: usize = 256;
+
+/// How many sweeps a session passes every `$share` turn after a write on its lane
+/// failed (issue #1219). While a session's group moves to a joining node its appends
+/// fail, not the owner any more or without a quorum, and every delivery the deal
+/// gave it failed its publish closed though its group had members whose appends
+/// land. The hold is the time between two probes the deal still gives such a member,
+/// each of which fails a publish if the cause has not passed, so it is not one tick.
+pub(super) const LANE_FAILING_HOLD_TICKS: u8 = 6;
+
+/// How many sweeps a failing mark lasts in all (issue #1219): the hold, then a
+/// probation in which the session takes a `$share` turn only while nothing is
+/// outstanding on its lane. A write that stalls fails only when the store's
+/// replication call gives up, after 5 s; a member whose turns resumed in full when
+/// the hold ended would be dealt every turn of those 5 s, up to its lane's cap, and
+/// each would fail a publish. The probation outlasts the hold plus that bound
+/// several times over, so a member whose writes keep stalling and failing re-arms
+/// it before it ends. It also bounds the cost of a stale mark: a lane that other
+/// work keeps busy is passed over for at most this long, and an idle lane kept for
+/// its mark is reaped this long after its last failure.
+pub(super) const LANE_FAILING_TICKS: u8 = 30;
 
 /// The relaxed tier's congestion threshold (issue #399): a gated submit that
 /// finds its lane already this deep marks the publish CONGESTED, and a
@@ -968,8 +1023,14 @@ impl Hub {
                 ),
                 &spawner,
             );
-            self.append_lanes
-                .insert(client.clone(), AppendLane { tx, outstanding: 0 });
+            self.append_lanes.insert(
+                client.clone(),
+                AppendLane {
+                    tx,
+                    outstanding: 0,
+                    failing: 0,
+                },
+            );
         }
         self.append_lanes
             .get_mut(client)
@@ -1071,6 +1132,23 @@ impl Hub {
         Submitted::Queued
     }
 
+    /// The sweep's pass over the append lanes, once a tick.
+    ///
+    /// Counts the tick against every lane's failing mark (issue #1219), idle or not:
+    /// a mark ends [`LANE_FAILING_TICKS`] sweeps after the lane's last failure even
+    /// when other work keeps the lane busy and no append is answered on it.
+    ///
+    /// Then reaps the idle lanes (issue #242): dropping the sender ends the worker,
+    /// and a later submission re-spawns one. Only with zero outstanding jobs, so no
+    /// completion is ever orphaned; and not while its mark is counting, because the
+    /// mark lives on the lane.
+    pub(super) fn sweep_append_lanes(&mut self) {
+        self.append_lanes.retain(|_, lane| {
+            lane.failing = lane.failing.saturating_sub(1);
+            lane.outstanding > 0 || lane.failing > 0
+        });
+    }
+
     /// Handle one lane job's completion (issue #242 / ADR 0061): the on-loop second
     /// half of a durable append. Runs on the single-threaded loop like every dispatch,
     /// so all pending-publish, in-flight, and lane mutation stays race-free —
@@ -1081,6 +1159,7 @@ impl Hub {
     pub(super) fn append_done(&mut self, job: AppendJob, outcome: LaneOutcome) {
         if let Some(lane) = self.append_lanes.get_mut(&job.client) {
             lane.outstanding = lane.outstanding.saturating_sub(1);
+            lane.note_outcome(outcome);
         }
         // The last write in flight on its topic, with deliveries waiting behind it (ADR
         // 0089 Amendment 3): they go once this one's live send is done, at the end.

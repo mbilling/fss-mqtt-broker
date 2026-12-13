@@ -251,6 +251,36 @@ already moved is seeded into the observation set at the attach (one committed-ow
 persistent attach, nothing per tick); without it the pass would never look at that session
 again and the wedge would return silently, with the gauge reading zero.
 
+**Amended (2026-12-13, issue #1219): what a move costs publishers, and what was not
+built.** Between the moment a session's group starts to move and the moment the session
+is re-homed, the node it is connected to cannot store for it. A publish owed to it is
+withheld, and the publisher's connection is closed so that it sends again. That is the
+fail-closed rule above doing its work, not a loss. The 8 → 12 join of AWS run
+`h3-20261106T194402Z` counted 9,168 publisher reconnects in that round. Its ledger
+closed with no message missing, though not on this rule alone: `$share` group mates took
+what 11 sessions lost to another defect would have had (#1218).
+
+One part of that cost was not owed. A `$share` group can give the message to another
+member, and the deal now passes over a member whose appends are failing or whose lane is
+full, while another member can take the message (ADR 0015, with its limits).
+
+For a durable subscription outside a `$share` group there is no other member, and the
+cost stays, by this section's decision. What could remove it was considered and not
+built:
+
+- **Hold the append and retry it in the lane.** On the node that lost the group's
+  lease a retry cannot succeed until the lease comes back. The session's lane is FIFO,
+  so every later delivery to the session waits behind the hold and the lane fills. The
+  lane worker retries nothing, by design (ADR 0061).
+- **A deadline on a stalled append.** The store may still commit an append the hub
+  gave up on. The publisher's resend would then be stored beside it: a duplicate
+  delivery, which QoS 2 does not allow.
+- **Forward the append to the committed owner.** Two nodes would then act for one
+  session while it moves. ADR 0005 rejected a transparent re-relocation because it
+  turns exactly-one-owner from a structural property into a timing argument, and this
+  has the same shape. It would need the witnessed release recorded below as this
+  ADR's follow-up (issue #294), and a new peer frame.
+
 ### 3. Shrink is a decommission, not a disappearance
 
 Removing a node on purpose becomes an explicit **decommission**: the node (a) stops

@@ -3184,7 +3184,8 @@ pub struct Hub {
     /// Per-session durable-append lanes (issue #242 / ADR 0061): the publish path's
     /// store writes run in these workers, off the command loop, so one placement
     /// group's degraded followers stall only its own sessions' appends — never every
-    /// client on the node. Spawned on first submission; reaped by the sweep when idle.
+    /// client on the node. Spawned on first submission; reaped by the sweep once idle
+    /// and its failing mark (issue #1219) has run out.
     append_lanes: FastMap<ClientId, AppendLane>,
     /// Resume replays that have not reached the end of their session's queue yet (issue
     /// #1235): the next page is read on the session's lane when the subscriber has room.
@@ -4298,10 +4299,8 @@ impl Hub {
         // Retransmit / re-route acked publish forwards (ADR 0042 T9,
         // exhibit ⑤); no-op when none are pending.
         self.sweep_pending_forwards();
-        // Reap idle append lanes (issue #242): dropping the sender ends
-        // the worker; a later submission re-spawns one. Only with zero
-        // outstanding jobs, so no completion is ever orphaned.
-        self.append_lanes.retain(|_, lane| lane.outstanding > 0);
+        // Age the append lanes' failing marks and reap the idle lanes.
+        self.sweep_append_lanes();
         // Reap the reaped lanes' finished workers too: a JoinSet holds a
         // completed task's slot until polled, so without this the set grows
         // by one per lane ever spawned.
@@ -10834,6 +10833,7 @@ mod tests {
     mod sharded;
     mod share_obligations;
     mod shared_capacity;
+    mod shared_failing;
     mod shared_lanes;
     mod truncate_flusher;
     mod unreadable_session;
@@ -23078,6 +23078,15 @@ mod tests {
         /// client id → number of upcoming enqueues to answer `Rejected` (the
         /// queue-cap reject-newest model, for the detach-spill tests).
         reject_next: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+        /// Clients whose durable append fails with `NoQuorum` while they are listed
+        /// (issue #1219): a session whose placement group cannot store for it.
+        failing: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Clients whose `record_outbound` fails with `NoQuorum` while they are listed
+        /// (issue #1219): ADR 0057's outbound-id write is a write on the lane too.
+        failing_records: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Clients whose queue answers a replay's `holds_origin` with "held"
+        /// (issue #1219): the #784 read that makes a lane job `Held`, with no write.
+        holding: std::sync::Mutex<std::collections::HashSet<String>>,
         /// client id → release gate for `ack` (ADR 0074): the stand-in for a slow
         /// quorum truncate, parking the DETACHED flusher rather than the hub loop.
         ack_gates:
@@ -23119,6 +23128,9 @@ mod tests {
                 outbound_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
                 reserve_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
                 reject_next: std::sync::Mutex::new(std::collections::HashMap::default()),
+                failing: std::sync::Mutex::new(std::collections::HashSet::default()),
+                failing_records: std::sync::Mutex::new(std::collections::HashSet::default()),
+                holding: std::sync::Mutex::new(std::collections::HashSet::default()),
                 ack_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
                 ack_entered: std::sync::Mutex::new(std::collections::HashMap::default()),
                 ack_panics: std::sync::Mutex::new(0),
@@ -23185,6 +23197,28 @@ mod tests {
         /// cap under reject-newest, ADR 0001 §6).
         fn reject_next_enqueue(&self, client: &str, n: usize) {
             self.reject_next.lock().unwrap().insert(client.into(), n);
+        }
+
+        /// Fail every durable append for `client` with `NoQuorum`, after any park,
+        /// until [`heal_appends`](Self::heal_appends) (issue #1219).
+        fn fail_appends(&self, client: &str) {
+            self.failing.lock().unwrap().insert(client.into());
+        }
+
+        /// End [`fail_appends`](Self::fail_appends) for `client`.
+        fn heal_appends(&self, client: &str) {
+            self.failing.lock().unwrap().remove(client);
+        }
+
+        /// Fail every `record_outbound` for `client` with `NoQuorum`, after any park
+        /// (issue #1219).
+        fn fail_records(&self, client: &str) {
+            self.failing_records.lock().unwrap().insert(client.into());
+        }
+
+        /// Answer every replay's `holds_origin` for `client` with "held" (issue #1219).
+        fn hold_replays(&self, client: &str) {
+            self.holding.lock().unwrap().insert(client.into());
         }
 
         /// Await the release gate in `map` for `client`, if one is set.
@@ -23299,6 +23333,9 @@ mod tests {
                 // store slower, which is still a valid instance of the fault.
                 tokio::time::sleep(delay).await;
             }
+            if self.failing.lock().unwrap().contains(client.as_str()) {
+                return Err(mqtt_storage::StorageError::NoQuorum);
+            }
             // The queue-cap reject-newest model (issue #242 finding C): the next
             // `n` enqueues are answered `Rejected` — a live-only delivery whose
             // backlog entry carries no offset, the one shape the detach spill owes.
@@ -23407,6 +23444,16 @@ mod tests {
         ) -> Result<Vec<u16>, mqtt_storage::StorageError> {
             self.inner.received(client).await
         }
+        async fn holds_origin(
+            &self,
+            client: &ClientId,
+            origin: &mqtt_storage::PublishOrigin,
+        ) -> Result<bool, mqtt_storage::StorageError> {
+            if self.holding.lock().unwrap().contains(client.as_str()) {
+                return Ok(true);
+            }
+            self.inner.holds_origin(client, origin).await
+        }
         async fn record_outbound(
             &self,
             client: &ClientId,
@@ -23414,6 +23461,14 @@ mod tests {
             offset: mqtt_storage::Offset,
         ) -> Result<(), mqtt_storage::StorageError> {
             Self::await_gate(&self.outbound_gates, client).await;
+            if self
+                .failing_records
+                .lock()
+                .unwrap()
+                .contains(client.as_str())
+            {
+                return Err(mqtt_storage::StorageError::NoQuorum);
+            }
             let out = self.inner.record_outbound(client, packet_id, offset).await;
             if out.is_ok() {
                 self.log("record", format!("{} {packet_id}", client.0));

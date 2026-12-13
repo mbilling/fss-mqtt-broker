@@ -132,6 +132,9 @@ exact boundary and remaining downstream-scaling work. Since issue #1219 a member
 whose durable-append lane is full is bypassed the same way, at any QoS. Since
 2026-12-13 that reaches a member on a peer too, at `QoS` 1 and 2 over a link at peer
 protocol 15: its node refuses the delivery and the dealing node moves it (ADR 0015).
+A member on the dealing node (on its dealing hub loop) whose durable appends are failing
+is bypassed as well, for a delivery that owes an append: for about five to six seconds
+after each failure, then while a probe delivery is outstanding on its lane (ADR 0015).
 
 ## Alternatives considered
 

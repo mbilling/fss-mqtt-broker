@@ -1625,7 +1625,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 973 test(s)
+## `crates/mqttd/src/lib.rs` — 998 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2324,6 +2324,31 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::shared_capacity::qos0_shared_pressure_can_escape_locality_and_rotates_remote_members`
 - `hub::tests::shared_capacity::qos0_shared_uses_spare_local_capacity_at_both_outbound_bounds`
 - `hub::tests::shared_delivery_prefers_online_over_offline_member`
+- `hub::tests::shared_failing::a_clean_session_keeps_its_turns_though_its_ids_lane_is_marked`
+- `hub::tests::shared_failing::a_delivery_a_peer_dealt_to_a_failing_member_is_appended_and_answered_failed`
+- `hub::tests::shared_failing::a_delivery_refused_for_a_full_lane_goes_to_a_failing_member_when_nobody_else_can_take_it`
+- `hub::tests::shared_failing::a_delivery_refused_for_a_full_lane_passes_over_a_failing_member_for_a_sound_one`
+- `hub::tests::shared_failing::a_failed_qos2_id_record_marks_a_share_member_as_failing`
+- `hub::tests::shared_failing::a_failing_mark_ends_on_a_lane_that_other_work_keeps_busy`
+- `hub::tests::shared_failing::a_failing_share_member_takes_its_turns_again_when_the_hold_ends`
+- `hub::tests::shared_failing::a_full_lane_passes_its_turn_to_a_failing_member_and_the_store_answers`
+- `hub::tests::shared_failing::a_group_with_nobody_online_is_still_dealt_to_a_member_whose_appends_fail`
+- `hub::tests::shared_failing::a_marked_member_granted_qos0_keeps_its_turns_for_a_qos1_publish`
+- `hub::tests::shared_failing::a_qos0_message_behind_a_failed_append_leaves_the_mark_in_place`
+- `hub::tests::shared_failing::a_qos0_publish_is_still_dealt_to_a_member_whose_appends_are_failing`
+- `hub::tests::shared_failing::a_queue_cap_rejection_ends_a_members_failing_mark`
+- `hub::tests::shared_failing::a_replay_already_held_by_the_session_leaves_the_mark_in_place`
+- `hub::tests::shared_failing::a_share_delivery_a_peer_refused_reaches_a_marked_member_whose_store_has_recovered`
+- `hub::tests::shared_failing::a_share_group_whose_every_member_is_failing_still_sends_each_publish_to_the_store`
+- `hub::tests::shared_failing::a_share_member_whose_append_failed_passes_its_turns_to_one_whose_appends_land`
+- `hub::tests::shared_failing::a_stored_append_ends_a_members_failing_mark_without_waiting_for_the_hold`
+- `hub::tests::shared_failing::past_the_hold_a_member_whose_appends_still_fail_is_dealt_one_probe_a_hold`
+- `hub::tests::shared_failing::past_the_hold_a_member_whose_writes_stall_is_dealt_one_probe_at_a_time`
+- `hub::tests::shared_failing::re_selection_does_not_pass_a_marked_member_over_for_one_whose_node_has_no_link`
+- `hub::tests::shared_failing::re_selection_does_not_pass_a_marked_online_member_over_for_an_offline_one`
+- `hub::tests::shared_failing::re_selection_keeps_a_marked_member_that_owes_no_append_among_its_candidates`
+- `hub::tests::shared_failing::under_brownout_a_marked_member_granted_qos0_is_still_dealt_its_turn`
+- `hub::tests::shared_failing::until_the_store_first_answers_every_turn_of_a_stalled_failing_member_fails`
 - `hub::tests::shared_lanes::a_burst_a_peer_deals_to_a_stalled_member_is_taken_by_the_groups_other_member`
 - `hub::tests::shared_lanes::a_member_that_is_gone_is_called_gone_though_its_lane_is_still_full`
 - `hub::tests::shared_lanes::a_peer_refusing_for_a_full_lane_moves_the_delivery_to_the_member_here_with_room`

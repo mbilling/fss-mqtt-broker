@@ -1802,6 +1802,15 @@ fails closed and counts `append-backlog-full`, as before. A member on another no
 dealt to without that check; over a link at peer protocol 15 its node refuses a `QoS` 1
 or 2 delivery its lane cannot take, and the dealing node moves it to another member, at
 most 8 in all, before it fails the publish closed and counts it.
+A member on the dealing node (on its dealing hub loop) whose durable writes are failing
+(`mqttd_durable_append_failures_total` rising: not the owner any more, or no quorum, as
+while its group moves to a joining node; for a QoS 2 member also
+`mqttd_publish_dropped_total{reason="outbound-id-write-failed"}`) is passed over the
+same way for a delivery that owes an append (a persistent member at QoS 1 or 2): for
+about five to six seconds after each failure, then for as long as a delivery to it is
+still in its lane, so it is dealt one probe at a time until one is stored or about 30
+seconds pass without a failure. With nobody else to take the message it is still dealt
+to, and the store answers.
 This is not downstream credit: remote capacity is unknown, and bridge live queues
 are not covered by the disconnected-spool cap. Track subscriber/downstream receipts,
 not enqueue/forward-attempt counters; [evidence and limits](benchmarks/SHARED-CAPACITY.md).

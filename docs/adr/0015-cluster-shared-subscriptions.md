@@ -126,7 +126,7 @@ member on a peer is not checked: its node answers `Failed`, and the publisher re
 **Amended (2026-12-13, issue #1219): a member on a peer.** That last sentence no longer
 holds between two nodes whose link negotiated peer protocol 15. The dealing node still
 knows nothing of a remote lane. The member's node checks the lane when the delivery
-arrives, by the rule the deal uses for its own members and before it does anything for
+arrives, by the full-lane rule the deal uses for its own and before it does anything for
 the delivery. If the lane is full it refuses the delivery to the dealing node, with
 code 4 of `ForwardVerdict::Refused` (ADR 0087 D7), and counts nothing. The dealing node
 moves the delivery to a member that can take it now, as it does after a brownout
@@ -155,6 +155,79 @@ What this does not cover:
   the rig, and how many of run `h3-20261106T194402Z`'s 5,918 rejections were dealt by a
   peer is not known: with the default locality a node deals to its own members first,
   and the run kept no broker logs.
+
+**Amended (2026-12-13, issue #1219): a member whose appends are failing.** A full lane
+is how a *stalled* append shows. An append that fails fast fills nothing. Once a
+session's group has started to move to a joining node, the node the session is still
+connected to answers its appends "not the owner" or "no quorum", and each failure
+withholds a publisher's ack and closes that publisher's connection so it sends again.
+The deal kept no memory of a failure and gave such a member every one of its turns,
+though its group had members whose appends land: 3,255 `not-owner` on one broker and
+about 9,300 `no-quorum` in 8 s on another, in the 8 → 12 join of run
+`h3-20261106T194402Z` while its fourth joiner formed: the same scrape intervals as the
+burst above.
+
+A session's lane now keeps a mark for 30 sweeps after an append or an outbound-id record
+on it failed. A write the store accepts (stored, or rejected by the session's queue cap)
+clears the mark at once; a read, or a passthrough that made no store call, leaves it.
+For a delivery that owes an append (a persistent member, at QoS 1 or 2, not a live-only
+message) the deal passes a marked member's turn, before anything is enqueued, to a
+member that can take the message now: every turn for the first six sweeps (the hold,
+about five to six seconds), then every turn while anything is outstanding on the
+member's lane (the probation). Past the hold the member is dealt one delivery at a time,
+a probe: a write that stalls before it fails, as one does while the store's replication
+call waits out its 5 s bound, holds that one probe and no second delivery joins it. The
+re-selection after a peer's refusal, or after the member a peer was dealt is gone,
+passes over a marked member by the same rule, and only for a member that is online and
+can take the delivery now: never to queue it at an offline one.
+
+The mark never admits or refuses a delivery. It is read only where this node chooses
+among a group's members. With nobody else to take the message the marked member keeps it
+and the store answers: stored if the store has recovered, else failed closed and counted
+`durable_append_failures_total`, as before. That holds after a peer's refusal too: the
+mark is a prediction, a refusal closes a v3.1.1 publisher just as a failed append does,
+and a recovered store takes the message. A turn that lands on a *full* lane, when no
+other member can take it now, goes to a marked member whose lane has room, if there is
+one, for the same reason: the store's answer is what is counted, not
+`append-backlog-full`.
+
+What it costs, and what it does not cover:
+
+- The first failure is not prevented. A member is marked when its first failed append is
+  answered. The publish that found out is withheld, and so is any other dealt to that
+  member before the answer came back. For a write that stalls until the store's
+  replication call gives up (up to 5 s), that can be as many as its lane holds.
+- When the hold ends the member is dealt a probe. If the cause has not passed, the probe
+  fails one publish and renews the mark: one failed publish per failing member per hold
+  plus the time the probe took to fail (about six seconds for a failure answered at
+  once, about eleven for one that waits out the 5 s bound), where there was one per
+  turn. That is the count `durable_append_failures_total` shows. Each failed publish
+  still closes its publisher, so publisher reconnects fall with it only as far as the
+  failures were dealt by this rule; how many were is not known (below).
+- A member whose store has recovered, and which has no other durable traffic, waits
+  out the hold before it takes `$share` turns again, and then takes one at a time
+  until a probe is stored. Its turns go to the group's other members meanwhile.
+- A lane that other work keeps busy (QoS 0 passthroughs, QoS 2 releases, replay
+  pages) is passed over until the mark runs out, 30 sweeps after its last failure,
+  though nothing on it failed since. Nothing is lost; the deal is skewed. An idle lane
+  kept for its mark is reaped when the mark runs out.
+- Only members on the dealing hub shard of the dealing node are read. A member on a
+  peer is dealt to as before and its node answers `Failed`. What a peer deals to a
+  marked member here is appended as before: the refusal above is for a full lane
+  only.
+- A group with nobody online is dealt as before, to an offline member whose appends
+  may be failing.
+- A delivery that owes no append is dealt as before, by its lane's room alone: a QoS 0
+  publish, a member granted QoS 0, a clean session, a live-only message.
+- A marked member's turn can go to a member on a peer whose link is too old to carry a
+  storage answer, and is then sent without one, as a full lane's turn already could.
+  Only pre-1.0 builds speak such a link (peer protocol below 7).
+- A durable subscription outside a `$share` group has no other member. Its publishes
+  are withheld while its session's group moves, by decision (ADR 0043 §2, ADR 0005).
+- Tested on one node's hub, with a store that fails one client's appends. Not measured
+  on the rig. How far the publisher reconnects of a join fall depends on how many of
+  the failures were dealt by the publisher's own node and shard, which the run did not
+  record.
 
 The normal local-online path stays O(1) in group size; pressure triggers a bounded
 member scan. This is **not remote capacity credit or downstream flow control**:

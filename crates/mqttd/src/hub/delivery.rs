@@ -882,7 +882,7 @@ impl Hub {
             // member's last slot since all groups were planned — in its outbound
             // queue (`QoS` 0, #482) or in its append lane (issue #1219). Never retry
             // a send; change the target only BEFORE any enqueue.
-            self.replan_shared_under_pressure(topic, &mut plan, qos0_bytes);
+            self.replan_shared_under_pressure(topic, &mut plan, qos, qos0_bytes, live_only);
             // COMMIT the plan: advance the cursor exactly as `select_shared` would
             // have — including when no member was choosable (the rotation was spent).
             // Update in place. `HashMap::insert` keeps the OLD key and drops the
@@ -1095,7 +1095,7 @@ impl Hub {
             // member can still be listed: its node's refusal arrives before the
             // membership snapshot that drops it.)
             let others = group_has_others(&members, &gone_from, gone_here, &gone_member);
-            let candidates = self.reselect_candidates(members, &tried, only_now, lane_full);
+            let candidates = self.reselect_candidates(members, &tried, only_now, lane_full, qos);
             let Some(chosen) = self.select_shared(&key, &candidates) else {
                 debug!(
                     publish = id, group = %key.0,
@@ -1174,13 +1174,14 @@ impl Hub {
         tried: &[(Option<NodeId>, ClientId)],
         only_now: bool,
         lane_full: bool,
+        qos: QoS,
     ) -> Vec<SharedCandidate> {
         // A delivery full lanes keep refusing stops moving after a few tries. Every
         // member it was offered to counts, whatever the reason it left that member.
         if lane_full && tried.len() >= super::forwarding::SHARED_LANE_FULL_TRIES {
             return Vec::new();
         }
-        members
+        let mut candidates: Vec<SharedCandidate> = members
             .into_iter()
             .filter(|c| !tried.iter().any(|(n, cl)| *n == c.node && *cl == c.client))
             // A delivery MOVES only to a member that can take it NOW. A member
@@ -1197,7 +1198,25 @@ impl Hub {
             // as a first placement no longer does while the group has a member
             // with room.
             .filter(|c| c.node.is_some() || self.lane_admits_delivery(&c.client))
-            .collect()
+            .collect();
+        // Nor to a member here whose writes are failing (issue #1219), if it owes an
+        // append and another member is online and can take the delivery now — the
+        // deal's own rule, which never trades an online member for queueing at an
+        // offline one. Left with nobody else, the failing member keeps its place:
+        // the store answers, where passing it over could only withhold the publish.
+        let failing = |c: &SharedCandidate| {
+            c.node.is_none()
+                && self.owes_durable(&c.client, min_qos(qos, c.qos))
+                && !self.lane_takes_share_turn(&c.client)
+        };
+        if candidates.iter().any(failing)
+            && candidates
+                .iter()
+                .any(|c| !failing(c) && c.online && self.shared_member_can_take_it_now(c))
+        {
+            candidates.retain(|c| !failing(c));
+        }
+        candidates
     }
 
     /// Every member of group `key` was tried for pending publish `id`; `last` is the
@@ -1819,8 +1838,9 @@ impl Hub {
             .map(|i| candidates[i].clone())
     }
 
-    /// Keep the O(1) local-online selection when it has room; only a known-full
-    /// local target enters the pressure path, before anything is enqueued:
+    /// Keep the O(1) local-online selection when it has room; only a local target
+    /// known to be unable to take the message enters the pressure path, before
+    /// anything is enqueued:
     ///
     /// - **an append lane at its cap** (issue #1219), for any delivery: a durable
     ///   one would be rejected at submit, failing its publish closed — the
@@ -1828,18 +1848,33 @@ impl Hub {
     ///   one that rides the lane only for order (`QoS` 0, or a clean session behind
     ///   earlier appends) would be shed. A lane fills when its session's appends
     ///   stall, as they do while the session's group moves to a joining node;
+    /// - **an append lane whose writes are failing** (issue #1219), for a delivery
+    ///   that owes an append (a persistent member, at `QoS` ≥ 1, not live-only): an
+    ///   append or outbound-id record job on it failed within
+    ///   [`LANE_FAILING_TICKS`](super::lanes::LANE_FAILING_TICKS), and the lane is
+    ///   in the hold or has a probe outstanding
+    ///   ([`takes_share_turn`](super::lanes::AppendLane::takes_share_turn)). The
+    ///   delivery would be appended and fail its publish closed the same way. A
+    ///   member owed no append is dealt by its lane's room alone;
     /// - **a full outbound queue** for a `QoS` 0 delivery (`qos0_bytes`, #482).
     ///
-    /// Either way the group's turn passes to a member that can take the message
-    /// now. With none, the original target keeps its one counted outcome. Closed
-    /// targets still take the existing send/reap path (#504). No obligation or wire
-    /// retry changes: the plan only names a different member, as its rotation could
-    /// have.
+    /// In each case the group's turn passes to a member that can take the message
+    /// now. With none, the original target keeps its one counted outcome — except
+    /// that a target whose lane is FULL gives the delivery to a member whose lane
+    /// has room though its writes are failing, when there is one: the store
+    /// answers, a failure is counted as the store's and not as a full backlog, and
+    /// a store that has recovered takes it. Closed targets still take the existing
+    /// send/reap path (#504), and a target that is offline is left as chosen: a
+    /// group is dealt to an offline member only when it has nobody online. No
+    /// obligation or wire retry changes: the plan only names a different member, as
+    /// its rotation could have.
     fn replan_shared_under_pressure(
         &self,
         topic: &str,
         plan: &mut SharedPlan,
+        qos: QoS,
         qos0_bytes: Option<usize>,
+        live_only: bool,
     ) {
         let Some(chosen) = &plan.chosen else { return };
         if chosen.node.is_some() {
@@ -1848,10 +1883,24 @@ impl Hub {
             // (`refuses_for_full_lane`).
             return;
         }
-        // One lookup on the common path of a `QoS` ≥ 1 delivery: a lane with room
-        // and no outbound bound to check ends it.
-        let lane_room = self.lane_admits_delivery(&chosen.client);
-        if lane_room && qos0_bytes.is_none() {
+        // A lane's failing mark concerns only a delivery that owes an append. One
+        // that does not (a `QoS` 0 publish or grant, a clean session, a live-only
+        // message) is dealt by the lane's room alone, as before.
+        let owes = |client: &ClientId, granted: QoS| {
+            !live_only && self.owes_durable(client, min_qos(qos, granted))
+        };
+        let takes = |client: &ClientId, granted: QoS| {
+            if owes(client, granted) {
+                self.lane_takes_share_turn(client)
+            } else {
+                self.lane_admits_delivery(client)
+            }
+        };
+        let durable = qos0_bytes.is_none();
+        // One lookup on the common path of a `QoS` ≥ 1 delivery: a lane that takes
+        // the turn and no outbound bound to check ends it.
+        let ready = takes(&chosen.client, chosen.qos);
+        if ready && durable {
             return;
         }
         let Some(online) = self.online.get(&chosen.client) else {
@@ -1859,12 +1908,9 @@ impl Hub {
         };
         let outbound_room =
             |tx: &Outbound| qos0_bytes.is_none_or(|bytes| self.qos0_outbound_has_room(tx, bytes));
-        if online.tx.is_closed() || (lane_room && outbound_room(&online.tx)) {
+        if online.tx.is_closed() || (ready && outbound_room(&online.tx)) {
             return;
         }
-        let room = |client: &ClientId, tx: &Outbound| {
-            self.lane_admits_delivery(client) && outbound_room(tx)
-        };
         let existing = self.shared_cursor.get(&plan.key_hash);
         let (key, start) = if let Some(key) = &plan.key_if_new {
             (key, 0)
@@ -1877,7 +1923,19 @@ impl Hub {
         // Use the OLD cursor, not plan.next_cursor: the local fast path reduces
         // next_cursor modulo local membership. That would reset every fallback
         // to the first remote and strand the other remote members under pressure.
-        if let Some((chosen, next)) = self.shared_alternative(topic, key, start, room) {
+        let mut alternative = self.shared_alternative(topic, key, start, |client, granted, tx| {
+            takes(client, granted) && outbound_room(tx)
+        });
+        // Nobody takes the turn, and the target's lane is FULL: its delivery would
+        // be rejected and counted `append-backlog-full`. A member whose lane has
+        // room, though its writes are failing, gets it instead. The store answers,
+        // and the store's answer is what is counted.
+        if alternative.is_none() && durable && !self.lane_admits_delivery(&chosen.client) {
+            alternative = self.shared_alternative(topic, key, start, |client, _, _| {
+                self.lane_admits_delivery(client)
+            });
+        }
+        if let Some((chosen, next)) = alternative {
             plan.chosen = Some(chosen);
             plan.next_cursor = next;
         }
@@ -1894,16 +1952,30 @@ impl Hub {
             .is_none_or(super::lanes::AppendLane::admits_delivery)
     }
 
+    /// Whether the `$share` deal gives `client` a turn for a delivery that owes an
+    /// append (issue #1219): it has no lane yet, or its lane
+    /// [takes one](super::lanes::AppendLane::takes_share_turn) — room for the
+    /// delivery, and no failing mark, or one past its hold with nothing outstanding.
+    /// Read where this node chooses among a group's members, never to admit or
+    /// refuse a delivery.
+    pub(super) fn lane_takes_share_turn(&self, client: &ClientId) -> bool {
+        self.append_lanes
+            .get(client)
+            .is_none_or(super::lanes::AppendLane::takes_share_turn)
+    }
+
     /// Whether a `$share` delivery `origin` dealt to `member` here is refused
     /// because the member's append lane is full (issue #1219). Decided before
-    /// anything is done for the delivery, by the rule this node's own deal uses
-    /// ([`lane_admits_delivery`](Self::lane_admits_delivery)), and only on a link
+    /// anything is done for the delivery, by the rule this node's own deal uses for
+    /// a full lane ([`lane_admits_delivery`](Self::lane_admits_delivery)) — not the
+    /// failing mark: a member whose writes are failing is still sent what a peer
+    /// dealt it, and the peer hears the store's answer — and only on a link
     /// whose far end moves the delivery on the refusal: an older origin would
     /// withhold on a code it does not know, with the loss counted nowhere. A
     /// browned-out node keeps the brownout's own answer.
     ///
     /// Only for a member that is HERE. A lane outlives its session: it is reaped
-    /// once idle, and a session released because its group moved, or discarded,
+    /// once idle and unmarked, and a session released because its group moved, or discarded,
     /// can leave a full one behind. That member is gone, not busy, and its
     /// delivery keeps the answer that says so (ADR 0087), which lets the origin
     /// place it as a first placement and acknowledge a group with nobody left.
@@ -1936,7 +2008,7 @@ impl Hub {
         topic: &str,
         key: &SharedKey,
         start: usize,
-        room: impl Fn(&ClientId, &Outbound) -> bool,
+        room: impl Fn(&ClientId, QoS, &Outbound) -> bool,
     ) -> Option<(SharedCandidate, usize)> {
         // ONE locality decision for this message (issue #613 item 3.4), used by the
         // local-first block, the final choice and the rotation modulus below.
@@ -1961,7 +2033,7 @@ impl Hub {
                     online: self
                         .online
                         .get(client)
-                        .is_some_and(|s| !s.tx.is_closed() && room(client, &s.tx)),
+                        .is_some_and(|s| !s.tx.is_closed() && room(client, *qos, &s.tx)),
                 });
             }
         }
