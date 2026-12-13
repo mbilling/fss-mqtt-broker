@@ -288,9 +288,10 @@ def scalar(raw: str, where: str) -> tuple[str, str]:
 def condition(raw: str, where: str) -> str:
     """An `if:` as the expression it holds; the text `false` when the thing never runs.
 
-    `false`, `${{ false }}` and their quoted forms all mean never, and a trailing comment is
-    not part of the value. An expression that holds a bare `true` or `false` next to
-    something else is refused: it would have to be evaluated to say what runs.
+    `false`, `${{ false }}` and their quoted forms all mean never, and so do the plain
+    `False` and `FALSE` YAML reads as false; a trailing comment is not part of the value. An
+    expression that holds a bare `true` or `false`, in any case, next to something else is
+    refused: it would have to be evaluated to say what runs.
     """
     v, _ = scalar(raw, where)
     if not v:
@@ -298,9 +299,9 @@ def condition(raw: str, where: str) -> str:
     m = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", v)
     if m and "}}" not in m.group(1) and "${{" not in m.group(1):
         v = m.group(1)
-    if v == "false":
-        return v
-    if re.search(r"\b(?:true|false)\b", re.sub(r"'[^']*'", "", v)):
+    if v == "false" or (v in ("False", "FALSE") and raw.strip()[:1] not in "\"'"):
+        return "false"
+    if re.search(r"\b(?:true|false)\b", re.sub(r"'[^']*'", "", v), re.IGNORECASE):
         raise Stop(
             f"{where}: the condition {v!r} holds a literal true or false inside a larger "
             f"expression (or is `true` alone); write `if: false` to disable, no `if:` to "
@@ -2541,8 +2542,11 @@ CREDIT_WORDS = (
 UNREAD_WORDS = (
     "This script stops on a cargo line it cannot read; on a shell script that starts `cargo "
     "test` itself, when a step runs it or such a script names it; and on a `with:` input of an "
-    "action that names cargo, a command or a script of this repository. What a Python script, "
-    "a built binary or an action starts is not read further."
+    "action whose key is one an action takes a command under ("
+    + ", ".join(f"`{k}`" for k in COMMAND_KEYS)
+    + ") or whose value names cargo, `cross` or a `.sh` or `.py` file. An input under another "
+    "key is not read as a command. What a Python script, a built binary or an action starts "
+    "is not read further."
 )
 
 
@@ -3746,9 +3750,10 @@ def section_reason_codes(calls: list[Call], rc: dict | None = None) -> tuple[lis
 
     out = ["## Reason codes", ""]
     out += [
-        f"`{REASON_CODES}` reads the codec's catalogue and scans source text. It runs nothing: "
-        f"it imports only {listed([code(m) for m in mods])}, and names no "
-        f"{listed([code(x) for x in RUNS_CODE], 'or')}. "
+        f"`{REASON_CODES}` reads the codec's catalogue and scans source text. It imports only "
+        f"{listed([code(m) for m in mods])}, and names no "
+        f"{listed([code(x) for x in RUNS_CODE], 'or')}; that is what is checked, not "
+        f"whether anything it reaches through them starts a process. "
         f"The catalogue defines {n(len(names))} MQTT reason codes. In the files matching "
         f"{globs('SRC_GLOBS')} the scan counts {n(len(emits))} failure codes as "
         + quoted(REASON_CODES, "emittable (>= 0x80)")
@@ -4622,7 +4627,7 @@ def self_test() -> list[str]:
         [first_runs(x) for x in ([(3, [a])], [(2, [a]), (1, [])])],
         ["`sample.yml` `first`", "2: `sample.yml` `first`; 1: **no workflow**"],
     )
-    for form in ("${{ false }}", '"false"', "'false'"):
+    for form in ("${{ false }}", '"false"', "'false'", "False", "FALSE"):
         expect(
             f"`if: {form}` disables",
             sample("if: false # and", f"if: {form} # and").jobs[2].off,
@@ -4675,6 +4680,8 @@ def self_test() -> list[str]:
             "literal true or false",
         ),
         ("`if: true`", "if: false # and", "if: true", "literal true or false"),
+        ("`if: True`", "if: false # and", "if: True", "literal true or false"),
+        ("a quoted `'False'`", "if: false # and", "if: 'False' # and", "literal true or false"),
         ("a line at two spaces that is not a job id", "  third:\n", "  third :\n", "not a job id"),
         (
             "an unknown job key",
