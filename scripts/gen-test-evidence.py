@@ -31,6 +31,7 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import difflib
 import functools
 import posixpath
@@ -146,8 +147,8 @@ def floored(count: int) -> str:
     return f"{n(count // 100 * 100)}+" if count >= 100 else n(count)
 
 
-def listed(items: list[str]) -> str:
-    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+def listed(items: list[str], word: str = "and") -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + f" {word} " + items[-1]
 
 
 def code(text: str) -> str:
@@ -395,6 +396,7 @@ class Step:
     run_line: int = 0  # the file line the command text starts on
     inner: tuple[Step, ...] = ()  # the steps of the local action this step uses
     via: str | None = None  # on a local action's step: the action's directory
+    inputs: tuple[Line, ...] = ()  # the lines under `with:`, as written
 
     @property
     def off(self) -> bool:
@@ -625,6 +627,7 @@ def make_step(file: str, rec: dict[str, tuple[int, str, list[Line]]], via: str |
         workdir=workdir,
         run_line=run_line,
         via=via,
+        inputs=tuple(rec["with"][2]) if "with" in rec else (),
     )
 
 
@@ -1103,6 +1106,122 @@ def changes_dir(step: Step) -> bool:
     return False
 
 
+# The shell words that open a compound command, in words for the page, and the words that
+# close one. A command inside one runs only when a condition holds, as often as a loop
+# goes round, or when a function is called. None of that is evaluated here.
+OPENS = {
+    "if": "`if`",
+    "case": "`case`",
+    "for": "`for` loop",
+    "select": "`select` loop",
+    "while": "`while` loop",
+    "until": "`until` loop",
+    "{": "`{ }` block",
+    "function": "function",
+}
+CLOSES = ("fi", "esac", "done", "}")
+# After one of these on an earlier line, a later line may not run at all.
+ENDS = ("exit", "return", "exec")
+
+
+def names_a_command(words: list[Word]) -> bool:
+    """Whether words hold more than redirections (`> log`, `2>&1`), so a command is named."""
+    skip = False
+    for w in words:
+        if skip:
+            skip = False
+            continue
+        m = None if w.quoted else REDIRECT.match(w.text)
+        if not m:
+            return True
+        skip = not m.group(1)  # `> file`: the target is the next word
+    return False
+
+
+def shell_guards(step: Step) -> dict[int, list[list[str]]]:
+    """For each shell line of a step, by its file line: what each of its commands sits behind.
+
+    One list per command of `Cmd.parsed`, empty when the command runs whenever the step
+    reaches it. Otherwise it says what decides: a compound command around it (`if`, `case`,
+    a loop, a `{ }` block or a function), an `&&` or `||` at the end of the line above, or
+    an earlier `exit`, `return` or `exec` that can end the step before the command. An `&&`
+    or `||` ahead of a command on its own line is found by the caller, which knows where
+    the command stands (spot_guard()). A condition is never evaluated: it is only said that
+    there is one, and what sits behind one is not credited as run.
+    """
+    out: dict[int, list[list[str]]] = {}
+    stack: list[str] = []  # the compound commands open at this point, innermost last
+    ended = carried = ""
+    for c in step_lines(step):
+        if c.heredoc:
+            continue
+        cmds, view = c.parsed
+        marks: list[list[str]] = []
+        for words in cmds:
+            i = 0
+            while (
+                i < len(words)
+                and not words[i].quoted
+                and (
+                    words[i].text in SHELL_LEAD or words[i].text in OPENS or words[i].text in CLOSES
+                )
+            ):
+                if words[i].text in OPENS:
+                    stack.append(words[i].text)
+                elif words[i].text in CLOSES and stack:
+                    stack.pop()
+                i += 1
+            why = []
+            if stack:
+                why.append("inside a shell " + " and ".join(OPENS[k] for k in dict.fromkeys(stack)))
+            why += [x for x in (carried, ended) if x]
+            marks.append(why)
+            head = [w for w in words[i:] if not ASSIGN.match(w.text)]
+            if head and not head[0].quoted and head[0].text in ENDS:
+                # `exec` with nothing but redirections only moves the shell's output. An
+                # `exit 1` behind a condition (`|| exit 1`, inside an `if`) fails the step,
+                # as a failed command before it would: what comes after it is still what
+                # the job is set up to run. An `exit 0`, an `exit` with no number or with a
+                # variable, a `return` or an `exec` that starts a command can end the step
+                # with success, and an `exit 1` that nothing guards ends it every time.
+                fails = (
+                    head[0].text != "exec"
+                    and bool(head[1:] and re.fullmatch(r"[1-9][0-9]*", head[1].text))
+                    and bool(stack or re.search(r"&&|\|\|", view))
+                )
+                if not fails and (head[0].text != "exec" or names_a_command(head[1:])):
+                    ended = f"after the `{head[0].text}` on line {c.line}"
+        out[c.line] = marks
+        tail = view.rstrip()
+        carried = (
+            f"after the `{tail[-2:]}` that ends line {c.line}"
+            if tail.endswith(("&&", "||"))
+            else ""
+        )
+    return out
+
+
+def spot_guard(view: str, spot: int, last: bool) -> str:
+    """The words for an `&&` or `||` that stands in a line's code view ahead of `spot`.
+
+    `last` says that the line is the last of its step. There, in `a && b` with no `||`
+    and nothing after `b`, a failing `a` fails the step, as a failed command before it
+    would, so `b` runs whenever the step can pass. Anywhere else a failing `a` skips `b`
+    and the step goes on. Fail-closed on purpose: `a || true; cargo test` is read as
+    behind a condition too, since a `;` ahead of the command is not looked for.
+    """
+    if not re.search(r"&&|\|\|", view[:spot]):
+        return ""
+    if last and "||" not in view and not re.search(r";|(?<![<>&])&(?![>&])", view[spot:]):
+        return ""
+    return "after an `&&` or `||` on its line"
+
+
+def last_line(step: Step) -> int:
+    """The file line of a step's last shell line that is not here-document text."""
+    return max((c.line for c in step_lines(step) if not c.heredoc), default=0)
+
+
 # --------------------------------------------------------------------------------------
 # `cargo test` and `cargo bench` lines
 #
@@ -1237,13 +1356,21 @@ class CargoRun:
     features: list[str]
     ignored: str  # skip: leaves `#[ignore]`d tests out; only: runs only those; also: runs both
     filtered: bool  # carries a name filter, so it runs some of what its flags select
+    guard: str = ""  # what the line sits behind in the shell (shell_guards()), in words
 
     @property
     def where(self) -> str:
         return f"{self.step.file}:{self.line}"
 
+    @property
+    def uncredited(self) -> list[str]:
+        """Why the line is credited with none of the inventory's tests; empty when it is."""
+        why = ["a name filter"] if self.filtered else []
+        why += ["`--features`"] if self.features else []
+        return why + ([self.guard] if self.guard else [])
 
-def tool_commands(c: Cmd) -> list[list[Word]]:
+
+def tool_commands(c: Cmd) -> list[tuple[list[Word], str]]:
     """The `cargo` and `cross` commands of one shell line that may run a test or fuzz a target.
 
     Each is a simple command that tools_named() returns: the bare tool at its head and a
@@ -1254,6 +1381,9 @@ def tool_commands(c: Cmd) -> list[list[Word]]:
     count of such words in the line's code, which is what sees a backtick. Unread, a `cargo
     test` would leave its tests under "no workflow" and a `cargo fuzz run` its targets
     under "fuzzed by none". cargo_runs() and fuzz_legs() both take their commands from here.
+
+    Each command comes with what it sits behind in the shell, in words, or an empty string:
+    shell_guards() for the step around it, and an `&&` or `||` ahead of it on its line.
     """
     at = f"{c.step.file}:{c.line}"
 
@@ -1274,13 +1404,15 @@ def tool_commands(c: Cmd) -> list[list[Word]]:
         return []
     cmds, view = c.parsed
     out: list[list[Word]] = []
-    for words in cmds:
+    behind: list[list[str]] = []
+    for k, words in enumerate(cmds):
         read, unread = tools_named(words)
         if unread:
             raise hidden(unread)
         texts = [x.text for x in command_of(words)]
         if read:
             out.append(read)
+            behind.append(shell_guards(c.step)[c.line][k])
         elif not (texts and texts[0] in PRINTERS):
             # One word that holds a cargo run was quoted: an argument handed to some
             # other command, which may run it (`bash -c`, `eval`).
@@ -1293,14 +1425,25 @@ def tool_commands(c: Cmd) -> list[list[Word]]:
     loose = loose_tools(view)
     if len(loose) != len(out):
         raise hidden(loose[0] if loose else "cargo")
-    return out
+    # The n-th match in the view is taken as the n-th command. The commands of a `$( ... )`
+    # are read ahead of the command that holds it, so the two orders differ only where a
+    # run is written inside the `$( ... )` of another run's own words.
+    spots = [m.start() for m in TOOL_WORD.finditer(view) if m.group(2) not in CARGO_INERT]
+    for why, spot in zip(behind, spots):
+        why += [x for x in (spot_guard(view, spot, c.line == last_line(c.step)),) if x]
+    return [(cmd, ", ".join(why)) for cmd, why in zip(out, behind)]
 
 
-def read_cargo(job: Job, c: Cmd, words: list[Word], world: World) -> CargoRun | None:
+def read_cargo(
+    job: Job, c: Cmd, words: list[Word], world: World, guard: str = ""
+) -> CargoRun | None:
     """One command from tool_commands() as a `cargo test` or `cargo bench` run.
 
     None for `cargo fuzz`, which fuzz_legs() reads. Every other subcommand stops the run:
-    it is not known to run no test, and nothing here says which tests it runs.
+    it is not known to run no test, and nothing here says which tests it runs. `guard` is
+    what the command sits behind in the shell. A `cargo test` behind one is read and
+    credited with no test; a `cargo bench` behind one stops the run, since a benchmark has
+    no other line that could be credited with it.
     """
     texts = [w.text for w in words]
     at = f"{c.step.file}:{c.line}"
@@ -1350,6 +1493,11 @@ def read_cargo(job: Job, c: Cmd, words: list[Word], world: World) -> CargoRun | 
             f"{at}: `cargo {verb}` in a job that runs on {job.runs_on!r}. Platform `cfg`s are "
             f"evaluated for an `ubuntu-*` runner only; {TEACH}"
         )
+    if guard and verb == "bench":
+        raise Stop(
+            f"{at}: `cargo bench` {guard}. Whether or how often it runs is not read, and the "
+            f"page would say that the job runs the benchmark; {TEACH}"
+        )
 
     args: list[Word] = []
     skip = False
@@ -1374,7 +1522,20 @@ def read_cargo(job: Job, c: Cmd, words: list[Word], world: World) -> CargoRun | 
         return w.text
 
     run = CargoRun(
-        job, step, c.line, c.text.strip(), verb, "root", False, [], [], False, [], "skip", False
+        job,
+        step,
+        c.line,
+        c.text.strip(),
+        verb,
+        "root",
+        False,
+        [],
+        [],
+        False,
+        [],
+        "skip",
+        False,
+        guard,
     )
     manifest: str | None = None
     takes = {"-p": "packages", "--package": "packages"}
@@ -1499,8 +1660,8 @@ def cargo_runs(flows: list[Workflow], world: World) -> list[CargoRun]:
     for w in flows:
         for job in w.jobs:
             for c in job.lines:
-                for cmd in tool_commands(c):
-                    run = read_cargo(job, c, cmd, world)
+                for cmd, guard in tool_commands(c):
+                    run = read_cargo(job, c, cmd, world, guard)
                     if run:
                         out.append(run)
     return out
@@ -1524,6 +1685,7 @@ class Call:
     script: str  # repo-relative
     args: list[str]
     literal: bool  # the command names the script by its repo-relative path
+    behind: str = ""  # what the command sits behind in the shell (shell_guards()), in words
 
 
 def script_calls(flows: list[Workflow], files: frozenset[str]) -> list[Call]:
@@ -1540,7 +1702,8 @@ def script_calls(flows: list[Workflow], files: frozenset[str]) -> list[Call]:
                 if c.heredoc:
                     continue
                 at = f"{c.step.file}:{c.line}"
-                for words in c.parsed[0]:
+                cmds, view = c.parsed
+                for k, words in enumerate(cmds):
                     cmd = command_of(words)
                     texts = [x.text for x in cmd]
                     if not texts:
@@ -1582,6 +1745,13 @@ def script_calls(flows: list[Workflow], files: frozenset[str]) -> list[Call]:
                                 f"during the job cannot be reported on; {TEACH}"
                             )
                         continue
+                    # Where the command stands in the view: the last place its script word
+                    # does, or the end of the line when the word is quoted. Either errs
+                    # towards finding an `&&` ahead of it.
+                    spot = view.rfind(target)
+                    spot = len(view) if spot < 0 else spot
+                    why = shell_guards(c.step)[c.line][k]
+                    why += [x for x in (spot_guard(view, spot, c.line == last_line(c.step)),) if x]
                     out.append(
                         Call(
                             job,
@@ -1590,6 +1760,7 @@ def script_calls(flows: list[Workflow], files: frozenset[str]) -> list[Call]:
                             path,
                             args,
                             not base and path == target.removeprefix("./"),
+                            ", ".join(why),
                         )
                     )
     return out
@@ -1604,7 +1775,8 @@ def check_mentions(
     read above nor an argument of `bash -n`, `sh -n` or `py_compile` (inside quotes, as
     another script's argument, in a here-document) could be a run this script cannot see, so
     it stops, for any script in `scripts`. A run of a `reported` script in a conditional
-    step stops too: the condition would belong beside the claim that a job runs it.
+    step stops too, and so does one that sits behind a shell condition (shell_guards()):
+    the condition would belong beside the claim that a job runs it.
     """
     by_line = Counter((id(c.job), c.step.file, c.line, c.script) for c in calls if c.literal)
     for c in calls:
@@ -1612,6 +1784,12 @@ def check_mentions(
             raise Stop(
                 f"{c.step.file}:{c.line}: `{c.script}` runs in a step with `if: {c.step.cond}`; "
                 f"the page reports on this script and would need the condition; {TEACH}"
+            )
+        if c.script in reported and c.behind:
+            raise Stop(
+                f"{c.step.file}:{c.line}: `{c.script}` runs {c.behind}, and whether it runs is "
+                f"not read; the page reports on this script and would say that the job runs it; "
+                f"{TEACH}"
             )
     for w in flows:
         for job in w.jobs:
@@ -1635,6 +1813,79 @@ def check_mentions(
                             f"{c.step.file}:{c.line}: names `{p}` in a way that is not read "
                             f"as running it or as a syntax check: {c.text.strip()!r}; {TEACH}"
                         )
+
+
+# `with:` keys under which an action is handed a command to run (`actions-rs/cargo`,
+# `nick-fields/retry`, `docker://` images, `actions/github-script`).
+COMMAND_KEYS = (
+    "args",
+    "arguments",
+    "cmd",
+    "command",
+    "commands",
+    "entrypoint",
+    "run",
+    "script",
+    "shell",
+)
+EXPRESSION = re.compile(r"\$\{\{.*?\}\}")
+
+
+def check_inputs(flows: list[Workflow]) -> None:
+    """No action is handed cargo, a command or a script through its `with:` inputs.
+
+    Only `run:` text is read as commands. An action given `command: test` or a script path
+    could run tests or scripts that the page would then print as run by no workflow, so a
+    `with:` input stops the run when its key is one of COMMAND_KEYS, when its value names
+    `cargo` or `cross` with a subcommand outside CARGO_INERT, or a `.sh` or `.py` file, and
+    so does an action named after cargo or cross. A `${{ ... }}` expression in a value is
+    left out: GitHub works it out (`hashFiles('build.sh')` reads the file), it is no command.
+    """
+    for w in flows:
+        for job in w.jobs:
+            for s in job.flat:
+                if s.uses and re.search(r"(?<![\w.-])(?:cargo|cross)(?![\w.-])", s.uses):
+                    raise Stop(
+                        f"{s.file}:{s.line}: the action `{s.uses}` is named after cargo or "
+                        f"cross, and what it runs is not read; {TEACH}"
+                    )
+                live_lines = [(no, t) for no, t in s.inputs if not dead(t)]
+                base = min((indent_of(t) for _, t in live_lines), default=0)
+                key = "?"
+                for no, text in live_lines:
+                    at = f"{s.file}:{no}"
+                    value = text
+                    if indent_of(text) == base:
+                        m = KEY.match(text)
+                        if not m:
+                            raise Stop(f"{at}: not a `key: value` line under `with:`; {TEACH}")
+                        key, value = m.group(2), m.group(3) or ""
+                        if key in COMMAND_KEYS:
+                            raise Stop(
+                                f"{at}: the `with:` input `{key}` hands the action "
+                                f"`{s.uses}` a command, and what it runs is not read; {TEACH}"
+                            )
+                    # A trailing comment is read with the value: one that names cargo or a
+                    # script stops the run too, which errs the safe way.
+                    value = EXPRESSION.sub(" ", value)
+                    named = loose_tools(value) or re.findall(
+                        r"[A-Za-z0-9_./-]*\.(?:sh|py)(?!\w)", value
+                    )
+                    if named:
+                        raise Stop(
+                            f"{at}: the `with:` input `{key}` of the action `{s.uses}` names "
+                            f"`{named[0]}`, and what the action does with it is not read; "
+                            f"{TEACH}"
+                        )
+
+
+def steady_calls(calls: list[Call]) -> list[Call]:
+    """The script calls that run whenever their job reaches them.
+
+    A call in a step with an `if:`, or behind a shell condition (shell_guards()), may not
+    run. Where the page says which scripts a job runs, such a call does not count.
+    """
+    return [c for c in calls if not c.step.cond and not c.behind]
 
 
 def jobs_calling(calls: list[Call], script: str, *need: str) -> list[Job]:
@@ -2275,63 +2526,140 @@ def covers(run: CargoRun, root: str, package: str) -> bool:
 
 
 # The two rules below in words, for the page. The self-test holds each rule in place:
-# test_runners() for the first, tool_commands() and hidden_cargo() for the second.
+# test_runners(), shell_guards() and check_uncredited() for the first; tool_commands(),
+# hidden_cargo() and check_inputs() for the second.
 CREDIT_WORDS = (
     "A line is credited with the tests its flags select. A line with a name filter or with "
     "`--features` is credited with none of the inventory's tests: a filter runs a part of what "
-    "the flags select, and `--features` builds other binaries than the inventory lists."
+    "the flags select, and `--features` builds other binaries than the inventory lists. Nor is "
+    "a line behind a shell condition: inside an `if`, `case`, loop, `{ }` block or function; "
+    "after an `||`; after an `&&` that does not end the step; or after an `exit`, `return` or "
+    "`exec`, except an `exit` with an error code behind a condition, which fails the step. "
+    "Whether such a line runs is not read. It must pick only tests that another line is "
+    "credited with, or this script stops."
 )
 UNREAD_WORDS = (
-    "This script stops on a cargo line it cannot read, and on a shell script that a step "
-    "runs and that starts `cargo test` itself. What a Python script or a built binary starts "
-    "is not read."
+    "This script stops on a cargo line it cannot read; on a shell script that starts `cargo "
+    "test` itself, when a step runs it or such a script names it; and on a `with:` input of an "
+    "action that names cargo, a command or a script of this repository. What a Python script, "
+    "a built binary or an action starts is not read further."
 )
+
+
+def compiled_out(t: Test) -> bool:
+    """Whether an inventory test's platform `cfg` is False on an `ubuntu-*` runner.
+
+    Every job with a `cargo test` line runs on one (read_cargo refuses any other), so such
+    a test is picked by none of them. A platform fact with no value here stops the run.
+    """
+    at = f"docs/test-inventory.md, `{t.name}` in {t.section}"
+    return bool(t.pred and on_runner(t.pred, at) is False)
+
+
+def selects(r: CargoRun, t: Test, world: World) -> bool:
+    """Whether a `cargo test` line's flags pick an inventory test, its filter and features aside."""
+    if r.verb != "test" or r.workspace != t.workspace or compiled_out(t):
+        return False
+    if r.ignored != "also" and (r.ignored == "only") != t.ignored:
+        return False
+    package = {d: name for name, d in world.packages.items()}
+    return t.workspace != "root" or covers(r, t.section, package[t.crate_dir])
 
 
 def test_runners(tests: list[Test], runs: list[CargoRun], world: World) -> dict[int, list[Job]]:
     """For each inventory test (by position), the jobs whose `cargo test` line reaches it.
 
-    A run with `--features` builds a different binary from the inventoried one, and a run
-    with a name filter runs some of what its flags select; neither is credited with a test.
-    Every job with a `cargo test` line runs on `ubuntu-*` (read_cargo refuses any other), so
-    a test whose platform `cfg` is False there is reached by none of them.
+    A run with `--features` builds a different binary from the inventoried one, a run with
+    a name filter runs some of what its flags select, and a run behind a shell condition
+    may not run at all (CargoRun.uncredited); none of them is credited with a test. Every
+    test's `cfg` is read, picked or not, so a platform fact with no value always stops.
     """
-    package = {d: name for name, d in world.packages.items()}
-    out: dict[int, list[Job]] = {}
-    for i, t in enumerate(tests):
-        jobs = []
-        at = f"docs/test-inventory.md, `{t.name}` in {t.section}"
-        if not (t.pred and on_runner(t.pred, at) is False):
-            for r in runs:
-                if r.features or r.filtered or r.workspace != t.workspace:
-                    continue
-                if r.ignored != "also" and (r.ignored == "only") != t.ignored:
-                    continue
-                if t.workspace == "root" and not covers(r, t.section, package[t.crate_dir]):
-                    continue
-                jobs.append(r.job)
-        out[i] = jobs
-    return out
+    return {
+        i: (
+            []
+            if compiled_out(t)
+            else [r.job for r in runs if not r.uncredited and selects(r, t, world)]
+        )
+        for i, t in enumerate(tests)
+    }
+
+
+def check_uncredited(
+    tests: list[Test],
+    runners: dict[int, list[Job]],
+    gated: list[Gated],
+    runs: list[CargoRun],
+    world: World,
+) -> None:
+    """A line credited with none of what it picks must pick only what another line is credited with.
+
+    Otherwise the page would print a test as run by no workflow while an enabled job runs
+    it, or some of it, and it would say of that job that it runs tests already counted. A
+    line in a job that never runs runs nothing, and is passed over.
+    """
+    for r in runs:
+        if r.verb != "test" or r.job.disabled or not r.uncredited:
+            continue
+        alone = [t for i, t in enumerate(tests) if not live(runners[i]) and selects(r, t, world)]
+        alone_gated = [g for g in gated if picks(r, g) and not live(gated_runners(g, runs))]
+        if alone or alone_gated:
+            first = f"`{alone[0].name}` in {alone[0].section}" if alone else alone_gated[0].file
+            raise Stop(
+                f"{r.where}: `{r.cmd}` is not credited with the tests it picks "
+                f"({', '.join(r.uncredited)}), and "
+                f"{plural(len(alone) + sum(g.count for g in alone_gated), 'test')} of them, "
+                f"{first} first, no other line is credited with. The page would print them as "
+                f"run by no workflow while this line runs some or all of them. Run them from "
+                f"a line without the filter, feature or condition as well, or {TEACH}"
+            )
+
+
+def picks(r: CargoRun, g: Gated) -> bool:
+    """Whether a `cargo test` line builds one group of feature-gated tests, its filter aside.
+
+    The line must turn on every feature the group needs and select the group's target. An
+    `--ignored` line picks none: classify() refuses a feature-gated test that is
+    `#[ignore]`d, so every test of a group is a plain one.
+    """
+    return (
+        r.verb == "test"
+        and r.workspace == "root"
+        and r.ignored != "only"
+        and set(g.features) <= set(r.features)
+        and covers(r, g.root, g.package)
+    )
 
 
 def gated_runners(g: Gated, runs: list[CargoRun]) -> list[Job]:
     """The jobs whose `cargo test` line builds and runs one group of feature-gated tests.
 
-    The line must turn on every feature the group needs and select the group's target. A
-    line with a name filter runs some of what it selects and is credited with none, as in
-    test_runners(). An `--ignored` line reaches none either: classify() refuses a
-    feature-gated test that is `#[ignore]`d, so every test of a group is a plain one.
+    A line with a name filter runs some of what it picks, and a line behind a shell
+    condition may not run; neither is credited with a group, as in test_runners().
     """
-    return [
-        r.job
-        for r in runs
-        if r.verb == "test"
-        and r.workspace == "root"
-        and not r.filtered
-        and r.ignored != "only"
-        and set(g.features) <= set(r.features)
-        and covers(r, g.root, g.package)
-    ]
+    return [r.job for r in runs if picks(r, g) and not r.filtered and not r.guard]
+
+
+def inventory_checks(calls: list[Call]) -> list[str]:
+    """For each workspace, the jobs with a step that compares the inventory with its binaries.
+
+    The inventory is only as current as that comparison, and it is run per workspace
+    (`--only`), so each workspace is named with the jobs that check it, or with none.
+    """
+    for c in calls:
+        if c.script == HYGIENE and "--only" in c.args:
+            if c.args[c.args.index("--only") + 1 :][:1] not in (["root"], ["mqttui"]):
+                raise Stop(f"{c.step.file}:{c.line}: `--only` with a workspace {ME} does not know")
+    out = []
+    for space, label in (("root", "the root workspace"), ("mqttui", "`tools/mqttui`")):
+        jobs = [
+            c.job
+            for c in calls
+            if c.script == HYGIENE
+            and "--check-inventory" in c.args
+            and ("--only" not in c.args or c.args[c.args.index("--only") + 1 :][:1] == [space])
+        ]
+        out.append(f"for {label}, {run_by(jobs)}")
+    return out
 
 
 def section_tests(
@@ -2349,6 +2677,7 @@ def section_tests(
     reconcile(tests, built)
     platform = platform_gated(tests, built, manifests)
     runners = test_runners(tests, runs, world)
+    check_uncredited(tests, runners, gated, runs, world)
 
     unit = [t for t in tests if not t.integration]
     integ = [t for t in tests if t.integration]
@@ -2364,22 +2693,6 @@ def section_tests(
         f"from a file under a crate's `tests/`.",
         "",
     ]
-    # The inventory is only as current as the job that compares it with the binaries, and
-    # that comparison is run per workspace. Say which job does it for which, or that none does.
-    checks = []
-    for space, label in (("root", "the root workspace"), ("mqttui", "`tools/mqttui`")):
-        jobs = [
-            c.job
-            for c in calls
-            if c.script == HYGIENE
-            and "--check-inventory" in c.args
-            and ("--only" not in c.args or c.args[c.args.index("--only") + 1 :][:1] == [space])
-        ]
-        checks.append(f"for {label}, {run_by(jobs)}")
-    for c in calls:
-        if c.script == HYGIENE and "--only" in c.args:
-            if c.args[c.args.index("--only") + 1 :][:1] not in (["root"], ["mqttui"]):
-                raise Stop(f"{c.step.file}:{c.line}: `--only` with a workspace {ME} does not know")
     out += [
         "The inventory's own header says it is "
         + quoted(
@@ -2387,7 +2700,7 @@ def section_tests(
             "compared in CI by `scripts/check-test-hygiene.py --check-inventory`",
         )
         + ". The jobs with a step that runs that command: "
-        + "; ".join(checks)
+        + "; ".join(inventory_checks(calls))
         + ".",
         "",
     ]
@@ -2474,8 +2787,10 @@ def section_tests(
     out += ["", "### Where the tests run", ""]
     out += [
         "Read from the `cargo test` lines of the workflow files and of the local actions they "
-        f"use. {CREDIT_WORDS} {UNREAD_WORDS} A row names the job that is set up to run the "
-        "tests; it does not say that a run passed."
+        f"use. {CREDIT_WORDS}",
+        "",
+        f"{UNREAD_WORDS} A row names the job that is set up to run the tests; it does not say "
+        "that a run passed."
         + (" Every job with a `cargo test` line runs on an `ubuntu-*` runner." if runs else ""),
         "",
     ]
@@ -2559,8 +2874,11 @@ def section_tests(
                 notes.append("with feature " + " and ".join(code(f) for f in feats))
             if any(r.filtered for r in mine):
                 notes.append("only the tests a name filter picks")
+            notes += list(dict.fromkeys(r.guard for r in mine if r.guard))
             return where(job) + (f" ({', '.join(notes)})" if notes else "")
 
+        # check_uncredited() has made sure that every test such a line picks is credited
+        # to a line of an enabled job, which is what lets this sentence say "again".
         out += [
             "",
             "A test is listed once, under the workflow that reaches it first: a pull-request "
@@ -2735,7 +3053,7 @@ def fuzz_legs(
     for w in flows:
         for job in w.jobs:
             for c in job.lines:
-                for cmd in tool_commands(c):
+                for cmd, guard in tool_commands(c):
                     texts = [x.text for x in cmd]
                     if texts[0] != "cargo" or tool_verb(texts)[0] != "fuzz":
                         continue
@@ -2747,11 +3065,13 @@ def fuzz_legs(
                         texts[k + 2 : k + 5] != FUZZ_LEG
                         or c.step.workdir != FUZZ_DIR
                         or c.step.cond
+                        or guard
                     ):
                         raise Stop(
                             f"{at}: a `cargo fuzz run` that is not `fuzz run ${{{{ matrix.target }}}}` "
-                            f"in an unconditional step with `working-directory: {FUZZ_DIR}`; "
-                            f"which targets it fuzzes is read from that shape only; {TEACH}"
+                            f"in an unconditional step with `working-directory: {FUZZ_DIR}`"
+                            + (f", or that sits {guard}" if guard else "")
+                            + f"; which targets it fuzzes is read from that shape only; {TEACH}"
                         )
                     for entry in job.matrix:
                         if "crate" not in entry or "target" not in entry:
@@ -2772,8 +3092,11 @@ def fuzz_legs(
     return legs, sorted(set(seconds))
 
 
-def section_fuzz(flows: list[Workflow]) -> tuple[list[str], dict]:
-    on_disk = fuzz_targets()
+def section_fuzz(
+    flows: list[Workflow], on_disk: list[tuple[str, str]] | None = None
+) -> tuple[list[str], dict]:
+    """The fuzz section. `on_disk` stands in for the tree's fuzz targets in the self-test."""
+    on_disk = fuzz_targets() if on_disk is None else on_disk
     seeds: Counter[tuple[str, str]] = Counter()
     for p in tracked():
         if m := re.fullmatch(r"(crates/[^/]+)/fuzz/seeds/(\w+)/.+", p):
@@ -2795,7 +3118,12 @@ def section_fuzz(flows: list[Workflow]) -> tuple[list[str], dict]:
     else:
         gaps = []
         if absent:
-            gaps.append(f"{plural(len(absent), 'is', 'are')} in no workflow's fuzz matrix")
+            # A step with `if: false` holds no command (job.lines), so a target in the matrix
+            # of a job whose fuzz step is switched off is counted here: say what was read.
+            gaps.append(
+                f"{plural(len(absent), 'is', 'are')} in the matrix of no `cargo fuzz run` step "
+                f"that can run"
+            )
         if idle:
             gaps.append(
                 f"{plural(len(idle), 'is', 'are')} only in the matrix of a job that does not run"
@@ -3285,8 +3613,9 @@ def section_suites(calls: list[Call], facts: dict) -> tuple[list[str], dict]:
     # rule is stated on the page; what matters is the column that says whether anything runs it.
     named_scripts = [p for p in files if TEST_SCRIPT.search(p) and not p.startswith(VENDORED)]
     vendored = [p for p in files if TEST_SCRIPT.search(p) and p.startswith(VENDORED)]
-    # A script that runs in a conditional step is not counted as run for this purpose.
-    steady = [c for c in calls if not c.step.cond]
+    # A script that runs in a conditional step, or behind a shell condition, is not counted
+    # as run for this purpose.
+    steady = steady_calls(calls)
     called = sorted({c.script for c in steady})
     texts = {s: read(s) for s in called}
     rows = []
@@ -3359,8 +3688,47 @@ def section_suites(calls: list[Call], facts: dict) -> tuple[list[str], dict]:
     }
 
 
-def section_reason_codes(calls: list[Call]) -> tuple[list[str], dict]:
-    rc = runpy.run_path(str(ROOT / REASON_CODES))
+# The modules the reason-code script imports today, each known to start no process, and
+# the built-in names that would run code not in the file.
+STARTS_NOTHING = ("__future__", "pathlib", "re", "sys")
+RUNS_CODE = ("__import__", "breakpoint", "compile", "eval", "exec")
+
+
+def imports_of(rel: str, text: str) -> list[str]:
+    """The modules a Python file imports, or Stop where it may start a process or run other code.
+
+    The page says that the reason-code script runs nothing, and this script runs that one
+    in its own process (runpy), so the claim is checked before it is run: every import is
+    one of STARTS_NOTHING, and none of RUNS_CODE is named.
+    """
+    mods: list[str] = []
+    for node in ast.walk(ast.parse(text, rel)):
+        if isinstance(node, ast.Name) and node.id in RUNS_CODE:
+            raise Stop(
+                f"{rel}:{node.lineno}: names `{node.id}`, which runs code that is not in the "
+                f"file; the page says this script runs nothing; {TEACH}"
+            )
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = ["." * node.level + (node.module or "")]
+        else:
+            continue
+        for m in names:
+            if m.split(".")[0] not in STARTS_NOTHING:
+                raise Stop(
+                    f"{rel}:{node.lineno}: imports `{m}`. The page says this script runs "
+                    f"nothing, and only {', '.join(STARTS_NOTHING)} are known here to start no "
+                    f"process; {TEACH}"
+                )
+            mods.append(m)
+    return sorted(set(mods) - {"__future__"})
+
+
+def section_reason_codes(calls: list[Call], rc: dict | None = None) -> tuple[list[str], dict]:
+    """The reason-code section. `rc` stands in for the script's namespace in the self-test."""
+    mods = imports_of(REASON_CODES, read(REASON_CODES))
+    rc = rc or runpy.run_path(str(ROOT / REASON_CODES))
     names = rc["catalogue"]()
     by_value = {v: k for k, v in names.items()}
     emits, asserted = rc["scan"]()
@@ -3378,7 +3746,9 @@ def section_reason_codes(calls: list[Call]) -> tuple[list[str], dict]:
 
     out = ["## Reason codes", ""]
     out += [
-        f"`{REASON_CODES}` reads the codec's catalogue and scans source text; it runs nothing. "
+        f"`{REASON_CODES}` reads the codec's catalogue and scans source text. It runs nothing: "
+        f"it imports only {listed([code(m) for m in mods])}, and names no "
+        f"{listed([code(x) for x in RUNS_CODE], 'or')}. "
         f"The catalogue defines {n(len(names))} MQTT reason codes. In the files matching "
         f"{globs('SRC_GLOBS')} the scan counts {n(len(emits))} failure codes as "
         + quoted(REASON_CODES, "emittable (>= 0x80)")
@@ -3420,7 +3790,7 @@ def step_items(steps: list[Step], depth: int = 0) -> tuple[list[str], list[str]]
     for s in steps:
         notes = [f"action {code(s.uses)}"] if s.uses else []
         if s.off:
-            notes.append("does not run: `if: false`")
+            notes.append("does not run: its `if:` is false")
         elif s.cond:
             notes.append(f"only if {code(s.cond)}")
         note = f" ({', '.join(notes)})" if notes else ""
@@ -3476,7 +3846,7 @@ def section_ci(flows: list[Workflow]) -> tuple[list[str], dict]:
     out = ["## Workflows, jobs and steps", ""]
     lead = f"{plural(len(flows), 'workflow')} hold {plural(len(jobs), 'job')}"
     if off:
-        lead += f": {n(len(on))} enabled and {n(len(off))} that never run (`if: false`, or needing a job that is)"
+        lead += f": {n(len(on))} enabled and {n(len(off))} that never run (an `if:` that is false, or needing a job that never runs)"
     lead += "."
     if conditional:
         lead += (
@@ -3533,7 +3903,7 @@ def section_ci(flows: list[Workflow]) -> tuple[list[str], dict]:
         for j in w.jobs:
             facts = [f"**Job {code(j.ident)}: {named(j.name)}.**"]
             if j.off == "disabled":
-                facts.append("**Disabled** (`if: false`): it does not run.")
+                facts.append("**Disabled**: its `if:` is false, so it does not run.")
             elif j.off:
                 facts.append(f"**Does not run**: it {j.off}.")
             elif j.cond:
@@ -3674,8 +4044,8 @@ def section_limits(flows: list[Workflow], calls: list[Call], facts: dict) -> lis
     scripts = sorted(
         {
             c.script
-            for c in calls
-            if c.job is interop[0] and not c.step.cond and c.script.startswith("scripts/interop/")
+            for c in steady_calls(calls)
+            if c.job is interop[0] and c.script.startswith("scripts/interop/")
         }
     )
     out += [
@@ -3712,6 +4082,7 @@ def section_limits(flows: list[Workflow], calls: list[Call], facts: dict) -> lis
 def build() -> tuple[str, str, str]:
     """(the page, the README row, a one-line summary)."""
     flows = load_workflows()
+    check_inputs(flows)
     manifests = crate_manifests()
     world = make_world(manifests, root_members(), HYG["WORKSPACES"], tracked())
     runs = cargo_runs(flows, world)
@@ -3883,24 +4254,71 @@ def cargo_line_in(script_text: str) -> tuple[int, str] | None:
     return None
 
 
-def hidden_cargo(calls: list[Call], text_of=read) -> None:
+def scripts_named_in(script: str, text: str, files) -> list[str]:
+    """The tracked shell scripts that a shell script names in its code, in the order named.
+
+    Read wide on purpose, the way check-test-hygiene.py follows a gate's scripts: a name
+    in the code is taken as a possible run. A name is resolved from the repository root,
+    then from the script's own directory, and failing both to every tracked shell script
+    with that file name, since `"$DIR/x.sh"` names one whose directory is not on the line.
+    """
+    shell = sorted(p for p in files if p.endswith(".sh"))
+    out: list[str] = []
+    for ref in HYG["SCRIPT_REF"].findall(HYG["sh_code"](text)):
+        if not ref.endswith(".sh"):
+            continue
+        bare = posixpath.normpath(ref.lstrip("./") or ".")
+        near = posixpath.normpath(posixpath.join(posixpath.dirname(script), ref.lstrip("/")))
+        if bare in files:
+            hits = [bare]
+        elif near in files:
+            hits = [near]
+        else:
+            hits = [p for p in shell if posixpath.basename(p) == posixpath.basename(ref)]
+        out += [p for p in hits if p not in out and p != script]
+    return out
+
+
+def hidden_cargo(calls: list[Call], text_of=read, files=None) -> None:
     """A shell script that a step runs must not start `cargo test` or `cargo fuzz` itself.
 
     Only the cargo lines of workflows and local actions are credited to a job. A script
     that ran one would run tests the page prints under "no workflow", so the shell scripts
-    that steps run are searched and the run stops on a hit. Python scripts are not
-    searched: text there is too often a message or a list of arguments.
+    that steps run are searched, and so is every tracked shell script that one of them
+    names, and the scripts those name in turn; the run stops on a hit. Python scripts are
+    not searched, nor followed: text there is too often a message or a list of arguments.
     """
-    for script in sorted({c.script for c in calls if c.script.endswith(".sh")}):
-        hit = cargo_line_in(text_of(script))
+    files = tracked() if files is None else files
+    via: dict[str, str] = {}  # a script found by a name, and the script that names it
+    todo = sorted({c.script for c in calls if c.script.endswith(".sh")})
+    seen = set(todo)
+    while todo:
+        script = todo.pop(0)
+        text = text_of(script)
+        hit = cargo_line_in(text)
         if hit is not None:
+            path = [script]
+            while path[-1] in via:
+                path.append(via[path[-1]])
+            chain = (
+                "a script named in "
+                + ", which is named in ".join(f"`{p}`" for p in path[1:])
+                + ", which a workflow step runs"
+                if len(path) > 1
+                else "a script that a workflow step runs"
+            )
             raise Stop(
-                f"{script}:{hit[0]}: `{hit[1]}` inside a script that a workflow step runs. "
+                f"{script}:{hit[0]}: `{hit[1]}` inside {chain}. "
                 f"Cargo lines are read in workflows and local actions only, and of cargo's "
                 f"subcommands only {', '.join(CARGO_INERT)} are known to run no test, so "
                 f"what this line runs would not be credited to the job. Move the line into "
                 f"the step, or teach {ME} to read it"
             )
+        for other in scripts_named_in(script, text, files):
+            if other not in seen:
+                seen.add(other)
+                via[other] = script
+                todo.append(other)
 
 
 def check_links(page: str) -> None:
@@ -4620,6 +5038,96 @@ def self_test() -> list[str]:
         "macos-14",
     )
 
+    # ---- shell conditions around a cargo line ----------------------------------------------
+    # A step's commands start on line 9 of a job_with() workflow.
+    def behind(body: str) -> list[str]:
+        return [r.guard for r in cargo_runs(job_with(body), world)]
+
+    for body, want in [
+        ('if [ "$X" = never ]; then cargo test --all; fi', "inside a shell `if`"),
+        ('if [ -n "$X" ]; then\n  echo yes\nfi\ncargo test --all', ""),
+        ("for i in 1 2; do\n  cargo test --all\ndone", "inside a shell `for` loop"),
+        ("while read -r x; do cargo test --all; done < list", "inside a shell `while` loop"),
+        ('case "$X" in\n  a) cargo test --all ;;\nesac', "inside a shell `case`"),
+        ("run() { cargo test --all; }\nrun", "inside a shell `{ }` block"),
+        ("function run {\n  cargo test --all\n}", "inside a shell function"),
+        ("exit 0\ncargo test --all", "after the `exit` on line 9"),
+        ('echo "nothing to do"; exit\ncargo test --all', "after the `exit` on line 9"),
+        ("exit 1\ncargo test --all", "after the `exit` on line 9"),
+        ('[ -n "$X" ] || exit 1\ncargo test --all', ""),
+        ('if [ -z "$X" ]; then exit 1; fi\ncargo test --all', ""),
+        ('[ -n "$X" ] || exit 0\ncargo test --all', "after the `exit` on line 9"),
+        ('if [ -z "$X" ]; then exit "$CODE"; fi\ncargo test --all', "after the `exit` on line 9"),
+        ("exec > >(tee log) 2>&1\ncargo test --all", ""),
+        ("exec ./scripts/a.sh\ncargo test --all", "after the `exec` on line 9"),
+        ("cargo build --all && cargo test --all", ""),
+        ("cargo build --all && cargo test --all\necho done", "after an `&&` or `||` on its line"),
+        ("cargo build --all && cargo test --all; echo done", "after an `&&` or `||` on its line"),
+        ("cargo build --all || cargo test --all", "after an `&&` or `||` on its line"),
+        ("cargo build --all &&\n  cargo test --all", "after the `&&` that ends line 9"),
+        ('echo "if then fi" && cargo test --all 2>&1 | tee out.txt', ""),
+    ]:
+        expect(f"what `{body}` runs behind", behind(body), [want])
+    refused(
+        "a benchmark behind a shell condition",
+        lambda: cargo('if [ -n "$X" ]; then cargo bench -p a --bench b; fi'),
+        "t.yml:9",
+        "`cargo bench` inside a shell `if`",
+    )
+    refused(
+        "a fuzz run behind a shell condition",
+        lambda: fuzz_legs(
+            [
+                sample(
+                    '          cargo "+${TC}" fuzz', '          [ -n "$X" ] || cargo "+${TC}" fuzz'
+                )
+            ]
+        ),
+        "sample.yml:73",
+        "after an `&&` or `||` on its line",
+    )
+
+    # ---- action inputs ---------------------------------------------------------------------
+    def with_inputs(uses: str, inputs: str) -> list[Workflow]:
+        """A one-job workflow whose one step uses `uses` with the `with:` lines given."""
+        text = (
+            "on:\n  push:\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n"
+            f"      - uses: {uses}\n        with:\n"
+            + "".join(f"          {ln}\n" for ln in inputs.splitlines())
+        )
+        return [parse_workflow("t.yml", text, fake_action)]
+
+    for uses, inputs in [
+        (
+            "actions/cache@0123abc",
+            "path: |\n  target/a/\n  target/b/\nkey: c-${{ hashFiles('a.sh') }}",
+        ),
+        ("actions/checkout@0123abc", "fetch-depth: 0 # the whole history"),
+        ("dtolnay/rust-toolchain@0123abc", "toolchain: stable\ncomponents: clippy, rustfmt"),
+        ("Swatinem/rust-cache@0123abc", "workspaces: tools/mqttui\nkey: cargo-registry"),
+    ]:
+        expect(
+            f"inputs of `{uses}` that name no command",
+            check_inputs(with_inputs(uses, inputs)),
+            None,
+        )
+    expect("the sample's inputs", check_inputs([w]), None)
+    for uses, inputs, needle in [
+        ("actions-rs/cargo@v1", "command: test\nargs: --all", "named after cargo"),
+        ("nick-fields/retry@v3", "timeout_minutes: 10\ncommand: python3 b.py", "`command` hands"),
+        ("nick-fields/retry@v3", "command: make check", "`command` hands the action"),
+        ("actions/github-script@v7", "script: |\n  core.info('hi')", "`script` hands the action"),
+        ("some/action@v1", "entry: scripts/a.sh", "names `scripts/a.sh`"),
+        ("some/action@v1", "opts: |\n  --flag\n  cargo test --all", "names `cargo test`"),
+        ("some/action@v1", "tool: python3 bench/x.py # a gate", "names `bench/x.py`"),
+    ]:
+        refused(
+            f"inputs of `{uses}`: {inputs!r}",
+            lambda uses=uses, inputs=inputs: check_inputs(with_inputs(uses, inputs)),
+            "t.yml:",
+            needle,
+        )
+
     # ---- scripts that a step runs --------------------------------------------------------
     def calls(line: str, **kw) -> list[tuple]:
         flows = job_with(line, **kw)
@@ -4678,6 +5186,55 @@ def self_test() -> list[str]:
         lambda: calls("./a.sh", step_keys="        working-directory: ${{ matrix.dir }}\n"),
         "filled in at run time",
     )
+    expect(
+        "a reported-on script after a guard that only fails the step, or at its end",
+        (
+            calls('[ -n "$X" ] || exit 1\n./scripts/a.sh'),
+            calls("python3 scripts/b.py && ./scripts/a.sh"),
+        ),
+        ([("scripts/a.sh", [])], [("scripts/b.py", []), ("scripts/a.sh", [])]),
+    )
+    expect(
+        "a script call counts as run only outside a step `if:` and a shell condition",
+        [
+            len(steady_calls(script_calls(job_with(line, **kw), world.files)))
+            for line, kw in [
+                ("./scripts/a.sh", {}),
+                ('[ -n "$X" ] || exit 1\n./scripts/a.sh', {}),
+                ('if [ -n "$X" ]; then ./scripts/a.sh; fi', {}),
+                ("python3 scripts/b.py || ./scripts/a.sh", {}),
+                ("./scripts/a.sh", {"step_keys": "        if: failure()\n"}),
+            ]
+        ],
+        [1, 1, 0, 1, 0],
+    )
+    for line, needle in [
+        ('if [ -n "$X" ]; then ./scripts/a.sh; fi', "runs inside a shell `if`"),
+        ("python3 scripts/b.py && ./scripts/a.sh\necho done", "after an `&&` or `||`"),
+        ("exit 0\n./scripts/a.sh", "after the `exit` on line 9"),
+    ]:
+        refused(f"a reported-on script behind `{line}`", lambda line=line: calls(line), needle)
+
+    # Which workspace's inventory a step compares with the binaries: each by name.
+    with_hygiene = world.files | {HYGIENE}
+
+    def checks(args: str) -> list[str]:
+        return inventory_checks(script_calls(job_with(f"python3 {HYGIENE} {args}"), with_hygiene))
+
+    expect(
+        "the inventory check, for one workspace and for both",
+        (checks("--check-inventory --only root"), checks("--check-inventory")),
+        (
+            ["for the root workspace, `t.yml` job `j`", "for `tools/mqttui`, **no workflow**"],
+            ["for the root workspace, `t.yml` job `j`", "for `tools/mqttui`, `t.yml` job `j`"],
+        ),
+    )
+    refused(
+        "an inventory check for a workspace not known here",
+        lambda: checks("--check-inventory --only nobody"),
+        "t.yml:9",
+        "`--only`",
+    )
 
     # ---- fuzz jobs -------------------------------------------------------------------------
     legs, seconds = fuzz_legs([w])
@@ -4712,6 +5269,54 @@ def self_test() -> list[str]:
         fuzz_legs([sample("fuzz run ${{ matrix.target }}", "fuzz build ${{ matrix.target }}")]),
         ({}, []),
     )
+    # The lead of the fuzz section tells a target in no matrix from one in the matrix of a
+    # job that never runs. The sample's fuzz job is disabled.
+    on_disk = [("one", "crates/a"), ("two", "crates/b")]
+    enabled = sample("    if: false # and a disabled job can say why\n", "")
+    # The job enabled and its fuzz step switched off: the step holds no command to read.
+    fuzz_step = "      - name: fuzz ${{ matrix.target }}\n"
+    step_off = parse_workflow(
+        "sample.yml",
+        SAMPLE.replace("    if: false # and a disabled job can say why\n", "", 1).replace(
+            fuzz_step, fuzz_step + "        if: false\n", 1
+        ),
+        fake_action,
+    )
+    for flows, disk, fuzzed, tail in [
+        (
+            [w],
+            on_disk,
+            0,
+            "**2 are only in the matrix of a job that does not run, so no workflow fuzzes them.**",
+        ),
+        (
+            [w],
+            on_disk + [("three", "crates/a")],
+            0,
+            "**1 is in the matrix of no `cargo fuzz run` step that can run and 2 are only in the "
+            "matrix of a job that does not run, so no workflow fuzzes them.**",
+        ),
+        (
+            [step_off],
+            on_disk,
+            0,
+            "**2 are in the matrix of no `cargo fuzz run` step that can run, so no workflow "
+            "fuzzes them.**",
+        ),
+        (
+            [enabled],
+            on_disk,
+            2,
+            "Every one is a leg of the fuzz matrix of an enabled job. A leg runs its target for "
+            "720 seconds (`-max_total_time`).",
+        ),
+    ]:
+        lines, facts = section_fuzz(flows, disk)
+        expect(
+            f"the fuzz lead for {len(disk)} targets, {fuzzed} fuzzed",
+            (facts["fuzzed"], lines[2][-len(tail) :]),
+            (fuzzed, tail),
+        )
 
     # ---- cfg predicates ----------------------------------------------------------------------
     f = {'feature = "fips"': False}.get
@@ -4950,6 +5555,8 @@ def self_test() -> list[str]:
         ("cargo test -p a -- some_name", "------", "nothing: a name filter after `--`"),
         ("cargo test -p a --features x", "------", "nothing: other binaries than the inventory's"),
         ("cargo test --manifest-path tools/mqttui/Cargo.toml", "-----R", "the other workspace"),
+        ('if [ -n "$X" ]; then cargo test --all; fi', "------", "nothing: it may not run"),
+        ("exit 0\ncargo test --all", "------", "nothing: it may not be reached"),
     ]:
         expect(f"`{line}` is credited with {why}", reached(line), want)
 
@@ -4957,7 +5564,8 @@ def self_test() -> list[str]:
         "crates/a/src/lib.rs", "crates/a", "a", ("x", "y"), "how", 2, "crates/a/src/lib.rs"
     )
     expect(
-        "feature-gated tests: only a line with every feature, on their target, unfiltered",
+        "feature-gated tests: only a line with every feature, on their target, unfiltered, "
+        "behind no shell condition",
         [
             bool(gated_runners(group, cargo_runs(job_with(line), world)))
             for line in (
@@ -4969,10 +5577,11 @@ def self_test() -> list[str]:
                 "cargo test -p a --features x,y --test t",
                 "cargo test -p a --features x,y -- --ignored",
                 "cargo test -p a --features x,y some_name",
+                'if [ -n "$X" ]; then cargo test -p a --features x,y; fi',
                 "cargo bench -p a --bench b",
             )
         ],
-        [True, True, False, False, False, False, False, False, False],
+        [True, True, False, False, False, False, False, False, False, False],
     )
     # The same line read as a bench run, and as a run in the other workspace: no workflow
     # line has those shapes today, so the two rules are held by a changed copy of a run.
@@ -4985,6 +5594,62 @@ def self_test() -> list[str]:
         ],
         [True, False, False],
     )
+
+    # A line credited with none of what it picks must pick only what another line is
+    # credited with, or the page would print as run by no workflow what an enabled job runs.
+    def uncredited(body: str, tests: list[Test], groups: list[Gated], **kw) -> None:
+        runs = cargo_runs(job_with(body, **kw), world)
+        check_uncredited(tests, test_runners(tests, runs, world), groups, runs, world)
+
+    for body, tests, groups in [
+        ('cargo test --all -- --include-ignored\ncargo test -p a "$FILTER"', listed_tests, []),
+        ("cargo test -p a --lib\ncargo test -p a --lib --features x", listed_tests, []),
+        ("cargo test --all\nfor i in 1 2; do cargo test -p a --test t; done", listed_tests, []),
+        ("cargo test -p a --features x,y\ncargo test -p a --features x,y some_name", [], [group]),
+    ]:
+        expect(
+            f"lines that pick only what another credits: {body!r}",
+            uncredited(body, tests, groups),
+            None,
+        )
+    expect(
+        "a filtered line in a job that never runs runs nothing",
+        uncredited(
+            "cargo test -p a -- --ignored some_name", listed_tests, [], job_keys="    if: false\n"
+        ),
+        None,
+    )
+    for body, tests, groups, needles in [
+        (
+            "cargo test -p a -- --ignored some_name",
+            listed_tests,
+            [],
+            ("t.yml:9", "a name filter", "`m::slow` in crates/a/src/lib.rs first"),
+        ),
+        (
+            'if [ -n "$X" ]; then cargo test -p a --test t; fi',
+            listed_tests,
+            [],
+            ("inside a shell `if`", "1 test of them, `in_a_suite`"),
+        ),
+        (
+            "cargo test -p a --lib --features x",
+            listed_tests,
+            [],
+            ("`--features`", "2 tests of them, `m::plain`"),
+        ),
+        (
+            "cargo test -p a --features x,y some_name",
+            [],
+            [group],
+            ("a name filter", "2 tests of them, crates/a/src/lib.rs first"),
+        ),
+    ]:
+        refused(
+            f"a line that alone picks some tests: {body!r}",
+            lambda body=body, tests=tests, groups=groups: uncredited(body, tests, groups),
+            *needles,
+        )
 
     # ---- the other files the page reads ----------------------------------------------------
     spaces = {"root": ["--workspace"], "mqttui": ["--manifest-path", "tools/mqttui/Cargo.toml"]}
@@ -5040,6 +5705,16 @@ def self_test() -> list[str]:
         "an undeclared bench file",
         lambda: bench_targets(benches, ["crates/a/benches/extra.rs"]),
         "extra.rs",
+    )
+    two = {"crates/a": {"package": {"name": "a"}, "bench": [{"name": "b"}, {"name": "c"}]}}
+    bench_world = replace(world, benches={"a": ["b", "c"]})
+    lines, facts = section_benches(
+        cargo_runs(job_with("cargo bench -p a --bench b"), bench_world), two
+    )
+    expect(
+        "a bench line runs the target it names, not the other targets of its crate",
+        (facts["benches_run"], [ln for ln in lines if ln.startswith("| `")]),
+        (1, ["| `b` | `a` | `t.yml` job `j` |", "| `c` | `a` | **no workflow** |"]),
     )
     expect(
         "cargo in a script: code, not comments or messages; a build runs no test",
@@ -5105,6 +5780,102 @@ def self_test() -> list[str]:
         lambda: hidden_cargo(ran, lambda path: "set -e\ncargo test -p a\n"),
         "scripts/a.sh:2",
         "`cargo test` inside a script",
+    )
+    expect(
+        "the scripts a script names: by path, beside it, by file name; not in a comment",
+        scripts_named_in(
+            "scripts/a.sh",
+            './scripts/build.sh\n./inner/c.sh\n"$DIR/c.sh"\n# ./scripts/a.sh and x.sh\n',
+            world.files,
+        ),
+        ["scripts/build.sh", "scripts/inner/c.sh"],
+    )
+    # Two scripts share each file name here, so each way of finding a name is seen alone:
+    # a path from the root or from the script's directory finds one of the two, and only a
+    # name that neither finds is taken to mean every script with that file name.
+    twins = frozenset(
+        {"scripts/a.sh", "scripts/b.sh", "tools/b.sh", "scripts/in/c.sh", "x/c.sh", "x/d.sh"}
+    )
+    expect(
+        "a script name read from the root, then beside the script, then by file name",
+        [
+            scripts_named_in("scripts/a.sh", text, twins)
+            for text in ("./scripts/b.sh\n", "./in/c.sh\n", '"$DIR/d.sh"\n', '"$DIR/c.sh"\n')
+        ],
+        [["scripts/b.sh"], ["scripts/in/c.sh"], ["x/d.sh"], ["scripts/in/c.sh", "x/c.sh"]],
+    )
+    texts = {
+        "scripts/a.sh": 'set -e\nbash "$(dirname "$0")/inner/c.sh"\n',
+        "scripts/inner/c.sh": "cargo build -p a\n",
+    }
+    expect(
+        "a script named in a script that a step runs, and that only builds",
+        hidden_cargo(ran, texts.get, world.files),
+        None,
+    )
+    refused(
+        "a script named in a script that a step runs, and that starts `cargo test`",
+        lambda: hidden_cargo(
+            ran,
+            {**texts, "scripts/inner/c.sh": "\ncargo test -p a -- --ignored\n"}.get,
+            world.files,
+        ),
+        "scripts/inner/c.sh:2",
+        "a script named in `scripts/a.sh`, which a workflow step runs",
+    )
+    expect(
+        "the modules a script imports, when none starts a process",
+        imports_of(
+            "x.py",
+            "from __future__ import annotations\nimport re, sys\nfrom pathlib import Path\n"
+            "re.compile('a')\n",
+        ),
+        ["pathlib", "re", "sys"],
+    )
+    for text, needle in [
+        ("import subprocess\n", "x.py:1: imports `subprocess`"),
+        ("import re\nfrom os import system\n", "x.py:2: imports `os`"),
+        ("from . import helper\n", "imports `.`"),
+        ("import re\nexec(open('y').read())\n", "x.py:2: names `exec`"),
+    ]:
+        refused(
+            f"a script that may run something: {text!r}",
+            lambda text=text: imports_of("x.py", text),
+            needle,
+        )
+    expect(
+        "the names a script must not use, joined with `or`",
+        (listed(["a"], "or"), listed(["a", "b", "c"], "or")),
+        ("a", "a, b or c"),
+    )
+    fake_rc = {
+        "catalogue": lambda: {"SUCCESS": 0x00, "A": 0x80, "B": 0x81, "C": 0x99},
+        "scan": lambda: ({0x80: ["x"], 0x81: ["y"]}, {0x80}),
+        "EXEMPT": {0x81: "why", 0x99: "why"},
+        "SRC_GLOBS": ("s/*.rs",),
+        "TEST_GLOBS": ("t/*.rs",),
+    }
+    lines, facts = section_reason_codes([], fake_rc)
+    expect(
+        "reason codes: a mention, an exemption, and an exemption the scan does not count",
+        (facts, [ln for ln in lines if "`0x" in ln]),
+        (
+            {"emittable": 2, "provoked": 1, "exempt": 1},
+            [
+                "1 of the counted codes has no such mention and an entry, with a reason, in the "
+                "script's `EXEMPT` table instead: `0x81` B.",
+                "`EXEMPT` also lists `0x99` C, which the scan does not count among the 2.",
+            ],
+        ),
+    )
+    expect(
+        "reason codes: no line for a stray exemption when there is none",
+        [
+            ln
+            for ln in section_reason_codes([], {**fake_rc, "EXEMPT": {0x81: "why"}})[0]
+            if "also lists" in ln
+        ],
+        [],
     )
     paho = (
         'PAHO_REPO="${PAHO_REPO:-https://github.com/o/r.t}"\n'
@@ -5370,7 +6141,7 @@ def self_test() -> list[str]:
                 "  - Build it (only if `steps.cache.outputs.cache-hit != 'true'`)",
                 "- Upload (action `actions/upload-artifact`, only if `failure()`)",
                 "- (unnamed) `cargo deny check`",
-                "- Never (does not run: `if: false`)",
+                "- Never (does not run: its `if:` is false)",
                 "- Write a file",
             ],
             [],

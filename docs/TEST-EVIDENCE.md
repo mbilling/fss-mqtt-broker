@@ -53,7 +53,9 @@ Platform-gated tests are compiled only where a `cfg` holds. A scan of the source
 
 ### Where the tests run
 
-Read from the `cargo test` lines of the workflow files and of the local actions they use. A line is credited with the tests its flags select. A line with a name filter or with `--features` is credited with none of the inventory's tests: a filter runs a part of what the flags select, and `--features` builds other binaries than the inventory lists. This script stops on a cargo line it cannot read, and on a shell script that a step runs and that starts `cargo test` itself. What a Python script or a built binary starts is not read. A row names the job that is set up to run the tests; it does not say that a run passed. Every job with a `cargo test` line runs on an `ubuntu-*` runner.
+Read from the `cargo test` lines of the workflow files and of the local actions they use. A line is credited with the tests its flags select. A line with a name filter or with `--features` is credited with none of the inventory's tests: a filter runs a part of what the flags select, and `--features` builds other binaries than the inventory lists. Nor is a line behind a shell condition: inside an `if`, `case`, loop, `{ }` block or function; after an `||`; after an `&&` that does not end the step; or after an `exit`, `return` or `exec`, except an `exit` with an error code behind a condition, which fails the step. Whether such a line runs is not read. It must pick only tests that another line is credited with, or this script stops.
+
+This script stops on a cargo line it cannot read; on a shell script that starts `cargo test` itself, when a step runs it or such a script names it; and on a `with:` input of an action that names cargo, a command or a script of this repository. What a Python script, a built binary or an action starts is not read further. A row names the job that is set up to run the tests; it does not say that a run passed. Every job with a `cargo test` line runs on an `ubuntu-*` runner.
 
 | Tests | Count | Run by |
 |---|---:|---|
@@ -68,7 +70,7 @@ Read from the `cargo test` lines of the workflow files and of the local actions 
 
 The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,287 test functions: 3,270 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
 
-A test is listed once, under the workflow that reaches it first: a pull-request workflow before a scheduled one. These jobs also have `cargo test` lines. They run tests already counted above, again, under their own settings: `nightly.yml` job `out-of-process seed sweep`; `nightly.yml` job `in-process stress sweep`; `nightly.yml` job `cluster fault suites with two hub shards per node`; `nightly.yml` job `protocol suites against the fips binary` (with feature `fips`); `stress-repeat.yml` job `repeat` (only the tests a name filter picks).
+A test is listed once, under the workflow that reaches it first: a pull-request workflow before a scheduled one. These jobs also have `cargo test` lines. They run tests already counted above, again, under their own settings: `nightly.yml` job `out-of-process seed sweep`; `nightly.yml` job `in-process stress sweep`; `nightly.yml` job `cluster fault suites with two hub shards per node`; `nightly.yml` job `protocol suites against the fips binary` (with feature `fips`); `stress-repeat.yml` job `repeat` (only the tests a name filter picks, inside a shell `for` loop and `if`).
 
 ### Integration suites
 
@@ -97,7 +99,7 @@ The 83 integration suites by name; a suite is the file `tests/<suite>.rs` of its
 | `mqttd` | `cluster_chaos` | 6 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `cluster_proc` | 8 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `cluster_soak` | 0 |  | 1 | `nightly.yml` `soak` |
-| `mqttd` | `cluster_stress` | 16 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `cluster_stress` | 17 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `cluster_upgrade` | 0 |  | 2 | `nightly.yml` `upgrade` |
 | `mqttd` | `compose_env` | 2 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `config_watch` | 2 | `ci.yml` `test` | 0 |  |
@@ -278,7 +280,7 @@ Suites whose size is not a count of test functions. Each size is read from the f
 
 ## Reason codes
 
-`scripts/check-reason-codes.py` reads the codec's catalogue and scans source text; it runs nothing. The catalogue defines 43 MQTT reason codes. In the files matching `crates/*/src/*.rs` and `crates/*/src/**/*.rs` the scan counts 15 failure codes as "emittable (>= 0x80)". In the files matching `crates/*/tests/*.rs` and `crates/*/tests/**/*.rs` it finds a mention of 11 of those 15. A mention is what is counted: this page does not read whether a test provokes the code.
+`scripts/check-reason-codes.py` reads the codec's catalogue and scans source text. It runs nothing: it imports only `pathlib`, `re` and `sys`, and names no `__import__`, `breakpoint`, `compile`, `eval` or `exec`. The catalogue defines 43 MQTT reason codes. In the files matching `crates/*/src/*.rs` and `crates/*/src/**/*.rs` the scan counts 15 failure codes as "emittable (>= 0x80)". In the files matching `crates/*/tests/*.rs` and `crates/*/tests/**/*.rs` it finds a mention of 11 of those 15. A mention is what is counted: this page does not read whether a test provokes the code.
 
 4 of the counted codes have no such mention and an entry, with a reason, in the script's `EXEMPT` table instead: `0x84` UNSUPPORTED_PROTOCOL_VERSION, `0x89` SERVER_BUSY, `0x8B` SERVER_SHUTTING_DOWN, `0x9C` USE_ANOTHER_SERVER.
 
@@ -288,7 +290,7 @@ The script's failure line for a counted code with neither is "FAIL: the broker c
 
 ## Workflows, jobs and steps
 
-7 workflows hold 31 jobs: 29 enabled and 2 that never run (`if: false`, or needing a job that is). 6 enabled jobs have an `if:` condition, printed with the job. The enabled jobs have 122 named steps that run a command, 8 of them inside the local actions they use; the jobs that never run have 12 more. Runners (`runs-on`) of the enabled jobs: `ubuntu-24.04` (28 jobs); `ubuntu-24.04` or `ubuntu-24.04-arm`, by matrix leg (1 job).
+7 workflows hold 31 jobs: 29 enabled and 2 that never run (an `if:` that is false, or needing a job that never runs). 6 enabled jobs have an `if:` condition, printed with the job. The enabled jobs have 122 named steps that run a command, 8 of them inside the local actions they use; the jobs that never run have 12 more. Runners (`runs-on`) of the enabled jobs: `ubuntu-24.04` (28 jobs); `ubuntu-24.04` or `ubuntu-24.04-arm`, by matrix leg (1 job).
 
 Step names are quoted from the workflow and action files. A name is as good as the command under it: the file is the place to check one. Steps that only set something up are listed too, because nothing in a workflow file marks which is which. "Cites" lists the `ADR NNNN` and `#NNN` references in a job's text and in the comment above it.
 
@@ -408,7 +410,7 @@ And 1 unnamed action step: `actions/checkout`.
 
 And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`.
 
-**Job `mqttui`: mqttui (separate workspace).** **Disabled** (`if: false`): it does not run. Needs `changes`. Runs on `ubuntu-24.04`. Cites [ADR 0056](adr/0056-mqttui.md), [#260](https://github.com/mbilling/fss-mqtt-broker/issues/260).
+**Job `mqttui`: mqttui (separate workspace).** **Disabled**: its `if:` is false, so it does not run. Needs `changes`. Runs on `ubuntu-24.04`. Cites [ADR 0056](adr/0056-mqttui.md), [#260](https://github.com/mbilling/fss-mqtt-broker/issues/260).
 
 - Format
 - Clippy
@@ -639,7 +641,7 @@ And 4 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `sigst
 
 Started by every push to `main`. Its runs are listed at [actions/workflows/examples-bundle.yml](https://github.com/mbilling/fss-mqtt-broker/actions/workflows/examples-bundle.yml). Its header cites [ADR 0056](adr/0056-mqttui.md), [ADR 0069](adr/0069-scorecard-remediation.md).
 
-**Job `publish`: sign + publish the rolling examples bundle.** **Disabled** (`if: false`): it does not run. Runs on `ubuntu-24.04`. Cites [ADR 0056](adr/0056-mqttui.md).
+**Job `publish`: sign + publish the rolling examples bundle.** **Disabled**: its `if:` is false, so it does not run. Runs on `ubuntu-24.04`. Cites [ADR 0056](adr/0056-mqttui.md).
 
 - The vendored bundle matches the sources
 - Assemble the bundle
