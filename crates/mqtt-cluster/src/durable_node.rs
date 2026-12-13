@@ -690,23 +690,42 @@ struct SweepBasis {
 
 /// When the catch-up sweep runs (ADR 0043 P1): armed with a budget on boot and
 /// whenever its [`SweepBasis`] changes, then every [`CATCH_UP_SWEEP_EVERY`] ticks
-/// until a sweep leaves nothing pending or the budget is spent.
+/// until a sweep leaves nothing pending or the budget is spent. A sweep that left
+/// groups waiting is given a new budget when a peer's link comes up.
 #[derive(Debug, Default)]
 struct SweepSchedule {
     /// The basis the sweep was last armed on. `None` before the first tick, so
     /// the first tick always arms.
     basis: Option<SweepBasis>,
+    /// The peers this node had a replication link to on the last tick.
+    linked: BTreeSet<NodeId>,
+    /// Whether the last sweep left groups unstamped.
+    left_pending: bool,
     sweeps_left: u32,
     ticks_to_sweep: u32,
 }
 
 impl SweepSchedule {
-    /// One driver tick: whether a sweep is due on it.
-    fn due(&mut self, basis: SweepBasis) -> bool {
+    /// One driver tick: whether a sweep is due on it. `linked` is the peers this
+    /// node has a replication link to, the ones key discovery can ask.
+    fn due(&mut self, basis: SweepBasis, linked: BTreeSet<NodeId>) -> bool {
+        let gained_link = !linked.is_subset(&self.linked);
+        self.linked = linked;
         if self.basis.as_ref() != Some(&basis) {
             self.basis = Some(basis);
             self.sweeps_left = CATCH_UP_SWEEP_BUDGET;
             self.ticks_to_sweep = 0;
+        } else if gained_link && self.left_pending {
+            // A sweep waits for every member's answer, and a peer that could not
+            // be asked now can. Without this a budget spent waiting for a link
+            // was spent for good: the link coming up changes nothing in the
+            // basis, and the groups stayed unstamped until the next membership
+            // event. A new budget, at the cadence already running: the spacing
+            // between sweeps is what keeps an owner from being asked to re-commit
+            // a key faster than it can, and a flapping link must not shorten it.
+            // A lost link ends no wait, and with nothing pending a new link has
+            // nothing to answer for; neither arms.
+            self.sweeps_left = CATCH_UP_SWEEP_BUDGET;
         }
         if self.sweeps_left == 0 {
             return false;
@@ -722,6 +741,7 @@ impl SweepSchedule {
     /// it spent the budget with groups still pending: the sweep now stands down
     /// until its basis changes.
     fn swept(&mut self, pending: usize) -> bool {
+        self.left_pending = pending > 0;
         self.sweeps_left = if pending == 0 {
             0
         } else {
@@ -1027,7 +1047,8 @@ async fn run_driver(
             .unwrap_or(u8::MAX),
             roster,
         };
-        if sweep_schedule.due(basis) {
+        let linked = catch_up.transport.connected().into_iter().collect();
+        if sweep_schedule.due(basis, linked) {
             // Inline on the driver: bounded by per-peer RPC timeouts against
             // *registered* (live-link) peers only, and it runs only around
             // membership events — a short reconcile pause there is fine.
@@ -1045,7 +1066,7 @@ async fn run_driver(
                         "catch-up sweep stood down with groups unstamped because of this \
                          node's view of the membership: its copies of them vouch for nothing \
                          until the lease group's membership changes or the missing members \
-                         are heard (issue #1218)"
+                         are heard, which arms the sweep again (issue #1218)"
                     );
                 }
             }
@@ -2272,11 +2293,12 @@ mod tests {
     #[test]
     fn the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on() {
         let mut schedule = super::SweepSchedule::default();
+        let linked = BTreeSet::new;
         let first = basis(&[1, 2], 2, &["a"], 1);
-        assert!(schedule.due(first.clone()), "the first tick arms");
+        assert!(schedule.due(first.clone(), linked()), "the first tick arms");
         assert!(!schedule.swept(0), "a clean sweep ends the arming quietly");
         assert!(
-            !schedule.due(first.clone()),
+            !schedule.due(first.clone(), linked()),
             "nothing changed, nothing to do"
         );
 
@@ -2304,13 +2326,75 @@ mod tests {
         ];
         for (what, next) in changes {
             assert!(
-                schedule.due(next.clone()),
+                schedule.due(next.clone(), linked()),
                 "{what}: the sweep runs on that tick"
             );
             assert!(!schedule.swept(0));
             assert!(
-                !schedule.due(next),
+                !schedule.due(next, linked()),
                 "{what}: and once is enough when it is clean"
+            );
+        }
+    }
+
+    /// A sweep waits for every member's answer, and a member can only answer over
+    /// a link. A budget spent waiting for one used to be spent for good: the link
+    /// coming up changes nothing the sweep is armed on, so the groups stayed
+    /// unstamped (and durable operations on them refused) until the next membership
+    /// event. A sweep that left groups waiting now gets a new budget when a link
+    /// comes up, at the cadence already running. A link going down ends no wait,
+    /// and a clean sweep has nothing a new link could answer for: neither arms.
+    #[test]
+    fn a_link_coming_up_rearms_a_sweep_that_left_groups_waiting() {
+        use super::{SweepSchedule, CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_EVERY};
+        let same = basis(&[1, 2, 3], 2, &["a", "b", "c"], 0);
+        let links = |names: &[&str]| ids(names).into_iter().collect::<BTreeSet<_>>();
+        let every = CATCH_UP_SWEEP_EVERY as usize;
+
+        // Spend the budget with `c` unlinked and a group waiting on its answer.
+        let mut schedule = SweepSchedule::default();
+        assert!(schedule.due(same.clone(), links(&["b"])));
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.swept(1));
+            let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["b"])));
+            assert_eq!(next, Some(every));
+        }
+        assert!(schedule.swept(1), "the budget is spent");
+        for _ in 0..3 * every {
+            assert!(!schedule.due(same.clone(), links(&["b"])), "stood down");
+        }
+
+        // `b`'s link drops: nothing a sweep could learn from.
+        for _ in 0..3 * every {
+            assert!(
+                !schedule.due(same.clone(), links(&[])),
+                "a lost link arms nothing"
+            );
+        }
+        // `c`'s link comes up: the next sweep runs within the usual spacing, and
+        // the budget is whole again.
+        let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["c"])));
+        assert_eq!(
+            next,
+            Some(every),
+            "armed, and the spacing between sweeps kept"
+        );
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.swept(1));
+            let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["c"])));
+            assert_eq!(next, Some(every));
+        }
+        assert!(schedule.swept(1), "a whole budget, spent again");
+
+        // Clean: `c` answered and nothing is left waiting. A link that comes up
+        // after that has nothing to answer for.
+        let mut schedule = SweepSchedule::default();
+        assert!(schedule.due(same.clone(), links(&["b"])));
+        assert!(!schedule.swept(0));
+        for _ in 0..3 * every {
+            assert!(
+                !schedule.due(same.clone(), links(&["b", "c"])),
+                "nothing pending: a new link arms nothing"
             );
         }
     }
@@ -2326,34 +2410,37 @@ mod tests {
         let mut schedule = SweepSchedule::default();
         let same = basis(&[1, 2], 2, &["a", "b"], 0);
 
-        assert!(schedule.due(same.clone()));
+        assert!(schedule.due(same.clone(), BTreeSet::new()));
         for sweep in 1..CATCH_UP_SWEEP_BUDGET {
             assert!(!schedule.swept(1), "sweep {sweep} leaves budget");
             for tick in 0..CATCH_UP_SWEEP_EVERY {
                 assert!(
-                    !schedule.due(same.clone()),
+                    !schedule.due(same.clone(), BTreeSet::new()),
                     "sweep {sweep}, tick {tick}: waiting"
                 );
             }
-            assert!(schedule.due(same.clone()), "the next sweep is due");
+            assert!(
+                schedule.due(same.clone(), BTreeSet::new()),
+                "the next sweep is due"
+            );
         }
         assert!(schedule.swept(1), "the last sweep spends the budget");
         for _ in 0..3 * CATCH_UP_SWEEP_EVERY {
-            assert!(!schedule.due(same.clone()), "stood down");
+            assert!(!schedule.due(same.clone(), BTreeSet::new()), "stood down");
         }
 
         // A change re-arms it with a whole budget; a clean sweep ends that early.
         let changed = basis(&[1, 2], 2, &["a"], 0);
-        assert!(schedule.due(changed.clone()));
+        assert!(schedule.due(changed.clone(), BTreeSet::new()));
         assert!(!schedule.swept(1));
         for _ in 0..CATCH_UP_SWEEP_EVERY {
-            assert!(!schedule.due(changed.clone()));
+            assert!(!schedule.due(changed.clone(), BTreeSet::new()));
         }
-        assert!(schedule.due(changed.clone()));
+        assert!(schedule.due(changed.clone(), BTreeSet::new()));
         assert!(!schedule.swept(0));
         for _ in 0..3 * CATCH_UP_SWEEP_EVERY {
             assert!(
-                !schedule.due(changed.clone()),
+                !schedule.due(changed.clone(), BTreeSet::new()),
                 "clean: nothing left to sweep"
             );
         }

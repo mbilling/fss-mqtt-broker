@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 452 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 453 test(s)
 
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
@@ -426,6 +426,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_first_stamp_finds_the_history_once_the_buried_member_answers`
 - `durable_node::tests::a_first_stamp_waits_for_every_committed_member_not_only_the_live_ones`
 - `durable_node::tests::a_founded_factor_is_adopted_and_outlives_a_different_setting`
+- `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`
 - `durable_node::tests::a_newcomer_with_a_partial_view_refuses_a_resume_it_cannot_vouch_for`
 - `durable_node::tests::a_persistent_durable_node_restarts_from_its_data_dir`
 - `durable_node::tests::a_stamp_is_cleared_on_leaving_the_set_and_never_revived_by_reentry`

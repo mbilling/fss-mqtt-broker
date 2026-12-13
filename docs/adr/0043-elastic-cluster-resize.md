@@ -127,7 +127,10 @@ QoS 1 or 2 enqueue, whose acknowledgement is withheld. A refused CONNECT is retr
 past `ATTACH_RECOVERY_TIMEOUT` (5 s), answered Server unavailable (`0x88`), never as a new
 session. The sweep is armed again by every change to the roster as this node names it,
 because what ends either wait can be the lease log alone (an admission, or the leader
-dropping a member), on a tick where no member came or went in the node's own view.
+dropping a member), on a tick where no member came or went in the node's own view. A
+sweep that left groups waiting is also given a new budget when a peer's link comes up: a
+member that can now be asked is what it was waiting for, and a budget spent before the
+link arrived was otherwise spent until the next membership event.
 
 What this costs, and what it leaves:
 
@@ -147,11 +150,12 @@ What this costs, and what it leaves:
   The reply is a shortcut and no more: a datagram can be lost, and the stamp rule above
   is what holds when the view is partial. Without the whole reply a node learns the
   rest mostly as each member's own probe reaches it, one probe a second in a shuffled
-  round over the members: up to about as many seconds as the cluster has members, which
-  in a cluster of a dozen is longer than the 5 s a CONNECT waits. That is read from the
-  code, not measured. The next 8 → 12 run on the rig should expect some `0x88` answers and
-  withheld acknowledgements in each joiner's first seconds, and should not read them as a
-  new defect.
+  round over the members. A member finishes the round it is in before the joiner enters
+  its shuffle, so that is up to about two rounds, twice as many seconds as the cluster
+  has members, and about one round on average: in a cluster of a dozen, longer than the
+  5 s a CONNECT waits. That is read from the code, not measured. The next 8 → 12 run on
+  the rig should expect some `0x88` answers and withheld acknowledgements in each joiner's
+  first seconds, and should not read them as a new defect.
 - Members already in the cluster are held too, briefly: while the lease group counts a
   joiner that a member has not observed yet, that member's own full catch-ups wait.
 - A member the lease group counts and this process never observed holds the node's

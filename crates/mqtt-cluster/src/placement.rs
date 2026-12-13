@@ -183,11 +183,15 @@ pub struct Placement {
     domains: BTreeMap<NodeId, String>,
     /// The durable raft membership roster (issue #229): every node the lease
     /// consensus still counts — voters AND learners — as `(known ids, unmappable
-    /// count)`. A CRASHED node stays on it (it may return holding pre-clear
-    /// retained state); a DECOMMISSIONED node left it deliberately. `None` until
-    /// the reconcile driver first pushes it. The tombstone reap gates on this
-    /// roster, never on live gossip membership, exactly because gossip forgets
-    /// the absent.
+    /// count)`. A CRASHED node stays on it only until the lease leader's reconcile
+    /// drops it, a few ticks after the leader's gossip buries it; while the group
+    /// has no leader it stays. A DECOMMISSIONED node leaves the same way. `None`
+    /// until the reconcile driver first pushes it. The tombstone reap gates on
+    /// this roster, never on live gossip membership. This comment used to say
+    /// that a crashed node stays on the roster because it may return holding
+    /// pre-clear retained state; `MembershipReconciler` drops it, and whether the
+    /// reap is still safe against a crashed node that returns after the drop has
+    /// not been re-examined (issue #229).
     durable_roster: Option<(BTreeSet<NodeId>, usize)>,
     /// The policy behind the smallest replica set a durable append may commit on
     /// (issue #167, defaulted ON in issue #239). Replica sets truncate to
@@ -471,8 +475,9 @@ impl Placement {
         self.durable_roster.as_ref()
     }
 
-    /// Whether this node can name every member the lease group counts, itself
-    /// included (issue #1218).
+    /// Whether this node can name every member the lease group counts as of the
+    /// membership this node has applied, itself included (issue #1218). A member
+    /// admitted after that is not on the roster yet (ADR 0043 §1, not closed).
     ///
     /// Membership can reach a node piecemeal. A seed's join reply is a shortcut: it
     /// can be lost in part, it is cut off at its bound, and a seed on an older
@@ -881,9 +886,11 @@ impl Placement {
     }
 
     /// The cluster size this node knows it belongs to: the durable raft roster when one
-    /// has been pushed (quorum-committed, so it cannot shrink while a majority is down,
-    /// and it shrinks on a consented decommission), else the high-water observed
-    /// membership. Never follows liveness down. Shared by the derived write floor
+    /// has been pushed (quorum-committed, so it cannot shrink while a majority is down;
+    /// it shrinks on a consented decommission and when the lease leader drops a member
+    /// its gossip has buried), else the high-water observed membership. It does not
+    /// follow liveness down by itself: with a leader, a buried member leaves it a few
+    /// ticks later; without one, nobody does. Shared by the derived write floor
     /// ([`min_replicas`](Self::min_replicas)) and the replication factor a group can be
     /// held to ([`replication_health`](Self::replication_health)).
     fn membership_witness(&self) -> usize {

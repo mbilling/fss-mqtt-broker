@@ -77,10 +77,11 @@ fsync and a quorum copy on another node. It is the one we measure first.
 - **Grown under load.** The 5-, 8- and 12-node m6i.4xlarge clusters were built by joining
   nodes to a cluster carrying traffic (3 → 5, 5 → 8, 8 → 12) and measured after. The first
   two joins kept every session and every message. The 8 → 12 join lost 11 durable
-  sessions ([#1218](https://github.com/mbilling/fss-mqtt-broker/issues/1218)): a node
-  joining a large cluster could take its own empty copy of a group for the group's whole
-  history before it had heard of every member. That is fixed but not yet measured on the
-  rig, and the run kept no broker logs, so that it accounts for all 11 is not shown. While
+  sessions ([#1218](https://github.com/mbilling/fss-mqtt-broker/issues/1218)). A defect
+  that loses sessions this way was found in the code and fixed: a node joining a large
+  cluster could treat its own empty copy of some sessions' stored state as complete before
+  it had heard of every member. The run kept no broker logs, so whether that is what lost
+  these 11 is not shown, and the join has not been measured on the rig since. While
   its last joiner formed, its brokers also refused deliveries, and the publishers sent
   those messages again
   ([#1219](https://github.com/mbilling/fss-mqtt-broker/issues/1219)). That is fixed in
