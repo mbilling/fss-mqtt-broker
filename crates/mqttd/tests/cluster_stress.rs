@@ -276,6 +276,11 @@ struct StressNode {
     /// Holds the node's inherited-session scans in flight while `true` (issue #1031):
     /// the takeover window of every group it takes stays open until released.
     scan_hold: Arc<std::sync::atomic::AtomicBool>,
+    /// Parks one client's durable appends inside the store call (issue #1219). Only the
+    /// gate map is kept, not the store, so a kill still releases every store handle.
+    append_gates: common::AppendGates,
+    /// The node's metrics registry, when [`StressTuning::metrics`] asked for one.
+    metrics: Option<Arc<mqtt_observability::metrics::Metrics>>,
     /// The hub's command channel — the harness drives brownout entry/exit
     /// through it (ADR 0041 T5), exactly like the store-size watcher does.
     hub_tx: mqttd::hub::HubTx,
@@ -318,7 +323,38 @@ async fn start_stress_node_in_zone(
     data_dir: &std::path::Path,
     zone: Option<&str>,
 ) -> StressNode {
-    start_stress_node_full(id, swim_seeds, data_dir, zone, common::founding()).await
+    start_stress_node_full(
+        id,
+        swim_seeds,
+        data_dir,
+        zone,
+        common::founding(),
+        StressTuning::default(),
+    )
+    .await
+}
+
+/// Per-test hub settings beyond what every stress node gets. The default changes
+/// nothing, so the tests that predate it run exactly as before.
+#[derive(Clone, Copy, Default)]
+struct StressTuning {
+    /// Attach a metrics registry the test reads through `StressNode::metrics`.
+    metrics: bool,
+    /// Pin the durable write-elision window, in ms, instead of reading
+    /// `MQTTD_DURABLE_WRITE_ELISION_MS` (the nightly job varies it).
+    elision_ms: Option<u32>,
+    /// Production's `$share` locality default (main.rs); a bare hub's is off.
+    prefer_local: bool,
+}
+
+/// A stress node with [`StressTuning`] applied to every one of its hub shards.
+async fn start_stress_node_tuned(
+    id: &str,
+    swim_seeds: Vec<String>,
+    data_dir: &std::path::Path,
+    tuning: StressTuning,
+) -> StressNode {
+    start_stress_node_full(id, swim_seeds, data_dir, None, common::founding(), tuning).await
 }
 
 /// A stress node founding a cluster at an explicit replication factor, whatever
@@ -333,7 +369,15 @@ async fn start_stress_node_at(
         replicas,
         Arc::new(std::sync::atomic::AtomicBool::new(true)),
     );
-    start_stress_node_full(id, swim_seeds, data_dir, None, founding).await
+    start_stress_node_full(
+        id,
+        swim_seeds,
+        data_dir,
+        None,
+        founding,
+        StressTuning::default(),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_lines)]
@@ -343,6 +387,7 @@ async fn start_stress_node_full(
     data_dir: &std::path::Path,
     zone: Option<&str>,
     founding: mqtt_cluster::lease_assign::Founding,
+    tuning: StressTuning,
 ) -> StressNode {
     let node_id = NodeId(id.to_string());
     let can_bootstrap = swim_seeds.is_empty();
@@ -372,6 +417,10 @@ async fn start_stress_node_full(
     let store = common::FlakyStore::wrap(store);
     let disk_faults = store.fail_writes.clone();
     let scan_hold = store.hold_scans.clone();
+    let append_gates = store.append_gates.clone();
+    let metrics = tuning
+        .metrics
+        .then(|| Arc::new(mqtt_observability::metrics::Metrics::new("stress")));
     let plane_observer = plane.clone();
     // The disk-backed retained CACHE, exactly as production wires it with a
     // data dir (main.rs): after a full-cluster stop/start every in-memory
@@ -395,10 +444,16 @@ async fn start_stress_node_full(
             // gates must hold from the first moment of a (re)start, before SWIM has
             // re-learned the membership, exactly as main.rs wires it.
             hub.set_cluster_configured();
-            hub.set_write_elision_ms(common::write_elision_ms());
+            hub.set_write_elision_ms(tuning.elision_ms.unwrap_or_else(common::write_elision_ms));
             hub.attach_durable_plane(plane.clone());
             hub.attach_durable_retained(durable_retained.clone());
             hub.attach_retained_store(retained.clone());
+            if tuning.prefer_local {
+                hub.set_shared_prefer_local(true);
+            }
+            if let Some(metrics) = &metrics {
+                hub.attach_metrics(metrics.clone());
+            }
         },
     );
     aborts.push(driver.abort_handle());
@@ -493,6 +548,8 @@ async fn start_stress_node_full(
         data_dir: data_dir.to_path_buf(),
         disk_faults,
         scan_hold,
+        append_gates,
+        metrics,
         hub_tx,
         aborts,
     }
@@ -2231,6 +2288,492 @@ async fn a_takeover_with_a_live_subscriber_still_delivers_to_the_moved_session()
 
     // The moved session resumes on its new owner: the acked payload must be there.
     resume_and_verify(&[&a, &b, &c], &sub_id, &[b"tw-m1"]).await;
+}
+
+/// Issue #1219 — a join while one `$share` member's appends are stalled sheds no
+/// delivery. On the rig, the fourth joiner of an 8 → 12 step stalled durable appends
+/// while groups moved, and `publish_dropped{reason="append-backlog-full"}` counted a
+/// burst: the deal kept handing turns to members whose lanes were full. Here the stall
+/// is INJECTED: the test store parks every append for one member, `stuck`, so its lane
+/// fills to its cap (256 queued, one parked in the store call), while the other member,
+/// `free`, takes turns over the real replicated store. Then a real node joins and takes
+/// `stuck`'s group, so the node closes `stuck` to re-home it with its lane still full
+/// and parked. Then the stall lifts.
+///
+/// It shows, on the real cluster store and a real 3 → 4 join: once `stuck`'s lane is
+/// full every later turn goes to `free`, and `append-backlog-full` stays 0 on every
+/// node through the fill, the join and the lift; the re-homing close of a session whose
+/// lane is full and parked completes, and the session is present on the joiner; every
+/// acknowledged publish reached the group; and every publish is acknowledged once its
+/// publisher sends it again.
+///
+/// It does not show why a join stalls appends, anything at 8 → 12 or under the rig's
+/// load, or a delivery a peer dealt: every publisher is on the members' node. Delivery
+/// is checked at least once to the group, not exactly once: the publishes parked behind
+/// the stall fail when it lifts (their group has moved), their publishers are closed,
+/// and the test sends them again under a new attempt number.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_join_while_a_share_members_appends_are_stalled_sheds_no_delivery() {
+    stress_tracing();
+    let disk = tempfile::tempdir().expect("tempdir");
+    let dir = |n: &str| {
+        let path = disk.path().join(n);
+        std::fs::create_dir_all(&path).expect("node dir");
+        path
+    };
+    let ids = StallIds::pick();
+    // Elision off: every delivery goes through its lane before it is sent, so a parked
+    // append holds its delivery. With elision a live member that acks in time skips the
+    // write and the lane never fills. Locality on, as production runs (main.rs).
+    let tuning = StressTuning {
+        metrics: true,
+        elision_ms: Some(0),
+        prefer_local: true,
+    };
+    let a = start_stress_node_tuned("sj-a", vec![], &dir("a"), tuning).await;
+    let b = start_stress_node_tuned("sj-b", vec![a.swim_addr.clone()], &dir("b"), tuning).await;
+    let c = start_stress_node_tuned("sj-c", vec![a.swim_addr.clone()], &dir("c"), tuning).await;
+    wait_cluster_ready(&[&a, &b, &c]).await;
+    // `owner` is the committed lease holder. Both groups must be a's before traffic, or
+    // `free`'s appends would fail as not-owner and the fill would prove nothing.
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            let p = a.placement.read().unwrap();
+            p.owner(&ids.stuck) == a.node_id && p.owner(&ids.free) == a.node_id
+        })
+        .await,
+        "node a never held the leases of both members' groups in the three-node ring"
+    );
+
+    // --- phase 1: stall `stuck`'s appends and fill its lane ---
+    let mut stuck = share_member(a.client_addr, &ids.stuck).await;
+    let free = share_member(a.client_addr, &ids.free).await;
+    let release = a.append_gates.park(&ids.stuck);
+    let (free_seen, free_task) = ack_and_record(free);
+    let mut publishers = Vec::new();
+    for id in &ids.publishers {
+        publishers.push(connect_retrying(a.client_addr, id, true).await.0);
+    }
+    let mut sent = 0;
+    for round in 0..STALL_ROUNDS {
+        for (slot, publisher) in publishers.iter_mut().enumerate() {
+            let payload = stall_payload(round * STALL_PUBLISHERS + slot, 0);
+            let pkid = u16::try_from(round + 1).expect("a round fits a packet id");
+            publisher
+                .publish_full(STALL_TOPIC, &payload, QoS::AtLeastOnce, false, Some(pkid))
+                .await;
+        }
+        sent += STALL_PUBLISHERS;
+        // Turns alternate strictly between the two members (one cursor: both members
+        // and every publisher are on one hub shard), so `stuck` has been dealt half of
+        // what was sent until its lane is full, and nothing after. The rest is `free`'s:
+        // wait for all of it before the next round, so `free`'s own lane never holds
+        // more than a round's worth.
+        let due = sent - (sent / 2).min(STALLED_LANE_HOLDS);
+        let mut seen = free_seen.subscribe();
+        let caught_up = matches!(
+            tokio::time::timeout(Duration::from_secs(30), seen.wait_for(|s| s.len() >= due)).await,
+            Ok(Ok(_))
+        );
+        let shed = backlog_full(&a);
+        assert!(
+            caught_up,
+            "round {round}: `free` received {} of the {due} deliveries due to it \
+             (append-backlog-full on a: {shed})",
+            free_seen.borrow().len()
+        );
+        assert_eq!(
+            shed, 0,
+            "round {round}: a $share delivery was shed at a full lane while `free` could take it"
+        );
+    }
+    // The lane really filled. The hub's count of jobs in its append lanes (refreshed by
+    // the once-a-second sweep) reads `stuck`'s full lane and nothing of `free`'s, whose
+    // deliveries were each sent only after their append landed.
+    let full = u64::try_from(STALLED_LANE_HOLDS).expect("a lane's cap fits u64");
+    assert!(
+        wait_until(Duration::from_secs(10), || lane_jobs(&a) == full).await,
+        "`stuck`'s lane never filled: append_lane_jobs on a reads {}, expected {full} (256 \
+         queued, one parked in the store)",
+        lane_jobs(&a)
+    );
+
+    // --- phase 2: a node joins and takes `stuck`'s group ---
+    let joiner =
+        start_stress_node_tuned("sj-d", vec![a.swim_addr.clone()], &dir("d"), tuning).await;
+    let all = [&a, &b, &c, &joiner];
+    wait_cluster_ready(&all).await;
+    assert!(
+        wait_until(Duration::from_secs(30), || a
+            .placement
+            .read()
+            .unwrap()
+            .owner(&ids.stuck)
+            == joiner.node_id)
+        .await,
+        "`stuck`'s group never moved to the joiner (owner seen from a: {:?})",
+        a.placement.read().unwrap().owner(&ids.stuck)
+    );
+    assert_eq!(
+        a.placement.read().unwrap().owner(&ids.free),
+        a.node_id,
+        "`free`'s group left a: the ring prediction in StallIds::pick no longer holds"
+    );
+    // a now hosts `stuck` off its group's owner, so its sweep closes the session to
+    // re-home it while the lane is full and an append is parked. The close must
+    // complete, and `stuck` must have been sent nothing: no append of its landed, and
+    // with elision off nothing is sent before its append lands.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match stuck.recv_bounded(Duration::from_secs(1)).await {
+            common::Recv::Closed => break,
+            common::Recv::Packet(Packet::Publish(p)) => panic!(
+                "`stuck` was sent {:?} while its appends were parked",
+                String::from_utf8_lossy(&p.payload)
+            ),
+            common::Recv::Packet(_) | common::Recv::Quiet => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node a never closed `stuck` to re-home it after its group moved (lane full, \
+             an append parked)"
+        );
+    }
+    // A publisher on a is still served while the stall holds; these go to `free`.
+    for k in 0..STALL_TRICKLE {
+        publish_qos1_until_acked(
+            &all,
+            a.client_addr,
+            &ids.trickle,
+            STALL_TOPIC,
+            &stall_payload(STALL_TRICKLE_FIRST + k, 0),
+            false,
+            1,
+            "a publish during the join",
+        )
+        .await;
+    }
+    for n in all {
+        assert_eq!(
+            backlog_full(n),
+            0,
+            "{}: a delivery was shed during the join",
+            n.node_id.0
+        );
+    }
+
+    // --- phase 3: lift the stall ---
+    release.send_replace(true);
+    // The parked appends now reach a store that no longer owns `stuck`'s group: they
+    // fail, their publishes are withheld and their publishers closed. Read what each
+    // publisher was told first.
+    let mut acked: BTreeSet<usize> =
+        (STALL_TRICKLE_FIRST..STALL_TRICKLE_FIRST + STALL_TRICKLE).collect();
+    let mut owed: Vec<Vec<usize>> = Vec::new();
+    for (slot, publisher) in publishers.iter_mut().enumerate() {
+        let mut answered = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while answered.len() < STALL_ROUNDS {
+            match publisher.recv_bounded(Duration::from_secs(1)).await {
+                common::Recv::Packet(Packet::PubAck(ack)) => {
+                    answered.insert(usize::from(ack.pkid) - 1);
+                }
+                common::Recv::Closed => break,
+                common::Recv::Packet(_) | common::Recv::Quiet => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "publisher {slot} was neither answered nor closed after the stall lifted"
+            );
+        }
+        acked.extend(answered.iter().map(|round| round * STALL_PUBLISHERS + slot));
+        owed.push(
+            (0..STALL_ROUNDS)
+                .filter(|round| !answered.contains(round))
+                .map(|round| round * STALL_PUBLISHERS + slot)
+                .collect(),
+        );
+    }
+    for (slot, owed) in owed.into_iter().enumerate() {
+        send_until_acked(a.client_addr, &ids.publishers[slot], owed).await;
+    }
+    // Everything sent again was acknowledged, so it is `free`'s (the only member online)
+    // to receive.
+    let everything = STALL_TRICKLE_FIRST + STALL_TRICKLE;
+    let mut seen = free_seen.subscribe();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(30),
+        seen.wait_for(|s| covered(s).len() == everything),
+    )
+    .await;
+    drop(seen);
+    let (mut stuck, present) = connect_retrying(joiner.client_addr, &ids.stuck, false).await;
+    assert!(
+        present,
+        "`stuck`'s session is not present on the joiner that took its group"
+    );
+    let mut group_seen = free_seen.borrow().clone();
+    group_seen.extend(drain_publishes(&mut stuck).await);
+    free_task.abort();
+
+    for i in &acked {
+        assert!(
+            group_seen.contains(&stall_payload(*i, 0)),
+            "publish {i} was acknowledged but never reached the group"
+        );
+    }
+    let covered = covered(&group_seen);
+    let missing: Vec<usize> = (0..everything).filter(|i| !covered.contains(i)).collect();
+    assert!(
+        missing.is_empty(),
+        "{} publishes never reached the group under any attempt: {missing:?}",
+        missing.len()
+    );
+    for n in all {
+        assert_eq!(
+            backlog_full(n),
+            0,
+            "{}: a delivery was shed after the stall lifted",
+            n.node_id.0
+        );
+    }
+}
+
+/// Publisher connections in the stall test, and `QoS` 1 publishes each sends while the
+/// stall holds: 768 in all, so `stuck`'s lane fills about two thirds of the way through
+/// and the last third is dealt with it full.
+const STALL_PUBLISHERS: usize = 16;
+const STALL_ROUNDS: usize = 48;
+/// Publishes sent during the join, numbered after the stalled ones.
+const STALL_TRICKLE: usize = 4;
+const STALL_TRICKLE_FIRST: usize = STALL_PUBLISHERS * STALL_ROUNDS;
+/// A full append lane: `LANE_QUEUE_CAP` (256, private to the hub's `lanes.rs`) queued,
+/// plus the job parked in the store call. A change to the cap must change this too.
+const STALLED_LANE_HOLDS: usize = 257;
+const STALL_TOPIC: &str = "sj/t";
+const STALL_FILTER: &str = "$share/sj/sj/t";
+
+/// The client ids the stall test uses, chosen against the HRW ring rather than
+/// hard-coded: `stuck` is a's in the three-node ring and the joiner's in four, `free`
+/// is a's in both, and every id is on `stuck`'s hub shard, so the deal is one rotation
+/// whatever `MQTTD_HUB_SHARDS` says.
+struct StallIds {
+    stuck: String,
+    free: String,
+    publishers: Vec<String>,
+    trickle: String,
+}
+
+impl StallIds {
+    fn pick() -> Self {
+        let node = |n: &str| NodeId(n.to_string());
+        let ring = |joined: &[&str]| {
+            let mut ring = Placement::new(node("sj-a"), DEFAULT_REPLICAS);
+            for j in joined {
+                ring.observe(
+                    &node(j),
+                    mqtt_cluster::swim::MemberState::Alive,
+                    "x:7000",
+                    None,
+                );
+            }
+            ring
+        };
+        let (three, four) = (ring(&["sj-b", "sj-c"]), ring(&["sj-b", "sj-c", "sj-d"]));
+        let (a, d) = (node("sj-a"), node("sj-d"));
+        let shards = common::hub_shards();
+        let stuck = (0..100_000)
+            .map(|i| format!("sj-stuck-{i}"))
+            .find(|c| three.owner(c) == a && four.owner(c) == d)
+            .expect("some session is a's in three nodes and the joiner's in four");
+        let shard = mqttd::hub::shard_of(&stuck, shards);
+        let on_shard = |c: &String| mqttd::hub::shard_of(c, shards) == shard;
+        let free = (0..100_000)
+            .map(|i| format!("sj-free-{i}"))
+            .find(|c| on_shard(c) && three.owner(c) == a && four.owner(c) == a)
+            .expect("some session on that shard stays a's when the joiner arrives");
+        let mut publishers: Vec<String> = (0..100_000)
+            .map(|i| format!("sj-pub-{i}"))
+            .filter(&on_shard)
+            .take(STALL_PUBLISHERS + 1)
+            .collect();
+        let trickle = publishers.pop().expect("one publisher id more");
+        Self {
+            stuck,
+            free,
+            publishers,
+            trickle,
+        }
+    }
+}
+
+/// A stall-test payload: the publish's number and the attempt that carried it.
+fn stall_payload(i: usize, attempt: u32) -> Vec<u8> {
+    format!("sj-{i:04}-{attempt}").into_bytes()
+}
+
+/// The publish numbers a set of stall-test payloads covers, under any attempt.
+fn covered(payloads: &BTreeSet<Vec<u8>>) -> BTreeSet<usize> {
+    payloads
+        .iter()
+        .filter_map(|p| std::str::from_utf8(p).ok()?.get(3..7)?.parse().ok())
+        .collect()
+}
+
+/// Connect as v3.1.1, retrying for up to a minute while the broker refuses (a lease
+/// still moving answers Server-unavailable). Returns the client and session-present.
+async fn connect_retrying(addr: SocketAddr, id: &str, clean: bool) -> (common::Client, bool) {
+    let deadline = Instant::now() + Duration::from_mins(1);
+    loop {
+        if let Some(ok) =
+            common::Client::connect_v311_within(addr, id, clean, Duration::from_secs(10)).await
+        {
+            return ok;
+        }
+        assert!(Instant::now() < deadline, "{id} never connected to {addr}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// A durable (clean-session 0) member of the stall test's `$share` group on `addr`.
+async fn share_member(addr: SocketAddr, id: &str) -> common::Client {
+    let (mut member, _) = connect_retrying(addr, id, false).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let ack = member.subscribe(1, STALL_FILTER, QoS::AtLeastOnce).await;
+        if ack.return_codes.iter().all(|c| *c != 0x80) {
+            return member;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{id}'s durable $share SUBSCRIBE was never granted"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// The payloads a member has been sent, shared with the task that reads its socket.
+type Seen = Arc<watch::Sender<BTreeSet<Vec<u8>>>>;
+
+/// Hand `member` to a task that acknowledges every publish at once (so the member
+/// always has room) and records each payload in the returned set.
+fn ack_and_record(mut member: common::Client) -> (Seen, tokio::task::JoinHandle<()>) {
+    let seen = Arc::new(watch::channel(BTreeSet::new()).0);
+    let record = seen.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            match member.recv_bounded(Duration::from_secs(1)).await {
+                common::Recv::Packet(Packet::Publish(p)) => {
+                    if let Some(pkid) = p.pkid {
+                        member.send(&Packet::PubAck(pkid.into())).await;
+                    }
+                    record.send_modify(|s| {
+                        s.insert(p.payload.to_vec());
+                    });
+                }
+                common::Recv::Packet(_) | common::Recv::Quiet => {}
+                common::Recv::Closed => return,
+            }
+        }
+    });
+    (seen, task)
+}
+
+/// Every payload `member` is sent until it has been quiet for two seconds, each
+/// acknowledged; at most twenty seconds.
+async fn drain_publishes(member: &mut common::Client) -> BTreeSet<Vec<u8>> {
+    let mut got = BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        match member.recv_bounded(Duration::from_secs(2)).await {
+            common::Recv::Packet(Packet::Publish(p)) => {
+                if let Some(pkid) = p.pkid {
+                    member.send(&Packet::PubAck(pkid.into())).await;
+                }
+                got.insert(p.payload.to_vec());
+            }
+            common::Recv::Packet(_) => {}
+            common::Recv::Quiet | common::Recv::Closed => break,
+        }
+    }
+    got
+}
+
+/// Send each owed publish again from `pub_id` and wait for its PUBACK. A connection
+/// that closes or goes quiet is replaced, and what it left unanswered is sent again
+/// under the next attempt number.
+async fn send_until_acked(addr: SocketAddr, pub_id: &str, mut owed: Vec<usize>) {
+    let deadline = Instant::now() + Duration::from_mins(1);
+    let mut attempt = 1;
+    while !owed.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "{} publishes from {pub_id} still unacknowledged after the stall lifted: {owed:?}",
+            owed.len()
+        );
+        let (mut publisher, _) = connect_retrying(addr, pub_id, true).await;
+        for (k, i) in owed.iter().enumerate() {
+            let pkid = u16::try_from(k + 1).expect("owed publishes fit packet ids");
+            publisher
+                .publish_full(
+                    STALL_TOPIC,
+                    &stall_payload(*i, attempt),
+                    QoS::AtLeastOnce,
+                    false,
+                    Some(pkid),
+                )
+                .await;
+        }
+        let mut answered = BTreeSet::new();
+        while answered.len() < owed.len() {
+            match publisher.recv_bounded(Duration::from_secs(10)).await {
+                common::Recv::Packet(Packet::PubAck(ack)) => {
+                    answered.insert(usize::from(ack.pkid) - 1);
+                }
+                common::Recv::Packet(_) => {}
+                common::Recv::Quiet | common::Recv::Closed => break,
+            }
+        }
+        owed = owed
+            .into_iter()
+            .enumerate()
+            .filter(|(k, _)| !answered.contains(k))
+            .map(|(_, i)| i)
+            .collect();
+        attempt += 1;
+    }
+}
+
+/// The sum of the node's exposition lines `pick` selects. An absent series reads 0, as
+/// a scrape reads it; a line that does not end in an integer fails the test rather than
+/// reading 0.
+fn metric(node: &StressNode, pick: impl Fn(&str) -> bool) -> u64 {
+    node.metrics
+        .as_ref()
+        .expect("the node was started with StressTuning::metrics")
+        .render()
+        .lines()
+        .filter(|l| !l.starts_with('#') && pick(l))
+        .map(|l| {
+            l.rsplit_once(' ')
+                .and_then(|(_, v)| v.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("unparsable metric line {l:?}"))
+        })
+        .sum()
+}
+
+/// `publish_dropped{reason="append-backlog-full"}` on a node.
+fn backlog_full(node: &StressNode) -> u64 {
+    metric(node, |l| {
+        l.starts_with("mqttd_publish_dropped_total{")
+            && l.contains("reason=\"append-backlog-full\"")
+    })
+}
+
+/// `append_lane_jobs` on a node: jobs in its sessions' append lanes, as of its last sweep.
+fn lane_jobs(node: &StressNode) -> u64 {
+    metric(node, |l| l.starts_with("mqttd_append_lane_jobs "))
 }
 
 /// ADR 0043 P3 — decommission, end to end on a FOUR-node cluster: acked facts

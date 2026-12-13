@@ -2835,13 +2835,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 
 - `a_soak_under_sustained_load_shows_no_drift` — `#[ignore]`d
 
-## `crates/mqttd/tests/cluster_stress.rs` — 16 test(s)
+## `crates/mqttd/tests/cluster_stress.rs` — 17 test(s)
 
 - `a_browned_out_session_owner_refuses_the_publisher_rather_than_owing_a_lost_message`
 - `a_cross_node_shared_subscriber_is_never_bypassed_by_an_ack`
 - `a_decommissioned_nodes_departure_loses_nothing`
 - `a_fleet_scale_grow_and_shrink_soak_loses_no_acked_fact`
 - `a_full_cluster_stop_start_recovers_every_acked_fact`
+- `a_join_while_a_share_members_appends_are_stalled_sheds_no_delivery`
 - `a_takeover_with_a_live_subscriber_still_delivers_to_the_moved_session`
 - `a_v5_publisher_on_a_healthy_node_is_told_0x97_when_the_session_owning_peer_refuses`
 - `another_tests_cluster_greeting_a_recycled_seed_address_is_not_admitted`

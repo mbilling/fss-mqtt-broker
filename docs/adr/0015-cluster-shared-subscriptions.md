@@ -229,6 +229,22 @@ What it costs, and what it does not cover:
   the failures were dealt by the publisher's own node and shard, which the run did not
   record.
 
+**Reproduced (2026-12-13, issue #1219): the join burst, with the stall injected.** The
+pass-over of a full lane (append-lane pressure, above) is now exercised through a real
+join.
+`cluster_stress::a_join_while_a_share_members_appends_are_stalled_sheds_no_delivery`
+runs three nodes in one process over the replicated store, with every append for one
+`$share` member held in its node's store and the group's other member free. Once the
+held member's lane is full (`mqttd_append_lane_jobs` reads 257) every later turn goes to
+the free member. A fourth node then joins and takes the held session's group, and the
+node closes that session to re-home it with its lane still full; then the stall lifts.
+`append-backlog-full` stays 0 on every node throughout, every acknowledged publish
+reached the group, and every publish is acknowledged once its publisher sends it again.
+It passes with two hub loops and at replication factor 2. The stall is injected: why a
+join stalls appends is not reproduced, nor 8 → 12, the rig's load or a delivery a peer
+dealt (every publisher is on the members' node), and the test asserts nothing of the
+failing mark above. Not measured on the rig.
+
 The normal local-online path stays O(1) in group size; pressure triggers a bounded
 member scan. This is **not remote capacity credit or downstream flow control**:
 remote capacity is unknown, a forwarded QoS 0 message can still be dropped at its
