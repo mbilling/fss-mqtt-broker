@@ -606,3 +606,95 @@ no spool at all, which is ADR 0060's to record.
 Tasks 0041-T18 to 0041-T21 in the
 [delivery doc](../delivery/0041-resource-governance.md), issue
 [#1235](https://github.com/mbilling/fss-mqtt-broker/issues/1235).
+
+## Amendment (2026-12-14): 0041-T19 as built — the backlog is a window over the session's log
+
+Decision 2 of 2026-11-19 is built as follows.
+
+**The rule lives in the backlog queue.** On a store that keeps a persistent session's log
+(the durable cluster store, and the single-node data directory), an entry with a log offset
+is never evicted from the flow-control backlog. `BacklogQueue::push_back_keeping_logged`
+works like this:
+
+- It admits an entry that fits.
+- It refuses an entry with an offset that does not fit. The exception is a queue holding no
+  entry with an offset: then it admits the entry past the bound, so a read-back always moves.
+- It lets an entry without an offset evict from the front only entries without one. If it
+  could make room only by evicting one with an offset, it refuses it and evicts nothing.
+
+The in-memory store keeps the old rule (`Hub::set_backlog_read_back`, set per store arm in
+`main.rs`). Its queue is RAM, which the backlog bounds are there to limit.
+
+**A refused entry is read back.** It stays in the log, untracked, and a truncation ceiling
+just below it is set in the same dispatch. A cursor then reads the log from that entry by the
+resume replay's rules (0041-T18):
+
+- the next page is read on the session's lane once the backlog has drained;
+- `append_done` holds every later stored delivery, so the cursor reaches it in order;
+- write elision is off.
+
+When the bound refuses a page entry, the page is cut there, even if a smaller entry after it
+would fit, and the next page starts with that entry. One function applies every page (`Hub::apply_replay_page`), the attach's first page
+included. The cursor stays in place, marked as reading, while its page is applied, so no
+second page is read meanwhile. A read-back reads pages sized to the window: the free
+in-flight quota, plus the backlog bound, plus one, and at most 1,000.
+
+**While a cursor is active, nothing with no place in the log overtakes the unread tail.**
+
+- A store-rejected delivery (the queue cap, reject-newest), a `QoS` > 0 passthrough, and an
+  unanswerable refusal's live send (a Will under brownout, for example) are dropped and
+  reported, not sent.
+- Live `QoS` 0 depends on how the cursor started:
+  - A resume replay writes it, as in T18.
+  - A resume replay that the bound cut sheds it. Its unread tail may hold written `QoS` 0,
+    and writing more would fill the log with what is legal to drop.
+  - A read-back started by a live delivery delivers it as with no cursor, because its tail
+    holds no `QoS` 0.
+
+**Fixed on the way:**
+
+- A clean-start takeover used to leave the old connection's cursor in place, holding every
+  stored delivery to the new connection. The session discard now removes it.
+- An attach that replaces a connection without its detach used to send that connection's
+  logged backlog entries twice, the second time without DUP. It now drops them first, since
+  the replay reads them again. This applies with read-back off too.
+- A replay page larger than the backlog used to evict its own entries, which were then
+  truncated: a T18 loss.
+- A durable `QoS` 2 identity at or below what a continuing cursor has read, but matched to
+  nothing, is now handled as an orphan at once. Before, it waited for the end of the replay
+  and held a slot of the quota that the replay was waiting on.
+
+**What an operator sees.** A persistent session on a store with a log no longer counts
+`publish_dropped{reason="backlog-overflow"}` at either backlog bound. It counts
+`mqttd_backlog_read_back_total` each time a read-back starts. Its surplus is in the log, so
+the store's queue cap (`MQTTD_MAX_QUEUED_MESSAGES`, drop-oldest by default) is now the bound
+for a slow durable subscriber, not the 10,000-entry backlog. Past that cap, the log drops its
+oldest (`queue-overflow`) and the read-back reads past the gap.
+
+`backlog-overflow` now counts the following:
+
+- evictions for a session with nothing to read back from;
+- the newest message with no copy in the log, shed because making room would have evicted
+  one that has;
+- live `QoS` 0 shed while a cut resume replay is under way.
+
+**Residuals.**
+
+- A delivery with no offset that was queued before the refusal can still go out ahead of
+  the unread tail. This covers a `QoS` 0 passthrough and a retained message sent at
+  subscribe. For `QoS` 0, MQTT's order per topic and per `QoS` still holds.
+- A read-back delivers a retained message with RETAIN = 0, as a resume replay does.
+- A `$share` member that falls behind now keeps its share in its own log, and the deal does
+  not steer away from it.
+- Each page is read whole and the part past the cut is thrown away. A page is transient
+  memory of up to its entry count × `MQTTD_MAX_PACKET_SIZE`. Reading by bytes needs a
+  byte-capped `pending()`.
+- The in-memory store's `pending()` scans the session's whole queue for each page.
+
+For the maintainer:
+
+- the memory-store gate;
+- shedding `QoS` 0 during a cut resume replay, where T18 wrote it;
+- the `$share` behaviour.
+
+T20 and T21 are still to be decided.

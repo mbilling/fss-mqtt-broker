@@ -1216,8 +1216,28 @@ impl Hub {
                 LaneOutcome::Failed | LaneOutcome::Held => false,
                 // A replay is still reading this session's queue (#1235): the stored
                 // copy is the replay's to deliver, in the queue's order. Sending it now
-                // would overtake older queued messages and arrive twice.
-                LaneOutcome::Stored(_) if self.replays.contains_key(&job.client) => false,
+                // would overtake older queued messages and arrive twice. Nor does a
+                // delivery with no copy in the log overtake that unread tail (0041-T19):
+                // a queue-cap drop of any `QoS`, or a `QoS` > 0 passthrough (below). MQTT
+                // orders a topic's messages, and this one is legal to drop.
+                LaneOutcome::Stored(_) | LaneOutcome::Dropped
+                    if self.replays.contains_key(&job.client) =>
+                {
+                    false
+                }
+                LaneOutcome::Passed
+                    if job.message.qos != QoS::AtMostOnce
+                        && self.replays.contains_key(&job.client) =>
+                {
+                    self.note_delivery_dropped(
+                        &job.client,
+                        "queue_full",
+                        &job.message,
+                        job.retain,
+                        job.message_expiry,
+                    );
+                    false
+                }
                 // No durable copy exists (queue-cap drop) or none was owed
                 // (passthrough): the live send is delivery itself, valid only for
                 // the exact planned connection.
@@ -1368,11 +1388,34 @@ impl Hub {
             return false;
         }
         let limits = self.subscriber_limits;
+        let keep_logged = self.backlog_read_back;
         let inf = self.inflight.entry(job.client.clone()).or_default();
-        let evicted = inf.push_backlog(
+        let evicted = match inf.push_backlog(
             BacklogEntry::new(job.message.clone(), job.retain, job.message_expiry, None),
             &limits,
-        );
+            keep_logged,
+        ) {
+            Pushed::Admitted(evicted) => evicted,
+            // The backlog is full of messages the session's log holds (0041-T19): this
+            // `QoS` 0 is shed rather than one of them. Still "parked" for the caller: it
+            // must not go out either, which would overtake them.
+            Pushed::Refused(entry, bound) => {
+                if let Some(m) = &self.metrics {
+                    m.publish_dropped("backlog-overflow");
+                }
+                debug!(client = %job.client.0, bound = bound.as_str(),
+                       "flow-control backlog full of messages the session's log holds: \
+                        shedding an order-parked QoS 0");
+                self.note_delivery_dropped(
+                    &job.client,
+                    "queue_full",
+                    &entry.message,
+                    entry.retain,
+                    entry.message_expiry,
+                );
+                return true;
+            }
+        };
         if !evicted.is_empty() {
             let bytes = inf.backlog.bytes();
             for (e, _) in &evicted {

@@ -23,6 +23,18 @@
 //! A short page ends the replay. Everything appended before that page's read was in it,
 //! and everything appended after reaches the loop afterwards, when the session is live
 //! again.
+//!
+//! ## Reading back past the backlog bound (0041-T19)
+//!
+//! On a store that keeps the session's log, the flow-control backlog is a window over
+//! that log. An entry with an offset that does not fit is not evicted, and does not
+//! evict an older one: it stays in the log ([`Hub::read_back_from`]), and a cursor reads
+//! it back from there as the window frees, by the same rules as a resume replay. A live
+//! delivery refused by the bound starts a cursor at its offset; a page entry refused by
+//! it cuts the page there, and the next page starts with that entry. Every page is
+//! applied by one function, [`Hub::apply_replay_page`]. While a cursor started this way
+//! is active, a `QoS` > 0 delivery that has no copy in the log is not sent ahead of the
+//! unread tail, and `QoS` 0 follows the cursor's [`Qos0Mode`].
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -34,8 +46,26 @@ use super::lanes::LaneJob;
 use super::{publish_packet, Hub, OutState, Outbound, Packet, PendingOut, MAX_OUTBOUND_QUEUE};
 
 /// Queued messages read per page. It bounds one read, not what a session keeps: the
-/// whole queue replays, a page at a time, as the subscriber makes room.
+/// whole queue replays, a page at a time, as the subscriber makes room. A page read for a
+/// read-back is sized to the window instead, when that is smaller ([`Hub::page_limit`]).
 pub(super) const REPLAY_PAGE: usize = 1_000;
+
+/// What a live `QoS` 0 delivery to a session does while a cursor reads its log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Qos0Mode {
+    /// Written, and reached by the cursor in the log's order (0041-T18). The resume
+    /// replay starts here: its unread tail can hold `QoS` 0 queued while the session was
+    /// offline.
+    Write,
+    /// Shed and counted. A resume replay that the backlog bound cut turns to this: its
+    /// unread tail can still hold written `QoS` 0, which a live one must not overtake,
+    /// and writing more would fill the log with what is legal to drop (0041-T19).
+    Drop,
+    /// Delivered as with no cursor. A read-back that a live delivery started holds no
+    /// `QoS` 0 in its unread tail, and a `QoS` 0 may overtake `QoS` 1 and 2: MQTT orders
+    /// a topic's messages per `QoS` (0041-T19).
+    Live,
+}
 
 /// What each page's entries need from the attach that started the replay.
 #[derive(Debug, Default)]
@@ -55,8 +85,13 @@ pub(super) struct ReplayCursor {
     pub(super) conn_id: u64,
     /// The last offset read.
     pub(super) after: Offset,
-    /// A page read is on the session's lane.
+    /// A page read is on the session's lane, or its result is being applied.
     pub(super) reading: bool,
+    /// The most entries the page read or applied may hold; a page this long is not the
+    /// last one.
+    pub(super) limit: usize,
+    /// What a live `QoS` 0 delivery to the session does meanwhile.
+    pub(super) qos0: Qos0Mode,
     /// Carried from page to page.
     pub(super) state: ReplayState,
 }
@@ -252,6 +287,7 @@ impl Hub {
         {
             return;
         }
+        let limit = self.page_limit(client);
         let admitted = self
             .lane_for(client)
             .tx
@@ -259,7 +295,7 @@ impl Hub {
                 client: client.clone(),
                 conn_id,
                 after,
-                limit: REPLAY_PAGE,
+                limit,
             })
             .is_ok();
         if !admitted {
@@ -271,7 +307,153 @@ impl Hub {
         }
         if let Some(cursor) = self.replays.get_mut(client) {
             cursor.reading = true;
+            cursor.limit = limit;
         }
+    }
+
+    /// How many entries the next page read for `client` asks for. A resume replay reads
+    /// [`REPLAY_PAGE`]. A read-back (0041-T19) asks for no more than the window can take:
+    /// the free in-flight quota, the backlog's message bound (and its byte bound at one
+    /// envelope per entry), and one more, which the page's cut needs to see. With the
+    /// defaults that is still [`REPLAY_PAGE`].
+    pub(super) fn page_limit(&self, client: &ClientId) -> usize {
+        if !self.backlog_read_back {
+            return REPLAY_PAGE;
+        }
+        let limits = self.subscriber_limits;
+        let free = self.inflight.get(client).map_or(REPLAY_PAGE, |inf| {
+            usize::from(inf.receive_maximum)
+                .saturating_sub(inf.pending.len() + inf.orphaned_qos2.len())
+        });
+        let window = limits
+            .max_backlog_bytes
+            .map_or(limits.max_backlog_messages, |cap| {
+                limits
+                    .max_backlog_messages
+                    .min(cap / crate::backpressure::ENTRY_OVERHEAD)
+            });
+        free.saturating_add(window)
+            .saturating_add(1)
+            .clamp(1, REPLAY_PAGE)
+    }
+
+    /// The backlog refused a delivery to `client` at `offset`, which the session's log
+    /// holds (0041-T19): leave it there and read it back. Truncation stops below it from
+    /// this moment, whatever raises the high-water, and a cursor reads the log from it as
+    /// the window frees. Called while a page is applied, it moves that page's cursor back
+    /// to the refused entry, which cuts the page there.
+    pub(super) fn read_back_from(&mut self, client: &ClientId, offset: Offset) {
+        let after = offset.saturating_sub(1);
+        let inf = self.inflight.entry(client.clone()).or_default();
+        inf.replay_ceiling = Some(inf.replay_ceiling.map_or(after, |c| c.min(after)));
+        let Some(conn_id) = self.online.get(client).map(|o| o.conn_id) else {
+            // Nobody to read back to: the entry stays in the log, above the ceiling, for
+            // the next attach's replay.
+            return;
+        };
+        if let Some(cursor) = self
+            .replays
+            .get_mut(client)
+            .filter(|c| c.conn_id == conn_id)
+        {
+            debug_assert!(
+                cursor.reading,
+                "a cursor's page refused an entry outside the page's apply"
+            );
+            cursor.after = cursor.after.min(after);
+            if cursor.qos0 == Qos0Mode::Write {
+                cursor.qos0 = Qos0Mode::Drop;
+            }
+            return;
+        }
+        debug!(client = %client.0, offset,
+               "backlog full: leaving the session's newest messages in its log and reading \
+                them back as it catches up");
+        if let Some(m) = &self.metrics {
+            m.backlog_read_back();
+        }
+        self.replays.insert(
+            client.clone(),
+            ReplayCursor {
+                conn_id,
+                after,
+                reading: false,
+                limit: 0,
+                qos0: Qos0Mode::Live,
+                state: ReplayState::default(),
+            },
+        );
+    }
+
+    /// Apply a page read for `client`'s connection `conn_id`, under its cursor: the
+    /// attach's first page and every page read on the lane after it. Each entry goes
+    /// through [`replay_entry`](Self::replay_entry). An entry the backlog refuses
+    /// (0041-T19) cuts the page: what follows it is not sent, and the next page starts
+    /// with it. The cursor stays in place, marked `reading`, until the page is applied,
+    /// so a drain inside a send cannot read a second page meanwhile.
+    pub(super) fn apply_replay_page(
+        &mut self,
+        client: &ClientId,
+        conn_id: u64,
+        outbound: &Outbound,
+        entries: Vec<QueuedMessage>,
+    ) {
+        let Some(cursor) = self.replays.get_mut(client) else {
+            return;
+        };
+        let full = entries.len() >= cursor.limit;
+        let mut state = std::mem::take(&mut cursor.state);
+        let now = self.clock.now_epoch_secs();
+        let mut cut = false;
+        for qm in entries {
+            match self.replays.get_mut(client) {
+                Some(c) if c.conn_id == conn_id => c.after = qm.offset,
+                _ => return,
+            }
+            self.replay_entry(client, outbound, &qm, now, &mut state);
+            // A send can find the connection gone; its own detach then ends the replay.
+            if self.online.get(client).map(|o| o.conn_id) != Some(conn_id) {
+                return;
+            }
+            match self.replays.get(client) {
+                Some(c) if c.conn_id == conn_id => {
+                    if c.after < qm.offset {
+                        cut = true;
+                        break;
+                    }
+                }
+                _ => return,
+            }
+        }
+        let Some(cursor) = self.replays.get_mut(client) else {
+            return;
+        };
+        cursor.reading = false;
+        let after = cursor.after;
+        if full || cut {
+            // A durable `QoS` 2 identity at or below what has been read matched nothing in
+            // the log, which reads in offset order: it is an orphan now. Left for the end
+            // of the replay it would hold a slot of the quota the replay waits on.
+            let rest = state.restored.split_off(&(after + 1));
+            let orphans = std::mem::replace(&mut state.restored, rest);
+            cursor.state = state;
+            if let Some(inf) = self.inflight.get_mut(client) {
+                inf.replay_ceiling = Some(after);
+            }
+            if !orphans.is_empty() {
+                self.finish_replay(client, outbound, orphans);
+            }
+            self.truncate_acked(client);
+            self.read_next_replay_page(client);
+            return;
+        }
+        self.replays.remove(client);
+        debug!(client = %client.0, up_to = after, "replay reached the end of the queue");
+        if let Some(inf) = self.inflight.get_mut(client) {
+            inf.replay_ceiling = None;
+        }
+        self.truncate_acked(client);
+        self.finish_replay(client, outbound, state.restored);
     }
 
     /// The sweep's turn: read the next page for every replay that is waiting for room.
@@ -301,12 +483,13 @@ impl Hub {
             lane.outstanding = lane.outstanding.saturating_sub(1);
         }
         // A page read for a connection that has since been replaced or gone: the newer
-        // connection's attach starts its own replay from the beginning.
+        // connection's attach starts its own replay from the beginning. A cursor that is
+        // not reading did not ask for this page.
         let current = self.online.get(client).map(|o| o.conn_id) == Some(conn_id)
             && self
                 .replays
                 .get(client)
-                .is_some_and(|c| c.conn_id == conn_id);
+                .is_some_and(|c| c.conn_id == conn_id && c.reading);
         if !current {
             return;
         }
@@ -327,34 +510,6 @@ impl Hub {
         let Some(outbound) = self.online.get(client).map(|o| o.tx.clone()) else {
             return;
         };
-        let Some(mut cursor) = self.replays.remove(client) else {
-            return;
-        };
-        cursor.reading = false;
-        let full = entries.len() >= REPLAY_PAGE;
-        let now = self.clock.now_epoch_secs();
-        for qm in entries {
-            cursor.after = qm.offset;
-            self.replay_entry(client, &outbound, &qm, now, &mut cursor.state);
-            // A send can find the connection gone; its own detach then ends the replay.
-            if self.online.get(client).map(|o| o.conn_id) != Some(conn_id) {
-                return;
-            }
-        }
-        if full {
-            if let Some(inf) = self.inflight.get_mut(client) {
-                inf.replay_ceiling = Some(cursor.after);
-            }
-            self.replays.insert(client.clone(), cursor);
-            self.truncate_acked(client);
-            self.read_next_replay_page(client);
-            return;
-        }
-        debug!(client = %client.0, up_to = cursor.after, "replay reached the end of the queue");
-        if let Some(inf) = self.inflight.get_mut(client) {
-            inf.replay_ceiling = None;
-        }
-        self.truncate_acked(client);
-        self.finish_replay(client, &outbound, cursor.state.restored);
+        self.apply_replay_page(client, conn_id, &outbound, entries);
     }
 }

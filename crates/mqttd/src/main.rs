@@ -2537,6 +2537,9 @@ async fn start_hub(
                 hub.set_replication_capable(replication_capable.clone());
                 hub.set_ownership_domain(ownership_domain_all.clone(), members);
                 hub.attach_durable_plane(plane.clone());
+                // The replicated log keeps a persistent session's messages: past the
+                // backlog bound they are read back from it (ADR 0041 decision 2).
+                hub.set_backlog_read_back(true);
                 // Durable retained (ADR 0037): retained mutations also commit through the
                 // topic's group lease-owner, so retained state converges instead of
                 // diverging.
@@ -2587,7 +2590,12 @@ async fn start_hub(
                 )
                 .0
             },
-            |hub| hub.attach_retained_store(retained.clone()),
+            |hub| {
+                hub.attach_retained_store(retained.clone());
+                // The on-disk log keeps a persistent session's messages: past the backlog
+                // bound they are read back from it (ADR 0041 decision 2).
+                hub.set_backlog_read_back(true);
+            },
         )?;
         Ok((hub_tx, store, Some(retained), None, None))
     } else {

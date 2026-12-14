@@ -452,6 +452,7 @@ struct OtelInstruments {
     puback_hub_wait: OtelHistogram<f64>,
     durable_elision_backoffs: OtelCounter<u64>,
     durable_elision_behind: OtelCounter<u64>,
+    backlog_read_back: OtelCounter<u64>,
     durable_recovery_failures: OtelCounter<u64>,
     lease_quorum_ack_ms: OtelGauge<i64>,
     gossip_rejected: OtelCounter<u64>,
@@ -632,6 +633,7 @@ impl OtelInstruments {
             puback_hub_wait: meter.f64_histogram("puback_hub_wait_seconds").build(),
             durable_elision_backoffs: meter.u64_counter("durable_elision_backoff").build(),
             durable_elision_behind: meter.u64_counter("durable_elision_behind").build(),
+            backlog_read_back: meter.u64_counter("backlog_read_back").build(),
             durable_recovery_failures: meter.u64_counter("durable_recovery_failures").build(),
             lease_quorum_ack_ms: meter.i64_gauge("lease_quorum_ack_ms").build(),
             gossip_rejected: meter.u64_counter("gossip_rejected").build(),
@@ -833,6 +835,7 @@ pub struct Metrics {
     durable_elision_hold_seconds: Histogram,
     durable_elision_backoff_total: Counter,
     durable_elision_behind_total: Counter,
+    backlog_read_back_total: Counter,
     delivery_outbound_wait_seconds: Histogram,
     delivery_flushed_seconds: Histogram,
     puback_hub_wait_seconds: Histogram,
@@ -1560,6 +1563,13 @@ impl Metrics {
              flight on their topic until it landed, instead of being written too (ADR 0089 \
              Amendment 3)",
         );
+        let backlog_read_back_total = register_counter(
+            &mut registry,
+            "backlog_read_back",
+            "Times a persistent session's flow-control backlog was full and its newest \
+             messages were left in its log, to be read back as it catches up, instead of \
+             its oldest being dropped (ADR 0041, 0041-T19)",
+        );
         let durable_recovery_failures_total = register_family(
             &mut registry,
             "durable_recovery_failures",
@@ -2160,6 +2170,7 @@ impl Metrics {
             durable_elision_hold_seconds,
             durable_elision_backoff_total,
             durable_elision_behind_total,
+            backlog_read_back_total,
             delivery_outbound_wait_seconds,
             delivery_flushed_seconds,
             puback_hub_wait_seconds,
@@ -2343,7 +2354,7 @@ impl Metrics {
     /// |---|---|
     /// | `no-subscriber` | nothing matched the topic |
     /// | `queue-overflow` | the durable session queue hit its cap (ADR 0001 §6) |
-    /// | `backlog-overflow` | the flow-control backlog hit one of its configured bounds — `MQTTD_MAX_BACKLOG_MESSAGES` or `MQTTD_MAX_BACKLOG_BYTES` (ADR 0012, 0041-T10, issue #241). Already-acked entries are truncated and the publisher is NOT told; the WARN line names which bound fired (`bound="messages"`, `"bytes"`, or `"messages+bytes"` when one arrival tripped both) and how many entries went. A byte bound below `MQTTD_MAX_PACKET_SIZE` makes this routine |
+    /// | `backlog-overflow` | the flow-control backlog hit one of its configured bounds — `MQTTD_MAX_BACKLOG_MESSAGES` or `MQTTD_MAX_BACKLOG_BYTES` (ADR 0012, 0041-T10, issue #241). Already-acked entries are truncated and the publisher is NOT told; the WARN line names which bound fired (`bound="messages"`, `"bytes"`, or `"messages+bytes"` when one arrival tripped both) and how many entries went. A byte bound below `MQTTD_MAX_PACKET_SIZE` makes this routine. Since 0041-T19 a persistent session on the durable store or a data directory does not count here: what does not fit stays in its log and is read back (`backlog_read_back`). What still counts: evictions for a session with nothing to read back from (a clean session, or the in-memory store); the newest message with no copy in the log, shed because making room would evict one that has; live `QoS` 0 shed during a resume replay the bound cut |
     /// | `outbound-full` | a `QoS` 0 shed for a subscriber that stopped reading (#123) — at the fixed 10 000-packet cap or at `MQTTD_MAX_OUTBOUND_BYTES`; the WARN line names which |
     /// | `pending-cap` | the pending-publish table was at `PENDING_PUBLISH_CAP` or `PENDING_PUBLISH_MAX_BYTES`, so its OLDEST entry was evicted while that publisher was still waiting: its ack is withheld and it retries (ADR 0042 T9, bounds from 3571682) |
     /// | `pending-cap-replay` | the same eviction, but the oldest entry had ALREADY been acknowledged and survived only for the settle window's replay (issue #613 item 2.1). No publisher lost an answer; a session materialised during that window will not receive the message |
@@ -3075,6 +3086,13 @@ impl Metrics {
     pub fn durable_elision_behind(&self) {
         self.durable_elision_behind_total.inc();
         self.otel.durable_elision_behind.add(1, &[]);
+    }
+
+    /// A persistent session's backlog was full and a read-back from its log started
+    /// (0041-T19).
+    pub fn backlog_read_back(&self) {
+        self.backlog_read_back_total.inc();
+        self.otel.backlog_read_back.add(1, &[]);
     }
 
     /// A session kept missing the write-elision window and is written directly for a

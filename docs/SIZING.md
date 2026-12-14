@@ -42,7 +42,11 @@ pure gate on the in-flight window — the surplus waits in the backlog and **not
 dropped** — and unset it is the largest of the three structures at 65 535 entries.
 `MQTTD_MAX_BACKLOG_BYTES` second, and knowingly: at that bound the broker truncates
 already-acked messages out of a slow subscriber's backlog and **does not tell the
-publisher**. Read `mqttd_backlog_bytes_max` before choosing a number (the largest single subscriber's backlog — `mqttd_backlog_bytes` is the node-wide SUM and would size the cap far too high).
+publisher**. That holds for a clean session, and for any session on the in-memory store. A
+persistent session on the durable store or a data directory drops nothing at either backlog
+bound since 1.4.0 (0041-T19). Its newest messages stay in its log, and are read back as it
+catches up, so its RAM stays at the bound and its log grows instead, up to
+`MQTTD_MAX_QUEUED_MESSAGES`. Read `mqttd_backlog_bytes_max` before choosing a number (the largest single subscriber's backlog — `mqttd_backlog_bytes` is the node-wide SUM and would size the cap far too high).
 
 ## Memory: the formula
 
@@ -123,8 +127,10 @@ amendment T6; issue #241 deliberately did not claim it, because getting it exact
 *persisted* per-session counter and a counter that drifts fires the cap at the wrong time).
 The **in-memory** flow-control backlog is bounded in bytes as of issue #241
 (`MQTTD_MAX_BACKLOG_BYTES`): that knob bounds RAM per online subscriber, per node, and
-bounds **no disk** — though a byte eviction does release its entry's offset and truncate, so
-it shrinks the durable log *earlier*.
+bounds **no disk**. For a persistent session on the durable store or a data directory, what
+does not fit stays in the session's log and is read back (0041-T19), so the log, not the
+backlog, holds a slow durable subscriber's surplus. Elsewhere a byte eviction releases its
+entry's offset and truncates, so it shrinks the durable log *earlier*.
 
 Fixed internal bounds you get for free (hard-coded, not configurable — listed so your
 arithmetic can include them). The flow-control backlog left this table in issue #241: it is
@@ -135,7 +141,7 @@ channel's *packet* count stays here while its *bytes* became `MQTTD_MAX_OUTBOUND
 |---|---|
 | Outbound socket channel per connection, **packets** | 10 000; `QoS` 0 over it is shed and counted (`publish_dropped{reason="outbound-full"}`), control packets and `QoS` 1/2 always flow. Its *bytes* are `MQTTD_MAX_OUTBOUND_BYTES` |
 | Unwritten frames per peer link, for new `QoS` 0 forwards (issue #504) | 100 000; past it, ungated `QoS` 0 forwards and shared deliveries to that peer are shed and counted (`publish_dropped{reason="peer-backlog"}`), and the shared-subscription pressure fallback stops choosing that peer's members. Retained broadcasts and gated `QoS` 1/2 forwards always flow (the latter are bounded by the pending-publish cap). Watch `mqttd_peer_forwards_in_flight`. Without this bound an overloaded node queued 15M frames (10 GB) and froze at its cgroup `MemoryHigh` |
-| Replay to a resuming session, per read | 1 000 msgs a page. The whole queue replays on the one connection, the next page read once the subscriber's backlog has drained and its outbound queue is under half the packet cap above; live deliveries wait behind it (issue #1235). Until 1.4.0 this was a single read of 10 000, with the rest left for the next reconnect |
+| Replay to a resuming session, per read | 1 000 msgs a page. The whole queue replays on the one connection, the next page read once the subscriber's backlog has drained and its outbound queue is under half the packet cap above; live deliveries wait behind it (issue #1235). Until 1.4.0 this was a single read of 10 000, with the rest left for the next reconnect. A read-back of a persistent session past its backlog bound (0041-T19) reads the same way, in pages of at most its free in-flight quota + `MQTTD_MAX_BACKLOG_MESSAGES` (or `MQTTD_MAX_BACKLOG_BYTES` / 256, when lower) + 1, and never more than 1 000. A page is transient memory, up to that many entries × `max_packet_size` |
 | Pending publishes awaiting durability | 4 096, ack withheld |
 | Durable-append lane per session (issue #242) | 256 jobs (appends and QoS 2 outbound-id records share the cap), reject-newest (ack withheld), plus 16 reserved control slots for detach-spill/discard jobs; payload bytes are refcounted clones of the pending entry's, so the added cost per job is the message envelope, not a second payload copy |
 | Retained mutations queued during heal (ADR 0037 §5) | 1 024, drop-oldest, counted |
@@ -540,7 +546,7 @@ Printed here so nobody discovers it in production:
 | Offline queue **bytes** | Message count only (`MQTTD_MAX_QUEUED_MESSAGES`) | 0041-T6 |
 | Per-store disk share | Aggregate watermark, plus a WARN naming any store over 70% of it and the `store_bytes{store}` gauge; no per-store *refusal* — and `replicas`/`lease` have no client write to refuse | 0041-T9 |
 | Per-connection **write** buffering: the outbound channel's **packet** count | Still the hard-coded 10 000 packets (its *bytes* are `MQTTD_MAX_OUTBOUND_BYTES` since issue #241) | 0041-T10 |
-| Refusing a **publisher** instead of shedding acked entries at the backlog byte bound | Nothing — the bound sheds, and the publisher is not told | 0041-T15 |
+| Refusing a **publisher** instead of shedding acked entries at the backlog byte bound | Nothing — the bound sheds, and the publisher is not told. Since 0041-T19 this applies only to clean sessions and the in-memory store: a persistent session on a store with a log is read back instead | 0041-T15 |
 
 **The per-subscriber write path, corrected (issue #241).** The earlier "~10 GiB per
 connection that no setting can lower" counted **one** of three per-subscriber in-memory
@@ -549,15 +555,18 @@ every v3.1.1 client and any v5 client that sends no Receive Maximum gets `u16::M
 flow-control backlog (10 000), and the outbound channel (10 000 packets): at the 1 MiB
 default packet size that is `(65 535 + 10 000 + 10 000) x max_packet_size` ≈ **84 GiB**, not
 10 GiB. All three are lowerable now — `MQTTD_MAX_INFLIGHT_MESSAGES` (a gate on the wire window — it drops
-nothing itself, but the surplus it holds back waits in the drop-oldest backlog, so it is not
-loss-free),
-`MQTTD_MAX_BACKLOG_MESSAGES` / `MQTTD_MAX_BACKLOG_BYTES` (drop-oldest), and
+nothing itself, but the surplus it holds back waits in the backlog, which drops its oldest
+for a clean session or on the in-memory store, so it is not loss-free there),
+`MQTTD_MAX_BACKLOG_MESSAGES` / `MQTTD_MAX_BACKLOG_BYTES` (drop-oldest, except for a
+persistent session on a store with a log, whose surplus stays in that log: 0041-T19), and
 `MQTTD_MAX_OUTBOUND_BYTES` (`QoS` 0 shed) — and capping `MQTTD_MAX_PACKET_SIZE` still
 multiplies through every term.
 
-Two things to know before setting the byte bound low. It sheds messages that were already
-**stored and acked**, without telling the publisher — the same ack-and-drop arm the
-offline-queue cap has, reached earlier. And each eviction runs one on-loop store truncate,
+Two things to know before setting the byte bound low. For a clean session, or on the
+in-memory store, it sheds messages that were already **stored and acked**, without telling
+the publisher — the same ack-and-drop arm the offline-queue cap has, reached earlier. (A
+persistent session on the durable store or a data directory reads them back from its log
+instead, 0041-T19; its surplus then counts against `MQTTD_MAX_QUEUED_MESSAGES`.) And each eviction runs one on-loop store truncate,
 so a bound below `max_packet_size` turns a rare path into a per-publish one and shows up in
 `mqttd_hub_dispatch_seconds`'s `publish` class (startup warns when you configure that;
 routing the truncate through the session's append lane is the ADR 0061 residual that fixes

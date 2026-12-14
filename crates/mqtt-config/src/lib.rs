@@ -1003,23 +1003,29 @@ pub struct Limits {
     /// Per-client publish-rate cap, msg/s (`MQTTD_MAX_PUBLISH_RATE`).
     pub max_publish_rate: Option<u64>,
     /// Per-client offline-queue depth (`MQTTD_MAX_QUEUED_MESSAGES`). Bounds **disk**
-    /// (the durable per-session queue), not the in-memory flow-control backlog.
+    /// (the durable per-session queue), not the in-memory flow-control backlog. On the
+    /// durable store or a data directory it also bounds what a slow persistent subscriber
+    /// keeps past its backlog, since that stays in its log (0041-T19).
     pub max_queued_messages: Option<u64>,
     /// Messages one online subscriber's **in-memory flow-control backlog** may hold
     /// before drop-oldest evicts (`MQTTD_MAX_BACKLOG_MESSAGES`, issue #241). Default
     /// 10 000 — the former hard-coded `MAX_BACKLOG`. Range `1..=10_000_000`; **0 is
     /// refused**, because ADR 0012 requires this structure be bounded and there is
     /// deliberately no "unbounded" setting. Bounds RAM, per subscriber, per node — never
-    /// disk.
+    /// disk. On the durable store or a data directory, a persistent session's messages
+    /// past it stay in its log and are read back as it catches up (0041-T19): only a
+    /// clean session, or any session on the in-memory store, drops its oldest.
     pub max_backlog_messages: Option<u64>,
     /// Accounted bytes one online subscriber's in-memory flow-control backlog may hold
     /// before drop-oldest evicts (`MQTTD_MAX_BACKLOG_BYTES`, issue #241). Unset = **off**,
     /// which is exactly the pre-#241 behaviour; if set, at least 4096. Bounds RAM, per
     /// subscriber, per node — never disk.
     ///
-    /// The eviction sheds messages that were already stored and already acked, so a value
-    /// below `max_packet_size` makes that shed routine rather than exceptional (startup
-    /// warns). `max_inflight_messages` is the loss-free lever.
+    /// For a clean session, or any session on the in-memory store, the eviction sheds
+    /// messages that were already acked, so a value below `max_packet_size` makes that shed
+    /// routine rather than exceptional (startup warns). A persistent session on the durable
+    /// store or a data directory reads back from its log instead (0041-T19).
+    /// `max_inflight_messages` is the loss-free lever.
     pub max_backlog_bytes: Option<u64>,
     /// Accounted bytes that may sit unwritten in one client's **outbound socket channel**
     /// before `QoS` 0 is shed (`MQTTD_MAX_OUTBOUND_BYTES`, issue #241). Unset = off; if

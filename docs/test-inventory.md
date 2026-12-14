@@ -1628,7 +1628,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1018 test(s)
+## `crates/mqttd/src/lib.rs` — 1042 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -1695,13 +1695,19 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `atomic_file::tests::a_new_file_is_private_and_a_lost_group_loses_its_bits` — only when `cfg(unix)`
 - `atomic_file::tests::a_planted_file_at_a_guessable_name_is_never_written_through` — only when `cfg(unix)`
 - `atomic_file::tests::the_mode_is_kept_and_a_new_file_gets_the_one_asked_for` — only when `cfg(unix)`
+- `backpressure::tests::a_backlog_of_only_unlogged_entries_admits_one_logged_entry_past_the_bound`
+- `backpressure::tests::an_empty_backlog_admits_an_entry_with_an_offset_whatever_its_size`
 - `backpressure::tests::an_entry_larger_than_the_whole_byte_cap_is_kept_so_delivery_progresses`
+- `backpressure::tests::an_entry_the_log_holds_is_never_evicted`
+- `backpressure::tests::an_entry_without_an_offset_makes_room_only_from_entries_without_one`
+- `backpressure::tests::logged_count_stays_exact_across_every_mutator`
 - `backpressure::tests::message_bytes_counts_topic_payload_and_forwarded_properties`
 - `backpressure::tests::packet_bytes_matches_message_bytes_for_a_publish`
 - `backpressure::tests::the_byte_bound_evicts_before_the_count_bound`
 - `backpressure::tests::the_byte_counter_equals_a_recomputed_sum_after_every_mutation`
 - `backpressure::tests::the_count_bound_still_bites_when_it_is_the_tighter_one`
 - `backpressure::tests::the_default_limits_are_todays_hard_coded_bound`
+- `backpressure::tests::with_nothing_to_read_back_from_the_queue_still_drops_its_oldest`
 - `backup::tests::a_duplicate_client_resolves_to_the_highest_token_whatever_the_file_order`
 - `backup::tests::a_newer_format_version_is_refused_naming_both_versions_and_the_writer_build`
 - `backup::tests::a_partial_restore_needs_the_explicit_opt_in_and_names_what_it_forfeits`
@@ -2232,6 +2238,24 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::queued_message_survives_while_its_interval_remains`
 - `hub::tests::quota_backlog_spills_to_store_on_persistent_detach`
 - `hub::tests::rap_does_not_invent_a_retain_flag_for_a_plain_publish`
+- `hub::tests::read_back::a_clean_start_takeover_ends_the_read_back_cursor`
+- `hub::tests::read_back::a_connection_lost_while_reading_back_loses_nothing`
+- `hub::tests::read_back::a_persistent_subscriber_past_its_backlog_bound_reads_back_from_its_log`
+- `hub::tests::read_back::a_read_back_caps_truncation_below_the_entry_left_in_the_log`
+- `hub::tests::read_back::a_read_back_page_is_sized_to_the_window`
+- `hub::tests::read_back::a_replay_page_wider_than_the_backlog_bound_loses_nothing`
+- `hub::tests::read_back::a_resume_replay_cut_by_the_bound_sheds_live_qos0`
+- `hub::tests::read_back::a_smaller_entry_after_a_refused_one_waits_behind_it`
+- `hub::tests::read_back::a_store_rejected_delivery_is_not_sent_ahead_of_the_unread_log`
+- `hub::tests::read_back::a_takeover_without_detach_does_not_send_the_old_backlog_twice`
+- `hub::tests::read_back::an_orphaned_qos2_identity_does_not_stall_a_cut_replay`
+- `hub::tests::read_back::an_unanswerable_refusal_is_not_sent_ahead_of_the_unread_log`
+- `hub::tests::read_back::an_unanswerable_refusal_queued_before_a_read_back_starts_is_not_sent_ahead_of_it`
+- `hub::tests::read_back::live_traffic_after_a_read_back_starts_waits_behind_it`
+- `hub::tests::read_back::past_the_queue_cap_the_log_drops_its_oldest_and_the_read_back_reads_past_the_gap`
+- `hub::tests::read_back::qos0_during_a_read_back_is_not_written_and_never_evicts_queued_qos1`
+- `hub::tests::read_back::the_byte_bound_on_a_durable_session_reads_back_instead_of_shedding`
+- `hub::tests::read_back::with_read_back_off_a_persistent_session_still_drops_its_oldest`
 - `hub::tests::receive_maximum_holds_excess_until_acked`
 - `hub::tests::received_retained_snapshot_replays_on_subscribe`
 - `hub::tests::recovery_wait_does_not_block_the_hub_loop`

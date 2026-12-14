@@ -727,6 +727,19 @@ impl Hub {
                     // (already counted at submit): an unanswerable refusal accepts
                     // loss by definition, and reordering is what nothing permits.
                     Submitted::Refused(_) => {
+                        // A cursor is reading this session's log (0041-T18/T19): a copy
+                        // with no place in it would overtake the unread tail, and
+                        // reordering is what nothing permits.
+                        if self.replays.contains_key(client) {
+                            self.note_delivery_dropped(
+                                client,
+                                "queue_full",
+                                &message,
+                                retain,
+                                message_expiry,
+                            );
+                            return DurableOutcome::Ok;
+                        }
                         if self
                             .append_lanes
                             .get(client)
@@ -753,8 +766,31 @@ impl Hub {
                     Submitted::Full => DurableOutcome::Failed,
                 };
             }
-            if persistent && self.replays.contains_key(client) {
-                return self.write_behind_replay(client, &message, message_expiry, gate);
+            if persistent {
+                match self.replays.get(client).map(|c| c.qos0) {
+                    Some(Qos0Mode::Write) => {
+                        return self.write_behind_replay(client, &message, message_expiry, gate);
+                    }
+                    // A cut resume replay (0041-T19): its unread tail can hold written
+                    // `QoS` 0, which a live one must not overtake. At-most-once permits
+                    // the drop.
+                    Some(Qos0Mode::Drop) => {
+                        if let Some(m) = &self.metrics {
+                            m.publish_dropped("backlog-overflow");
+                        }
+                        debug!(client = %client.0, topic = %message.topic,
+                               "shedding QoS 0 for a session reading back its log");
+                        self.note_delivery_dropped(
+                            client,
+                            "queue_full",
+                            &message,
+                            retain,
+                            message_expiry,
+                        );
+                        return DurableOutcome::Ok;
+                    }
+                    Some(Qos0Mode::Live) | None => {}
+                }
             }
             // No append owed (`QoS` 0, or a clean session). If earlier appends for
             // this SAME client are still in flight, a direct send would overtake
@@ -2211,11 +2247,14 @@ impl Hub {
     /// (#124) — the caller appends *before* calling, so the record already exists when
     /// the packet reaches the wire. It is tracked as owed here, whether the message goes
     /// out now or waits in the flow-control backlog, and released when the subscriber
-    /// acknowledges it.
+    /// acknowledges it. A message the backlog refuses (0041-T19) is not tracked: it stays
+    /// in the log, below a truncation ceiling, and is read back from there.
     ///
-    /// Returns whether a packet was queued on the connection (or parked in the
-    /// `QoS` > 0 backlog). `false` means the client is gone or a shed-legal `QoS` 0
-    /// was dropped — the caller must not count it `delivered`.
+    /// Returns whether a packet was queued on the connection, parked in the `QoS` > 0
+    /// backlog, or left in the log to be read back. `false` means the client is gone, a
+    /// shed-legal `QoS` 0 was dropped, or the backlog shed a message that has no copy in
+    /// the log — the caller must not count it `delivered`.
+    #[allow(clippy::too_many_lines)] // one send decision; the read-back arms (0041-T19) made it 125
     pub(super) fn send_to_client(
         &mut self,
         client: &ClientId,
@@ -2237,13 +2276,9 @@ impl Hub {
             return false;
         }
         // `QoS` 0 owes no acknowledgement, so a replayed one is settled the moment it is
-        // handed to the channel — only `QoS` > 0 becomes owed.
-        if let Some(offset) = offset.filter(|_| message.qos != QoS::AtMostOnce) {
-            self.inflight
-                .entry(client.clone())
-                .or_default()
-                .track(offset);
-        }
+        // handed to the channel — only `QoS` > 0 becomes owed, once it is sent or admitted
+        // to the backlog.
+        let owed = offset.filter(|_| message.qos != QoS::AtMostOnce);
         if message.qos == QoS::AtMostOnce {
             // QoS 0 is the only path with no other bound: the QoS 1/2 backlog is
             // capped in messages and bytes below, and Receive Maximum does not apply
@@ -2315,39 +2350,79 @@ impl Hub {
         // staged behind its off-loop outbound-id record, and sending fresh traffic
         // directly would overtake it — the backlog is the per-client ordering
         // buffer, and the record's completion drains it.
+        let keep_logged = self.backlog_read_back;
         let inf = self.inflight.entry(client.clone()).or_default();
         let must_queue = inf.quota_full() || !inf.backlog.is_empty() || inf.records_pending > 0;
         if must_queue {
-            // The backlog is bounded in messages AND bytes (ADR 0012, issue #241);
-            // drop-oldest at either bound so a stalled consumer cannot force unbounded
-            // memory. The byte bound may evict several entries for one arrival.
-            let evicted = inf.push_backlog(
+            // The backlog is bounded in messages AND bytes (ADR 0012, issue #241), so a
+            // stalled consumer cannot force unbounded memory. On a store that keeps the
+            // session's log, a message the log holds is never evicted: one that does not
+            // fit stays there and is read back (0041-T19). Otherwise drop-oldest at either
+            // bound; the byte bound may evict several entries for one arrival.
+            match inf.push_backlog(
                 BacklogEntry::new(message.clone(), retain, message_expiry, offset),
                 &limits,
-            );
-            if !evicted.is_empty() {
-                let bytes = inf.backlog.bytes();
-                for (e, _) in &evicted {
-                    if let Some(offset) = e.offset {
-                        inf.release(offset);
+                keep_logged,
+            ) {
+                Pushed::Admitted(evicted) => {
+                    if let Some(o) = owed {
+                        inf.track(o);
                     }
+                    if !evicted.is_empty() {
+                        let bytes = inf.backlog.bytes();
+                        for (e, _) in &evicted {
+                            if let Some(offset) = e.offset {
+                                inf.release(offset);
+                            }
+                            if let Some(m) = &self.metrics {
+                                m.publish_dropped("backlog-overflow");
+                            }
+                        }
+                        warn_backlog_eviction(client, &evicted, bytes, &limits);
+                        for (e, _) in &evicted {
+                            self.note_delivery_dropped(
+                                client,
+                                "queue_full",
+                                &e.message,
+                                e.retain,
+                                e.message_expiry,
+                            );
+                        }
+                        // Nothing will deliver the evicted messages, so their offsets no
+                        // longer hold the truncation point back.
+                        self.truncate_acked(client);
+                    }
+                }
+                Pushed::Refused(entry, bound) => {
+                    if let Some(o) = entry.offset {
+                        // In the log already: read it back from there, in order, as the
+                        // window frees.
+                        self.read_back_from(client, o);
+                        return true;
+                    }
+                    // No copy in the log, and making room would evict one that has: the
+                    // newest message is shed instead of an older one.
                     if let Some(m) = &self.metrics {
                         m.publish_dropped("backlog-overflow");
                     }
-                }
-                warn_backlog_eviction(client, &evicted, bytes, &limits);
-                for (e, _) in &evicted {
+                    warn!(
+                        client = %client.0,
+                        bound = bound.as_str(),
+                        cap_messages = limits.max_backlog_messages,
+                        cap_bytes = ?limits.max_backlog_bytes,
+                        topic = %message.topic,
+                        "flow-control backlog full of messages the session's log holds: \
+                         shed the newest message, which has no copy in the log"
+                    );
                     self.note_delivery_dropped(
                         client,
                         "queue_full",
-                        &e.message,
-                        e.retain,
-                        e.message_expiry,
+                        message,
+                        retain,
+                        message_expiry,
                     );
+                    return false;
                 }
-                // Nothing will deliver the evicted messages, so their offsets no longer
-                // hold the truncation point back.
-                self.truncate_acked(client);
             }
             // Quota free but the backlog holds a deferred delivery: retry the drain now,
             // in order — traffic is the retry clock, so a store that recovered gets the
@@ -2360,6 +2435,9 @@ impl Hub {
                 self.drain_backlog(client);
             }
         } else {
+            if let Some(o) = owed {
+                inf.track(o);
+            }
             let _ = self.send_qos_publish(client, tx, message, retain, message_expiry, offset);
         }
         true

@@ -35,7 +35,9 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Re-exported so the binary wires the hub's own bounds type (issue #241).
 pub use crate::backpressure::SubscriberLimits;
-use crate::backpressure::{message_bytes, packet_bytes, BacklogBound, BacklogEntry, BacklogQueue};
+use crate::backpressure::{
+    message_bytes, packet_bytes, BacklogBound, BacklogEntry, BacklogQueue, Pushed,
+};
 use bytes::Bytes;
 use mqtt_cluster::durable_plane::DurablePlane;
 use mqtt_cluster::peer::{ForwardVerdict, PeerMessage, RetainedWireEntry, PROTO_FORWARD_REACHED};
@@ -89,7 +91,9 @@ mod replay;
 use lanes::*;
 pub use lanes::{AppendJob, AppendThen, LaneJob, LaneOutcome, LaneWork};
 pub use qos2::{Qos2LaneOp, Qos2OpOutcome};
-use replay::{ReplayCursor, ReplayState, REPLAY_PAGE};
+#[cfg(test)]
+use replay::REPLAY_PAGE;
+use replay::{Qos0Mode, ReplayCursor, ReplayState};
 mod policy;
 pub use policy::BrownoutAxis;
 /// Relay streams (ADR 0005) held to the certificates they were admitted under (#1016).
@@ -1155,7 +1159,9 @@ struct Inflight {
     /// `QoS` > 0 messages waiting for quota; drained FIFO as PUBACK/PUBCOMP frees slots.
     ///
     /// Bounded in **both** messages and bytes by the operator's [`SubscriberLimits`]
-    /// (issue #241), drop-oldest at either bound (ADR 0012, policy unchanged). The
+    /// (issue #241). On a store that keeps the session's log, an entry the log holds is
+    /// never evicted: one that does not fit stays in the log and is read back
+    /// (0041-T19). Otherwise drop-oldest at either bound (ADR 0012). The
     /// running byte total lives inside [`BacklogQueue`] with private fields precisely so
     /// this 18 000-line module cannot mutate the queue without adjusting it.
     backlog: BacklogQueue,
@@ -1367,19 +1373,27 @@ impl Inflight {
         })
     }
 
-    /// Append to the flow-control backlog, evicting the oldest entries until BOTH the
-    /// message and the byte bound hold (drop-oldest, ADR 0012, issue #241). Returns the
-    /// evicted entries oldest-first with the bound that evicted each — the caller must
-    /// [`release`](Self::release) every offset, since nothing will deliver those
-    /// messages and an offset owed forever would stop the log ever being truncated.
+    /// Append to the flow-control backlog. With `keep_logged` (0041-T19) an entry the
+    /// session's log holds is never evicted, and an entry that would need one evicted is
+    /// [refused](Pushed::Refused) instead
+    /// ([`BacklogQueue::push_back_keeping_logged`]). Without it, the oldest entries are
+    /// evicted until BOTH the message and the byte bound hold (drop-oldest, ADR 0012,
+    /// issue #241), and the caller must [`release`](Self::release) every evicted offset,
+    /// since nothing will deliver those messages and an offset owed forever would stop
+    /// the log ever being truncated.
     ///
     /// The byte bound may evict several entries where the count bound evicts one.
     fn push_backlog(
         &mut self,
         entry: BacklogEntry,
         limits: &SubscriberLimits,
-    ) -> Vec<(BacklogEntry, BacklogBound)> {
-        self.backlog.push_back_capped(entry, limits)
+        keep_logged: bool,
+    ) -> Pushed {
+        if keep_logged {
+            self.backlog.push_back_keeping_logged(entry, limits)
+        } else {
+            Pushed::Admitted(self.backlog.push_back_capped(entry, limits))
+        }
     }
 }
 
@@ -3471,6 +3485,12 @@ pub struct Hub {
     /// (ADR 0041 §6), so this is never swapped mid-flight. `Default` is exactly the
     /// former hard-coded behaviour.
     subscriber_limits: SubscriberLimits,
+    /// Whether this hub's session store keeps a persistent session's log, so an entry
+    /// with a log offset that does not fit in the flow-control backlog can be left there
+    /// and read back instead of evicted (0041-T19). On for the durable cluster store and
+    /// the single-node data directory; off for the in-memory store, whose queue is RAM
+    /// that the backlog's bounds are there to limit (ADR 0041 decision 2).
+    backlog_read_back: bool,
     /// Test-only work counters (issue #613): the proof that removed per-publish
     /// work stays removed. `Arc` because [`run`](Self::run) consumes the hub by
     /// value, so a test takes its handle through [`probe`](Self::probe) first.
@@ -3864,6 +3884,7 @@ impl Hub {
                 ingress: None,
                 clock: crate::clock::system_clock(),
                 subscriber_limits: SubscriberLimits::default(),
+                backlog_read_back: false,
                 #[cfg(test)]
                 probe: std::sync::Arc::default(),
             },
@@ -4043,6 +4064,14 @@ impl Hub {
     /// queues that are already at it.
     pub fn set_subscriber_limits(&mut self, limits: SubscriberLimits) {
         self.subscriber_limits = limits;
+    }
+
+    /// Whether the session store keeps a persistent session's log for a read-back
+    /// (0041-T19): past the backlog bound, a message the log holds stays there and is
+    /// read back as the window frees, instead of the oldest being evicted. Startup-only,
+    /// like [`set_subscriber_limits`](Self::set_subscriber_limits).
+    pub fn set_backlog_read_back(&mut self, on: bool) {
+        self.backlog_read_back = on;
     }
 
     /// Replace the wall-clock source before [`run`](Self::run). Production uses the
@@ -6320,11 +6349,18 @@ impl Hub {
             // A takeover mid-replay: the old connection's cursor is superseded, and until
             // this replay has read something, truncation stops where it stands.
             self.replays.remove(&client);
-            self.inflight
-                .entry(client.clone())
-                .or_default()
-                .replay_ceiling = Some(0);
-            let pending = match self.store.pending(&client, 0, REPLAY_PAGE).await {
+            let inf = self.inflight.entry(client.clone()).or_default();
+            inf.replay_ceiling = Some(0);
+            // An attach that replaced a connection without its detach finds that
+            // connection's backlog still here. The entries the log holds are owed and the
+            // replay below reads them again; kept, they would go out twice (0041-T19).
+            let superseded = inf.backlog.retain_unlogged();
+            if superseded > 0 {
+                debug!(client = %client.0, superseded,
+                       "dropped the replaced connection's backlog entries the replay reads again");
+            }
+            let limit = self.page_limit(&client);
+            let pending = match self.store.pending(&client, 0, limit).await {
                 Ok(pending) => pending,
                 Err(error) => {
                     // The warm-up in `recover_once` is not a lock: the group's lease
@@ -6342,49 +6378,25 @@ impl Hub {
                     return;
                 }
             };
-            let full = pending.len() >= REPLAY_PAGE;
-            let mut state = ReplayState {
-                restored,
-                resumed_offsets,
-                revoked_grants,
-            };
-            let now = self.clock.now_epoch_secs();
-            let mut last = 0;
-            for qm in pending {
-                last = qm.offset;
-                self.replay_entry(&client, &outbound, &qm, now, &mut state);
-            }
-            if full {
-                // More than a page queued: read on, a page at a time. Live deliveries
-                // to this session are written meanwhile, and reached in order.
-                self.inflight
-                    .entry(client.clone())
-                    .or_default()
-                    .replay_ceiling = Some(last);
-                self.replays.insert(
-                    client.clone(),
-                    ReplayCursor {
-                        conn_id,
-                        after: last,
-                        reading: false,
-                        state,
+            // The page is applied under a cursor, as every later page is: a long queue,
+            // or a backlog bound that cuts the page (0041-T19), keeps it, and a short
+            // page that went out whole ends it.
+            self.replays.insert(
+                client.clone(),
+                ReplayCursor {
+                    conn_id,
+                    after: 0,
+                    reading: true,
+                    limit,
+                    qos0: Qos0Mode::Write,
+                    state: ReplayState {
+                        restored,
+                        resumed_offsets,
+                        revoked_grants,
                     },
-                );
-                self.truncate_acked(&client);
-                self.read_next_replay_page(&client);
-                return;
-            }
-            if let Some(inf) = self.inflight.get_mut(&client) {
-                inf.replay_ceiling = None;
-            }
-            if last > 0 {
-                debug!(client = %client.0, up_to = last, "replayed queued messages");
-                // Truncate only the entries this replay let go of — a `QoS` > 0
-                // message that went on the wire is truncated when the subscriber
-                // acknowledges it, not when it was sent (#124).
-                self.truncate_acked(&client);
-            }
-            self.finish_replay(&client, &outbound, state.restored);
+                },
+            );
+            self.apply_replay_page(&client, conn_id, &outbound, pending);
         }
     }
 
@@ -7737,6 +7749,11 @@ impl Hub {
         self.routing_changed();
         self.inflight.remove(client);
         self.session_expiry.remove(client);
+        // A clean-start takeover discards the session here, and its attach keeps a
+        // replay cursor only when it resumes: the old connection's cursor would otherwise
+        // hold every stored delivery of the new one (`append_done`) and keep write
+        // elision off for good (0041-T19).
+        self.replays.remove(client);
         // Hygiene, not correctness: a session discarded here owes no append, but a
         // set nothing shrank between lease moves would grow with session churn.
         self.misrouted.remove(client);
@@ -11108,6 +11125,7 @@ mod tests {
     mod pending_gauges;
     mod pkid_ahead;
     mod qos2_retirement;
+    mod read_back;
     mod remote_group_index;
     mod replay_dup;
     mod scaling_locality;
@@ -16413,12 +16431,16 @@ mod tests {
         };
         for i in 0..DEFAULT_MAX_BACKLOG_MESSAGES {
             assert!(
-                inf.push_backlog(entry(format!("t{i}")), &limits).is_empty(),
+                inf.push_backlog(entry(format!("t{i}")), &limits, false)
+                    .evicted()
+                    .is_empty(),
                 "no eviction under the cap"
             );
         }
         // At the cap, the next push evicts the oldest (t0) and stays bounded.
-        let evicted = inf.push_backlog(entry("overflow".into()), &limits);
+        let evicted = inf
+            .push_backlog(entry("overflow".into()), &limits, false)
+            .evicted();
         assert_eq!(
             evicted.len(),
             1,
