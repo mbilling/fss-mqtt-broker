@@ -1376,3 +1376,48 @@ to the probe. Withdrawn.
   `by_default_a_relayed_dead_is_checked_and_the_floor_is_two_and_a_half_seconds`.
 - The formation simulation can run a v1.2.0 node (its driver is this tree's; its state
   machine has both rules off) beside a current one; the reports have its rows.
+
+## Amendment (2026-12-14): an ordinary `Ack`, a relayed one and the address refresh look at the generation too (issue #1008)
+
+The 2026-10-13 amendment for #1002 made the last probe's `Ack` count only from the life
+held for the member. It left two paths blind to the generation, recorded under "What a
+duplicate node id looks like": an ordinary probe's `Ack` was matched on its sequence
+number alone, and every datagram from a known sender moved the member's SWIM address to
+its UDP source. Take a process under a member's id with a *lower* generation: a restart
+after the host's clock stepped back, or a second process given the same id. It kept the
+held life `Alive` for as long as it answered probes. The member's address followed that
+process, and the routing address stayed the held life's, because everything the process
+said about itself was dropped. Nothing noticed. When the routing address had changed,
+the peer link dialed a node that was not there, the member counted `Alive` without a
+link, and the hub's settle gate held acks for as long as that lasted.
+
+Three checks, all in `swim.rs`, with no wire change:
+
+- **The address refresh.** A datagram moves a member's address only if its
+  `from_generation` is not below the generation held for the member.
+- **The ordinary probe.** Its `Ack` counts only from the probe's target, in a life not
+  below the one held. A later life has already been adopted by `handle` by then.
+- **The relay.** A relay passes on an `IndirectAck` only for the target's own answer,
+  under the same rule. The requester clears its probe on an `IndirectAck` by the
+  target's name alone, so without this an earlier life's answer would have kept the
+  held life `Alive` there through indirect probes. A rejected relay probe is forgotten,
+  as an answered one is.
+
+The `from == target` half of both checks also covers a target's old address answered by
+another node.
+
+So a held life that only an earlier life answers for goes through suspicion like any
+member that stopped answering. It is declared `Dead` and pruned, and the process that is
+there is admitted at the generation and addresses it actually has
+(`an_ordinary_probe_answered_by_an_earlier_life_is_not_answered`,
+`a_relay_does_not_vouch_for_an_earlier_life_or_another_node`).
+
+**The cost, accepted as the issue proposed it.** A node restarted after its clock
+stepped back now costs one false-`Dead` cycle of about 35 s, every time. Before, it
+cost nothing as long as its routing address did not change. A persisted generation, so
+that a restart always counts higher, would remove the cause. It is not built.
+
+**What a duplicate node id looks like now.** Two processes under one id are held at the
+higher generation, as before. The lower one no longer keeps the member `Alive` and no
+longer moves its address. When the higher process is gone, the member goes `Dead` even
+while the lower one runs, and the lower one is then learned as what it is.

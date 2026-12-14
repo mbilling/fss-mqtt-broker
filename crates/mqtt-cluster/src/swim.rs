@@ -1878,7 +1878,14 @@ impl Swim {
         let mut first_contact = false;
         if from_id != self.local {
             if let Some(m) = self.members.get_mut(&from_id) {
-                if m.addr != msg.from_addr && !unroutable(&msg.from_addr) {
+                // Not from an EARLIER life (issue #1008): a process under this id with
+                // a lower generation (a restart after the host's clock stepped back,
+                // or a second process given the same id) is not the member held, and
+                // its source address would point every probe of the held life at it.
+                if m.addr != msg.from_addr
+                    && !unroutable(&msg.from_addr)
+                    && msg.from_generation >= m.generation
+                {
                     m.addr.clone_from(&msg.from_addr);
                 }
                 // A datagram from a NEWER LIFE of a known member is itself proof that
@@ -2045,9 +2052,13 @@ impl Swim {
         if self.on_confirm_ack(from, generation, seq, now, out) {
             return;
         }
-        // Direct ack for our own probe?
+        // Direct ack for our own probe? Only the target's own answer, from the life
+        // held for it (issue #1008): an earlier life's `Ack` is not, for the reason
+        // `on_confirm_ack` gives. Unanswered, the held life goes through suspicion and
+        // the last probe like any member that stopped answering, and the process that
+        // is there is learned afresh once it is pruned.
         if let Some(p) = &self.probe {
-            if p.seq == seq {
+            if p.seq == seq && *from == p.target && self.answers_as_held(from, generation) {
                 let target = p.target.clone();
                 self.probe = None;
                 self.lower_awareness(); // a clean round (ADR 0016 §2)
@@ -2058,8 +2069,13 @@ impl Swim {
                 return;
             }
         }
-        // Ack for a probe we relayed on someone's behalf?
+        // Ack for a probe we relayed on someone's behalf? Vouched for by the same rule:
+        // the requester clears its probe on our `IndirectAck` by the target's name
+        // alone, so an earlier life's answer relayed here would keep it `Alive` there.
         if let Some((requester, target)) = self.relays.remove(&seq) {
+            if target != *from || !self.answers_as_held(from, generation) {
+                return;
+            }
             let reply = self.message(Kind::IndirectAck {
                 target: target.0.clone(),
             });
@@ -2068,6 +2084,16 @@ impl Swim {
                 msg: reply,
             });
         }
+    }
+
+    /// Whether a datagram from `from` in life `generation` speaks for the member held
+    /// under that id (issue #1008): not from an earlier life. A later one has already
+    /// been adopted by `handle` before an `Ack` is looked at, and an id this node holds
+    /// nothing about has nothing to contradict.
+    fn answers_as_held(&self, from: &NodeId, generation: u64) -> bool {
+        self.members
+            .get(from)
+            .is_none_or(|m| generation >= m.generation)
     }
 
     /// Push our entire view (including ourselves) into the gossip buffer.
@@ -4008,6 +4034,149 @@ mod tests {
             .find(|m| m.id.0 == "b")
             .expect("re-learned");
         assert_eq!((b.state, b.generation), (MemberState::Alive, 3));
+    }
+
+    /// A datagram from the process that answers under `b`'s id at a LOWER generation
+    /// than the one held (3 against 5), from where it actually is: `b:2`.
+    fn from_earlier_b(kind: Kind) -> Message {
+        Message {
+            from_addr: "b:2".into(),
+            from_peer_addr: peer_addr_of("b:2"),
+            ..m_of_life("b", 3, kind, vec![])
+        }
+    }
+
+    /// `b` held `Alive` in life 5 at `b:1`.
+    fn holding_b_in_life_5(s: &mut Swim) {
+        let held = Update {
+            generation: 5,
+            ..alive_update("b", "b:1", 0)
+        };
+        s.apply_update(&held, 0, &mut Vec::new());
+    }
+
+    /// Issue #1008 — an ORDINARY probe is answered only by the life held for the member,
+    /// and an earlier life's datagrams do not move its address. `b` is held `Alive` in
+    /// life 5 at `b:1` when a process under its id with a LOWER generation answers every
+    /// probe from `b:2`: a restart after the host's clock stepped back, which also moved
+    /// it. Those acks used to keep life 5 `Alive` for good, with its address following
+    /// the process and life 5's routing address never updated, so the peer link went on
+    /// dialing a node that is not there. Now life 5 goes through suspicion like any
+    /// member that stopped answering, is declared `Dead` and pruned, and the process
+    /// that is there is learned at the generation and addresses it actually has.
+    #[test]
+    fn an_ordinary_probe_answered_by_an_earlier_life_is_not_answered() {
+        let cfg = fast_cfg();
+        let first_probe = |s: &mut Swim| {
+            (0..1_000u64)
+                .step_by(10)
+                .find_map(|t| ping_seq(&s.tick(t)).map(|seq| (t, seq)))
+                .expect("a probe of b")
+        };
+
+        // The control: the held life answers, and the probe is answered. Another node
+        // answering from the address b is probed at does not.
+        let mut s = node_with("a", "a:1", cfg.clone());
+        holding_b_in_life_5(&mut s);
+        let (t, seq) = first_probe(&mut s);
+        s.handle(m("c", "b:1", Kind::Ack { seq }, vec![]), t + 1);
+        assert!(s.probe.is_some(), "another node's Ack answered b's probe");
+        s.handle(m_of_life("b", 5, Kind::Ack { seq }, vec![]), t + 1);
+        assert!(s.probe.is_none(), "the held life's Ack answers the probe");
+
+        // The earlier life answers every probe, and is never taken for life 5.
+        let mut s = node_with("a", "a:1", cfg.clone());
+        holding_b_in_life_5(&mut s);
+        let (t, seq) = first_probe(&mut s);
+        s.handle(from_earlier_b(Kind::Ack { seq }), t + 1);
+        assert!(
+            s.probe.is_some(),
+            "an earlier life's Ack answered the probe"
+        );
+        let mut now = t + 1;
+        let dead_at = loop {
+            now += 10;
+            let out = s.tick(now);
+            if let Some(seq) = ping_seq(&out) {
+                s.handle(from_earlier_b(Kind::Ack { seq }), now + 1);
+            }
+            let b = s.members().into_iter().find(|m| m.id.0 == "b");
+            let b = b.expect("b is held until it is pruned");
+            assert_eq!(
+                b.addr, "b:1",
+                "an earlier life moved the held life's address"
+            );
+            assert_eq!(b.generation, 5);
+            if b.state == MemberState::Dead {
+                break now;
+            }
+            assert!(
+                now < t + 10 * cfg.suspicion_timeout_ms,
+                "life 5 is still {:?}: the earlier life's acks kept it",
+                b.state
+            );
+        };
+
+        // Pruned, then learned as the process that is there.
+        let pruned_at = dead_at + cfg.dead_ttl_ms + 10;
+        s.tick(pruned_at);
+        assert_eq!(member_state(&s, "b"), None, "life 5's tombstone is pruned");
+        s.handle(from_earlier_b(Kind::Sync), pruned_at + 1);
+        let b = s
+            .members()
+            .into_iter()
+            .find(|m| m.id.0 == "b")
+            .expect("re-learned");
+        assert_eq!(
+            (b.state, b.generation, b.addr.as_str(), b.peer_addr.as_str()),
+            (MemberState::Alive, 3, "b:2", "b:2-peer")
+        );
+    }
+
+    /// Issue #1008 — a relay vouches only for the life it holds. The requester clears
+    /// its probe on an `IndirectAck` by the target's name alone, so a relay that passed
+    /// on an earlier life's answer would keep the held life `Alive` at the requester
+    /// exactly as a direct `Ack` used to. Nor does an `Ack` from another id count: an
+    /// address the target left can be answered by somebody else.
+    #[test]
+    fn a_relay_does_not_vouch_for_an_earlier_life_or_another_node() {
+        let relayed = |answer: fn(u64) -> Message| {
+            let mut r = node("r", "r:1", &[]);
+            holding_b_in_life_5(&mut r);
+            let asked = r.handle(
+                m(
+                    "a",
+                    "a:1",
+                    Kind::PingReq {
+                        target: "b".into(),
+                        target_addr: "b:1".into(),
+                    },
+                    vec![],
+                ),
+                10,
+            );
+            let seq = ping_seq(&asked).expect("the relay probes b");
+            let out = r.handle(answer(seq), 11);
+            let vouched = sends(&out)
+                .iter()
+                .any(|(to, msg)| *to == "a:1" && matches!(msg.kind, Kind::IndirectAck { .. }));
+            (vouched, r.relays.is_empty())
+        };
+        assert_eq!(
+            relayed(|seq| m_of_life("b", 5, Kind::Ack { seq }, vec![])),
+            (true, true),
+            "the held life's answer is passed on"
+        );
+        assert_eq!(
+            relayed(|seq| from_earlier_b(Kind::Ack { seq })),
+            (false, true),
+            "an earlier life's answer is not passed on, and the relay forgets the probe"
+        );
+        assert_eq!(
+            relayed(|seq| m("c", "b:1", Kind::Ack { seq }, vec![])),
+            (false, true),
+            "another node's answer is not passed on"
+        );
     }
 
     /// A `Suspect` claim at a higher incarnation, arriving while the last probe is out,

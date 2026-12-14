@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 455 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 457 test(s)
 
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
@@ -661,6 +661,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim::tests::a_pruned_member_whose_greeting_goes_unanswered_is_confirmed_gone`
 - `swim::tests::a_receiver_learns_a_peers_gossiped_failure_domain`
 - `swim::tests::a_reflected_datagram_from_ourselves_is_ignored`
+- `swim::tests::a_relay_does_not_vouch_for_an_earlier_life_or_another_node`
 - `swim::tests::a_relay_poisoned_record_heals_on_first_direct_contact`
 - `swim::tests::a_relayed_dead_about_a_member_that_answers_is_not_adopted`
 - `swim::tests::a_relayed_dead_about_a_silent_member_is_adopted_when_its_probe_runs_out`
@@ -681,6 +682,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim::tests::a_tombstone_is_pruned_after_its_ttl_and_the_id_can_rejoin`
 - `swim::tests::address_change_at_higher_incarnation_is_adopted`
 - `swim::tests::an_ack_from_an_earlier_life_does_not_answer_the_last_probe`
+- `swim::tests::an_ordinary_probe_answered_by_an_earlier_life_is_not_answered`
 - `swim::tests::an_unacquainted_seed_is_re_greeted_until_it_answers`
 - `swim::tests::an_unlabelled_relay_does_not_erase_a_known_domain`
 - `swim::tests::an_unroutable_self_claim_cannot_overwrite_a_source_learned_address`
