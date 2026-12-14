@@ -622,8 +622,12 @@ works like this:
 - It lets an entry without an offset evict from the front only entries without one. If it
   could make room only by evicting one with an offset, it refuses it and evicts nothing.
 
-The in-memory store keeps the old rule (`Hub::set_backlog_read_back`, set per store arm in
-`main.rs`). Its queue is RAM, which the backlog bounds are there to limit.
+Which rule applies is a setting, `limits.backlog_overflow` (`MQTTD_BACKLOG_OVERFLOW`):
+`read-back` or `drop-oldest` (`Hub::set_backlog_read_back`, set per store arm in `main.rs`).
+Unset, it is `read-back` on the durable store and a data directory, and `drop-oldest` on the
+in-memory store, whose log is RAM, which the backlog bounds are there to limit. `read-back`
+on the in-memory store holds a slow session's surplus in memory, up to
+`max_queued_messages` per session. A clean session has no log and always drops its oldest.
 
 **A refused entry is read back.** It stays in the log, untracked, and a truncation ceiling
 just below it is set in the same dispatch. A cursor then reads the log from that entry by the
@@ -663,12 +667,16 @@ in-flight quota, plus the backlog bound, plus one, and at most 1,000.
 - A durable `QoS` 2 identity at or below what a continuing cursor has read, but matched to
   nothing, is now handled as an orphan at once. Before, it waited for the end of the replay
   and held a slot of the quota that the replay was waiting on.
+- The in-memory store's `pending()` scanned the session's whole queue for each page. The
+  queue is in offset order, so a page now starts at a binary search.
 
 **What an operator sees.** A persistent session on a store with a log no longer counts
 `publish_dropped{reason="backlog-overflow"}` at either backlog bound. It counts
 `mqttd_backlog_read_back_total` each time a read-back starts. Its surplus is in the log, so
-the store's queue cap (`MQTTD_MAX_QUEUED_MESSAGES`, drop-oldest by default) is now the bound
-for a slow durable subscriber, not the 10,000-entry backlog. Past that cap, the log drops its
+the store's queue cap is now the bound for a slow durable subscriber, not the 10,000-entry
+backlog: `MQTTD_MAX_QUEUED_MESSAGES` (drop-oldest by default) on a data directory and the
+in-memory store, and `QueueLimits::default()`'s fixed 100,000 on the durable cluster until
+T20 wires the setting there. Past that cap, the log drops its
 oldest (`queue-overflow`) and the read-back reads past the gap.
 
 `backlog-overflow` now counts the following:
@@ -689,12 +697,11 @@ oldest (`queue-overflow`) and the read-back reads past the gap.
 - Each page is read whole and the part past the cut is thrown away. A page is transient
   memory of up to its entry count × `MQTTD_MAX_PACKET_SIZE`. Reading by bytes needs a
   byte-capped `pending()`.
-- The in-memory store's `pending()` scans the session's whole queue for each page.
 
-For the maintainer:
+Decided by the maintainer (2026-12-14):
 
-- the memory-store gate;
-- shedding `QoS` 0 during a cut resume replay, where T18 wrote it;
-- the `$share` behaviour.
+- read-back or drop-oldest is a choice, and unset the in-memory store drops its oldest
+  (`limits.backlog_overflow`, above);
+- shedding live `QoS` 0 during a cut resume replay, where T18 wrote it, is accepted.
 
-T20 and T21 are still to be decided.
+Still open: the `$share` behaviour, and T20 and T21.

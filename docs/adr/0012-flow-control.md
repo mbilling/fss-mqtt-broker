@@ -91,8 +91,8 @@ released only at PUBCOMP, matching the spec's "until PUBCOMP" rule.
   is that a consumer lagging past the cap loses its oldest held messages (logged).
   *(Since 0041-T19, a persistent session on a store that keeps its log loses nothing at
   the cap: what does not fit stays in the log and is read back as the window frees. Only
-  a session with nothing to read back from, clean or on the in-memory store, still drops
-  its oldest. [ADR 0041](0041-resource-governance.md), amendment of 2026-12-14.)*
+  a clean session, or by default one on the in-memory store (`limits.backlog_overflow`
+  chooses), still drops its oldest. [ADR 0041](0041-resource-governance.md), amendment of 2026-12-14.)*
 
   **As delivered (issue #241):** the bound is now **two operator-set dimensions**
   rather than the hard-coded `MAX_BACKLOG` constant —

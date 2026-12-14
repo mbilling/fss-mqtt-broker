@@ -1003,9 +1003,10 @@ pub struct Limits {
     /// Per-client publish-rate cap, msg/s (`MQTTD_MAX_PUBLISH_RATE`).
     pub max_publish_rate: Option<u64>,
     /// Per-client offline-queue depth (`MQTTD_MAX_QUEUED_MESSAGES`). Bounds **disk**
-    /// (the durable per-session queue), not the in-memory flow-control backlog. On the
-    /// durable store or a data directory it also bounds what a slow persistent subscriber
-    /// keeps past its backlog, since that stays in its log (0041-T19).
+    /// (the durable per-session queue), not the in-memory flow-control backlog. On a data
+    /// directory it also bounds what a slow persistent subscriber keeps past its backlog,
+    /// since that stays in its log (0041-T19). The clustered durable store does not read
+    /// it yet and holds a fixed 100,000 drop-oldest (0041-T20).
     pub max_queued_messages: Option<u64>,
     /// Messages one online subscriber's **in-memory flow-control backlog** may hold
     /// before drop-oldest evicts (`MQTTD_MAX_BACKLOG_MESSAGES`, issue #241). Default
@@ -1014,19 +1015,31 @@ pub struct Limits {
     /// deliberately no "unbounded" setting. Bounds RAM, per subscriber, per node — never
     /// disk. On the durable store or a data directory, a persistent session's messages
     /// past it stay in its log and are read back as it catches up (0041-T19): only a
-    /// clean session, or any session on the in-memory store, drops its oldest.
+    /// clean session, or by default any session on the in-memory store, drops its oldest
+    /// (`backlog_overflow` chooses).
     pub max_backlog_messages: Option<u64>,
     /// Accounted bytes one online subscriber's in-memory flow-control backlog may hold
     /// before drop-oldest evicts (`MQTTD_MAX_BACKLOG_BYTES`, issue #241). Unset = **off**,
     /// which is exactly the pre-#241 behaviour; if set, at least 4096. Bounds RAM, per
     /// subscriber, per node — never disk.
     ///
-    /// For a clean session, or any session on the in-memory store, the eviction sheds
-    /// messages that were already acked, so a value below `max_packet_size` makes that shed
-    /// routine rather than exceptional (startup warns). A persistent session on the durable
-    /// store or a data directory reads back from its log instead (0041-T19).
+    /// For a clean session, or by default any session on the in-memory store, the eviction
+    /// sheds messages that were already acked, so a value below `max_packet_size` makes that
+    /// shed routine rather than exceptional (startup warns). A persistent session on the
+    /// durable store or a data directory reads back from its log instead (0041-T19,
+    /// `backlog_overflow` chooses).
     /// `max_inflight_messages` is the loss-free lever.
     pub max_backlog_bytes: Option<u64>,
+    /// What a persistent session's flow-control backlog does at `max_backlog_messages` or
+    /// `max_backlog_bytes` (`MQTTD_BACKLOG_OVERFLOW`, ADR 0041 0041-T19): `drop-oldest`
+    /// evicts its oldest message, already acknowledged to its publisher, and the log
+    /// truncates it; `read-back` leaves what does not fit in the session's log and reads
+    /// it back in order as the subscriber catches up, so the surplus counts against the
+    /// store's queue cap instead (`max_queued_messages`; a fixed 100,000 on the clustered
+    /// store until 0041-T20). Unset = `read-back` on the durable store and a data
+    /// directory, `drop-oldest` on the in-memory store, where the log is RAM. A clean
+    /// session has no log to read back from and always drops its oldest.
+    pub backlog_overflow: Option<String>,
     /// Accounted bytes that may sit unwritten in one client's **outbound socket channel**
     /// before `QoS` 0 is shed (`MQTTD_MAX_OUTBOUND_BYTES`, issue #241). Unset = off; if
     /// set, at least 4096. The fixed 10 000-packet cap applies either way. Only the
@@ -1134,6 +1147,7 @@ impl Default for Limits {
             max_queued_messages: None,
             max_backlog_messages: None,
             max_backlog_bytes: None,
+            backlog_overflow: None,
             max_outbound_bytes: None,
             max_inflight_messages: None,
             write_stall_keepalives: None,
@@ -1798,6 +1812,9 @@ impl Config {
         on!("MQTTD_MAX_BACKLOG_BYTES", v, {
             self.limits.max_backlog_bytes = Some(num("MQTTD_MAX_BACKLOG_BYTES", &v)?);
         });
+        on!("MQTTD_BACKLOG_OVERFLOW", v, {
+            self.limits.backlog_overflow = Some(v);
+        });
         on!("MQTTD_MAX_OUTBOUND_BYTES", v, {
             self.limits.max_outbound_bytes = Some(num("MQTTD_MAX_OUTBOUND_BYTES", &v)?);
         });
@@ -2222,6 +2239,13 @@ impl Config {
             if p != "drop-oldest" && p != "reject-newest" {
                 return Err(ConfigError::Invalid(format!(
                     "limits.queue_overflow must be \"drop-oldest\" or \"reject-newest\", got {p:?}"
+                )));
+            }
+        }
+        if let Some(p) = &self.limits.backlog_overflow {
+            if p != "drop-oldest" && p != "read-back" {
+                return Err(ConfigError::Invalid(format!(
+                    "limits.backlog_overflow must be \"drop-oldest\" or \"read-back\", got {p:?}"
                 )));
             }
         }
@@ -2651,6 +2675,7 @@ pub const ENV_VARS: &[&str] = &[
     "MQTTD_MAX_QUEUED_MESSAGES",
     "MQTTD_MAX_BACKLOG_MESSAGES",
     "MQTTD_MAX_BACKLOG_BYTES",
+    "MQTTD_BACKLOG_OVERFLOW",
     "MQTTD_MAX_OUTBOUND_BYTES",
     "MQTTD_MAX_INFLIGHT_MESSAGES",
     "MQTTD_WRITE_STALL_KEEPALIVES",
@@ -3476,6 +3501,14 @@ mod tests {
     fn a_bad_enum_value_is_rejected() {
         assert!(Config::from_toml("[cluster.swim]\nsigned = \"maybe\"\n").is_err());
         assert!(Config::from_toml("[limits]\nqueue_overflow = \"drop-middle\"\n").is_err());
+        assert!(Config::from_toml("[limits]\nbacklog_overflow = \"reject-newest\"\n").is_err());
+        for ok in ["drop-oldest", "read-back"] {
+            let cfg = Config::from_toml(&format!(
+                "[limits]\nbacklog_overflow = \"{ok}\"\n[durable]\nallow_ephemeral = true\n"
+            ))
+            .expect("a valid backlog_overflow");
+            assert_eq!(cfg.limits.backlog_overflow.as_deref(), Some(ok));
+        }
         assert!(Config::from_toml(
             "[limits]\nqueue_overflow = \"reject-newest\"\n[durable]\nallow_ephemeral = true\n"
         )
@@ -3868,6 +3901,7 @@ mod tests {
             // Enums: any valid, non-default (default None) member.
             "MQTTD_SWIM_SIGNED" | "MQTTD_SWIM_REPLAY" => "require",
             "MQTTD_QUEUE_OVERFLOW" => "reject-newest",
+            "MQTTD_BACKLOG_OVERFLOW" => "read-back",
             "MQTTD_INGRESS_OVERLOAD" => "shed-qos0",
             "MQTTD_MTLS_IDENTITY_SOURCE" => "san-dns",
             // Default is "members" (ADR 0073), so only the escape hatch *changes* it.
@@ -4161,8 +4195,9 @@ mod tests {
             // plus MQTTD_HUB_HANDOFF_WAKE (ADR 0093 D4),
             // plus MQTTD_HUB_HANDOFF_INFLIGHT (ADR 0093 D3),
             // plus MQTTD_HUB_YIELD_DEEP (ADR 0093 Amendment 3),
-            // plus MQTTD_OIDC_REQUIRE_AT_JWT (ADR 0050, the 2026-11-19 amendment).
-            136,
+            // plus MQTTD_OIDC_REQUIRE_AT_JWT (ADR 0050, the 2026-11-19 amendment),
+            // plus MQTTD_BACKLOG_OVERFLOW (ADR 0041, 0041-T19).
+            137,
             "the MQTTD_* surface changed — update ENV_VARS"
         );
         // Issue #239: MQTTD_MIN_REPLICAS was wired in `overlay_from` but never

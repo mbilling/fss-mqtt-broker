@@ -987,16 +987,16 @@ impl SessionStore for MemorySessionStore {
         after: Offset,
         limit: usize,
     ) -> Result<Vec<QueuedMessage>, StorageError> {
+        // The queue is in offset order: `enqueue` appends a rising offset and eviction and
+        // `ack` pop the front. So a page starts at a binary search, not a scan of the
+        // whole queue, which a replay reading it a page at a time would repeat for every
+        // page (0041-T19).
         Ok(self
             .lock()
             .get(client)
             .map(|e| {
-                e.queue
-                    .iter()
-                    .filter(|m| m.offset > after)
-                    .take(limit)
-                    .cloned()
-                    .collect()
+                let start = e.queue.partition_point(|m| m.offset <= after);
+                e.queue.range(start..).take(limit).cloned().collect()
             })
             .unwrap_or_default())
     }
@@ -1491,7 +1491,7 @@ impl RetainedStore for MemoryRetainedStore {
 mod tests {
     use super::{
         Enqueued, InboundSighting, MemoryRetainedStore, MemorySessionStore, Offset, OverflowPolicy,
-        QueueLimits, RetainedStore, SessionClaim, SessionStore, StorageError,
+        QueueLimits, QueuedMessage, RetainedStore, SessionClaim, SessionStore, StorageError,
     };
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -1653,6 +1653,34 @@ mod tests {
             seen.extend(page.into_iter().map(|m| m.offset));
         }
         assert_eq!(seen, vec![1, 2, 3, 4, 5]);
+    }
+
+    /// A page starts after `after` wherever the front of the queue now is: eviction
+    /// and `ack` leave a gap below it, and `after` can point into that gap, at the
+    /// front, or past the end.
+    #[tokio::test]
+    async fn pending_starts_after_the_gap_eviction_and_ack_leave() {
+        let store = MemorySessionStore::with_limits(QueueLimits {
+            max_messages: 4,
+            overflow: OverflowPolicy::DropOldest,
+        });
+        let c = cid("client");
+        store.ensure_session(&c).await.unwrap();
+        for _ in 0..10 {
+            store.enqueue(&c, &msg("a", b"x")).await.unwrap();
+        }
+        let offsets =
+            |page: Vec<QueuedMessage>| page.into_iter().map(|m| m.offset).collect::<Vec<_>>();
+        assert_eq!(
+            offsets(store.pending(&c, 0, 10).await.unwrap()),
+            [7, 8, 9, 10]
+        );
+        assert_eq!(offsets(store.pending(&c, 3, 2).await.unwrap()), [7, 8]);
+        assert_eq!(offsets(store.pending(&c, 8, 10).await.unwrap()), [9, 10]);
+        store.ack(&c, 8).await.unwrap();
+        assert_eq!(offsets(store.pending(&c, 0, 10).await.unwrap()), [9, 10]);
+        assert!(store.pending(&c, 10, 10).await.unwrap().is_empty());
+        assert!(store.pending(&c, 99, 10).await.unwrap().is_empty());
     }
 
     /// Subscriptions are replaced wholesale and survive until the session is

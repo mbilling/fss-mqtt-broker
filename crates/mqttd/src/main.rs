@@ -2518,6 +2518,7 @@ async fn start_hub(
         // there is no data dir.
         let shared_retained = shared_memory_retained(config, retained_handle.as_ref());
         let members = config.durable.ownership_domain == OwnershipDomain::Members;
+        let read_back = backlog_read_back(config, true);
         let hub_tx = start_shards(
             config,
             cluster_configured,
@@ -2538,8 +2539,9 @@ async fn start_hub(
                 hub.set_ownership_domain(ownership_domain_all.clone(), members);
                 hub.attach_durable_plane(plane.clone());
                 // The replicated log keeps a persistent session's messages: past the
-                // backlog bound they are read back from it (ADR 0041 decision 2).
-                hub.set_backlog_read_back(true);
+                // backlog bound they are read back from it unless configured otherwise
+                // (ADR 0041 decision 2, `limits.backlog_overflow`).
+                hub.set_backlog_read_back(read_back);
                 // Durable retained (ADR 0037): retained mutations also commit through the
                 // topic's group lease-owner, so retained state converges instead of
                 // diverging.
@@ -2575,6 +2577,7 @@ async fn start_hub(
         // precisely so a knob cannot be wired into two of the three); the local binding stays
         // because this arm returns the retained handle for the backup exporter (#249).
         let retained = persistent_retained(&dir)?; // ADR 0018 phase 4
+        let read_back = backlog_read_back(config, true);
         let hub_tx = start_shards(
             config,
             cluster_configured,
@@ -2593,8 +2596,9 @@ async fn start_hub(
             |hub| {
                 hub.attach_retained_store(retained.clone());
                 // The on-disk log keeps a persistent session's messages: past the backlog
-                // bound they are read back from it (ADR 0041 decision 2).
-                hub.set_backlog_read_back(true);
+                // bound they are read back from it unless configured otherwise (ADR 0041
+                // decision 2, `limits.backlog_overflow`).
+                hub.set_backlog_read_back(read_back);
             },
         )?;
         Ok((hub_tx, store, Some(retained), None, None))
@@ -2603,6 +2607,7 @@ async fn start_hub(
             queue_limits_from_config(config)?,
         ));
         let shared_retained = shared_memory_retained(config, None);
+        let read_back = backlog_read_back(config, false);
         let hub_tx = start_shards(
             config,
             cluster_configured,
@@ -2622,6 +2627,10 @@ async fn start_hub(
                 if let Some(retained) = &shared_retained {
                     hub.attach_retained_store(retained.clone());
                 }
+                // The log is RAM here: drop-oldest unless `limits.backlog_overflow` asks
+                // for read-back, which holds a slow subscriber's surplus in memory up to
+                // `limits.max_queued_messages` per session (ADR 0041, 2026-12-14).
+                hub.set_backlog_read_back(read_back);
             },
         )?;
         Ok((hub_tx, store, None, None, None))
@@ -3214,6 +3223,22 @@ async fn start_admin(
         state,
     ));
     Ok(())
+}
+
+/// Whether a persistent session past its backlog bound reads back from its log
+/// (`limits.backlog_overflow`, ADR 0041 0041-T19) on a store arm whose default is
+/// `default`. `validate()` already constrains the value to drop-oldest|read-back.
+fn backlog_read_back(config: &Config, default: bool) -> bool {
+    let on = match config.limits.backlog_overflow.as_deref() {
+        Some("read-back") => true,
+        Some("drop-oldest") => false,
+        _ => default,
+    };
+    info!(
+        backlog_overflow = if on { "read-back" } else { "drop-oldest" },
+        "persistent sessions past the flow-control backlog bound"
+    );
+    on
 }
 
 fn queue_limits_from_config(config: &Config) -> Result<QueueLimits, Box<dyn std::error::Error>> {
@@ -6663,9 +6688,10 @@ impl StopSignals {
 #[cfg(test)]
 mod tests {
     use super::{
-        accept_backoff, hub, identity_source_from_config, positive_cap, queue_limits_from_config,
-        requires_restart, resolve_write_floor, runtime_precheck, subscriber_limits_from_config,
-        unknown_flags, watched_policy_paths, wire_limits_from_config, WriteFloor,
+        accept_backoff, backlog_read_back, hub, identity_source_from_config, positive_cap,
+        queue_limits_from_config, requires_restart, resolve_write_floor, runtime_precheck,
+        subscriber_limits_from_config, unknown_flags, watched_policy_paths,
+        wire_limits_from_config, WriteFloor,
     };
     use mqtt_config::{Config, MinReplicas};
     use mqtt_storage::OverflowPolicy;
@@ -6993,6 +7019,23 @@ mod tests {
         // A zero publish rate is a hard error, not a silent unlimited.
         cfg.limits.max_publish_rate = Some(0);
         assert!(wire_limits_from_config(&cfg).is_err());
+    }
+
+    /// The maintainer's 2026-12-14 decision: read-back or drop-oldest is a choice, and
+    /// each store arm has its own default (read-back where the log is on disk or
+    /// replicated, drop-oldest where it is RAM).
+    #[test]
+    fn backlog_overflow_defaults_per_store_arm_and_an_explicit_value_wins() {
+        let mut cfg = Config::default();
+        assert!(
+            backlog_read_back(&cfg, true),
+            "durable and data-directory default"
+        );
+        assert!(!backlog_read_back(&cfg, false), "in-memory default");
+        cfg.limits.backlog_overflow = Some("read-back".to_string());
+        assert!(backlog_read_back(&cfg, false));
+        cfg.limits.backlog_overflow = Some("drop-oldest".to_string());
+        assert!(!backlog_read_back(&cfg, true));
     }
 
     #[test]

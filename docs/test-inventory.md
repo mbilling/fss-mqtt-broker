@@ -1440,7 +1440,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `value::tests::json_strings_escape_as_jiffy_escapes_them`
 - `value::tests::numbers_compare_across_int_and_float`
 
-## `crates/mqtt-storage/src/lib.rs` — 95 test(s)
+## `crates/mqtt-storage/src/lib.rs` — 96 test(s)
 
 - `app_props::tests::converts_to_and_from_core_properties_losslessly`
 - `app_props::tests::encode_decode_roundtrips_and_fails_closed`
@@ -1527,6 +1527,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::enqueue_assigns_monotonic_offsets_and_replays`
 - `tests::indexed_matching_agrees_with_the_linear_reference`
 - `tests::pending_pages_through_the_log_in_offset_order`
+- `tests::pending_starts_after_the_gap_eviction_and_ack_leave`
 - `tests::qos2_dedup_and_packet_id_allocation`
 - `tests::reject_newest_keeps_oldest_and_drops_new`
 - `tests::remove_clears_session`
@@ -2674,7 +2675,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tls_expiry::tests::the_log_warns_past_the_threshold_and_errors_at_expiry_at_a_bounded_rate`
 - `tls_expiry::tests::what_is_loaded_follows_the_listeners_and_the_admin_paths_follow_the_live_config`
 
-## `crates/mqttd/src/main.rs` — 26 test(s)
+## `crates/mqttd/src/main.rs` — 27 test(s)
 
 - `runtime_workers_tests::a_sysfs_cpu_list_names_its_cpus`
 - `runtime_workers_tests::an_explicit_count_wins_as_given`
@@ -2684,6 +2685,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::a_reload_proposes_a_changed_replication_factor`
 - `tests::a_restore_retained_write_fails_at_its_deadline_instead_of_hanging`
 - `tests::a_vanished_peer_is_retried_immediately_not_paused`
+- `tests::backlog_overflow_defaults_per_store_arm_and_an_explicit_value_wins`
 - `tests::changing_the_identity_source_requires_a_restart`
 - `tests::cli_shape_accepts_documented_invocations`
 - `tests::cli_shape_rejects_ignored_arguments_and_conflicting_commands`
@@ -2788,6 +2790,13 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `legacy_handle_path_still_accepts_anonymous_clients`
 - `mtls_identity_is_accepted_even_without_anonymous`
 - `password_credentials_are_rejected_with_bad_credentials`
+
+## `crates/mqttd/tests/backlog_overflow_proc.rs` — 4 test(s)
+
+- `a_data_directory_drops_its_oldest_when_configured`
+- `a_data_directory_reads_back_by_default`
+- `the_in_memory_store_drops_its_oldest_by_default`
+- `the_in_memory_store_reads_back_when_configured`
 
 ## `crates/mqttd/tests/backup_bench.rs` — 1 test(s)
 
