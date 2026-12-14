@@ -3608,12 +3608,12 @@ enum VerdictHold {
     /// does not clear this. Only an `Alive` does ([`HubCommand::PeerAlive`]): the
     /// node is a member again, and its lost link is a member's.
     ///
-    /// **Bounded by its own countdown**, in both modes: nothing else ends a
-    /// half-open peer link in a bounded time. The link has no keepalive frame, no
-    /// read deadline and no TCP keepalive; a write to a host that is gone without a
-    /// reset is retransmitted until the kernel gives up (on Linux's defaults, about
-    /// fifteen minutes), and an idle link — nothing owed in either direction, no
-    /// lease group riding it in plain mode — is never written to at all. So when
+    /// **Bounded by its own countdown**, in both modes. A half-open peer link now
+    /// ends on its own too — the peer socket's TCP keepalive and, on Linux,
+    /// `TCP_USER_TIMEOUT` end one whose other end has vanished within about 30 s
+    /// (issue #1022, `peer::tune_peer_stream`) — but the link of a process that is
+    /// going can stay up and answered by its kernel, and the protocol has no
+    /// keepalive frame or read deadline to notice. So when
     /// [`REROUTE_GRACE_TICKS`] sweeps pass with the link still up and no `Alive` —
     /// a live peer answers the parting greeting, or its new life is reported, well
     /// inside that — the link is dropped and the node resolved as at a

@@ -1626,7 +1626,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1009 test(s)
+## `crates/mqttd/src/lib.rs` — 1011 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2447,9 +2447,11 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::a_missed_try_is_retried_in_the_end_window`
 - `peer::tests::a_mover_plans_from_the_link_and_from_its_own_renewals`
 - `peer::tests::a_peer_held_dead_is_redialed_with_a_growing_delay_until_the_verdict_is_withdrawn`
+- `peer::tests::a_peer_socket_carries_the_keepalive_and_user_timeout_it_is_given`
 - `peer::tests::a_peer_that_accepts_and_never_speaks_does_not_wedge_the_dialer`
 - `peer::tests::a_renewal_is_acted_on_within_half_the_room_left_capped`
 - `peer::tests::an_alive_that_arrives_during_an_attempt_after_confirmation_is_not_lost`
+- `peer::tests::both_ends_of_a_peer_link_probe_it_when_it_falls_quiet` — only when `cfg(target_os = "linux")`
 - `peer::tests::control_frames_jump_the_bulk_queue`
 - `peer::tests::peer_qos0_is_shed_when_the_pool_is_full_and_nothing_else_is`
 - `peer::tests::rule_state_is_applied_by_the_link_and_enters_no_hub_lane`

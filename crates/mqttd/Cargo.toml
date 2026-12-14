@@ -41,6 +41,7 @@ mqtt-rules = { path = "../mqtt-rules", version = "1.0.0", default-features = fal
 toml.workspace = true
 x509-parser = { workspace = true }
 
+socket2.workspace = true
 tokio.workspace = true
 ahash.workspace = true
 # CancellationToken + TaskTracker for graceful shutdown (ADR 0019)

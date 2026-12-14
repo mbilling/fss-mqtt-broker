@@ -65,6 +65,9 @@ ahash = "0.8"
 # OIDC JWKS fetching (ADR 0050): already in-tree transitively via opentelemetry-otlp —
 # a direct dep adds no new crates. rustls + webpki roots only (no system TLS).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+# TCP keepalive and TCP_USER_TIMEOUT on peer links (issue #1022): already in-tree
+# transitively with `all` (hyper-util, quinn), so a direct dep adds no new crates.
+socket2 = { version = "0.6", features = ["all"] }
 # async runtime
 tokio = { version = "1", features = ["full"] }
 # the broker binary's global allocator (ADR 0079): musl's malloc serializes
