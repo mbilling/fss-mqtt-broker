@@ -1061,6 +1061,7 @@ impl Hub {
         let ForwardKind::Shared {
             key,
             client: gone_member,
+            qos: gone_qos,
             mut tried,
             ..
         } = obligation.kind
@@ -1101,9 +1102,11 @@ impl Hub {
                     publish = id, group = %key.0,
                     "shared re-selection exhausted; answering the publisher"
                 );
-                match last {
-                    Some(last) => self.shared_exhausted(id, &key, &tried, last, lane_full),
-                    None => self.shared_placement_exhausted(id, &key, &tried, others),
+                if let Some(last) = last {
+                    self.shared_exhausted(id, &key, &tried, last, lane_full);
+                } else {
+                    let held = HeldShare::new(key, gone_from, gone_member, gone_qos, tried);
+                    self.shared_placement_exhausted(id, held, others);
                 }
                 return;
             };
@@ -1266,7 +1269,8 @@ impl Hub {
     }
 
     /// The member a `$share` delivery of pending publish `id` was owed to is gone,
-    /// and group `key` has no member left that it has not been offered to.
+    /// and its group (`held.key`) has no member left that it has not been offered
+    /// to (`held.tried`).
     ///
     /// `others` is whether the group still has anybody besides the member that
     /// went. With nobody, the publish has no subscriber in this group any more and
@@ -1278,17 +1282,19 @@ impl Hub {
     /// can be claimed either way, and the acknowledgement is withheld: the
     /// publisher retries, and its retry is placed afresh.
     ///
+    /// In durable mode a group left with nobody because a node was resolved is not
+    /// answered yet (issue #1028): the members that went with the node may be
+    /// persistent sessions moving to a new owner, which announces them when its
+    /// takeover lands. The delivery is held ([`HeldShare`]) and placed again at each
+    /// sweep tick ([`retry_held_shares`](Self::retry_held_shares)); the publisher is
+    /// answered as above only when [`REROUTE_GRACE_TICKS`] pass with the group still
+    /// empty. Plain mode has no new owner (ADR 0087 O4): answered at once, as before.
+    ///
     /// A publish the hub gated itself during the drain takes its fallback, as in
     /// [`shared_exhausted`](Self::shared_exhausted).
-    fn shared_placement_exhausted(
-        &mut self,
-        id: u64,
-        key: &SharedKey,
-        tried: &[(Option<NodeId>, ClientId)],
-        others: bool,
-    ) {
+    fn shared_placement_exhausted(&mut self, id: u64, mut held: HeldShare, others: bool) {
         if self.drain_gated.contains(&id) {
-            self.deliver_shared_plain(id, key, tried);
+            self.deliver_shared_plain(id, &held.key, &held.tried);
             self.try_complete_pending(id);
             return;
         }
@@ -1296,9 +1302,30 @@ impl Hub {
             self.drop_pending(id);
             return;
         }
-        // The group's last members went with a node confirmed gone (ADR 0087 D2):
+        // Issue #1028: held, for a node resolved just now in durable mode or for one
+        // still counting down; MQTT owes the message to persistent members, and a
+        // new owner announces them as its takeover lands.
+        let ticks = if self.resolving_unreachable && self.durable_plane.is_some() {
+            REROUTE_GRACE_TICKS
+        } else {
+            self.share_hold_ticks.unwrap_or(0)
+        };
+        if ticks > 0 {
+            let gone = held.gone_from.clone();
+            held.tried.retain(|(node, _)| node.as_ref() != Some(&gone));
+            held.ticks = ticks;
+            debug!(
+                publish = id, group = %held.key.0, ticks,
+                "the $share group was left with nobody when its node was resolved; \
+                 holding the delivery for a new owner to announce its members"
+            );
+            self.pending_publishes.hold_share(id, held);
+            return;
+        }
+        // The group's last members went with a node confirmed gone (ADR 0087 D2) —
+        // or, in durable mode, nobody announced them in the countdown since:
         // acknowledged, and counted (D9).
-        if self.resolving_unreachable {
+        if self.resolving_unreachable || self.share_hold_ticks.is_some() {
             if let Some(m) = &self.metrics {
                 m.publish_resolved_undeliverable_by("no-shared-member", 1);
             }

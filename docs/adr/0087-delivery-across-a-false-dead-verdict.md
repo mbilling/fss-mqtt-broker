@@ -1121,3 +1121,73 @@ So:
   was before T3; it is now counted (`hold-expired`) where it was silent. An episode
   pins it (`durable_a_peer_out_of_reach_is_answered_at_the_countdown_and_counted`), and
   T5 flips it. T3's acceptance in durable mode is T5's.
+
+## Amendment (2026-12-14): a `$share` group left empty by a resolution waits for a new owner, in durable mode (issue #1028)
+
+**The defect.** D2's resolution (`erase_peer`) places each `$share` delivery owed to the
+resolved node again, with a member that is left. A group left with nobody was
+acknowledged at once and counted `no-shared-member`. That is right in plain mode
+(O4: a persistent session does not outlive its node). In durable mode it is not. The
+group's members may be persistent sessions that move to the lease's new owner, which
+announces them again when its takeover lands, and MQTT still owes them the message. Two
+triggers reached it: confirmation, which is instant when a crashed node's next life joins,
+and the eight-tick countdown running out (0087-T3, durable mode). It happened when the new
+owner had not announced the moved member by then. Before either, a survivor's later
+snapshot was already used (`move_shared_from_unreachable` runs every tick).
+
+**Decided.** With a durable plane, a `$share` delivery whose group a resolution leaves
+empty is held, not answered (`HeldShare`). It is kept beside its pending entry in
+`PendingTable`, as the ingress credits are, and that entry is not answered while one is
+held. Every sweep tick places it again as a first placement is (`retry_held_shares`,
+`Reselect::MemberGone`): with any member announced since, including one on a node out of
+reach, where it is owed and held under that node's hold. The members already tried on
+the resolved node no longer count as tried. What that node announces after it was erased
+is its next life, or the node back after its countdown, and not a member that was already
+offered the message. When `REROUTE_GRACE_TICKS` (8) ticks pass with the group still
+empty, the publisher is answered as before: acknowledged, and counted `no-shared-member`.
+Plain mode is unchanged.
+
+**Rejected:**
+- *Reopening the takeover window at confirmation* (the first sketch). The window is
+  opened at the verdict and has drained by the time a countdown ends, so on that trigger
+  it waited for nothing. And opening it node-wide at every confirmation makes the node
+  answer every peer's `$share` delivery `Failed`, and hold other acknowledgements, for
+  eight more ticks on every restart in the cluster.
+- *Holding only for persistent members.* That needs a persistent flag on the wire's
+  shared membership (proto 16 or later), decided with D8/T5 (#1024). Without it the hub
+  cannot tell a persistent member from a clean one.
+
+**Consequences.** A group whose members were clean sessions on a node that died holds its
+publisher eight ticks longer before the same acknowledgement. Nothing is lost that was not
+lost before, and the wait is bounded. A message held this way and then placed is at least
+once, as every re-placement after a node's death already is: the dead node may have
+delivered it first. The counter now means what it says: `no-shared-member` is counted only
+when nobody was announced in the countdown.
+
+**Evidence** (`crates/mqttd/src/hub/tests/share_obligations.rs`, a hub with a durable
+plane):
+- `durable_a_share_group_emptied_at_confirmation_is_delivered_where_its_member_moved`:
+  the delivery goes to the moved member announced by c, or by b's next life, and its
+  owner answers the publisher.
+- `durable_a_share_group_emptied_when_its_nodes_hold_ran_out_waits_for_the_new_owner`:
+  the same after the countdown, with no confirmation.
+- `durable_a_share_group_still_empty_when_the_countdown_ends_is_acknowledged_and_counted`:
+  acknowledged at exactly the eighth tick, and counted then and not before.
+- `durable_a_held_share_delivery_keeps_the_publish_unanswered_when_its_other_forwards_land`:
+  an ordinary forward stored elsewhere does not answer the publish while its `$share`
+  delivery is held.
+
+The first three fail without the fix. The plain-mode tests that pin "acknowledged at
+confirmation, `no-shared-member`" are unchanged and pass. Eight of nine mutations of the
+fix are caught: never holding; holding in plain mode too (the plain test catches it);
+keeping the resolved node's members as tried (catches b's next life); never retrying;
+a countdown that never counts; a held entry answered by its other obligations; not
+counting at the countdown's end; a one-tick hold. The ninth, a removed entry leaving its
+hold behind, is equivalent: the next tick's retry finds no entry and drops it, and ids
+are never reused.
+
+**Not shown.** Nothing ran on a cluster: peers are simulated on one node's hub. Whether
+eight ticks covers a real takeover under load is not measured. A takeover slower than
+that still ends in the old acknowledgement, counted. The residual named in #1028's review
+remains open: a publish to a session that expires during a hold is acknowledged correctly
+but not counted.

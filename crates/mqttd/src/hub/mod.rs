@@ -71,7 +71,9 @@ use tracing::{debug, info, warn};
 // the operator actions, answered on the loop so they see one consistent state.
 pub mod admin;
 mod forwarding;
-use forwarding::{ForwardKind, ForwardObligation, InterestIndex, PendingPublish, Reselect};
+use forwarding::{
+    ForwardKind, ForwardObligation, HeldShare, InterestIndex, PendingPublish, Reselect,
+};
 mod delivery;
 mod elision;
 /// The rule engine's message events, as far as the hub decides them (ADR 0083).
@@ -3274,6 +3276,10 @@ pub struct Hub {
     /// owed, to the reason a `$share` delivery left with nobody to take it is
     /// counted under (`no-shared-member`, ADR 0087 D9). `false` everywhere else.
     resolving_unreachable: bool,
+    /// Set while [`retry_held_shares`](Self::retry_held_shares) places a held `$share`
+    /// delivery again (issue #1028), to the sweep ticks it has left if it is still
+    /// unplaced; `None` everywhere else.
+    share_hold_ticks: Option<u8>,
     /// Unanswered publishes the pending-publish bound evicted during the drain, which the
     /// barrier therefore did not wait for; reported with its answer.
     drain_evicted: u64,
@@ -3701,6 +3707,7 @@ impl Hub {
                 drain_gating: false,
                 drain_gated: HashSet::default(),
                 resolving_unreachable: false,
+                share_hold_ticks: None,
                 drain_evicted: 0,
                 owned_tasks: tokio::task::JoinSet::new(),
                 spawner: None,
@@ -9379,8 +9386,10 @@ impl Hub {
         //     only by `settle_pending_publishes` at window close).
         // An entry between the two is ANSWERED BUT ALIVE: `done` is `None`, so
         // nothing that later drops it can be read as a withhold.
-        let obligations_done = self.pending_publishes.get(id).is_some_and(|p| {
-            p.local_done
+        // Issue #1028: nor while a `$share` delivery of it is held for a new owner.
+        let obligations_done = !self.pending_publishes.holds_share(id)
+            && self.pending_publishes.get(id).is_some_and(|p| {
+                p.local_done
                 // ADR 0092 T5: a hand-off to another shard is awaited as a peer's
                 // answer is, relaxed or not.
                 && p.shard_outstanding == 0
@@ -9404,7 +9413,7 @@ impl Hub {
                         && !p.awaiting_retained
                         && p.awaiting.is_empty()
                         && p.reroute_grace.unwrap_or(0) == 0))
-        });
+            });
         if !obligations_done {
             return;
         }
@@ -10092,6 +10101,49 @@ impl Hub {
             self.count_down_verdict_holds();
         }
         self.move_shared_from_unreachable();
+        self.retry_held_shares();
+    }
+
+    /// Place every held `$share` delivery again (issue #1028), as a first placement is:
+    /// with a member that has been announced since — the moved persistent session
+    /// under its new owner, or the resolved node's next life — or, with none, held
+    /// for one tick fewer; and with no ticks left, the publisher is answered as one
+    /// whose group has nobody ([`shared_placement_exhausted`](Self::shared_placement_exhausted)).
+    /// One delivery at a time, so an entry with another still held is not answered
+    /// by a placement of the first. With nothing held — the steady state — one
+    /// `is_empty`.
+    fn retry_held_shares(&mut self) {
+        for (id, count) in self.pending_publishes.held_shares() {
+            for _ in 0..count {
+                let Some(held) = self.pending_publishes.take_held_share(id) else {
+                    break;
+                };
+                let HeldShare {
+                    key,
+                    gone_from,
+                    member,
+                    qos,
+                    tried,
+                    ticks,
+                } = held;
+                self.share_hold_ticks = Some(ticks.saturating_sub(1));
+                self.reselect_shared(
+                    id,
+                    ForwardObligation {
+                        node: gone_from,
+                        kind: ForwardKind::Shared {
+                            key,
+                            client: member,
+                            qos,
+                            tried,
+                            sent: false,
+                        },
+                    },
+                    Reselect::MemberGone,
+                );
+            }
+        }
+        self.share_hold_ticks = None;
     }
 
     /// Shard 0's countdown of the holds, ending those whose time is up.
@@ -10158,10 +10210,11 @@ impl Hub {
     /// one in non-durable mode (O4 as decided: acknowledged and counted at
     /// confirmation, not held longer) — is discharged, and its publisher answered
     /// after one last look for a successor; a `$share` delivery is placed with a
-    /// member that is left, and acknowledged if there is none. A durable session's
-    /// forward has normally been discharged before this by its new owner's answer;
-    /// one that has not is resolved as the rest are (until 0087-T5 the hub cannot
-    /// tell it apart).
+    /// member that is left, and acknowledged if there is none — in durable mode once
+    /// a countdown for a new owner to announce one has passed (issue #1028). A
+    /// durable session's forward has normally been discharged before this by its new
+    /// owner's answer; one that has not is resolved as the rest are (until 0087-T5
+    /// the hub cannot tell it apart).
     fn peer_gone(&mut self, node: &NodeId) {
         self.tell_shards(|| PeerView::Gone { node: node.clone() });
         self.gone(node);
@@ -10226,7 +10279,10 @@ impl Hub {
     /// node's hold or lost link. Discharging it here acknowledged a publish that a
     /// member on a node which then returned was never offered ("b expires, c
     /// returns" — issue #973). Only a group with nobody left ends as a publish
-    /// nobody subscribes to does: acknowledged.
+    /// nobody subscribes to does: acknowledged — in durable mode not before
+    /// [`REROUTE_GRACE_TICKS`] sweep ticks in which nobody announced a member of it
+    /// (issue #1028: the members may be persistent sessions on their way to a new
+    /// owner).
     fn erase_peer(&mut self, node: &NodeId, why: Resolution) {
         // A dead origin retransmits nothing: its forwards died with it, and a
         // successor sends under its own seqs (issue #648).

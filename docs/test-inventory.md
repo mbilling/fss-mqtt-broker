@@ -1626,7 +1626,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1005 test(s)
+## `crates/mqttd/src/lib.rs` — 1009 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2323,6 +2323,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::share_obligations::a_shared_delivery_for_a_member_that_is_not_here_is_refused_not_answered_stored`
 - `hub::tests::share_obligations::a_shared_delivery_for_a_member_whose_connection_has_ended_is_refused`
 - `hub::tests::share_obligations::a_snapshot_from_a_replaced_link_does_not_open_the_new_one`
+- `hub::tests::share_obligations::durable_a_held_share_delivery_keeps_the_publish_unanswered_when_its_other_forwards_land`
+- `hub::tests::share_obligations::durable_a_share_group_emptied_at_confirmation_is_delivered_where_its_member_moved`
+- `hub::tests::share_obligations::durable_a_share_group_emptied_when_its_nodes_hold_ran_out_waits_for_the_new_owner`
+- `hub::tests::share_obligations::durable_a_share_group_still_empty_when_the_countdown_ends_is_acknowledged_and_counted`
 - `hub::tests::share_obligations::what_is_first_owed_at_the_heal_goes_out_in_publish_order_too`
 - `hub::tests::shared_capacity::controls::qos0_shared_capacity_includes_application_properties`
 - `hub::tests::shared_capacity::controls::qos0_shared_does_not_escape_into_another_group_or_a_down_link`

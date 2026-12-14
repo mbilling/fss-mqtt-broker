@@ -84,6 +84,13 @@ pub(super) struct PendingTable {
     /// Released by the last [`HubCommand::ShardDone`], or with the entry — beside the
     /// entries, not on them, so the one-loop entry keeps its size.
     credits: FastMap<u64, crate::ingress::IngressPermit>,
+    /// Issue #1028: the `$share` deliveries of each entry that are held because their
+    /// group was left with nobody when a node was resolved, in durable mode
+    /// ([`HeldShare`]). An entry with one here is not answered. Beside the entries,
+    /// as the credits are, and gone with the entry. Not charged against the byte
+    /// bound: each one replaces the outstanding obligation it was (not charged
+    /// either), and the entries it sits beside are bounded.
+    held_shares: FastMap<u64, Vec<HeldShare>>,
 }
 
 impl PendingTable {
@@ -170,7 +177,43 @@ impl PendingTable {
         let entry = self.entries.remove(&id)?;
         self.bytes -= entry.cost as usize;
         self.credits.remove(&id);
+        self.held_shares.remove(&id);
         Some(entry)
+    }
+
+    /// Hold `$share` delivery `held` of entry `id` (issue #1028); nothing for an
+    /// entry that is gone.
+    pub(super) fn hold_share(&mut self, id: u64, held: HeldShare) {
+        if self.entries.contains_key(&id) {
+            self.held_shares.entry(id).or_default().push(held);
+        }
+    }
+
+    /// Whether entry `id` has a `$share` delivery held (issue #1028). With none held
+    /// anywhere — the steady state — one `is_empty`.
+    pub(super) fn holds_share(&self, id: u64) -> bool {
+        !self.held_shares.is_empty() && self.held_shares.contains_key(&id)
+    }
+
+    /// The entries with a `$share` delivery held, oldest first, and how many each holds.
+    pub(super) fn held_shares(&self) -> Vec<(u64, usize)> {
+        let mut held: Vec<(u64, usize)> = self
+            .held_shares
+            .iter()
+            .map(|(id, h)| (*id, h.len()))
+            .collect();
+        held.sort_unstable();
+        held
+    }
+
+    /// Take the oldest `$share` delivery held for entry `id`, leaving the rest held.
+    pub(super) fn take_held_share(&mut self, id: u64) -> Option<HeldShare> {
+        let held = self.held_shares.get_mut(&id)?;
+        let first = (!held.is_empty()).then(|| held.remove(0));
+        if held.is_empty() {
+            self.held_shares.remove(&id);
+        }
+        first
     }
 
     /// ADR 0093 D3: hold `credit` for entry `id` while a hand-off is outstanding; an
@@ -220,6 +263,7 @@ impl PendingTable {
         let (id, entry) = self.entries.pop_first()?;
         self.bytes -= entry.cost as usize;
         self.credits.remove(&id);
+        self.held_shares.remove(&id);
         Some((id, entry))
     }
 }
@@ -245,6 +289,54 @@ pub(super) const HELD_FORWARD_MAX_TICKS: u16 = 30;
 /// its payload; past this a matched forward is answered `Failed` at once ("cannot
 /// say, retry") rather than held, so a burst during a takeover costs bounded memory.
 pub(super) const MAX_HELD_FORWARDS: usize = 4096;
+
+/// A `$share` delivery held because its group was left with nobody when the node its
+/// member was on was resolved — confirmed gone, or its hold run out — in durable
+/// mode (issue #1028). The members that went with the node may be persistent
+/// sessions whose new owner has not announced them yet: MQTT still owes them the
+/// message, and acknowledging it then was a loss counted as `no-shared-member`.
+/// Each sweep tick places it again as a first placement is
+/// ([`Hub::retry_held_shares`]); only when `ticks` run out with the group still
+/// empty is the publisher answered as before. Kept beside the pending entry
+/// ([`PendingTable`]), which is not answered while it holds one.
+#[derive(Debug)]
+pub(super) struct HeldShare {
+    /// The group the delivery belongs to.
+    pub(super) key: SharedKey,
+    /// The node that was resolved.
+    pub(super) gone_from: NodeId,
+    /// The member on it the delivery was owed to.
+    pub(super) member: ClientId,
+    /// The delivery `QoS` it was owed at.
+    pub(super) qos: QoS,
+    /// The members already tried, less those on the resolved node: what that node
+    /// announces after it was erased is a new announcement — its next life, or the
+    /// node back after its hold ran out — not a member already offered this.
+    pub(super) tried: Vec<(Option<NodeId>, ClientId)>,
+    /// Sweep ticks left before the publisher is answered.
+    pub(super) ticks: u8,
+}
+
+impl HeldShare {
+    /// The delivery of group `key` that was owed to `member` on `gone_from`, at `qos`,
+    /// with `tried` already offered it; not counting down yet.
+    pub(super) fn new(
+        key: SharedKey,
+        gone_from: NodeId,
+        member: ClientId,
+        qos: QoS,
+        tried: Vec<(Option<NodeId>, ClientId)>,
+    ) -> Self {
+        Self {
+            key,
+            gone_from,
+            member,
+            qos,
+            tried,
+            ticks: 0,
+        }
+    }
+}
 
 /// An acked forward whose answer waits for the scan of this node's open takeover
 /// (issue #1031): what it carried, who its fan-out reached, when it arrived, and
