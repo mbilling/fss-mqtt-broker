@@ -172,6 +172,14 @@ pub(super) struct DeliveryTerms {
 ///   path (modulus `L * D`) and the global one (modulus `n * D`).
 const SHARED_BIAS_DEN: usize = 1000;
 
+/// Unacknowledged `QoS` ≥ 1 messages, in flight and in its backlog, at which a `$share`
+/// member counts as behind for a `QoS` ≥ 1 delivery ([`Hub::share_member_behind`]): one
+/// read-back page. Below it a member that is merely busy keeps its turns, so the deal
+/// stays a rotation; past it, a member that is not keeping up passes its turns to one
+/// that can take the message now. Independent of Receive Maximum and of the backlog
+/// bounds, which 0041-T20 may lift.
+pub(super) const SHARE_BEHIND_UNACKED: usize = 1_000;
+
 impl Hub {
     /// Whether THIS message takes the local-preference path, for a group whose
     /// cursor stands at `cursor` (issue #613 item 3.4).
@@ -211,14 +219,14 @@ impl Hub {
 
     /// THE ONE DEFINITION of the value a shared group's cursor is stored at
     /// (issue #613 item 3.4). Every writer goes through it — `plan_shared`'s local
-    /// fast path and its global path, `select_shared`'s cold re-selection, and both
-    /// returns of `shared_alternative_under_pressure` — so the four cannot drift
+    /// fast path and its global path, `select_shared`'s cold re-selection, and the
+    /// pressure path's [`cursor_past`](Self::cursor_past) — so the four cannot drift
     /// into storing cursors of different shapes, which would make the bias phase
     /// meaningless with no test able to see it.
     ///
-    /// `next` is the raw successor the site computed (`raw + 1`, or `selected + 1`
-    /// on the pressure path, which is where that path already advanced to today);
-    /// `count` is that site's own candidate count.
+    /// `next` is the raw successor the site computed (`raw + 1`, or on the pressure
+    /// path the raw cursor moved past the chosen member, see `cursor_past`); `count`
+    /// is that site's own candidate count.
     ///
     /// The width is the whole content of this function:
     ///
@@ -1081,6 +1089,7 @@ impl Hub {
     /// away from a member whose append lane is full (issue #1219), as from one that
     /// refused, but to a bounded number of members
     /// ([`SHARED_LANE_FULL_TRIES`](super::forwarding::SHARED_LANE_FULL_TRIES)).
+    #[allow(clippy::too_many_lines)] // one re-selection loop; the group key (0041-T22) made it 101
     pub(super) fn reselect_shared(
         &mut self,
         id: u64,
@@ -1132,7 +1141,8 @@ impl Hub {
             // member can still be listed: its node's refusal arrives before the
             // membership snapshot that drops it.)
             let others = group_has_others(&members, &gone_from, gone_here, &gone_member);
-            let candidates = self.reselect_candidates(members, &tried, only_now, lane_full, qos);
+            let candidates =
+                self.reselect_candidates(members, &tried, only_now, lane_full, qos, &key);
             let Some(chosen) = self.select_shared(&key, &candidates) else {
                 debug!(
                     publish = id, group = %key.0,
@@ -1214,6 +1224,7 @@ impl Hub {
         only_now: bool,
         lane_full: bool,
         qos: QoS,
+        key: &SharedKey,
     ) -> Vec<SharedCandidate> {
         // A delivery full lanes keep refusing stops moving after a few tries. Every
         // member it was offered to counts, whatever the reason it left that member.
@@ -1254,6 +1265,26 @@ impl Hub {
                 .any(|c| !failing(c) && c.online && self.shared_member_can_take_it_now(c))
         {
             candidates.retain(|c| !failing(c));
+        }
+        // Nor to a member here that cannot keep up (`share_member_behind`), by the same
+        // rule: only while another member is online and can take the delivery now — and,
+        // while the deal prefers this node's members, one on this node, as the first deal
+        // decides (`replan_shared_under_pressure`). A member here that is behind still
+        // holds the message in its own queue.
+        let behind = |c: &SharedCandidate| {
+            c.node.is_none() && self.share_member_behind(&c.client, min_qos(qos, c.qos))
+        };
+        // The locality decision `select_shared` makes next, from the same cursor.
+        let prefer_local = self.prefer_local_now(self.shared_cursor_raw(key));
+        if candidates.iter().any(behind)
+            && candidates.iter().any(|c| {
+                !behind(c)
+                    && c.online
+                    && (!prefer_local || c.node.is_none())
+                    && self.shared_member_can_take_it_now(c)
+            })
+        {
+            candidates.retain(|c| !behind(c));
         }
         candidates
     }
@@ -1873,11 +1904,7 @@ impl Hub {
         // owned key, so it pays the hash here rather than carrying one — this runs
         // once per refusal, not once per publish.
         let key_hash = shared_cursor_hash(&key.0, &key.1);
-        let raw = self
-            .shared_cursor
-            .get(&key_hash)
-            .filter(|(k, _)| k == key)
-            .map_or(0, |(_, c)| *c);
+        let raw = self.shared_cursor_raw(key);
         let start = raw % n;
         // Site 3 of 4 on the one stored-cursor definition (item 3.4): the cold
         // re-selection path must store the same SHAPE as the hot path, or a refusal
@@ -1886,6 +1913,15 @@ impl Hub {
         let next = self.next_stored_cursor(raw.wrapping_add(1), n);
         self.shared_cursor.insert(key_hash, (key.clone(), next));
         self.choose_shared(candidates, start, self.prefer_local_now(raw))
+    }
+
+    /// Group `key`'s stored cursor, as [`select_shared`](Self::select_shared) reads it: 0
+    /// for a group with none, or whose slot another key holds.
+    fn shared_cursor_raw(&self, key: &SharedKey) -> usize {
+        self.shared_cursor
+            .get(&shared_cursor_hash(&key.0, &key.1))
+            .filter(|(k, _)| k == key)
+            .map_or(0, |(_, c)| *c)
     }
 
     /// The selection rule itself, shared by [`select_shared`](Self::select_shared) and
@@ -1919,7 +1955,16 @@ impl Hub {
     ///   ([`takes_share_turn`](super::lanes::AppendLane::takes_share_turn)). The
     ///   delivery would be appended and fail its publish closed the same way. A
     ///   member owed no append is dealt by its lane's room alone;
-    /// - **a full outbound queue** for a `QoS` 0 delivery (`qos0_bytes`, #482).
+    /// - **a full outbound queue** for a `QoS` 0 delivery (`qos0_bytes`, #482);
+    /// - **a member that cannot keep up** ([`share_member_behind`](Self::share_member_behind),
+    ///   ADR 0041, 0041-T22): it is reading its queue back from its log, its backlog is
+    ///   at its bound, or it holds [`SHARE_BEHIND_UNACKED`] unacknowledged messages for a
+    ///   `QoS` ≥ 1 delivery. The delivery would wait in its queue while another member
+    ///   may be idle. The turn goes first to a member that keeps up, and only to one
+    ///   on this node while the deal prefers this node's members: falling behind is no
+    ///   reason to send a message to another node. A target that also cannot take the
+    ///   message (one of the cases above) gives it to any member that can, behind or
+    ///   not, before it is lost.
     ///
     /// In each case the group's turn passes to a member that can take the message
     /// now. With none, the original target keeps its one counted outcome — except
@@ -1931,7 +1976,7 @@ impl Hub {
     /// group is dealt to an offline member only when it has nobody online. No
     /// obligation or wire retry changes: the plan only names a different member, as
     /// its rotation could have.
-    fn replan_shared_under_pressure(
+    pub(super) fn replan_shared_under_pressure(
         &self,
         topic: &str,
         plan: &mut SharedPlan,
@@ -1959,11 +2004,17 @@ impl Hub {
                 self.lane_admits_delivery(client)
             }
         };
+        // A member that cannot keep up (`share_member_behind`) passes its turn to one
+        // that can take the delivery now; with nobody, it keeps it.
+        let behind = |client: &ClientId, granted: QoS| {
+            self.share_member_behind(client, min_qos(qos, granted))
+        };
         let durable = qos0_bytes.is_none();
-        // One lookup on the common path of a `QoS` ≥ 1 delivery: a lane that takes
-        // the turn and no outbound bound to check ends it.
+        // A few lookups on the common path of a `QoS` ≥ 1 delivery: a lane that takes
+        // the turn, a member that keeps up and no outbound bound to check end it.
         let ready = takes(&chosen.client, chosen.qos);
-        if ready && durable {
+        let lagging = behind(&chosen.client, chosen.qos);
+        if ready && durable && !lagging {
             return;
         }
         let Some(online) = self.online.get(&chosen.client) else {
@@ -1971,7 +2022,8 @@ impl Hub {
         };
         let outbound_room =
             |tx: &Outbound| qos0_bytes.is_none_or(|bytes| self.qos0_outbound_has_room(tx, bytes));
-        if online.tx.is_closed() || (ready && outbound_room(&online.tx)) {
+        let has_room = ready && outbound_room(&online.tx);
+        if online.tx.is_closed() || (has_room && !lagging) {
             return;
         }
         let existing = self.shared_cursor.get(&plan.key_hash);
@@ -1986,15 +2038,32 @@ impl Hub {
         // Use the OLD cursor, not plan.next_cursor: the local fast path reduces
         // next_cursor modulo local membership. That would reset every fallback
         // to the first remote and strand the other remote members under pressure.
-        let mut alternative = self.shared_alternative(topic, key, start, |client, granted, tx| {
+        let can_take = |client: &ClientId, granted: QoS, tx: &Outbound| {
             takes(client, granted) && outbound_room(tx)
-        });
+        };
+        // First a member that keeps up. While the deal prefers this node's members the
+        // scan stays on this node and never reads a remote member list: a member here
+        // that is behind still holds the message in its own queue, so it keeps the turn
+        // rather than send it to another node.
+        let mut alternative = self.shared_alternative(
+            topic,
+            key,
+            start,
+            self.prefer_local_now(start),
+            |client, granted, tx| can_take(client, granted, tx) && !behind(client, granted),
+        );
+        // A target that cannot take the delivery at all would lose it: any member that
+        // can, behind or not, as before falling behind was read — under prefer-local, one
+        // here first.
+        if alternative.is_none() && !has_room {
+            alternative = self.shared_alternative(topic, key, start, false, can_take);
+        }
         // Nobody takes the turn, and the target's lane is FULL: its delivery would
         // be rejected and counted `append-backlog-full`. A member whose lane has
         // room, though its writes are failing, gets it instead. The store answers,
         // and the store's answer is what is counted.
         if alternative.is_none() && durable && !self.lane_admits_delivery(&chosen.client) {
-            alternative = self.shared_alternative(topic, key, start, |client, _, _| {
+            alternative = self.shared_alternative(topic, key, start, false, |client, _, _| {
                 self.lane_admits_delivery(client)
             });
         }
@@ -2025,6 +2094,31 @@ impl Hub {
         self.append_lanes
             .get(client)
             .is_none_or(super::lanes::AppendLane::takes_share_turn)
+    }
+
+    /// Whether `client`, a `$share` member on this shard, cannot keep up with one more
+    /// delivery at `delivered` `QoS` (ADR 0041, 0041-T22). Any of:
+    ///
+    /// - it is reading its queue back from its log. A `QoS` ≥ 1 delivery would wait
+    ///   behind that read; a `QoS` 0 one would wait behind a resume replay, be shed
+    ///   during a cut one, or join the backlog a live-started read-back refills;
+    /// - its backlog is [at its bound](crate::backpressure::BacklogQueue::at_bound): the
+    ///   delivery would evict its oldest entry, be refused, or be left in its log to be
+    ///   read back;
+    /// - for a `QoS` ≥ 1 delivery, it holds [`SHARE_BEHIND_UNACKED`] unacknowledged
+    ///   messages, in flight and in its backlog.
+    ///
+    /// The deal gives such a member's turn to one that can take the delivery now, and
+    /// leaves it with the member when no other can, so the rotation goes on as it did
+    /// before. A member another shard owns, or on another node, is never behind here:
+    /// its state is not on this shard.
+    pub(super) fn share_member_behind(&self, client: &ClientId, delivered: QoS) -> bool {
+        self.replays.contains_key(client)
+            || self.inflight.get(client).is_some_and(|inf| {
+                inf.backlog.at_bound(&self.subscriber_limits)
+                    || (delivered != QoS::AtMostOnce
+                        && inf.pending.len() + inf.backlog.len() >= SHARE_BEHIND_UNACKED)
+            })
     }
 
     /// Whether a `$share` delivery `origin` dealt to `member` here is refused
@@ -2065,12 +2159,14 @@ impl Hub {
     /// remote member behind a usable link. Borrow candidates and clone just the
     /// chosen member, as in `plan_shared`. Remote liveness is only a hint; require a
     /// usable link, but do not claim knowledge of its consumer's capacity and do not
-    /// replay ambiguous sends.
+    /// replay ambiguous sends. `local_only` ends the scan before it reads any remote
+    /// member list.
     fn shared_alternative(
         &self,
         topic: &str,
         key: &SharedKey,
         start: usize,
+        local_only: bool,
         room: impl Fn(&ClientId, QoS, &Outbound) -> bool,
     ) -> Option<(SharedCandidate, usize)> {
         // ONE locality decision for this message (issue #613 item 3.4), used by the
@@ -2081,13 +2177,21 @@ impl Hub {
         // input for the bias window.
         let prefer_local = self.prefer_local_now(start);
         let mut candidates = Vec::new();
-        let mut local_online = 0;
+        // The local fast path's rotation (`plan_local_fast`): this shard's own online
+        // members when it has any, else every online member. `GroupMembers` holds them
+        // first, in that order, so they are `candidates[..ring]`.
+        let mut ring = 0;
         if let Some((_, _, members)) = self
             .shared
             .matching_refs(topic)
             .find(|(group, filter, _)| *group == key.0 && *filter == key.1)
         {
-            local_online = members.online_count();
+            let own = if self.shard_count > 1 {
+                members.own_online_count()
+            } else {
+                0
+            };
+            ring = if own > 0 { own } else { members.online_count() };
             for (client, qos) in members.iter() {
                 candidates.push(SharedCandidateRef {
                     node: None,
@@ -2100,23 +2204,26 @@ impl Hub {
                 });
             }
         }
-        if prefer_local {
-            if let Some(selected) = self
-                .choose_shared_index(&candidates, start, prefer_local)
-                .filter(|&i| candidates[i].online)
-            {
-                // A ready local outranks every remote. Preserve #524's important
-                // property even under pressure: do NOT scan remote member lists
-                // merely because this local group's first pick was full.
+        if prefer_local && ring > 0 {
+            // A ready local outranks every remote. Preserve #524's important property
+            // even under pressure: do NOT scan remote member lists merely because this
+            // local group's first pick was full.
+            //
+            // Walk the ring from the member the cursor names, as the fast path reads
+            // it, to the first with room. Choosing by rank among the members with room
+            // instead stored a cursor the fast path reads by position, so with two of
+            // four members unable to take turns one of the other two could take every
+            // message and the last none.
+            let at = start % ring;
+            if let Some(skipped) = (0..ring).find(|k| candidates[(at + k) % ring].online) {
                 return Some((
-                    candidates[selected].to_owned_candidate(),
-                    // Site 4a of 4 on the one stored-cursor definition (item 3.4).
-                    // Without it this path would store a value below the candidate
-                    // count and flatten the bias phase of every group that ever hit
-                    // local pressure.
-                    self.next_stored_cursor(selected + 1, local_online),
+                    candidates[(at + skipped) % ring].to_owned_candidate(),
+                    self.cursor_past(start, skipped, ring),
                 ));
             }
+        }
+        if local_only {
+            return None;
         }
         if let Some(locations) = self
             .remote_by_filter
@@ -2149,16 +2256,34 @@ impl Hub {
         if !chosen.online {
             return None; // Do not turn full-online shedding into offline queueing.
         }
-        let rotation = if prefer_local && chosen.node.is_none() {
-            local_online
-        } else {
-            candidates.len()
-        };
+        let n = candidates.len();
+        let skipped = (selected + n - start % n) % n;
         Some((
             chosen.to_owned_candidate(),
-            // Site 4b of 4 on the one stored-cursor definition (item 3.4).
-            self.next_stored_cursor(selected + 1, rotation),
+            self.cursor_past(start, skipped, n),
         ))
+    }
+
+    /// The cursor to store once the turn the cursor at `start` named went to the member
+    /// `skipped` places further round a rotation of `count`: the pressure path, issue
+    /// #1219 and 0041-T22. Site 4 of 4 on the one stored-cursor definition (item 3.4).
+    ///
+    /// At the two degenerate bias settings the next turn is the member after the one
+    /// chosen, so the members that can take a message share the turns of those that
+    /// cannot. On the global rotation that is the value this path has always stored,
+    /// `selected + 1`. A fractional bias keeps its phase instead, which must move by
+    /// exactly one per message for the local share to stay `permille/1000`:
+    /// `selected + 1` reset it to below the candidate count, inside the local window,
+    /// so a group under pressure could stop dealing to other nodes at all. There the
+    /// cursor moves one place, and the member after the skipped ones takes their turns.
+    fn cursor_past(&self, start: usize, skipped: usize, count: usize) -> usize {
+        let permille = usize::from(self.shared_local_bias_permille());
+        let step = if permille == 0 || permille >= SHARED_BIAS_DEN {
+            skipped
+        } else {
+            0
+        };
+        self.next_stored_cursor(start.wrapping_add(1).wrapping_add(step), count)
     }
 
     /// The selection policy itself, by index, over either representation (issue

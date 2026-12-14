@@ -692,8 +692,8 @@ oldest (`queue-overflow`) and the read-back reads past the gap.
   the unread tail. This covers a `QoS` 0 passthrough and a retained message sent at
   subscribe. For `QoS` 0, MQTT's order per topic and per `QoS` still holds.
 - A read-back delivers a retained message with RETAIN = 0, as a resume replay does.
-- A `$share` member that falls behind now keeps its share in its own log, and the deal does
-  not steer away from it.
+- A `$share` member that falls behind keeps what it was already dealt in its own log. Since
+  the decision below it passes its turns to a member that keeps up (0041-T22).
 - Each page is read whole and the part past the cut is thrown away. A page is transient
   memory of up to its entry count × `MQTTD_MAX_PACKET_SIZE`. Reading by bytes needs a
   byte-capped `pending()`.
@@ -702,6 +702,81 @@ Decided by the maintainer (2026-12-14):
 
 - read-back or drop-oldest is a choice, and unset the in-memory store drops its oldest
   (`limits.backlog_overflow`, above);
-- shedding live `QoS` 0 during a cut resume replay, where T18 wrote it, is accepted.
+- shedding live `QoS` 0 during a cut resume replay, where T18 wrote it, is accepted;
+- a `$share` member that cannot keep up passes its turn (0041-T22, below).
 
-Still open: the `$share` behaviour, and T20 and T21.
+Still open: T20 and T21.
+
+**0041-T22: a `$share` member that cannot keep up passes its turn.** Before, the deal read
+nothing about how far behind a member was, so a slow member kept its full share, and with
+read-back that share waited in its log while the group's other members could be idle. Now
+`Hub::share_member_behind` decides. A member is behind in any of three cases:
+
+- it is reading its queue back from its log (a resume replay or a read-back). A `QoS` ≥ 1
+  delivery would wait behind the read. A `QoS` 0 one would wait behind a resume replay, be
+  shed during a cut one, or join the backlog that a read-back a live delivery started is
+  refilling;
+- its backlog is at its bound (`BacklogQueue::at_bound`): the next delivery, however small,
+  would evict its oldest entry, be refused, or be left in its log to be read back. So while
+  another member keeps up, a slow member passes its turns before a read-back starts;
+- for a `QoS` ≥ 1 delivery, it holds `SHARE_BEHIND_UNACKED` (1,000, one read-back page)
+  unacknowledged messages, in flight and in its backlog.
+
+The count does not depend on Receive Maximum or on the backlog bounds, so it holds when
+T20 lifts them, and it covers a clean session, which has no log. Below it a member that is
+merely busy keeps its turns, and the deal stays a rotation. The common path of a `QoS` ≥ 1
+delivery costs two more map lookups and a bound check.
+
+How a turn passes:
+
+- First to a member that keeps up, walking the rotation from the member whose turn it is.
+  While the deal prefers this node's members (`MQTTD_SHARED_PREFER_LOCAL`, inside its
+  `MQTTD_SHARED_LOCAL_BIAS` window), that scan stays on this node and reads no remote member
+  list: a behind member holds the message in its own queue, so falling behind is no reason
+  to send it to another node.
+- With no such member, the member keeps its turn, and the rotation goes on as before: with
+  every member behind, each keeps its share. Each such deal scans the group's members, as it
+  does when every lane is full.
+- A target that also cannot take the message at all (a full or failing append lane, or a
+  full outbound queue for `QoS` 0: ADR 0015, issue #1219, #482) gives it to any member that
+  can, behind or not, before it is lost; under prefer-local, one on this node first.
+- A behind member is never traded for queueing at an offline member.
+- A delivery moved after a peer's refusal passes over a behind member by the same rules,
+  prefer-local included.
+- Under a brownout, the peek that refuses a publish owed an append before any side effect
+  (`shared_plan_owes_durable`) now passes turns as the deal does. A turn moved to a
+  persistent member is refused at once, not after the publish reached the topic's other
+  subscribers. This holds for a full or failing lane too, which the peek used to read
+  before the deal's pass.
+
+The pressure path's stored cursor changed with it. It chose by rank among the members with
+room and stored a cursor that the fast path reads by position. With two of four members
+unable to take turns, one of the other two could then take every message. It now walks the
+rotation by position. At a fractional `MQTTD_SHARED_LOCAL_BIAS` it moves the phase by exactly
+one per message; before, it reset the phase into the local window, so a group under pressure
+could stop dealing to other nodes.
+
+What does not change: what a member was already dealt stays its own and arrives in order. A
+clean member whose backlog is at its bound still loses its oldest entry on its own turns
+when every member is behind, as before.
+
+What is not covered:
+
+- a member on another node, or on another hub loop, is never behind to this node: its state
+  is not here;
+- the peek still reads each group as if it were the publish's only one. An earlier matching
+  group that fills a member before the commit reaches a later one is not foreseen, as for a
+  lane;
+- no metric counts a passed turn. `mqttd_backlog_read_back_total` is node-wide and counts
+  read-backs that a live delivery started; it does not move for a resume replay, a full
+  backlog or the unacknowledged count. `/admin/v1/backlog?top=` lists the members holding the
+  most;
+- ADR 0091 D4's skip at a quarter of an append lane or outbound queue (0091-T3, #1078) is a
+  different signal, about the store and the socket rather than the consumer, and is still
+  planned.
+
+Tests: `hub/tests/shared_behind.rs` (18), one in `hub/tests/shared_failing.rs` (a failing
+member's turn goes to a behind member rather than fail the publish), and `at_bound`'s unit
+test in `backpressure.rs`. Each rule above was mutated out in turn, and a test failed for
+each, except one: scanning for any member with room even when the target has room
+returns the target itself, so that condition only saves the scan.

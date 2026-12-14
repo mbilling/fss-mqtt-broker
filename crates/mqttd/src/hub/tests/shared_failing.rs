@@ -363,6 +363,41 @@ async fn a_share_member_whose_append_failed_passes_its_turns_to_one_whose_append
     assert_eq!(to_sound.len(), 39, "every acknowledged publish, once");
 }
 
+/// A member that is behind (0041-T22) still takes the turn of one whose appends are
+/// failing: the message waits in its queue, where keeping the turn would fail the
+/// publish. Falling behind only ranks a member after those that keep up.
+#[tokio::test]
+async fn a_failing_members_turn_goes_to_a_member_that_is_behind_rather_than_fail_the_publish() {
+    use crate::hub::delivery::SHARE_BEHIND_UNACKED;
+    let mut s = solo(true);
+    let mut behind = s.member("behind").await;
+    let filled = s.publish_each(0..SHARE_BEHIND_UNACKED).await;
+    assert!(filled.iter().all(|e| *e == Ended::Acked));
+    assert!(
+        s.hub
+            .share_member_behind(&ClientId("behind".into()), QoS::AtLeastOnce),
+        "fixture: it holds a thousand unacknowledged messages"
+    );
+    let mut failing = s.member("failing").await;
+    s.mark("failing").await;
+    let failures = s.append_failures();
+
+    let later = s
+        .publish_each(SHARE_BEHIND_UNACKED..SHARE_BEHIND_UNACKED + 6)
+        .await;
+    assert!(
+        later.iter().all(|e| *e == Ended::Acked),
+        "every publish is acknowledged: {later:?}"
+    );
+    assert_eq!(
+        s.append_failures(),
+        failures,
+        "the store was not asked for the failing member"
+    );
+    assert!(received(&mut failing).is_empty());
+    assert_eq!(received(&mut behind).len(), SHARE_BEHIND_UNACKED + 6);
+}
+
 /// With no member that can take it, a publish goes to the store as before and the
 /// store's answer stands: every one is withheld, each counted as the store's failure
 /// and none as a full backlog. Never acknowledged, never dropped unasked. And no

@@ -245,6 +245,22 @@ join stalls appends is not reproduced, nor 8 → 12, the rig's load or a deliver
 dealt (every publisher is on the members' node), and the test asserts nothing of the
 failing mark above. Not measured on the rig.
 
+**Amended (2026-12-14, ADR 0041 0041-T22): a member that cannot keep up.** A fourth
+commit-time case passes a turn: a member here that is behind (`Hub::share_member_behind`).
+It is behind while it reads its queue back from its log, while its backlog is at its bound,
+or, for a `QoS` ≥ 1 delivery, while it holds 1,000 unacknowledged messages. Its turn goes
+first to a member that keeps up. While the deal prefers this node's members, that scan stays
+on this node: the member keeps the message in its own queue, so there is nothing to rescue.
+With nobody, the member keeps the turn. A target that also cannot take the message (a full
+or failing lane, a full outbound for `QoS` 0) gives it to any member that can, behind or not.
+A behind member is never traded for queueing at an offline one, and a delivery moved after a
+peer's refusal passes over it by the same rules. The brownout peek
+(`shared_plan_owes_durable`) now passes turns as the commit does, for every case above. The
+pressure path also walks the rotation by position from the member whose turn it is, and at a
+fractional bias moves the phase by one per message. Before, it chose by rank among the
+members with room, which could give one member every turn. Members on other nodes or hub
+loops are never behind to this node. Tests: `hub/tests/shared_behind.rs`.
+
 The normal local-online path stays O(1) in group size; pressure triggers a bounded
 member scan. This is **not remote capacity credit or downstream flow control**:
 remote capacity is unknown, a forwarded QoS 0 message can still be dropped at its

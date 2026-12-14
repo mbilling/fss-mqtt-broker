@@ -1629,7 +1629,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1043 test(s)
+## `crates/mqttd/src/lib.rs` — 1063 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -1701,6 +1701,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `backpressure::tests::an_entry_larger_than_the_whole_byte_cap_is_kept_so_delivery_progresses`
 - `backpressure::tests::an_entry_the_log_holds_is_never_evicted`
 - `backpressure::tests::an_entry_without_an_offset_makes_room_only_from_entries_without_one`
+- `backpressure::tests::at_bound_means_the_smallest_next_entry_would_pass_a_bound`
 - `backpressure::tests::logged_count_stays_exact_across_every_mutator`
 - `backpressure::tests::message_bytes_counts_topic_payload_and_forwarded_properties`
 - `backpressure::tests::packet_bytes_matches_message_bytes_for_a_publish`
@@ -2363,6 +2364,24 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::share_obligations::durable_a_share_group_emptied_when_its_nodes_hold_ran_out_waits_for_the_new_owner`
 - `hub::tests::share_obligations::durable_a_share_group_still_empty_when_the_countdown_ends_is_acknowledged_and_counted`
 - `hub::tests::share_obligations::what_is_first_owed_at_the_heal_goes_out_in_publish_order_too`
+- `hub::tests::shared_behind::a_behind_member_keeps_its_turns_when_the_other_member_is_offline`
+- `hub::tests::shared_behind::a_behind_member_that_would_shed_a_qos0_delivery_passes_it_to_another_node`
+- `hub::tests::shared_behind::a_behind_members_turn_skips_every_member_that_is_behind`
+- `hub::tests::shared_behind::a_clean_member_at_its_backlog_bound_is_behind_and_the_rotation_goes_on`
+- `hub::tests::shared_behind::a_delivery_a_peer_refused_moves_to_a_member_that_keeps_up_not_one_behind`
+- `hub::tests::shared_behind::a_member_holding_a_thousand_unacknowledged_messages_passes_its_turns`
+- `hub::tests::shared_behind::a_member_reading_back_is_behind_though_its_backlog_has_room_for_a_small_message`
+- `hub::tests::shared_behind::a_member_reading_back_its_log_passes_its_turns_to_one_that_can_send_now`
+- `hub::tests::shared_behind::a_member_whose_backlog_fills_passes_its_turns_before_it_reads_back`
+- `hub::tests::shared_behind::a_member_with_a_small_window_is_behind_once_its_backlog_makes_up_the_thousand`
+- `hub::tests::shared_behind::a_refused_delivery_stays_with_a_behind_member_rather_than_queue_at_an_offline_one`
+- `hub::tests::shared_behind::members_that_keep_up_share_the_turns_of_members_behind_evenly`
+- `hub::tests::shared_behind::under_brownout_a_turn_passed_to_a_member_owed_an_append_is_refused_before_any_delivery`
+- `hub::tests::shared_behind::under_prefer_local_a_behind_member_keeps_its_turns_rather_than_send_them_to_a_peer`
+- `hub::tests::shared_behind::under_prefer_local_a_refused_delivery_goes_to_a_behind_member_here_not_another_node`
+- `hub::tests::shared_behind::when_every_member_is_behind_the_rotation_goes_on_and_loses_nothing`
+- `hub::tests::shared_behind::with_a_fractional_bias_a_behind_member_passes_exactly_the_other_nodes_share`
+- `hub::tests::shared_behind::without_prefer_local_a_behind_members_turns_go_to_a_member_on_another_node`
 - `hub::tests::shared_capacity::controls::qos0_shared_capacity_includes_application_properties`
 - `hub::tests::shared_capacity::controls::qos0_shared_does_not_escape_into_another_group_or_a_down_link`
 - `hub::tests::shared_capacity::controls::qos0_shared_rechecks_capacity_between_matching_groups`
@@ -2377,6 +2396,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::shared_failing::a_delivery_refused_for_a_full_lane_passes_over_a_failing_member_for_a_sound_one`
 - `hub::tests::shared_failing::a_failed_qos2_id_record_marks_a_share_member_as_failing`
 - `hub::tests::shared_failing::a_failing_mark_ends_on_a_lane_that_other_work_keeps_busy`
+- `hub::tests::shared_failing::a_failing_members_turn_goes_to_a_member_that_is_behind_rather_than_fail_the_publish`
 - `hub::tests::shared_failing::a_failing_share_member_takes_its_turns_again_when_the_hold_ends`
 - `hub::tests::shared_failing::a_full_lane_passes_its_turn_to_a_failing_member_and_the_store_answers`
 - `hub::tests::shared_failing::a_group_with_nobody_online_is_still_dealt_to_a_member_whose_appends_fail`

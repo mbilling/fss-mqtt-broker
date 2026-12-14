@@ -317,6 +317,15 @@ impl BacklogQueue {
         Pushed::Admitted(evicted)
     }
 
+    /// Whether the next entry, however small, would pass a bound: a delivery now would
+    /// evict the oldest entry, be refused, or — for a session whose log holds it — be
+    /// left in the log to be read back. Never for an empty queue, which admits any entry
+    /// (the forward-progress rule of [`push_back_capped`](Self::push_back_capped)).
+    #[must_use]
+    pub fn at_bound(&self, limits: &SubscriberLimits) -> bool {
+        !self.q.is_empty() && over(limits, self.q.len() + 1, self.bytes + ENTRY_OVERHEAD).is_some()
+    }
+
     /// Append without checking a bound.
     fn push_back_unchecked(&mut self, entry: BacklogEntry) {
         self.bytes += entry.accounted_bytes();
@@ -530,6 +539,43 @@ mod tests {
         // Drop-oldest: the survivors are the NEWEST 8, still in FIFO order.
         assert_eq!(q.front().unwrap().message.topic, "t32");
         assert_eq!(q.back().unwrap().message.topic, "t39");
+    }
+
+    /// `at_bound` answers whether the next entry, however small, would pass a bound — by
+    /// count, or by bytes with the smallest entry's envelope — and never for an empty
+    /// queue, which admits anything. The `$share` deal reads it to pass the turn of a
+    /// member whose next delivery would evict, be refused or wait in its log
+    /// (ADR 0041, 0041-T22).
+    #[test]
+    fn at_bound_means_the_smallest_next_entry_would_pass_a_bound() {
+        let mut q = BacklogQueue::default();
+        let by_count = limits(2, None);
+        assert!(!q.at_bound(&by_count), "an empty queue admits anything");
+        let _ = q.push_back_capped(entry("a", 512), &by_count);
+        assert!(!q.at_bound(&by_count), "one of two");
+        let _ = q.push_back_capped(entry("b", 512), &by_count);
+        assert!(q.at_bound(&by_count), "two of two: a third would evict");
+
+        let by_bytes = limits(DEFAULT_MAX_BACKLOG_MESSAGES, Some(1024 + ENTRY_OVERHEAD));
+        let mut q = BacklogQueue::default();
+        let _ = q.push_back_capped(entry("a", 1024), &by_bytes);
+        assert!(
+            !q.at_bound(&by_bytes),
+            "room for exactly the smallest entry is room"
+        );
+        let mut q = BacklogQueue::default();
+        let _ = q.push_back_capped(entry("a", 1025), &by_bytes);
+        assert!(
+            q.at_bound(&by_bytes),
+            "one byte short of the smallest entry is no room"
+        );
+        let solo = limits(DEFAULT_MAX_BACKLOG_MESSAGES, Some(4096));
+        let mut q = BacklogQueue::default();
+        let _ = q.push_back_capped(entry("big", 8192), &solo);
+        assert!(
+            q.at_bound(&solo),
+            "an entry admitted past the byte bound leaves the queue at it"
+        );
     }
 
     /// The count bound still bites when IT is the tighter one — the byte cap is an

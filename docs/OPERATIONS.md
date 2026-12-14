@@ -1802,7 +1802,15 @@ lane fills while its group moves to a joining node: with no alternative the publ
 fails closed and counts `append-backlog-full`, as before. A member on another node is
 dealt to without that check; over a link at peer protocol 15 its node refuses a `QoS` 1
 or 2 delivery its lane cannot take, and the dealing node moves it to another member, at
-most 8 in all, before it fails the publish closed and counts it.
+most 8 in all, before it fails the publish closed and counts it. Since 1.4.0 a member
+on the publishing node that cannot keep up is passed over for one that keeps up. It cannot
+keep up while it reads its queue back from its log, while its backlog is full, or, for a
+`QoS` 1/2 delivery, while it holds 1,000 unacknowledged messages. With nobody else it keeps
+its turn, and under prefer-local the turn stays on the node; a target that also cannot take
+the message at all goes to any member that can. No metric counts a passed turn.
+`mqttd_backlog_read_back_total` is node-wide and counts only read-backs a live delivery
+started (not a resume replay, a full backlog or the unacknowledged count);
+`/admin/v1/backlog?top=` lists the members holding the most.
 A member on the dealing node (on its dealing hub loop) whose durable writes are failing
 (`mqttd_durable_append_failures_total` rising: not the owner any more, or no quorum, as
 while its group moves to a joining node; for a QoS 2 member also
