@@ -1628,7 +1628,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1016 test(s)
+## `crates/mqttd/src/lib.rs` — 1018 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2273,6 +2273,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::settle_gate::a_held_ack_retires_on_the_sweep_when_the_window_closes_without_a_scan`
 - `hub::tests::settle_gate::a_held_publish_is_re_delivered_to_a_materialised_session_once_not_per_pass`
 - `hub::tests::settle_gate::a_new_persistent_session_created_after_a_held_publish_is_not_handed_it`
+- `hub::tests::settle_gate::a_persistent_session_born_after_a_held_forward_is_not_handed_it_when_the_scan_lands`
+- `hub::tests::settle_gate::a_persistent_session_born_after_a_held_publish_is_not_handed_it_once_it_reconnects_or_leaves`
 - `hub::tests::settle_gate::a_proto_11_peer_gets_the_untagged_forward_and_an_untagged_replay_still_delivers`
 - `hub::tests::settle_gate::a_rerouted_forward_skips_a_session_that_already_holds_the_publish`
 - `hub::tests::settle_gate::a_scan_in_flight_before_the_hold_does_not_release_it`

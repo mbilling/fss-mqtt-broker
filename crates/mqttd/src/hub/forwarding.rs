@@ -849,11 +849,13 @@ impl Hub {
             // session created since — a clean session, or a new persistent one —
             // did not exist when this was published and subscribed after it: it
             // is owed nothing, retained aside, and a copy here is a message from
-            // before its time (issue #1011).
+            // before its time (issue #1011). That holds after a new persistent
+            // session has reconnected or gone offline too (issue #1014).
             .filter(|c| {
                 self.online
                     .get(c)
                     .is_none_or(|o| o.resumed && o.attached_at > since)
+                    && !self.born_after(c, since)
             })
             .map(|c| {
                 let granted = self.granted_qos(&c, &topic);
@@ -1093,6 +1095,7 @@ impl Hub {
                 self.online
                     .get(c)
                     .is_none_or(|o| o.resumed && o.attached_at > h.since)
+                    && !self.born_after(c, h.since)
             })
             .map(|c| {
                 let granted = self.granted_qos(&c, &h.topic);

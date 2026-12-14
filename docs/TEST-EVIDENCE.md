@@ -9,8 +9,8 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 
 | | |
 |---|---|
-| Tests in the inventory | **3,291**: 2,540 unit, 751 integration in 83 suites |
-| of those, first run by `ci.yml`, in a job that runs only if `needs.changes.outputs.code == 'true'` | 3,217 |
+| Tests in the inventory | **3,293**: 2,542 unit, 751 integration in 83 suites |
+| of those, first run by `ci.yml`, in a job that runs only if `needs.changes.outputs.code == 'true'` | 3,219 |
 | of those, first run by `nightly.yml` | 5 |
 | of those, run by no workflow | **69** |
 | Feature-gated test functions outside the inventory | 17, each reached by a `cargo test` line of an enabled job |
@@ -23,7 +23,7 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 
 ## Tests
 
-[test-inventory.md](test-inventory.md) names every test function in every test binary of a default-feature build: **3,291** in 106 binaries. 2,540 are unit tests, built from a crate's `src/`; 751 are integration tests in 83 suites, each a binary built from a file under a crate's `tests/`.
+[test-inventory.md](test-inventory.md) names every test function in every test binary of a default-feature build: **3,293** in 106 binaries. 2,542 are unit tests, built from a crate's `src/`; 751 are integration tests in 83 suites, each a binary built from a file under a crate's `tests/`.
 
 The inventory's own header says it is "compared in CI by `scripts/check-test-hygiene.py --check-inventory`". The jobs with a step that runs that command: for the root workspace, `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'`; for `tools/mqttui`, **no workflow**: only `ci.yml` job `mqttui (separate workspace)`, disabled.
 
@@ -42,10 +42,10 @@ The inventory's own header says it is "compared in CI by `scripts/check-test-hyg
 | `mqtt-rules` | 285 | 0 | 0 | 285 | 0 | 0 |
 | `mqtt-storage` | 95 | 0 | 0 | 95 | 0 | 0 |
 | `mqtt-wasm-sandbox` | 38 | 0 | 0 | 38 | 0 | 0 |
-| `mqttd` | 1,042 | 74 | 677 | 1,719 | 18 | 26 |
+| `mqttd` | 1,044 | 74 | 677 | 1,721 | 18 | 26 |
 | `mqttd-operator` | 37 | 0 | 0 | 37 | 0 | 0 |
 | `tools/mqttui` | 49 | 2 | 3 | 52 | 0 | 0 |
-| **All** | **2,540** | **83** | **751** | **3,291** | **22** | **27** |
+| **All** | **2,542** | **83** | **751** | **3,293** | **22** | **27** |
 
 5 binaries in the inventory hold no test: `crates/history-check/src/main.rs`, `crates/mqtt-bridge/src/main.rs`, `crates/mqttd-operator/src/bin/gen_crd.rs`, `crates/mqttd-operator/src/bin/render_sample.rs`, `crates/mqttd-operator/src/main.rs`.
 
@@ -59,7 +59,7 @@ This script stops on a cargo line it cannot read; on a shell script that starts 
 
 | Tests | Count | Run by |
 |---|---:|---|
-| The root workspace, every test that is not `#[ignore]`d | 3,217 | `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'` |
+| The root workspace, every test that is not `#[ignore]`d | 3,219 | `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'` |
 | The root workspace, `#[ignore]`d: `cluster_upgrade.rs` (2) | 2 | `nightly.yml` job `two-binary rolling upgrade` |
 | The root workspace, `#[ignore]`d: `swim_formation_proc.rs` (2) | 2 | `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody` |
 | The root workspace, `#[ignore]`d: `cluster_soak.rs` (1) | 1 | `nightly.yml` job `one-hour soak (drift watermarks)` |
@@ -68,7 +68,7 @@ This script stops on a cargo line it cannot read; on a shell script that starts 
 | `crates/mqtt-net/src/tls.rs`, outside the inventory: built only with feature `fips` (`cfg(all(test, feature = "fips"))`) | 3 | `ci.yml` job `fips variant (compile + posture tests)`, only if `needs.changes.outputs.code == 'true'` |
 | `crates/mqtt-wasm-sandbox/tests/jq_module.rs`, outside the inventory: built only with feature `jq-module` (`required-features = ["jq-module"]`) | 14 | `ci.yml` job `wasm sandbox (jq module from pinned sources, EMQX oracle, limits)`, only if `needs.changes.outputs.sandbox == 'true'` |
 
-The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,308 test functions: 3,291 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
+The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,310 test functions: 3,293 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
 
 A test is listed once, under the workflow that reaches it first: a pull-request workflow before a scheduled one. These jobs also have `cargo test` lines. They run tests already counted above, again, under their own settings: `nightly.yml` job `out-of-process seed sweep`; `nightly.yml` job `in-process stress sweep`; `nightly.yml` job `cluster fault suites with two hub shards per node`; `nightly.yml` job `protocol suites against the fips binary` (with feature `fips`); `stress-repeat.yml` job `repeat` (only the tests a name filter picks, inside a shell `for` loop and `if`).
 

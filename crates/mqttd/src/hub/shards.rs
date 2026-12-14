@@ -1648,7 +1648,8 @@ impl Hub {
                     let owed = self
                         .online
                         .get(&client)
-                        .is_none_or(|o| o.resumed && o.attached_at > since);
+                        .is_none_or(|o| o.resumed && o.attached_at > since)
+                        && !self.born_after(&client, since);
                     if !terms.matched || !owed {
                         continue;
                     }

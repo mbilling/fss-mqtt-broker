@@ -1601,3 +1601,104 @@ async fn a_new_persistent_session_created_after_a_held_publish_is_not_handed_it(
         "nor was it queued for that session"
     );
 }
+
+/// End `client`'s connection `conn_id` ungracefully, leaving a persistent session offline.
+async fn drop_connection(fix: &mut Fix, client: &str, conn_id: u64) {
+    fix.dispatch(HubCommand::Detach {
+        client: ClientId(client.into()),
+        conn_id,
+        graceful: false,
+        session_expiry_override: None,
+    })
+    .await;
+}
+
+/// Issue #1014 — a new persistent session created after a held publish is owed nothing
+/// published before it, also once its connection has ended or been replaced. #1011
+/// read the session's age off the CONNECTION (`resumed`, `attached_at`): a session born
+/// after the publish that then reconnects is "resumed", and one that has gone offline
+/// has no connection to read, so both used to be handed the old message by the settle
+/// pass. The session's birth on this node is recorded now and compared instead. A
+/// session that existed before the publish is still owed it (the control).
+#[tokio::test]
+async fn a_persistent_session_born_after_a_held_publish_is_not_handed_it_once_it_reconnects_or_leaves(
+) {
+    let mut fix = clustered_fixture();
+    fix.store_only_session("returning", "settle/early").await;
+    let _ack = fix.publish_gated("settle/early").await;
+    let id = fix.only_pending();
+    assert!(fix.hub.pending_publishes[&id].awaiting_settle);
+
+    // Born after the publish, then reconnected: `session_present = 1` on its second
+    // connection.
+    let (_first, m1, present) =
+        attach_watched(&mut fix.hub, "reborn", false, 3600, 1, "settle/#").await;
+    assert!(!present, "fixture invariant: the session is new");
+    drop_connection(&mut fix, "reborn", 1).await;
+    let (mut reborn, m2, present) =
+        attach_watched(&mut fix.hub, "reborn", false, 3600, 2, "settle/#").await;
+    assert!(
+        present,
+        "fixture invariant: the second connection resumes it"
+    );
+    // Born after the publish, then gone offline.
+    let (_gone, m3, present) =
+        attach_watched(&mut fix.hub, "gone", false, 3600, 3, "settle/#").await;
+    assert!(!present, "fixture invariant: the session is new");
+    drop_connection(&mut fix, "gone", 3).await;
+    fix.meters.extend([m1, m2, m3]);
+
+    fix.scan_lands(&["returning"], false).await;
+
+    assert_eq!(
+        published_topics(&mut reborn),
+        Vec::<String>::new(),
+        "a persistent session born after the publish was handed it on its next \
+         connection (#1014)"
+    );
+    for client in ["reborn", "gone"] {
+        assert!(
+            fix.queued(client).await.is_empty(),
+            "{client}: a persistent session born after the publish was queued it (#1014)"
+        );
+    }
+    assert_eq!(
+        fix.queued("returning").await.len(),
+        1,
+        "the session that existed before the publish is still owed it"
+    );
+}
+
+/// Issue #1014 — the same for a forward held during a takeover (#1031): a session born
+/// here after the forward was held, and offline by the time the scan lands, is not
+/// handed it. The session the takeover materialised still is.
+#[tokio::test]
+async fn a_persistent_session_born_after_a_held_forward_is_not_handed_it_when_the_scan_lands() {
+    let (mut fix, mut peer_rx, _live) = takeover_fixture().await;
+    fix.hub.takeover_reconcile_ticks = 3;
+    fix.dispatch(tw_forward(1)).await;
+    assert_eq!(fix.hub.held_forwards.len(), 1);
+
+    let (_born, meter, present) =
+        attach_watched(&mut fix.hub, "born", false, 3600, 9, "tw/#").await;
+    assert!(!present, "fixture invariant: the session is new");
+    fix.meters.push(meter);
+    drop_connection(&mut fix, "born", 9).await;
+
+    fix.hub.begin_scan();
+    fix.scan_lands(&["moved"], true).await;
+    assert!(fix.hub.held_forwards.is_empty());
+    assert!(
+        fix.queued("born").await.is_empty(),
+        "a session born after the forward was held was queued it (#1014)"
+    );
+    assert_eq!(
+        fix.queued("moved").await.len(),
+        1,
+        "the session the takeover materialised is still handed it"
+    );
+    assert_eq!(
+        tw_verdicts(&mut peer_rx),
+        vec![(1, mqtt_cluster::peer::ForwardVerdict::Reached)]
+    );
+}

@@ -442,7 +442,8 @@ protocol, forward window and every obligation toward it. `peer_disconnected` kee
   interest it had not announced before.) *(Open: #1014. A re-route matches a peer's interest by
   topic, not by when the subscriber came into being, so a publish held for the settle
   pass and re-routed to a peer is handed to a subscriber created there after it; the
-  local re-delivery stopped doing that (#1011), the re-route still does.)* **The guarantee:** the QoS 1 and QoS 2 messages one node forwards
+  local re-delivery stopped doing that (#1011, and for a persistent session born after
+  the publish #1014, amendment of 2026-12-14), the re-route still does.)* **The guarantee:** the QoS 1 and QoS 2 messages one node forwards
   to another are applied on the receiving node in the order the origin accepted them —
   in the steady state as before (one ordered link, each forward sent as it is
   registered) and now across a lost link or a false verdict between the two as well.
@@ -1090,7 +1091,8 @@ gets when it reconnects to the origin with `clean_session = 0`: its session is n
 releases the ack early or discharges what the unreachable peer is owed (D1 above). MQTT owes
 a new session nothing published before it. Not covered (#1014): the re-route to a peer, which
 still hands a held publish to a subscriber created there after it, and a persistent session
-born inside the window that reconnects with `session_present = 1`.
+born inside the window that reconnects with `session_present = 1` (closed on the node by the
+amendment of 2026-12-14).
 
 ## Amendment (2026-10-14): 0087-T3 is built by mode; durable mode keeps the countdown until T5 (issue #1020)
 
@@ -1191,3 +1193,42 @@ eight ticks covers a real takeover under load is not measured. A takeover slower
 that still ends in the old acknowledgement, counted. The residual named in #1028's review
 remains open: a publish to a session that expires during a hold is acknowledged correctly
 but not counted.
+
+## Amendment (2026-12-14): a persistent session born after a held publish is not handed it on this node (issue #1014)
+
+The amendment of 2026-10-14 takes an online session only when its attach resumed a session.
+`resumed` belongs to the connection, not to the session. A persistent session created after
+the publish (`session_present = 0`) that reconnected inside the window attached the second time
+with `session_present = 1`, and was handed the publish. One that disconnected instead was
+offline, and was handed it as if the takeover scan had inherited it.
+
+The node now records when it created a persistent session: an attach with
+`session_present = 0`. Three settle-window paths skip a session created after the publish (or
+after the forward was held), online or offline:
+
+- the local re-delivery of a held publish (`redeliver_pending`);
+- the re-application of a held forward once the scan lands (`reapply_held_forward`, #1031);
+- the replay of a held publish on another shard of the node (`ShardTarget::Replay`).
+
+A session this node did not create has no such record and is taken as before. That covers a
+session resumed from the store and one materialised by the takeover scan, the subscribers these
+paths exist for. A clean session needs no record: it is never resumed, and it ends with its
+connection.
+
+Still open (#1014):
+
+- **The re-route to a peer.** The receiving node applies a re-routed forward like any other.
+  It does not know when the publish was made, so it cannot compare that with when its session
+  was created. Fixing it needs the publish's age or origin time in the forward, which is a
+  peer-protocol change, plus a decision on how far two nodes' clocks may be trusted.
+- **A filter added after the publish to a session that existed before it.** The session
+  passes, because it existed. MQTT owes it only what was published after it held a matching
+  subscription, which needs a time recorded per subscription.
+
+Tested in the hub with the peer simulated. One test covers a session born after a held publish
+that then reconnects (`session_present = 1`), and one born after it that goes offline. Neither
+is handed the publish, and a stored session that existed before it still is. A second test
+covers a session born after a held forward that is offline when the scan lands. It is not handed
+the forward; the session the takeover materialised still is, and the origin is answered
+`Reached`. Not shown: the shard replay path, because no hub fixture runs a second shard. Removing
+its check fails no test.

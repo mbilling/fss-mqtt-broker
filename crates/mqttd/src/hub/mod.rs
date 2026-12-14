@@ -1226,6 +1226,13 @@ struct Inflight {
     /// sends are not in this memory. Only the session's own group counts, so a lease
     /// moving elsewhere in the cluster changes nothing here.
     history_epoch: Option<u64>,
+    /// When this node CREATED the session — attached it with `session_present = 0` —
+    /// or `None` for a session that existed before this node held it: resumed from
+    /// the store, or materialised by a takeover scan (issue #1014). A settle-window
+    /// re-delivery owes a publish only to a session that existed when it was made,
+    /// and a connection's own `resumed` flag cannot say so once the session born after
+    /// it has reconnected or gone offline.
+    born: Option<Instant>,
 }
 
 impl Default for Inflight {
@@ -1248,6 +1255,7 @@ impl Default for Inflight {
             reserve_outstanding: false,
             unknown_through: Some(Offset::MAX),
             history_epoch: None,
+            born: None,
         }
     }
 }
@@ -6235,10 +6243,11 @@ impl Hub {
         // session this hub created for one it knows nothing of.
         if session_expiry != 0 || session_present {
             let epoch = self.session_lease_epoch(&client);
-            self.inflight
-                .entry(client.clone())
-                .or_default()
-                .attach_history(session_present, epoch);
+            let inf = self.inflight.entry(client.clone()).or_default();
+            inf.attach_history(session_present, epoch);
+            if !session_present {
+                inf.born = Some(Instant::now());
+            }
         }
 
         // Resume in-flight QoS state: unacked PUBLISHes go out again with DUP
@@ -8161,6 +8170,16 @@ impl Hub {
         debug!(topic = %topic, doomed,
                "publish owes appends this node cannot make (NotOwner); withheld before delivery (issue #1054)");
         true
+    }
+
+    /// Whether `client`'s session was created on this node after `since` (issue #1014):
+    /// a settle-window re-delivery of a publish made at `since` owes it nothing, whether
+    /// it is online, resumed by a later connection, or offline.
+    fn born_after(&self, client: &ClientId, since: Instant) -> bool {
+        self.inflight
+            .get(client)
+            .and_then(|i| i.born)
+            .is_some_and(|born| born > since)
     }
 
     /// The epoch of the committed lease on `client`'s group (`None` without a placement,
