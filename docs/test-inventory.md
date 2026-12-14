@@ -1626,7 +1626,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1011 test(s)
+## `crates/mqttd/src/lib.rs` — 1016 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -1982,6 +1982,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::a_forward_for_a_just_released_moved_session_is_not_answered_stored`
 - `hub::tests::a_forward_is_answered_only_when_its_hold_is_discharged`
 - `hub::tests::a_forward_that_matched_a_subscriber_is_answered_reached`
+- `hub::tests::a_forward_toward_a_misrouted_session_is_failed_but_still_reaches_this_nodes_other_targets`
 - `hub::tests::a_forwarded_publish_is_counted_received_and_then_accounted_nowhere`
 - `hub::tests::a_full_append_lane_withholds_the_publisher_and_reorders_nothing`
 - `hub::tests::a_group_with_no_committed_lease_is_never_rehomed`
@@ -2017,7 +2018,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::a_proto_6_peer_is_answered_with_the_boolean_and_a_proto_7_peer_with_the_verdict`
 - `hub::tests::a_pubcomp_for_a_staged_unsent_id_is_ignored`
 - `hub::tests::a_publish_already_stored_is_withheld_not_refused_when_a_later_pass_is_refused`
+- `hub::tests::a_publish_nobody_retries_still_goes_out_live_toward_a_misrouted_session`
 - `hub::tests::a_publish_owing_no_durability_is_still_acked_under_brownout`
+- `hub::tests::a_publish_toward_a_session_this_node_cannot_enqueue_for_reaches_nobody_until_it_can`
 - `hub::tests::a_qos0_delivery_during_a_replay_arrives_behind_the_queue`
 - `hub::tests::a_qos0_passthrough_completion_does_not_overtake_a_staged_record`
 - `hub::tests::a_qos0_send_behind_a_busy_lane_does_not_overtake_the_pending_qos1_delivery`
@@ -2034,6 +2037,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::a_rehomed_finite_expiry_session_reports_its_unpersisted_deadline`
 - `hub::tests::a_rehomed_session_is_not_closed_again_within_the_cooldown`
 - `hub::tests::a_relaxed_publish_acks_while_its_append_is_still_parked`
+- `hub::tests::a_relaxed_publish_toward_a_misrouted_session_is_not_predicted`
 - `hub::tests::a_remote_retained_commit_is_committed_by_the_owner`
 - `hub::tests::a_remote_retained_update_applies_monotonically_per_topic`
 - `hub::tests::a_reopened_cache_holding_a_value_the_cluster_cleared_drops_it`
@@ -2050,6 +2054,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::a_retained_replay_carries_the_remaining_expiry_interval`
 - `hub::tests::a_retained_sys_value_is_never_replayed`
 - `hub::tests::a_session_record_without_an_interval_keeps_todays_behaviour`
+- `hub::tests::a_session_that_arrives_misrouted_is_withheld_before_delivery`
 - `hub::tests::a_session_that_becomes_misplaced_by_attaching_is_rehomed`
 - `hub::tests::a_session_that_keeps_missing_the_window_is_written_directly`
 - `hub::tests::a_session_that_never_detached_expires_from_its_recorded_interval`

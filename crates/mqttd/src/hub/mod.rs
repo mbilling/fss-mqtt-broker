@@ -3224,6 +3224,18 @@ pub struct Hub {
     /// skipped entirely — the steady-state cost of rehome-on-settle is one `u64` read
     /// under a short lock per tick, not a scan.
     ownership_epoch_seen: Option<u64>,
+    /// Persistent sessions this shard keeps whose group's COMMITTED lease another
+    /// node holds (issue #1054). The store refuses every durable append for one of
+    /// them `NotOwner`, so a gated publish that owes one an append is decided Failed
+    /// at the plan pass, before any side effect, instead of after its live copies and
+    /// forwards went out. Rebuilt when the placement's ownership epoch moves, seeded
+    /// by `finish_attach` for a session that arrives misrouted; empty in the steady
+    /// state, so the publish path pays one epoch read and one `is_empty` for it.
+    misrouted: FastSet<ClientId>,
+    /// The [`Placement::ownership_epoch`] [`misrouted`](Self::misrouted) was built at
+    /// — its own watermark, not [`ownership_epoch_seen`](Self::ownership_epoch_seen)
+    /// or [`sweep_epoch_seen`](Self::sweep_epoch_seen), whose readers skip work on it.
+    misrouted_epoch: Option<u64>,
     /// Connected peer nodes.
     peers: FastMap<NodeId, Peer>,
     /// Each peer's last-announced subscription interest, stored INVERTED
@@ -3833,6 +3845,8 @@ impl Hub {
                 sweep_epoch_seen: None,
                 misplaced: HashMap::default(),
                 ownership_epoch_seen: None,
+                misrouted: HashSet::default(),
+                misrouted_epoch: None,
                 peers: HashMap::default(),
                 interest: InterestIndex::default(),
                 interest_scratch: Vec::new(),
@@ -5543,6 +5557,13 @@ impl Hub {
                 return DurableOutcome::Refused(r);
             }
         }
+        // Issue #1054: an append the store is certain to refuse `NotOwner` withholds
+        // this publish anyway, so that withhold is decided here too, effect-free.
+        if let AppendGate::Pending(id) = append_gate {
+            if self.owes_misrouted_append(id, topic, qos, retain, publisher) {
+                return DurableOutcome::Failed;
+            }
+        }
         let (mut durable, matched) = self
             .deliver(
                 topic,
@@ -6192,6 +6213,11 @@ impl Hub {
                     .is_some_and(|owner| owner != self.node_id);
                 if elsewhere {
                     self.misplaced.entry(client.clone()).or_default();
+                    // The same edge moves no lease, so the epoch-keyed rebuild of
+                    // `misrouted` would not see this session either (issue #1054).
+                    if self.durable_plane.is_some() {
+                        self.misrouted.insert(client.clone());
+                    }
                 }
             }
         }
@@ -7702,6 +7728,9 @@ impl Hub {
         self.routing_changed();
         self.inflight.remove(client);
         self.session_expiry.remove(client);
+        // Hygiene, not correctness: a session discarded here owes no append, but a
+        // set nothing shrank between lease moves would grow with session churn.
+        self.misrouted.remove(client);
         self.expiring.remove(client);
         self.retained_windows.remove(client);
         self.forget_qos2_isolation(client);
@@ -8043,6 +8072,95 @@ impl Hub {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .ownership_epoch()
         })
+    }
+
+    /// Bring [`misrouted`](Hub::misrouted) up to the placement's ownership epoch
+    /// (issue #1054): one epoch read while it has not moved, one pass over this
+    /// shard's persistent sessions when it has. Only a durable node is ever refused
+    /// `NotOwner`, so anywhere else the set stays empty.
+    fn refresh_misrouted(&mut self) {
+        if self.durable_plane.is_none() {
+            return;
+        }
+        let Some(placement) = &self.placement else {
+            return;
+        };
+        let p = placement
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let epoch = p.ownership_epoch();
+        if self.misrouted_epoch == Some(epoch) {
+            return;
+        }
+        let local = &self.node_id;
+        self.misrouted = self
+            .session_expiry
+            .keys()
+            .filter(|c| {
+                p.committed_session_owner(&c.0)
+                    .is_some_and(|owner| owner != *local)
+            })
+            .cloned()
+            .collect();
+        drop(p);
+        self.misrouted_epoch = Some(epoch);
+    }
+
+    /// Whether gated publish `id` owes a durable append to a session whose group
+    /// another node's committed lease holds (issue #1054). The store refuses that
+    /// append `NotOwner` and the publisher's ack is withheld whatever else happens —
+    /// so the withhold is decided HERE, in the plan pass, under the #238 rule that a
+    /// refusal is effect-free. Decided after the fan-out instead, the session's
+    /// co-subscribers already had their live copies and peers had stored theirs, and
+    /// the publisher's retry handed every one of them the message again.
+    ///
+    /// Only for a publish whose publisher retries a withhold: a client's gated
+    /// publish. Not one the hub gated itself during a drain (nobody retries it, so it
+    /// still goes out to whoever can take it), not a relaxed one (its ack does not wait
+    /// for the append), and never a peer's forward, a settle re-delivery or a shard
+    /// hand-off — each of those answers an origin that may already have answered its
+    /// publisher, and a prediction there could lose a copy that today is delivered.
+    /// Each doomed append is counted as the store would have counted it.
+    fn owes_misrouted_append(
+        &mut self,
+        id: u64,
+        topic: &str,
+        qos: QoS,
+        retain: bool,
+        publisher: Option<&ClientId>,
+    ) -> bool {
+        if qos == QoS::AtMostOnce
+            || self.durable_plane.is_none()
+            || self.drain_gating
+            || self.drain_gated.contains(&id)
+        {
+            return false;
+        }
+        if self.pending_publishes.get(id).is_none_or(|p| p.relaxed) {
+            return false;
+        }
+        self.refresh_misrouted();
+        if self.misrouted.is_empty() {
+            return false;
+        }
+        let (targets, _) = self.ordinary_targets(topic, publisher, retain);
+        let doomed = targets
+            .iter()
+            .filter(|(c, granted, _)| {
+                self.misrouted.contains(c) && self.owes_durable(c, min_qos(qos, *granted))
+            })
+            .count();
+        if doomed == 0 {
+            return false;
+        }
+        if let Some(m) = &self.metrics {
+            for _ in 0..doomed {
+                m.durable_append_failed("not-owner");
+            }
+        }
+        debug!(topic = %topic, doomed,
+               "publish owes appends this node cannot make (NotOwner); withheld before delivery (issue #1054)");
+        true
     }
 
     /// The epoch of the committed lease on `client`'s group (`None` without a placement,
@@ -21182,9 +21300,10 @@ mod tests {
              (the reconcile scan releases the moved session's routing)"
         );
         // The live co-subscriber genuinely got the publish — "at least one"
-        // holds. (Earlier withheld attempts may also have delivered live
-        // copies; `recv_packet` is itself bounded at 300ms, so this drain
-        // terminates on quiet.)
+        // holds. (The earlier withheld attempts delivered nothing: since issue
+        // #1054 the NotOwner withhold is decided before any live send.
+        // `recv_packet` is itself bounded at 300ms, so this drain terminates on
+        // quiet.)
         let mut delivered = false;
         while let Some(p) = recv_packet(&mut live_rx).await {
             if payload_of(&p) == b"gap" {
@@ -21566,6 +21685,20 @@ mod tests {
         Vec<NodeId>,
         Arc<mqtt_observability::metrics::Metrics>,
     ) {
+        start_rehome_hub_full(remote_addrs, false).await
+    }
+
+    /// [`start_rehome_hub_with`], honouring per-message durability tiers (ADR 0072)
+    /// when `relaxed` is set.
+    async fn start_rehome_hub_full(
+        remote_addrs: &[&str],
+        relaxed: bool,
+    ) -> (
+        HubTx,
+        Arc<RwLock<Placement>>,
+        Vec<NodeId>,
+        Arc<mqtt_observability::metrics::Metrics>,
+    ) {
         let local = NodeId("rehome-local".into());
         let placement = Arc::new(RwLock::new(Placement::new(local.clone(), DEFAULT_REPLICAS)));
         let remotes: Vec<NodeId> = (0..remote_addrs.len())
@@ -21610,6 +21743,7 @@ mod tests {
         driver.abort();
         hub.attach_durable_plane(plane);
         hub.attach_metrics(metrics.clone());
+        hub.set_allow_relaxed_publish(relaxed);
         tokio::spawn(hub.run());
         (tx, placement, remotes, metrics)
     }
@@ -22319,6 +22453,344 @@ mod tests {
                     "no acked forward of {topic} reached this peer"
                 ),
             }
+        }
+    }
+
+    /// Commit several groups' leases at once (`client`'s group to `holder`): unlike
+    /// [`commit_lease`], which replaces the whole map with one entry, so a test can
+    /// move one session's group while another's stays put.
+    fn commit_leases(placement: &Arc<RwLock<Placement>>, leases: &[(&str, &NodeId)]) {
+        let owners = leases
+            .iter()
+            .map(|(client, holder)| (mqtt_cluster::placement::group_of(client), (*holder).clone()))
+            .collect();
+        placement.write().unwrap().set_lease_owners(owners);
+    }
+
+    /// Fail if a forward of `topic` reaches this peer link within half a second.
+    async fn assert_no_forward_of(rx: &mut mpsc::UnboundedReceiver<PeerMessage>, topic: &str) {
+        let quiet = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(frame) = tokio::time::timeout_at(quiet, rx.recv()).await {
+            if let Some(
+                PeerMessage::Publish { topic: t, .. }
+                | PeerMessage::PublishAcked { topic: t, .. }
+                | PeerMessage::PublishAckedTagged { topic: t, .. },
+            ) = frame
+            {
+                assert_ne!(t, topic, "a withheld publish was forwarded to a peer");
+            }
+        }
+    }
+
+    /// How many PUBLISH packets carrying `payload` reach `rx` before it falls quiet
+    /// (each wait is bounded by [`recv_packet`]).
+    async fn copies_of(rx: &mut crate::hub::OutboundRx, payload: &[u8]) -> usize {
+        let mut copies = 0;
+        while let Some(p) = recv_packet(rx).await {
+            if matches!(p, Packet::Publish(_)) && payload_of(&p) == payload {
+                copies += 1;
+            }
+        }
+        copies
+    }
+
+    /// The `not-owner` durable-append failures counted so far.
+    fn not_owner_failures(metrics: &mqtt_observability::metrics::Metrics) -> u64 {
+        let rendered = metrics.render();
+        rendered
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("mqttd_durable_append_failures_total{reason=\"not-owner\"} ")
+            })
+            .map_or(0, |n| n.trim().parse().unwrap())
+    }
+
+    /// The fixture of the issue #1054 tests: a rehome hub whose one peer has NO address
+    /// (so a misplaced session here is never closed and stays online), linked and
+    /// settled; `moved` (persistent) and `clean` (clean session) subscribed to `m/1054`,
+    /// and both groups' leases on this node.
+    async fn start_misrouted_fixture(
+        relaxed: bool,
+    ) -> (
+        HubTx,
+        Arc<RwLock<Placement>>,
+        NodeId,
+        Arc<mqtt_observability::metrics::Metrics>,
+        mpsc::UnboundedReceiver<PeerMessage>,
+        crate::hub::OutboundRx,
+        crate::hub::OutboundRx,
+    ) {
+        let (tx, placement, mut remotes, metrics) = start_rehome_hub_full(&[""], relaxed).await;
+        let remote = remotes.remove(0);
+        let local = NodeId("rehome-local".into());
+        let peer = connect_peer(&tx, &remote.0, 1);
+        peer_gossips_interest(&tx, &remote, &[]);
+        commit_leases(&placement, &[(MOVED_1054, &local)]);
+        await_routing_settled(&tx).await;
+        let moved = attach_persistent_v5(&tx, MOVED_1054, 700).await;
+        subscribe_qos(&tx, MOVED_1054, "m/1054", QoS::AtLeastOnce);
+        let (clean, _) = attach(&tx, "clean-1054", 701, true).await;
+        subscribe_qos(&tx, "clean-1054", "m/1054", QoS::AtLeastOnce);
+        (tx, placement, remote, metrics, peer, moved, clean)
+    }
+
+    /// The persistent session the issue #1054 tests move away.
+    const MOVED_1054: &str = "moved-1054";
+
+    /// Issue #1054 — **a publish this node cannot enqueue for one of its targets reaches
+    /// NOBODY, until it can.**
+    ///
+    /// A persistent session whose group's committed lease has moved to another node is
+    /// still routed here until it is released or rehomed — indefinitely, when its owner
+    /// has no address to send it to. Every durable append for it is refused `NotOwner`,
+    /// so a gated publish toward it is withheld and its publisher retries. The refusal
+    /// used to be decided AFTER the fan-out: the session's live co-subscriber had its
+    /// copy and a peer advertising the filter had stored one, and every retry handed
+    /// both the message again. (The session itself never got one: its send waits on
+    /// the append.) The withhold is now decided in the plan pass
+    /// (the #238 rule), so each withheld attempt is effect-free.
+    ///
+    /// Also pins the two edges that keep the prediction exact: a session this node still
+    /// owns is not caught by its neighbour's move, and the lease coming back ends it.
+    #[tokio::test]
+    async fn a_publish_toward_a_session_this_node_cannot_enqueue_for_reaches_nobody_until_it_can() {
+        let (tx, placement, remote, metrics, mut peer, mut moved, mut clean) =
+            start_misrouted_fixture(false).await;
+        let local = NodeId("rehome-local".into());
+        let owned = "owned-1054";
+        assert_ne!(
+            mqtt_cluster::placement::group_of(owned),
+            mqtt_cluster::placement::group_of(MOVED_1054),
+            "the owned session must not share the moved session's group"
+        );
+        commit_leases(&placement, &[(MOVED_1054, &local), (owned, &local)]);
+        let mut owned_rx = attach_persistent_v5(&tx, owned, 702).await;
+        subscribe_qos(&tx, owned, "o/1054", QoS::AtLeastOnce);
+        subscribe_qos(&tx, MOVED_1054, "q0/1054", QoS::AtMostOnce);
+        // The owner advertises the filter too, so a publish here owes it an acked
+        // forward: the third place a withheld attempt used to leave a copy.
+        peer_gossips_interest(&tx, &remote, &["m/1054"]);
+
+        // The lease moves away. The session stays online here: its owner has no
+        // address, so it is never closed for a relocation it could not make.
+        commit_leases(&placement, &[(MOVED_1054, &remote), (owned, &local)]);
+        let before = not_owner_failures(&metrics);
+        for attempt in 1..=3u64 {
+            let out = publish_gated(&tx, "m/1054", b"owed", QoS::AtLeastOnce, true);
+            assert!(
+                matches!(timeout(Duration::from_secs(5), out).await, Ok(Err(_))),
+                "attempt {attempt}: a publish owing an append the store refuses must be \
+                 withheld"
+            );
+            assert_no_forward_of(&mut peer, "m/1054").await;
+            assert_eq!(
+                copies_of(&mut moved, b"owed").await,
+                0,
+                "attempt {attempt}: the moved session got a copy of a withheld publish"
+            );
+            assert_eq!(
+                copies_of(&mut clean, b"owed").await,
+                0,
+                "attempt {attempt}: the co-subscriber got a copy of a withheld publish"
+            );
+            assert_eq!(
+                not_owner_failures(&metrics) - before,
+                attempt,
+                "each withheld attempt counts its refused append once"
+            );
+        }
+
+        // A neighbour this node still owns is not caught by the move.
+        let out = publish_gated(&tx, "o/1054", b"kept", QoS::AtLeastOnce, true);
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(20), out).await,
+                Ok(Ok(PublishOutcome::Accepted))
+            ),
+            "a publish owing appends only to sessions this node owns is accepted"
+        );
+        assert_eq!(copies_of(&mut owned_rx, b"kept").await, 1);
+        // Nor is a delivery to the moved session that owes no append: a `QoS` 0 grant.
+        let out = publish_gated(&tx, "q0/1054", b"q0", QoS::AtLeastOnce, true);
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(20), out).await,
+                Ok(Ok(PublishOutcome::Accepted))
+            ),
+            "a publish that owes the moved session no append is accepted"
+        );
+        assert_eq!(copies_of(&mut moved, b"q0").await, 1);
+
+        // The lease comes back: the next publish goes everywhere, exactly once.
+        commit_leases(&placement, &[(MOVED_1054, &local), (owned, &local)]);
+        let out = publish_gated(&tx, "m/1054", b"back", QoS::AtLeastOnce, true);
+        let seq = next_forward_seq(&mut peer, "m/1054").await;
+        tx.send(ordered(HubCommand::RemotePublishVerdict {
+            node: remote.clone(),
+            seq,
+            verdict: ForwardVerdict::Stored,
+        }))
+        .unwrap();
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(20), out).await,
+                Ok(Ok(PublishOutcome::Accepted))
+            ),
+            "once the lease is back the publish is accepted"
+        );
+        assert_eq!(copies_of(&mut moved, b"back").await, 1);
+        assert_eq!(copies_of(&mut clean, b"back").await, 1);
+    }
+
+    /// Issue #1054 — a session that becomes misrouted by **ARRIVING** moves no lease, so
+    /// the epoch-keyed rebuild never sees it; the attach seeds it, as it seeds the rehome
+    /// observation (issue #284).
+    #[tokio::test]
+    async fn a_session_that_arrives_misrouted_is_withheld_before_delivery() {
+        let (tx, placement, mut remotes, _metrics) = start_rehome_hub_full(&[""], false).await;
+        let remote = remotes.remove(0);
+        let _peer = connect_peer(&tx, &remote.0, 1);
+        peer_gossips_interest(&tx, &remote, &[]);
+        // The lease is elsewhere BEFORE the session exists, and the settle probes'
+        // gated publishes absorb the epoch with nothing here to mark.
+        commit_lease(&placement, "late-1054", Some(&remote));
+        await_routing_settled(&tx).await;
+        let mut late = attach_persistent_v5(&tx, "late-1054", 710).await;
+        subscribe_qos(&tx, "late-1054", "l/1054", QoS::AtLeastOnce);
+        let (mut clean, _) = attach(&tx, "clean-late-1054", 711, true).await;
+        subscribe_qos(&tx, "clean-late-1054", "l/1054", QoS::AtLeastOnce);
+
+        let out = publish_gated(&tx, "l/1054", b"owed", QoS::AtLeastOnce, true);
+        assert!(
+            matches!(timeout(Duration::from_secs(5), out).await, Ok(Err(_))),
+            "a publish owing an append the store refuses must be withheld"
+        );
+        assert_eq!(copies_of(&mut late, b"owed").await, 0);
+        assert_eq!(
+            copies_of(&mut clean, b"owed").await,
+            0,
+            "the co-subscriber got a copy of a withheld publish"
+        );
+    }
+
+    /// Issue #1054 — what the plan-pass withhold must NOT touch. A publish nobody retries
+    /// still goes out to whoever can take it: an ungated one, and one the hub gated
+    /// itself during a drain (ADR 0083). The moved session's copy is lost either way, as
+    /// before (its send waits on the refused append); predicting a withhold for these
+    /// would lose the co-subscriber's too.
+    #[tokio::test]
+    async fn a_publish_nobody_retries_still_goes_out_live_toward_a_misrouted_session() {
+        let (tx, placement, remote, _metrics, _peer, mut moved, mut clean) =
+            start_misrouted_fixture(false).await;
+        commit_lease(&placement, MOVED_1054, Some(&remote));
+
+        publish_qos1(&tx, "m/1054", b"ungated");
+        assert_eq!(copies_of(&mut clean, b"ungated").await, 1);
+        // The moved session's send waits on its append, which is refused: nothing,
+        // as before.
+        assert_eq!(copies_of(&mut moved, b"ungated").await, 0);
+
+        tx.send(HubCommand::Draining).unwrap();
+        tx.send(HubCommand::RuleDerived(Box::new(super::DerivedPublish {
+            rule: Arc::from("presence"),
+            publish: HubCommand::Publish {
+                topic: "m/1054".into(),
+                payload: Bytes::from_static(b"derived"),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                message_expiry: None,
+                app: AppProperties::default(),
+                done: None,
+                v5: false,
+                publisher: None,
+                credit: None,
+            },
+            gated: false,
+        })))
+        .unwrap();
+        assert_eq!(
+            copies_of(&mut clean, b"derived").await,
+            1,
+            "a drain-gated publish has nobody to retry it, so it still goes out"
+        );
+        assert_eq!(copies_of(&mut moved, b"derived").await, 0);
+    }
+
+    /// Issue #1054 — a RELAXED publish (ADR 0072) is answered at the local fan-out, not
+    /// at the append, so its answer never waited on the refused append and is not
+    /// predicted from it either.
+    #[tokio::test]
+    async fn a_relaxed_publish_toward_a_misrouted_session_is_not_predicted() {
+        let (tx, placement, remote, _metrics, _peer, mut moved, mut clean) =
+            start_misrouted_fixture(true).await;
+        commit_lease(&placement, MOVED_1054, Some(&remote));
+        let (done_tx, done_rx) = oneshot::channel();
+        tx.send(HubCommand::Publish {
+            topic: "m/1054".into(),
+            payload: Bytes::from_static(b"relaxed"),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            message_expiry: None,
+            app: AppProperties {
+                user_properties: vec![(
+                    mqtt_storage::repl::DURABILITY_PROPERTY.into(),
+                    "relaxed".into(),
+                )],
+                ..AppProperties::default()
+            },
+            done: Some(done_tx),
+            v5: true,
+            publisher: None,
+            credit: None,
+        })
+        .unwrap();
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(20), done_rx).await,
+                Ok(Ok(PublishOutcome::Accepted))
+            ),
+            "a relaxed publish is answered at the local fan-out, as before"
+        );
+        assert_eq!(copies_of(&mut clean, b"relaxed").await, 1);
+        assert_eq!(copies_of(&mut moved, b"relaxed").await, 0);
+    }
+
+    /// Issue #1054 — the PEER paths are deliberately left as they were. A peer's forward
+    /// toward a misrouted session is answered `Failed` (the origin withholds), and this
+    /// node's other targets still get their copies: the forward may be a takeover
+    /// re-route, or a drain-gated publish's, whose origin would never send it again — a
+    /// prediction here could lose a copy that is delivered today. The duplicate a third
+    /// node's retry causes is the documented residual of issue #1054.
+    #[tokio::test]
+    async fn a_forward_toward_a_misrouted_session_is_failed_but_still_reaches_this_nodes_other_targets(
+    ) {
+        let (tx, placement, remote, _metrics, mut peer, _moved, mut clean) =
+            start_misrouted_fixture(false).await;
+        commit_lease(&placement, MOVED_1054, Some(&remote));
+        for (seq, replay) in [(9_001u64, false), (9_002, true)] {
+            tx.send(HubCommand::RemotePublishAcked {
+                node: remote.clone(),
+                seq,
+                topic: "m/1054".into(),
+                payload: Bytes::from_static(b"forwarded"),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                message_expiry: None,
+                app: mqtt_core::AppProperties::default(),
+                origin: None,
+                replay,
+            })
+            .unwrap();
+            assert_eq!(
+                next_verdict(&mut peer, seq).await,
+                ForwardVerdict::Failed,
+                "replay={replay}: the refused append fails the forward"
+            );
+            assert_eq!(
+                copies_of(&mut clean, b"forwarded").await,
+                1,
+                "replay={replay}: this node's other target still gets its copy"
+            );
         }
     }
 

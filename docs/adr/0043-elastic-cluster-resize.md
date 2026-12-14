@@ -363,3 +363,54 @@ reaches the documented no-known-subscriber ack-and-drop arm. Closing that requir
 per-session hand-off evidence on the peer bus (`PeerMessage::Interest` carries filters,
 not client ids) — issue #294's exit 1, the witnessed-release frame, recorded here as the
 follow-up shape rather than attempted under this amendment.
+
+## Amendment (2026-12-14): the old owner decides its `NotOwner` withhold before the fan-out (issue #1054)
+
+The honest window above relies on the old owner *withholding* a publish toward a session
+it still routes but can no longer enqueue for: the durable append is refused `NotOwner`
+and the publisher retries. The refusal used to arrive after the fan-out. By then the
+publish had gone live to the session's co-subscribers here and, as an acked forward, to
+every peer advertising the filter, including the new owner's live subscribers. Each retry
+delivered it to all of them again: one acked publish reached a live subscriber on the new
+owner four times in `cluster_stress::a_takeover_with_a_live_subscriber_still_delivers_to_the_moved_session`.
+A refusal with side effects breaks the issue #238 rule that a refusal is effect-free.
+With the change below the same test saw one copy in each of 4 runs; without it, 4
+copies in one run of 2 (the count depends on how many attempts land before the old
+node releases the session).
+
+The hub now keeps `misrouted`: the persistent sessions it keeps whose group's **committed**
+lease another node holds. It is rebuilt when `Placement::ownership_epoch()` moves and
+seeded by `finish_attach` for a session that arrives on a non-owner, the edge that moves
+no lease (the same edge #284 round 3 seeds `misplaced` for). A committed lease elsewhere
+is exactly what the store's ring check refuses `NotOwner`, so the set never names a
+session whose append would succeed at that epoch. In the plan pass, before `deliver`, a
+client's gated publish (`AppendGate::Pending`) that owes one of those sessions a durable
+append is answered `Failed`, with nothing delivered, forwarded or retained. Each doomed
+append is counted `durable_append_failed{reason="not-owner"}` as the store would have
+counted it. In the steady state the set is empty, and the publish path pays one epoch
+read and one `is_empty`.
+
+**Deliberately not predicted:**
+
+- A publish the hub gated itself during a drain, an ungated one and a relaxed one (ADR
+  0072). Nobody retries the first two, and the third is answered at the local fan-out,
+  so a withhold would lose copies that are delivered today.
+- Every peer path: a forward, a settle re-route (`replay`), a shard hand-off. Those
+  answer an origin that may have answered its publisher already. A drain-gated origin
+  never re-sends, and a re-route of an answered entry is not retried, so a prediction
+  there could lose a message.
+
+**Residuals, stated:**
+
+- A publisher on a *third* node fans out to the old owner (which answers `Failed`) and to
+  the new owner (which stores and delivers). Its retry reaches the new owner's
+  subscribers again. Closing that needs the old owner's refusal to reach the origin
+  before the origin forwards, which is a peer-protocol change.
+- The window between the replicated lease store moving and this node's driver pushing
+  the move into the placement. In that window the lease source refuses `NotOwner`
+  while the committed map still names this node, so nothing is predicted and the old
+  behaviour applies. It lasts at most one reconcile tick.
+- A `$share` member here that is misrouted is still dealt its turn. After its first
+  refused write, the failing mark of issue #1219 passes its turns on.
+- On a node with several hub loops, a misrouted subscriber that another loop owns is
+  handed the publish as before.
