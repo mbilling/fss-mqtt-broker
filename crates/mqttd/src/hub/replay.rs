@@ -7,8 +7,9 @@
 //! live append whose offset is above the session's high-water, and `safe_ack` returns
 //! the high-water when nothing is owed.
 //!
-//! Now the attach reads the first page inline, as before, and while the queue is longer
-//! than a page it keeps a [`ReplayCursor`]. The next page is read on the session's lane
+//! Now the attach reads the first page inline, as before, unless writes are still in the
+//! session's lane (issue #1275): then it reads it on the lane, behind them, like every
+//! later page. While the queue is longer than a page it keeps a [`ReplayCursor`]. The next page is read on the session's lane
 //! once the subscriber has room: its backlog has drained and its outbound queue is not
 //! deep. The lane runs the read as a barrier job, so the read sees every append admitted
 //! before it, and its result reaches the loop before the completion of any append

@@ -251,9 +251,10 @@ still fresh, so [MQTT-4.4.0-1]'s "original packet identifier" is still not met f
   reconnect are marked too. The hub keeps no record for a session until it attaches,
   so it cannot vouch for them. This errs on the conservative side, and it is legal. So
   does a takeover re-delivery's mark, which covers whatever the hub queued below it.
-- Found in review and not caused by this change: a write-elision fallback can land
-  while the session is re-attaching. Then the attach's replay sends a second copy of a
-  delivery the resume has just re-sent under its original id. It is tracked as #1275.
+- Found in review and not caused by this change: a write-elision fallback could land
+  while the session was re-attaching. Then the attach's replay sent a second copy of a
+  delivery the resume had just re-sent under its original id. Fixed under #1275 (ADR 0089
+  Amendment 5).
 
 **Evidence.**
 

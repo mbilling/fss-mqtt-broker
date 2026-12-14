@@ -6340,8 +6340,9 @@ impl Hub {
         }
 
         // Replay queued messages (they land in the channel after CONNACK), a page at a
-        // time (#1235): this attach reads the first page; a longer queue keeps a cursor
-        // whose next page is read on the session's lane as the subscriber makes room. The
+        // time (#1235): this attach reads the first page (inline, or on the session's lane
+        // when writes are still in it, issue #1275); a longer queue keeps a cursor whose
+        // next page is read on the session's lane as the subscriber makes room. The
         // lease is usually warm (recovery just succeeded), so the reads are fast and
         // local. A message whose MQTT 5.0 expiry deadline has passed is dropped, not
         // delivered, and the remaining interval is forwarded on the rest (ADR 0009 §3).
@@ -6358,6 +6359,40 @@ impl Hub {
             if superseded > 0 {
                 debug!(client = %client.0, superseded,
                        "dropped the replaced connection's backlog entries the replay reads again");
+            }
+            let state = ReplayState {
+                restored,
+                resumed_offsets,
+                revoked_grants,
+            };
+            // A write still in this session's lane can land before the read below, and
+            // its completion waits behind this attach. A write-elision fallback is the
+            // case that matters (issue #1275): its in-flight entry, resumed above with
+            // DUP, gets its offset only when that completion is handled, so the read
+            // would find an entry it cannot match and send it again under a fresh id
+            // with DUP 0. Read the first page on the lane instead, behind that write:
+            // its completion links the offset, which the cursor then skips. A lane whose
+            // worker has gone would never read it; the inline read still works there.
+            if self
+                .append_lanes
+                .get(&client)
+                .is_some_and(|lane| lane.outstanding > 0 && !lane.tx.is_closed())
+            {
+                debug!(client = %client.0,
+                       "writes in the session's lane: reading the first replay page behind them");
+                self.replays.insert(
+                    client.clone(),
+                    ReplayCursor {
+                        conn_id,
+                        after: 0,
+                        reading: false,
+                        limit: 0,
+                        qos0: Qos0Mode::Write,
+                        state,
+                    },
+                );
+                self.read_next_replay_page(&client);
+                return;
             }
             let limit = self.page_limit(&client);
             let pending = match self.store.pending(&client, 0, limit).await {
@@ -6389,11 +6424,7 @@ impl Hub {
                     reading: true,
                     limit,
                     qos0: Qos0Mode::Write,
-                    state: ReplayState {
-                        restored,
-                        resumed_offsets,
-                        revoked_grants,
-                    },
+                    state,
                 },
             );
             self.apply_replay_page(&client, conn_id, &outbound, pending);
@@ -11118,6 +11149,7 @@ mod tests {
     mod cluster_shards;
     mod elision_behind;
     mod elision_late_ack;
+    mod elision_reattach;
     mod expiry_reattach;
     mod forward_repeat;
     mod held_credit;
@@ -23737,6 +23769,9 @@ mod tests {
         /// client id → number of upcoming enqueues to answer `Rejected` (the
         /// queue-cap reject-newest model, for the detach-spill tests).
         reject_next: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+        /// Enqueues that land in the store and then wait to return (issue #1275).
+        after_write_gates:
+            std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Receiver<bool>>>,
         /// Clients whose durable append fails with `NoQuorum` while they are listed
         /// (issue #1219): a session whose placement group cannot store for it.
         failing: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -23787,6 +23822,7 @@ mod tests {
                 outbound_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
                 reserve_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
                 reject_next: std::sync::Mutex::new(std::collections::HashMap::default()),
+                after_write_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
                 failing: std::sync::Mutex::new(std::collections::HashSet::default()),
                 failing_records: std::sync::Mutex::new(std::collections::HashSet::default()),
                 holding: std::sync::Mutex::new(std::collections::HashSet::default()),
@@ -23816,6 +23852,18 @@ mod tests {
         fn park(&self, client: &str) -> tokio::sync::watch::Sender<bool> {
             let (tx, rx) = tokio::sync::watch::channel(false);
             self.gates.lock().unwrap().insert(client.into(), rx);
+            tx
+        }
+
+        /// Let every future enqueue for `client` land in the store, then hold its return
+        /// until released: the write is readable while the hub has not yet handled its
+        /// completion (issue #1275).
+        fn park_after_write(&self, client: &str) -> tokio::sync::watch::Sender<bool> {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            self.after_write_gates
+                .lock()
+                .unwrap()
+                .insert(client.into(), rx);
             tx
         }
 
@@ -24032,6 +24080,19 @@ mod tests {
                         String::from_utf8_lossy(message.payload.as_ref())
                     ),
                 );
+            }
+            let gate = self
+                .after_write_gates
+                .lock()
+                .unwrap()
+                .get(client.as_str())
+                .cloned();
+            if let Some(mut rx) = gate {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break; // sender dropped: released
+                    }
+                }
             }
             out
         }
@@ -25750,10 +25811,10 @@ mod tests {
     }
 
     /// A subscriber that ATTACHES while its append is in flight still receives the
-    /// message exactly once (issue #242): the attach replay reads the queue before
-    /// the append lands, so the completion handler delivers it — but only because the
-    /// replayed high-water provably excludes the new offset; had the replay seen it,
-    /// the completion would stay silent.
+    /// message exactly once (issue #242). The attach finds the append in the session's
+    /// lane, so it reads its first replay page there, behind the append (issue #1275):
+    /// the page delivers the message, and the completion, handled while the replay
+    /// cursor is open, stays silent.
     #[tokio::test]
     async fn attach_during_inflight_append_delivers_the_message_exactly_once() {
         let store = ParkingStore::new();
@@ -25766,8 +25827,8 @@ mod tests {
 
         let done = publish_gated(&tx, "mid/t", b"inflight", QoS::AtLeastOnce, true);
 
-        // The subscriber reattaches while the append is parked; its replay sees an
-        // empty queue. The CONNACK is not held hostage by the stalled group.
+        // The subscriber reattaches while the append is parked; its replay waits behind
+        // it. The CONNACK is not held hostage by the stalled group.
         let (mut rx2, present) = timeout(Duration::from_secs(1), attach(&tx, "s", 2, false))
             .await
             .expect("a reattach must not wait behind the session's stalled append");
