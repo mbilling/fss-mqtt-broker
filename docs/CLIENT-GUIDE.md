@@ -100,7 +100,10 @@ What it does not cover:
 - **Retries and resumed sessions.** A publish the publisher sends again after a
   reconnect arrives when it is sent again. A session that resumes — on the same node
   or, when its node is lost, on another — gets its unacknowledged messages again
-  (`DUP` set) before or among new ones.
+  (`DUP` set) before or among new ones. At `QoS` 1 a message re-sent after a restart or
+  a move has a new packet id. Since the new process cannot tell what the old one sent,
+  a message queued before the restart can carry `DUP` even if it was never sent
+  (MQTT allows that: `DUP` means "might be a re-delivery").
 - **Shared subscriptions**, below.
 
 ## Refusal behaviour

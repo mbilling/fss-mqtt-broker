@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 454 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 455 test(s)
 
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
@@ -437,6 +437,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::an_armed_sweep_repeats_until_clean_or_out_of_budget`
 - `durable_node::tests::current_and_pure_shrink_still_apply_while_the_node_stays_in_the_set`
 - `durable_node::tests::single_node_durable_store_bootstraps_and_serves`
+- `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_plane::tests::a_learner_is_ready_under_the_scale_out_capability`
 - `durable_plane::tests::deliver_to_unregistered_peer_is_unreachable`
@@ -1625,7 +1626,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 998 test(s)
+## `crates/mqttd/src/lib.rs` — 1005 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2230,6 +2231,13 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::remote_group_index::remote_group_index_keeps_hot_and_cold_candidate_order_and_qos`
 - `hub::tests::remote_group_index::remote_group_index_rebuilds_on_replacement_disconnect_and_death`
 - `hub::tests::remote_group_index::remote_group_index_skips_only_the_exact_local_group_and_filter`
+- `hub::tests::replay_dup::a_lease_moving_in_another_group_leaves_an_offline_entry_a_first_attempt`
+- `hub::tests::replay_dup::a_queued_entry_a_hub_with_no_memory_of_it_replays_carries_dup`
+- `hub::tests::replay_dup::a_resume_after_the_sessions_group_was_assigned_again_marks_what_the_hub_cannot_vouch_for`
+- `hub::tests::replay_dup::a_takeover_re_delivery_the_hub_appends_carries_dup`
+- `hub::tests::replay_dup::after_that_replay_the_hubs_own_live_delivery_is_a_first_attempt`
+- `hub::tests::replay_dup::an_entry_a_new_hub_left_in_its_backlog_still_carries_dup_after_a_detach`
+- `hub::tests::replay_dup::an_entry_the_same_hub_queued_offline_replays_as_a_first_attempt`
 - `hub::tests::replayed_message_forwards_remaining_expiry_interval`
 - `hub::tests::retain_as_published_preserves_the_retain_flag_only_for_rap_subscribers`
 - `hub::tests::retain_handling_controls_the_replay_at_subscribe`

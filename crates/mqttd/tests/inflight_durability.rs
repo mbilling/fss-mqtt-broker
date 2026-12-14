@@ -268,9 +268,16 @@ async fn acked_in_flight_survives_a_crash(extra: &[(&str, &str)]) {
          nothing else in this test can be interpreted"
     );
 
-    // MQTT: an unacknowledged QoS 1 message is redelivered on resume.
+    // MQTT: an unacknowledged QoS 1 message is redelivered on resume, marked as the
+    // re-delivery it may be (issue #1058, [MQTT-3.3.1-1]). The restarted process cannot
+    // know the first one sent it, and `DUP = 0` would claim a first attempt.
     match resumed.recv_bounded(Duration::from_secs(15)).await {
-        Recv::Packet(Packet::Publish(p)) if p.payload[..] == b"acked-then-crashed"[..] => {}
+        Recv::Packet(Packet::Publish(p)) if p.payload[..] == b"acked-then-crashed"[..] => {
+            assert!(
+                p.dup,
+                "the redelivery after the crash must carry DUP (issue #1058)"
+            );
+        }
         Recv::Packet(other) => panic!("expected the redelivered PUBLISH, got {other:?}"),
         Recv::Closed => panic!("the resumed connection closed before any redelivery"),
         Recv::Quiet => panic!(

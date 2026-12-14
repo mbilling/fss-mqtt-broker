@@ -171,6 +171,12 @@ pub struct Placement {
     /// bootstrap) falls back to the HRW owner, so behaviour is unchanged until the
     /// driver has a committed lease to report.
     lease_owners: BTreeMap<GroupId, NodeId>,
+    /// The epoch of each group's committed lease, pushed with
+    /// [`lease_owners`](Self::lease_owners). A lease's epoch is minted only when the
+    /// group is assigned, never on renewal, so an unchanged epoch means nobody else held
+    /// the group in between. The hub reads it to decide whether its memory of a
+    /// session's sends still holds (issue #1058).
+    lease_epochs: BTreeMap<GroupId, u64>,
     /// Each peer's inter-node (peer-link) address, so the owner of a session can
     /// be reached for session relocation (ADR 0005).
     addrs: BTreeMap<NodeId, String>,
@@ -304,6 +310,7 @@ impl Placement {
             eligible,
             voters: BTreeSet::new(),
             lease_owners: BTreeMap::new(),
+            lease_epochs: BTreeMap::new(),
             addrs: BTreeMap::new(),
             local_domain: None,
             domains: BTreeMap::new(),
@@ -637,6 +644,21 @@ impl Placement {
             self.note_ownership_change();
         }
         self.lease_owners = owners;
+    }
+
+    /// Replace the committed lease epochs, `group -> epoch`, pushed by the durable driver
+    /// with [`set_lease_owners`](Self::set_lease_owners). They move no ownership, so the
+    /// [`ownership_epoch`](Self::ownership_epoch) stays where the owner map put it.
+    pub fn set_lease_epochs(&mut self, epochs: BTreeMap<GroupId, u64>) {
+        self.lease_epochs = epochs;
+    }
+
+    /// The epoch of the committed lease on `client`'s group, if the group has one
+    /// (issue #1058). It changes exactly when the group is assigned again, whichever
+    /// node gets it.
+    #[must_use]
+    pub fn session_lease_epoch(&self, client: &str) -> Option<u64> {
+        self.lease_epochs.get(&group_of(client)).copied()
     }
 
     /// A monotone version of COMMITTED group ownership: it changes only when a committed

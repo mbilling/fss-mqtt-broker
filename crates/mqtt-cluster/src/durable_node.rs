@@ -1369,17 +1369,20 @@ fn push_committed_lease_owners(
         id_map.entry(raft_id(n)).or_insert_with(|| n.clone());
     }
     let mut owners: BTreeMap<GroupId, NodeId> = BTreeMap::new();
+    let mut epochs: BTreeMap<GroupId, u64> = BTreeMap::new();
     for group in 0..NUM_GROUPS {
-        if let Some(holder) = lease_store.current_lease(group).map(|rec| rec.holder) {
-            if let Some(nid) = id_map.get(&holder) {
+        if let Some(rec) = lease_store.current_lease(group) {
+            epochs.insert(group, rec.epoch);
+            if let Some(nid) = id_map.get(&rec.holder) {
                 owners.insert(group, nid.clone());
             }
         }
     }
-    placement
+    let mut placement = placement
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .set_lease_owners(owners);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    placement.set_lease_owners(owners);
+    placement.set_lease_epochs(epochs);
 }
 
 #[cfg(test)]
@@ -1500,6 +1503,55 @@ mod tests {
         let e = retained.get("dev/1/state").await.unwrap().unwrap();
         assert_eq!(e.payload, b"open");
         assert_eq!(e.token(), (epoch, offset));
+    }
+
+    /// The driver pushes each group's committed lease epoch with its owner (issue
+    /// #1058): the hub compares it at each attach to tell whether a session's group was
+    /// assigned again while the session was away. Once the store is writable the lease is
+    /// assigned, and the next reconcile tick puts its epoch, minted by the lease plane and
+    /// so at least 1, into the placement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_driver_pushes_each_groups_lease_epoch_with_its_owner() {
+        let node = NodeId("durable-epochs".to_string());
+        let placement = Arc::new(RwLock::new(Placement::new(node.clone(), DEFAULT_REPLICAS)));
+        let (store, _retained, _plane, _driver) = build_durable_node(
+            node.clone(),
+            placement.clone(),
+            true,
+            5,
+            &BTreeMap::new(),
+            None,
+            None,
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        let client = ClientId("c".into());
+        let msg = Message::new(
+            "t".to_string(),
+            bytes::Bytes::from_static(b"leased"),
+            QoS::AtLeastOnce,
+            false,
+        );
+        wait_writable(&store, &client, &msg).await;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let epoch = loop {
+            let (owner, epoch) = {
+                let p = placement.read().unwrap();
+                (p.committed_session_owner("c"), p.session_lease_epoch("c"))
+            };
+            if let (Some(owner), Some(epoch)) = (owner, epoch) {
+                assert_eq!(owner, node, "the solo node holds the lease");
+                break epoch;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the driver never pushed the lease's owner and epoch together"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(epoch >= 1, "an epoch the lease plane minted, got {epoch}");
     }
 
     /// Poll an enqueue until the durable store is writable (lease bootstrapped and

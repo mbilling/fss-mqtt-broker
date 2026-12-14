@@ -1183,6 +1183,18 @@ impl Hub {
                 // The one place a durable copy comes into existence — so the one place
                 // that can honestly say a publish IS stored somewhere (issue #238).
                 self.durable_writes += 1;
+                // This hub's own append (issue #1058), noted before the send below reads
+                // it. A first delivery: the hub vouches for its sends from here on, so
+                // neither it nor a later one is marked `DUP` for history the hub does not
+                // have. A re-delivery (#784): another node may have handed it to the
+                // client already, so it is marked.
+                if let Some(inf) = self.inflight.get_mut(&job.client) {
+                    if matches!(job.work, LaneWork::Append { dedupe: true, .. }) {
+                        inf.note_replayed_append(o);
+                    } else {
+                        inf.note_own_append(o);
+                    }
+                }
                 Some(o)
             }
             // Nothing new was written: dropped, failed, passed through, or held (#784).

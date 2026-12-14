@@ -190,6 +190,10 @@ durable confirmation:
   first slow message. Duplicates after a crash in the window reach the subscriber as new
   messages (`DUP` 0), the same shape as #1058. The obligation ledger gains a second way to be
   discharged, which every path that settles a publish must respect.
+  Since #1058 (2026-12-14), a re-send of a delivery whose write landed carries `DUP` after
+  the crash. The duplicate this bullet means is a different one. The publisher retries a
+  publish that was never acknowledged, and that retry is a new publish: the broker cannot
+  tell it from the first one.
 - **Benchmarks:** the durable rig workload has consumers that keep up, the best case for
   this change. A headline figure with elision on must sit beside the offline and lagging
   shapes of criterion 2.
@@ -407,3 +411,6 @@ space absorbs as it absorbed one.
   is eligible, given the extra hop in the acknowledgement path. (The T5 sweep forced the
   extra hop and held 98% at 50 ms; the relocated-frontend case is still untested.)
 - Whether a resend after a crash in the window can carry `DUP` to the subscriber (#1058).
+  Answered for a delivery whose write landed: since #1058 its re-send after the crash
+  carries `DUP`. One whose write never landed was never acknowledged, so its publisher's
+  retry is a new publish and goes out with `DUP` 0.

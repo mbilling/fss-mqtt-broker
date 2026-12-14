@@ -1172,8 +1172,10 @@ struct Inflight {
     /// treats everything at or below the watermark as settled from then on. The
     /// `QoS` 2 retire path moves `acked_through` without pruning this set; what it
     /// leaves below the watermark is redundant there and pruned by the next advance.
-    /// Memory-only: a restart or an ownership move while a hole stands starts empty
-    /// (the residual is #1058's).
+    /// Memory-only: a restart or an ownership move while a hole stands starts empty,
+    /// and such an entry is replayed again. Since issue #1058 a `QoS` 1 one goes out
+    /// with `DUP` ([`unknown_through`](Self::unknown_through) covers it): a redelivery
+    /// at-least-once allows, marked as one.
     released: BTreeSet<Offset>,
     /// The highest offset ever tracked, so a fully drained session truncates its whole
     /// log rather than stalling at the last released offset.
@@ -1200,6 +1202,28 @@ struct Inflight {
     banked_base: Option<u16>,
     /// A single-flight `reserve_packet_ids` task is in flight for this session.
     reserve_outstanding: bool,
+    /// The highest queue offset whose send history this hub cannot vouch for (issue
+    /// #1058): a previous process, or another node, may have handed the entry to a
+    /// connection before this hub's memory of the session began, and nothing durable
+    /// says whether it did (ADR 0057 records no `QoS` 1 ids). A `QoS` 1 entry at or below
+    /// it goes out with `DUP` [MQTT-3.3.1-1]: "this might be a re-delivery" is true of it,
+    /// where `DUP = 0` would claim a first attempt nobody can vouch for. `None`: the hub
+    /// has seen every send since the queue was empty (a session it created). A new
+    /// record starts at the top and comes down to just below the first entry this hub
+    /// appends itself as a first delivery ([`note_own_append`](Self::note_own_append)),
+    /// since everything from there on it delivered or will deliver itself. A takeover
+    /// re-delivery it appends raises it again
+    /// ([`note_replayed_append`](Self::note_replayed_append)). Entries the hub queued
+    /// for an offline session before it held this record (after a restart, before the
+    /// client's first reconnect) stay under the bound: marked, though never sent.
+    unknown_through: Option<Offset>,
+    /// The epoch of the session's group lease that [`unknown_through`](Self::unknown_through)
+    /// was last vouched under (`None` outside a durable cluster, or before the group has a
+    /// lease). An attach under another epoch starts the history over: the group was
+    /// assigned again in between, perhaps to another node and back, and that owner's
+    /// sends are not in this memory. Only the session's own group counts, so a lease
+    /// moving elsewhere in the cluster changes nothing here.
+    history_epoch: Option<u64>,
 }
 
 impl Default for Inflight {
@@ -1220,6 +1244,8 @@ impl Default for Inflight {
             records_pending: 0,
             banked_base: None,
             reserve_outstanding: false,
+            unknown_through: Some(Offset::MAX),
+            history_epoch: None,
         }
     }
 }
@@ -1236,6 +1262,47 @@ impl Inflight {
     /// never truncate those entries.
     fn note_offset(&mut self, offset: Offset) {
         self.high_water = self.high_water.max(offset);
+    }
+
+    /// Whether the queue entry at `offset` may already have been handed to a connection
+    /// by a process or node whose memory this hub does not have (issue #1058).
+    fn may_have_been_sent(&self, offset: Offset) -> bool {
+        self.unknown_through
+            .is_some_and(|through| offset <= through)
+    }
+
+    /// This hub appended `offset` to the session's queue as a first delivery (issue
+    /// #1058). It sends what it appends, or parks it, or leaves it to its own replay, so
+    /// it vouches for every entry from here on; only what came before the first such
+    /// append while it held this record can have been sent elsewhere. A first delivery
+    /// only lowers the bound, so the first one sets it.
+    fn note_own_append(&mut self, offset: Offset) {
+        if let Some(through) = self.unknown_through {
+            self.unknown_through = Some(through.min(offset.saturating_sub(1)));
+        }
+    }
+
+    /// This hub appended `offset` as a re-delivery (issue #1058): a takeover re-delivery
+    /// or re-route (#784) of a publish another node may already have handed to the
+    /// session's client before it died. The entry may have been sent, so the bound rises
+    /// to cover it. Anything this hub queued below it is marked with it: legal, and only
+    /// around a takeover.
+    fn note_replayed_append(&mut self, offset: Offset) {
+        self.unknown_through = Some(self.unknown_through.map_or(offset, |t| t.max(offset)));
+    }
+
+    /// The attach of a connection to this session (issue #1058), under the session's
+    /// group lease `epoch`. A session the attach created has an empty queue, so its
+    /// history is whole. A resumed one keeps what this hub knew, unless the group was
+    /// assigned again since: then another owner may have served it, and nothing it sent
+    /// is in this memory.
+    fn attach_history(&mut self, session_present: bool, epoch: Option<u64>) {
+        if !session_present {
+            self.unknown_through = None;
+        } else if self.history_epoch != epoch {
+            self.unknown_through = Some(Offset::MAX);
+        }
+        self.history_epoch = epoch;
     }
 
     /// Record that `offset` is owed to the subscriber until it acknowledges (#124).
@@ -6129,6 +6196,18 @@ impl Hub {
             AttachOutcome::Present(session_present),
         ));
 
+        // What this hub can vouch for of the session's sends (issue #1058), settled
+        // before the resume and the replay below read it. Any session that can hold
+        // queued entries gets its record now, so no later default can mistake a
+        // session this hub created for one it knows nothing of.
+        if session_expiry != 0 || session_present {
+            let epoch = self.session_lease_epoch(&client);
+            self.inflight
+                .entry(client.clone())
+                .or_default()
+                .attach_history(session_present, epoch);
+        }
+
         // Resume in-flight QoS state: unacked PUBLISHes go out again with DUP
         // [MQTT-4.4.0-1]; half-completed QoS 2 deliveries resume at PUBREL.
         //
@@ -7956,6 +8035,16 @@ impl Hub {
             p.read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .ownership_epoch()
+        })
+    }
+
+    /// The epoch of the committed lease on `client`'s group (`None` without a placement,
+    /// or before the group has a lease), for the session's send history (issue #1058).
+    fn session_lease_epoch(&self, client: &ClientId) -> Option<u64> {
+        self.placement.as_ref().and_then(|p| {
+            p.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .session_lease_epoch(&client.0)
         })
     }
 
@@ -10827,6 +10916,7 @@ mod tests {
     mod pkid_ahead;
     mod qos2_retirement;
     mod remote_group_index;
+    mod replay_dup;
     mod scaling_locality;
     mod scaling_mesh;
     pub(super) mod settle_gate;

@@ -2459,6 +2459,13 @@ impl Hub {
             }
         }
         let inf = self.inflight.entry(client.clone()).or_default();
+        // A queued `QoS` 1 entry another process or node may already have sent goes out
+        // with `DUP` (issue #1058, [MQTT-3.3.1-1]): its id was never recorded (ADR 0057),
+        // so the id is fresh, but the flag says what is true of it. `QoS` 2 needs no
+        // such guess: an entry sent under a recorded id resumes from that record with
+        // `DUP` (`replay_entry`), and one with no record was never sent.
+        let dup =
+            message.qos == QoS::AtLeastOnce && offset.is_some_and(|o| inf.may_have_been_sent(o));
         let state = if message.qos == QoS::AtLeastOnce {
             OutState::AwaitingPubAck
         } else {
@@ -2478,7 +2485,7 @@ impl Hub {
                 message.payload.clone(),
                 message.qos,
                 Some(pkid),
-                false,
+                dup,
                 retain,
                 message_expiry,
                 &message.app,
