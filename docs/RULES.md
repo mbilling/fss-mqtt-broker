@@ -3599,6 +3599,6 @@ from loading. Its `TODO(migrate)` line says what to do. In full:
    notice.
 
 The CI
-fixture is part EMQX's own documented rule examples and part rules written for the
-converter's gaps, each marked as such in the file
+fixture's rules are written here in the shape EMQX documents, one for each construct the
+converter has to read or refuse, and its header says which is which
 ([MIGRATION.md](MIGRATION.md#emqx--mqttd)).

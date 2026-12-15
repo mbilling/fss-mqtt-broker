@@ -387,8 +387,9 @@ dashboard) — a converter that silently dropped a setting would be worse than n
 converter, because you would deploy believing the policy came across. With --out-rules it
 also writes the rule engine's rules as an mqttd rules file (docs/RULES.md).
 
-Mappings and fixtures come from emqx/emqx @ 6.2.2's own shipped examples; NO live EMQX was
-run. Review the output, then validate it: `mqttd --check-config --config <out>`.
+Mappings come from emqx/emqx @ 6.2.2's own shipped examples, fixtures from the same files
+at v5.8.9 (the newest Apache-2.0 tag); NO live EMQX was run. Review the output, then
+validate it: `mqttd --check-config --config <out>`.
 See docs/MIGRATION.md.
 """
 requires = ["python3"]
@@ -462,7 +463,7 @@ results: `mqttd --check-config` on the config (ADR 0051 §3's third rule), a bro
 the translated ACL, and mqtt-bridge's own parse+validate on the bridge config. It also
 asserts the other half of the contract on an adversarial fixture — unknown keys, whole
 subsystems with no equivalent, malformed input, an empty file, and the vendor's own default
-acl.conf whose four rules each land on a different gap — proving each becomes a
+acl.conf whose four rules each land on a gap — proving each becomes a
 TODO(migrate) line rather than a drop or a crash (ADR 0051 T7).
 """
 requires = ["python3", "curl"]

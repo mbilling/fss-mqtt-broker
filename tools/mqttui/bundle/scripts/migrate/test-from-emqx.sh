@@ -12,7 +12,7 @@
 # untranslatable input comes out as a TODO(migrate) line, never a silent drop and never a
 # crash — proven on an adversarial fixture (unknown keys, whole subsystems with no
 # equivalent, malformed input), an empty file, and the vendor's own default ACL whose four
-# rules each land on a different gap in mqttd's ACL model.
+# rules each land on a gap in mqttd's ACL model.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -31,14 +31,14 @@ ok()   { echo "  ok   — $1"; }
 fail() { echo "  FAIL — $1"; exit 1; }
 
 # ── 1. the vendor fixture converts ───────────────────────────────────────────────────
-python3 "$CONV" "$FIX/emqx-6.2.2.conf" \
+python3 "$CONV" "$FIX/emqx-5.8.9.conf" \
   --acl-file "$FIX/emqx-acl-documented-examples.conf" \
   --out-config "$WORK/mqttd.toml" --out-acl "$WORK/acl.toml" \
   --out-bridge "$WORK/bridge.toml" >/dev/null 2>&1 \
   || fail "the converter failed on the vendor fixture"
 [[ -s "$WORK/mqttd.toml" && -s "$WORK/acl.toml" && -s "$WORK/bridge.toml" ]] \
   || fail "the converter produced an empty output file"
-ok "the vendor fixture (emqx/emqx @ 6.2.2 examples) converts"
+ok "the vendor fixture (emqx/emqx @ v5.8.9 examples) converts"
 
 # ── 2. the converted documents are valid TOML ────────────────────────────────────────
 # A TOML table may be declared only once, and EMQX names listeners freely — so several
@@ -151,9 +151,9 @@ grep -q 'secrets are never transformed' "$WORK/mqttd.toml" \
   || fail "the inline JWT secret was dropped without saying so"
 ok "no secret material reached the output, and its absence is reported"
 
-# ── 8. the vendor's own default ACL: four rules, four different gaps, zero drops ──────
+# ── 8. the vendor's own default ACL: four rules, each a TODO, zero drops ─────────────
 python3 "$CONV" "$FIX/emqx-adversarial.conf" \
-  --acl-file "$FIX/emqx-acl-6.2.2.conf" \
+  --acl-file "$FIX/emqx-acl-5.8.9.conf" \
   --out-config "$WORK/adv.toml" --out-acl "$WORK/adv-acl.toml" >/dev/null 2>&1 \
   || fail "the converter failed on the adversarial fixture"
 "$MQTTD_BIN" --check-config --config "$WORK/adv.toml" >/dev/null 2>&1 \
@@ -169,7 +169,15 @@ grep -qE 'GLOBS, and .\*. \(any run of characters' "$WORK/adv-acl.toml" \
   || fail "the regex TODO does not say which glob character is actually special"
 todo 'SOURCE IP ADDRESS'     "$WORK/adv-acl.toml"   # {ipaddr, ...}
 todo 'EXACT filter-string'   "$WORK/adv-acl.toml"   # {eq, ...}
-todo 'EMQX_SECURITY_PROFILE' "$WORK/adv-acl.toml"   # {security_profile, legacy}
+todo 'catch-all rule {allow, all}. sets the FALLTHROUGH' "$WORK/adv-acl.toml"   # {allow, all}
+# EMQX 6.x ships `{allow, {security_profile, legacy}}` in place of that catch-all. The
+# pinned (Apache-2.0) 5.8.9 file does not carry it, so this one-line ACL, written HERE,
+# keeps the converter's security_profile branch covered.
+printf '{allow, {security_profile, legacy}}.\n' >"$WORK/sp-acl.conf"
+python3 "$CONV" "$FIX/emqx-adversarial.conf" --acl-file "$WORK/sp-acl.conf" \
+  --out-config "$WORK/sp.toml" --out-acl "$WORK/sp-acl.toml" >/dev/null 2>&1 \
+  || fail "the converter failed on a security_profile rule"
+todo 'EMQX_SECURITY_PROFILE' "$WORK/sp-acl.toml"   # {security_profile, legacy}
 # Pin the counts docs/MIGRATION.md quotes, so the document cannot drift away from the
 # tool. SIX TODOs, not four: the third vendor rule contributes three (its $SYS topic and
 # each of its two {eq, ...} entries). ONE rule is emitted — the $SYS deny, kept, with a TODO
@@ -200,13 +208,13 @@ fi
 ok "the \$SYS TODOs say what mqttd's \$SYS holds: rule statistics and trace, nothing a client publishes"
 
 # ── 8b. the VERBATIM vendor config: stock defaults, and the refusals they must produce ─
-# emqx-6.2.2.conf is COMPOSED — nine of its values were deliberately changed from the
+# emqx-5.8.9.conf is COMPOSED — nine of its values were deliberately changed from the
 # vendor's to switch positive mappings on, and its header lists each one. That makes it
 # the wrong fixture to answer "does a real EMQX file convert?", because EMQX's stock
 # defaults take the OTHER branch of every one of those mappings. This block runs the
 # byte-for-byte vendor article instead (ten example files concatenated, SHA-256s in its
 # header) and asserts the branches only a stock config reaches.
-python3 "$CONV" "$FIX/emqx-6.2.2-vendor-verbatim.conf" \
+python3 "$CONV" "$FIX/emqx-5.8.9-vendor-verbatim.conf" \
   --out-config "$WORK/vendor.toml" --out-acl "$WORK/vendor-acl.toml" \
   --out-bridge "$WORK/vendor-bridge.toml" >/dev/null 2>&1 \
   || fail "the converter failed on the VERBATIM vendor config"
@@ -635,8 +643,8 @@ boot_on_acl "$WORK/acl.toml" "the converted ACL"
 boot_on_acl "$WORK/hostile-acl.toml" \
   "the ACL holding a backslash identity and a quoted topic filter"
 # ── the RULE ENGINE (ADR 0083): EMQX rule SQL becomes an mqttd rules file ──────────────
-# The rules fixture is EMQX's own documented rule examples (rule-configs.md) plus the
-# constructs mqttd's engine lacks. The translated file must LOAD — the broker takes a rules
+# The rules fixture is written here in the shape EMQX documents (rule-configs.md), with
+# the constructs mqttd's engine lacks. The translated file must LOAD — the broker takes a rules
 # file all-or-nothing, so one unsupported rule left live would refuse every rule — and each
 # untranslatable construct must be a TODO, never a silent drop.
 python3 "$CONV" "$FIX/emqx-rules.conf" \
@@ -657,9 +665,9 @@ grep -q 'rules OK: .*: 10 rule(s), 9 enabled' "$WORK/rules.out" \
 grep -q '^file = "/etc/mqttd/rules.toml"' "$WORK/rules-mqttd.toml" \
   || fail "the converted config does not point [rules] file at the rules file"
 # The SQL is carried verbatim, the republish args with it.
-grep -qF 'sql = "SELECT qos, payload.x as y FROM \"t/a\""' "$WORK/rules.toml" \
+grep -qF 'sql = "SELECT qos, payload.temp as temp_c FROM \"plant/line1\""' "$WORK/rules.toml" \
   || fail "a rule's SQL was not carried verbatim"
-grep -qF '{ function = "republish", args = { topic = "t/b", qos = "${qos}", payload = "y: ${y}" } }' \
+grep -qF '{ function = "republish", args = { topic = "plant/line1/temp", qos = "${qos}", payload = "temp_c=${temp_c}" } }' \
   "$WORK/rules.toml" || fail "a republish action's args were not carried"
 grep -qF 'mqtt_properties = { "Content-Type" = "text/plain" }' "$WORK/rules.toml" \
   || fail "republish mqtt_properties were not carried"
@@ -668,8 +676,8 @@ grep -q '^enable = false' "$WORK/rules.toml" || fail "a disabled rule came out e
 grep -qF '{ function = "republish", args = { topic = "d/out", direct_dispatch = "${dd}" } }' \
   "$WORK/rules.toml" || fail "a templated direct_dispatch was not carried"
 # ... and every construct mqttd's engine lacks is a TODO.
-todo 'mqtt:my_egress_mqtt_bridge.* is a data-integration sink' "$WORK/rules.toml"
-todo 'receive_msgs_from_remote_mqtt_broker is COMMENTED OUT .*data-bridge source' "$WORK/rules.toml"
+todo 'mqtt:plant_uplink_bridge.* is a data-integration sink' "$WORK/rules.toml"
+todo 'from_upstream_source is COMMENTED OUT .*data-bridge source' "$WORK/rules.toml"
 todo 'jq_rule is COMMENTED OUT .*jq()' "$WORK/rules.toml"
 todo 'alarm_rule is COMMENTED OUT .*sys/alarm_activated' "$WORK/rules.toml"
 todo 'ignore_sys_message = .*own \$SYS messages .* never run rules' "$WORK/rules.toml"
@@ -690,10 +698,10 @@ grep -q '^\[rules.delivered_rule\]' "$WORK/rules.toml" \
   || fail "a rule on \$events/message_delivered was not carried live"
 grep -qF 'sql = "SELECT from_clientid, topic FROM \"$events/message_delivered\""' "$WORK/rules.toml" \
   || fail "the message-event rule's SQL was not carried verbatim"
-# A translated statement runs, not merely parses: EMQX's documented example, end to end.
-out="$("$MQTTD_BIN" --rule-test --sql 'SELECT qos, payload.x as y FROM "t/a"' \
-         --topic t/a --payload '{"x": 1}')"
-[[ "$out" == '{"qos":0,"y":1}' ]] || fail "--rule-test on a translated statement printed: $out"
+# A translated statement runs, not merely parses: the fixture's line_temperature rule, end to end.
+out="$("$MQTTD_BIN" --rule-test --sql 'SELECT qos, payload.temp as temp_c FROM "plant/line1"' \
+         --topic plant/line1 --payload '{"temp": 21}')"
+[[ "$out" == '{"qos":0,"temp_c":21}' ]] || fail "--rule-test on a translated statement printed: $out"
 ok "EMQX rules translate: the file loads, SQL verbatim, republish carried, every gap a TODO"
 
 # ── the PROPERTY SWEEP ──────────────────────────────────────────────────────────────────

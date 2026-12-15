@@ -173,7 +173,7 @@ What the table does not show, and where the others lead:
 
 What it does show:
 - **an open cluster:** mqttd's clustering is free and Apache-2.0. HiveMQ clustering is
-  commercial, and EMQX 5.x/6.x clustering is BSL.
+  commercial, and EMQX's is under BSL 1.1 from 5.9.0 (up to 5.8 it is Apache-2.0).
 - **durability by default:** sessions are quorum-replicated without any extra
   configuration.
 
