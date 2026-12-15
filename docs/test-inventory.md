@@ -960,7 +960,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::the_whole_env_surface_overlays_without_collision`
 - `tests::warn_mode_boots_a_newer_config_and_reports_the_ignored_keys`
 
-## `crates/mqtt-core/src/lib.rs` — 66 test(s)
+## `crates/mqtt-core/src/lib.rs` — 69 test(s)
 
 - `filter_index::tests::a_copy_matches_as_the_original_and_changes_on_its_own`
 - `filter_index::tests::a_deep_filter_is_copied_without_recursion`
@@ -1014,6 +1014,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::covers_plus_covers_single_levels_only`
 - `tests::covers_system_topics_excluded_from_leading_wildcards`
 - `tests::empty_levels_are_distinct_levels`
+- `tests::every_fast_map_and_set_gets_its_own_hash_keys`
 - `tests::every_valid_topic_name_is_also_a_valid_filter`
 - `tests::exact_match`
 - `tests::filter_relations_are_sound_and_complete_in_the_safe_direction`
@@ -1026,6 +1027,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::overlap_system_topics_excluded_from_leading_wildcards`
 - `tests::single_level_wildcard`
 - `tests::system_topics_excluded_from_leading_wildcards`
+- `tests::the_hash_key_probe_helper_do_not_run_directly`
+- `tests::the_hash_keys_are_drawn_when_the_process_starts`
 - `tests::the_reserved_tree_is_exactly_sys_and_below`
 - `tests::topic_name_validity_rejects_wildcards_and_emptiness`
 
