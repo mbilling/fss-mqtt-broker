@@ -120,7 +120,7 @@ tasks:
     status: planned
     issue: 1235
   - id: 0041-T21b
-    title: "Disk: MQTTD_STORE_MAX_BYTES also takes a share of the store's volume (80% on a new clustered install), and MQTTD_STORE_MIN_FREE_BYTES refuses growth below that much free space, defaulting to MQTTD_MEMORY_MAX_BYTES as resolved (none without a memory limit); both off by default in single-node data-directory mode, where redb files do not shrink (maintainer decisions 2026-12-15)"
+    title: "Disk: MQTTD_STORE_MAX_BYTES also takes a share of the store's volume (80% on a new install on the durable store, standalone or clustered), and MQTTD_STORE_MIN_FREE_BYTES refuses growth below that much free space, defaulting to MQTTD_MEMORY_MAX_BYTES as resolved (none without a memory limit); both off by default in single-node data-directory mode (MQTTD_DURABLE_SESSIONS=0 with a data dir), where redb files do not shrink (maintainer decisions 2026-12-15)"
     status: planned
     issue: 1235
   - id: 0041-T21c

@@ -826,19 +826,23 @@ things (their source, and EMQX's 6.3 documentation).
    resolved, so what the broker holds in memory can always be written to disk. With no
    memory limit there is no floor. In single-node data-directory mode it is off unless set,
    for the reason in 4.
-4. **The disk limit stays off by default in single-node data-directory mode.** Its redb
-   files do not shrink when they drain: redb reuses the pages inside a file and gives back
-   only free pages at its end. A size limit, once crossed, would never lift, and nor would a
-   free-space floor once the files had filled the volume. redb can compact a file
-   (`Database::compact`) only with the database to itself, and `PersistentLog` shares it with
-   its writer thread. Set explicitly, both settings are honoured there as today. The
-   clustered store's segment log gives space back, so a new clustered install gets a disk
-   limit by default (below).
+4. **The disk limit stays off by default in single-node data-directory mode**
+   (`MQTTD_DURABLE_SESSIONS=0` with a data directory, sessions in `sessions.redb`). The
+   default standalone node is not in this mode: it runs the durable store as a group of one,
+   on the segment log, and takes the durable store's defaults. The redb files do not shrink
+   when they drain: redb reuses the pages inside a file and gives back only free pages at its
+   end. A size limit, once crossed, would never lift, and nor would a free-space floor once
+   the files had filled the volume. redb can compact a file (`Database::compact`) only with
+   the database to itself, and `PersistentLog` shares it with its writer thread. Set
+   explicitly, both settings are honoured there as today. The durable store's segment log
+   gives space back, so a new install on it, standalone or clustered, gets a disk limit by
+   default (below). Its own redb files, `retained.redb` and `lease.redb`, keep the same
+   latch; they are small beside the log unless retained messages grow large.
 
 ### The rest of the design, unchanged by the decisions
 
 - **Disk:** `MQTTD_STORE_MAX_BYTES` also takes a share of the store's volume (`80%`). A new
-  clustered install defaults to 80% (0041-T21b, with the floor).
+  install on the durable store defaults to 80% (0041-T21b, with the floor).
 - **Memory:** `MQTTD_MEMORY_MAX_BYTES` also takes a share of the container's own limit (the
   cgroup's `memory.max`, or `memory.high` when lower). A new install defaults to 80%; with no
   container limit it stays off and says so at startup. redb's page cache, today up to 1 GiB
@@ -854,8 +858,8 @@ things (their source, and EMQX's 6.3 documentation).
 
 ### Consequences
 
-- **Good:** a session can be bounded in bytes on every store; a new clustered install is
-  bounded by its disk and its container's memory without configuration.
+- **Good:** a session can be bounded in bytes on every store; a new install on the durable
+  store is bounded by its disk and its container's memory without configuration.
 - **Cost:** making room acknowledges a message the session then loses, as HiveMQ and EMQX
   do. Each loss is counted (`publish_dropped_total`) and logged, throttled.
 - **Open:** in single-node data-directory mode a new install has no disk bound unless one is
