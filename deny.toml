@@ -1,6 +1,12 @@
 # cargo-deny configuration — supply-chain gating for CI.
 # Run: cargo deny check
 
+# Check the graph with every feature on, so the crates only an optional build compiles
+# are checked too: mqttd-fips (crates/mqttd feature `fips`) is a release binary, and
+# without this its AWS-LC FIPS module was never in front of the licence check.
+[graph]
+all-features = true
+
 [advisories]
 version = 2
 yanked = "deny"
@@ -59,6 +65,12 @@ allow = [
     # combining with GPLv2 code). Exactly this expression is allowed, no other
     # `WITH` exception.
     "Apache-2.0 WITH LLVM-exception",
+    # aws-lc-fips-sys, AWS-LC's FIPS module in mqttd-fips: "ISC AND (Apache-2.0 OR ISC)
+    # AND OpenSSL". The OpenSSL License (with the SSLeay licence it carries) is
+    # permissive; its clauses ask that the binary's documentation and any advertising of
+    # its features carry the OpenSSL Project and Eric Young acknowledgments, which the
+    # release notices print (licenses/notices.toml) and README.md repeats.
+    "OpenSSL",
 ]
 
 [sources]
