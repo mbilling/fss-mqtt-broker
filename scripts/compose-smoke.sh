@@ -160,6 +160,8 @@ if [[ -z "$IMAGE" ]]; then
     cargo build --release -p mqttd --target "$TARGET"
     mkdir -p dist && cp "target/${TARGET}/release/mqttd" dist/mqttd
   fi
+  # The notices the image carries beside LICENSE, generated as the release does.
+  python3 scripts/release/gen-third-party-notices.py --out dist/THIRD-PARTY-NOTICES.txt
   docker build -q -t "$IMAGE" . >/dev/null
 elif docker image inspect "$IMAGE" >/dev/null 2>&1; then
   # Already local — a tag built by hand for exactly this check. Pulling unconditionally

@@ -256,3 +256,8 @@ mqttui --list                # There are 161 runnable scripts here: demos, smoke
 ## License
 
 [Apache-2.0](LICENSE): every crate, binary and image. No paid tier, no feature gates.
+The third-party code compiled into them keeps its own licences; every release and image
+carries their texts and notices ([licenses/README.md](licenses/README.md)). The FIPS
+variant includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit
+(http://www.openssl.org/), and cryptographic software written by Eric Young
+(eay@cryptsoft.com).

@@ -1,0 +1,14 @@
+Two of the Oniguruma 6.9.10 sources compiled into the jq module name copyright
+holders that Oniguruma's COPYING does not. Their headers carry the same BSD-2-Clause
+terms as COPYING; the copyright lines, as they stand in the sources at
+kkos/oniguruma 4ef89209a239c1aea328cf13c05a2807e5c146d1:
+
+src/gb18030.c:
+ * Copyright (c) 2005-2023  KUBO Takehiro <kubo AT jiubao DOT org>
+ *                          K.Kosako
+ * All rights reserved.
+
+src/cp1251.c:
+ * Copyright (c) 2006-2020  Byte      <byte AT mail DOT kna DOT ru>
+ *                          K.Kosako
+ * All rights reserved.

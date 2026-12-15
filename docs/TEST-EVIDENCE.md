@@ -19,7 +19,7 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 | Scripts named as tests | 32: 24 run by a step of an enabled job, 3 only named in a script that such a step runs, 5 neither |
 | Failure reason codes the source scan counts | 15: 11 mentioned in a test file, 4 declared exempt |
 | Workflows and jobs | 7 and 31: 29 enabled, 2 that never run |
-| Named command steps | 122 in enabled jobs, 12 in jobs that never run |
+| Named command steps | 125 in enabled jobs, 12 in jobs that never run |
 
 ## Tests
 
@@ -292,17 +292,17 @@ The script's failure line for a counted code with neither is "FAIL: the broker c
 
 ## Workflows, jobs and steps
 
-7 workflows hold 31 jobs: 29 enabled and 2 that never run (an `if:` that is false, or needing a job that never runs). 6 enabled jobs have an `if:` condition, printed with the job. The enabled jobs have 122 named steps that run a command, 8 of them inside the local actions they use; the jobs that never run have 12 more. Runners (`runs-on`) of the enabled jobs: `ubuntu-24.04` (28 jobs); `ubuntu-24.04` or `ubuntu-24.04-arm`, by matrix leg (1 job).
+7 workflows hold 31 jobs: 29 enabled and 2 that never run (an `if:` that is false, or needing a job that never runs). 6 enabled jobs have an `if:` condition, printed with the job. The enabled jobs have 125 named steps that run a command, 8 of them inside the local actions they use; the jobs that never run have 12 more. Runners (`runs-on`) of the enabled jobs: `ubuntu-24.04` (28 jobs); `ubuntu-24.04` or `ubuntu-24.04-arm`, by matrix leg (1 job).
 
 Step names are quoted from the workflow and action files. A name is as good as the command under it: the file is the place to check one. Steps that only set something up are listed too, because nothing in a workflow file marks which is which. "Cites" lists the `ADR NNNN` and `#NNN` references in a job's text and in the comment above it.
 
 | Workflow | Started by | Jobs | Named command steps |
 |---|---|---:|---:|
-| `ci.yml` (CI) | every pull request; every push to `main` | 9 (1 never run) | 80 (and 8 in jobs that never run) |
+| `ci.yml` (CI) | every pull request; every push to `main` | 9 (1 never run) | 81 (and 8 in jobs that never run) |
 | `codeql.yml` (CodeQL) | every pull request into `main`; every push to `main`; a weekly schedule (Tuesday 05:41 UTC) | 1 | 0 |
 | `nightly.yml` (nightly) | a daily schedule (03:17 UTC); a manual run | 15 | 23 |
 | `scorecard.yml` (OpenSSF Scorecard) | every push to `main`; a weekly schedule (Monday 04:26 UTC); a manual run | 1 | 0 |
-| `release.yml` (Release) | every pushed tag matching `v*.*.*` | 3 | 18 |
+| `release.yml` (Release) | every pushed tag matching `v*.*.*` | 3 | 20 |
 | `examples-bundle.yml` (Examples bundle) | every push to `main` | 1 (1 never run) | 0 (and 4 in jobs that never run) |
 | `stress-repeat.yml` (Stress repeat (issue 106)) | a manual run | 1 | 1 |
 
@@ -429,6 +429,7 @@ And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swati
 
 - Install cargo-deny
 - cargo-deny
+- Third-party notices resolve
 - Install cargo-audit
 - cargo-audit
 
@@ -598,6 +599,7 @@ And 2 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`.
 - Reproducible build
 - Verify reproducibility (clean rebuild is byte-identical)
 - Stage artifact + checksum
+- Third-party notices for the images
 - Attest binary provenance (action `actions/attest-build-provenance`)
 - Upload binary artifacts (action `actions/upload-artifact`)
 - Log in to GHCR (action `docker/login-action`)
@@ -623,6 +625,7 @@ And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `docke
 - Create and push multi-arch BRIDGE manifest
 - Create and push multi-arch OPERATOR manifest
 - Generate CycloneDX SBOM
+- Licence and third-party notices
 - Stamp VEX statements
 - Emit fips module info
 - Sign binaries, checksums, and SBOM (keyless)

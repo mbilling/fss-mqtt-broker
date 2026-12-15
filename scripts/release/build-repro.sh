@@ -105,6 +105,29 @@ if [ "$needs_jq" = 1 ]; then
     exit 1
   fi
   echo "jq module: sha256 $JQ_GOT (the recorded build)" >&2
+  # The licence texts of what zig links into the module (licenses/texts/zig-0.16.0/,
+  # printed in THIRD-PARTY-NOTICES by scripts/release/gen-third-party-notices.py) were
+  # taken from zig's source at its 0.16.0 release commit. Compare them with the zig the
+  # module was just built with: a text that differs stops the release rather than
+  # shipping notices for code that is not in it. A file the distribution leaves out is
+  # reported, not refused: the source commit remains the reference for it.
+  ZIG_ROOT="$(dirname "$(readlink -f "$(command -v "$ZIG")")")"
+  for pair in \
+    "LICENSE:LICENSE" \
+    "lib/libc/wasi/LICENSE:wasi-libc-LICENSE" \
+    "lib/libc/wasi/LICENSE-MIT:wasi-libc-LICENSE-MIT" \
+    "lib/libc/wasi/libc-top-half/musl/COPYRIGHT:musl-COPYRIGHT" \
+    "lib/libc/wasi/libc-bottom-half/cloudlibc/LICENSE:wasi-libc-cloudlibc-LICENSE" \
+    "lib/libc/wasi/fts/musl-fts/COPYING:wasi-libc-musl-fts-COPYING"; do
+    shipped="$ZIG_ROOT/${pair%%:*}"
+    ours="${REPO_ROOT}/licenses/texts/zig-0.16.0/${pair##*:}"
+    if [ ! -f "$shipped" ]; then
+      echo "jq module: zig carries no ${pair%%:*}; notices keep the source commit's text" >&2
+    elif ! cmp -s "$shipped" "$ours"; then
+      echo "jq module: ${ours#"$REPO_ROOT/"} differs from zig's ${pair%%:*}" >&2
+      exit 1
+    fi
+  done
   export MQTTD_JQ_WASM="$JQ_DIR/jq.wasm"
   export MQTTD_JQ_WASM_REQUIRED=1
 fi

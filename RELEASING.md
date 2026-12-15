@@ -55,7 +55,15 @@ Every release publishes, for the tagged commit:
 - **An SBOM per binary** — CycloneDX `sbom-X.Y.Z.cdx.json`, `sbom-bridge-X.Y.Z.cdx.json`
   and `sbom-operator-X.Y.Z.cdx.json`, each enumerating only *its* transitive graph, so the
   bridge's dependencies are not implied to be in the broker image or vice versa. Attached to
-  the release and to the matching image.
+  the release and to the matching image. The broker's SBOM also lists the C code inside its
+  jq module (jq and Oniguruma), which cargo cannot see.
+- **The licence and the third-party notices** — `LICENSE` and `THIRD-PARTY-NOTICES-X.Y.Z.txt`
+  beside the binaries, signed like every other asset, and the same two files in each image
+  under `/usr/share/doc/<binary>/`. The notices carry the licence texts and copyright notices
+  of everything compiled into the four binaries. They are generated from the tag's
+  `Cargo.lock` by `scripts/release/gen-third-party-notices.py`
+  ([licenses/README.md](licenses/README.md)), which CI runs on every change, so a dependency
+  whose licence it cannot resolve fails CI before a release.
 
 The release commit must also pass the **supply-chain audit** (`cargo deny` +
 `cargo audit`) — it is the first gate in the pipeline.

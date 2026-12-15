@@ -1,0 +1,133 @@
+# What scripts/release/gen-third-party-notices.py cannot learn from Cargo.lock and the
+# crates themselves. The generator reads this file; see its docstring for the rules.
+#
+# [crates.<name>]   a crate whose package holds licence files below its root, which
+#                   belong to code it bundles. Every such file is either `include`d
+#                   (that code is compiled into a shipped binary) or `ignore`d (it is
+#                   not), as glob patterns relative to the crate's directory. A nested
+#                   licence file in neither list stops the generator.
+#   extra           licence texts committed here for code a crate bundles without its
+#                   licence file. `expect` names a file in the crate and a string in
+#                   it that pins the upstream version the text was checked against.
+#   acknowledgments lines the crate's licence asks to be displayed; they are printed
+#                   at the top of the notices.
+#
+# [[components]]    third-party code in a shipped binary that is not a crate. `pin` is
+#                   a file in this tree and a string in it: the licence `files` were
+#                   checked against that version, and the generator stops when it moves.
+#   sbom            when set, `--sbom` adds the component to the binary's CycloneDX
+#                   SBOM as a dependency of the crate `embedded_by`; `cpe` lets a
+#                   scanner match it against vulnerability databases.
+
+# ── C code bundled by -sys crates ────────────────────────────────────────────────
+
+[crates.aws-lc-sys]
+why = "AWS-LC's C and assembly sources are compiled into every binary that uses rustls' aws-lc-rs provider."
+include = ["aws-lc/LICENSE", "aws-lc/third_party/fiat/LICENSE"]
+
+[crates.aws-lc-fips-sys]
+why = "AWS-LC's FIPS module, compiled into mqttd-fips (crates/mqttd feature `fips`)."
+include = ["aws-lc/LICENSE", "aws-lc/third_party/fiat/LICENSE"]
+# aws-lc/LICENSE: the OpenSSL License (clauses 3 and 6) and the original SSLeay
+# License (clause 3) ask for these. The Tim Hudson line is the one the OpenSSL
+# License's own footer carries; SSLeay clause 4 asks for it only for Windows code
+# from the apps directory, which is not built, and it is kept here regardless.
+acknowledgments = [
+  "This product includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit. (http://www.openssl.org/)",
+  "This product includes cryptographic software written by Eric Young (eay@cryptsoft.com).",
+  "This product includes software written by Tim Hudson (tjh@cryptsoft.com).",
+]
+
+[crates.pcre2-sys]
+why = "PCRE2 10.46 (with its JIT, sljit) is compiled from upstream/; the crate's package leaves out PCRE2's own licence file. The source headers carry the same BSD terms."
+extra = ["licenses/texts/pcre2-10.46/LICENCE.md"]
+expect = [["upstream/include/pcre2.h", "#define PCRE2_MINOR           46"]]
+
+[crates.libz-sys]
+why = "The `static` feature compiles the bundled zlib (src/zlib); zlib-ng is a feature this build does not enable, and contrib/ is not built."
+include = ["src/zlib/LICENSE"]
+ignore = ["src/zlib-ng/*", "src/zlib/contrib/*"]
+
+[crates.lz4-sys]
+why = "Only liblz4's lib/ is compiled (BSD-2-Clause). The top-level LICENSE describes the repository, whose programs/, tests/, examples/ and contrib/ are GPL or other terms and are not built."
+include = ["liblz4/lib/LICENSE"]
+ignore = ["liblz4/LICENSE", "liblz4/contrib/*", "liblz4/examples/*", "liblz4/programs/*", "liblz4/tests/*"]
+
+[crates.libmimalloc-sys]
+why = "mimalloc v3 is compiled unless the `v2` feature is on, and nothing here enables it."
+include = ["c_src/mimalloc/v3/LICENSE"]
+ignore = ["c_src/mimalloc/v2/LICENSE"]
+
+# ── vendored data and code inside Rust crates ────────────────────────────────────
+
+[crates.opentelemetry-proto]
+why = "The OpenTelemetry protocol definitions are compiled into the generated types."
+include = ["src/proto/opentelemetry-proto/LICENSE"]
+
+[crates.regex-syntax]
+why = "The Unicode tables are generated from Unicode data."
+include = ["src/unicode_tables/LICENSE-UNICODE"]
+
+[crates.tracing-core]
+why = "A vendored copy of spin's Once/Mutex."
+include = ["src/spin/LICENSE"]
+
+# ── the jq WebAssembly module, compiled from C and embedded in mqttd (ADR 0086) ──
+
+[[components]]
+name = "jq"
+version = "1.8.1, as emqx/jqc 4c60b10c8db2bc83b24dbc46f1e1858a7e23689e (jq 1.8.1 plus jq_cancel), with its bundled decNumber"
+license = "MIT AND ICU AND BSD-2-Clause, with David M. Gay's dtoa notice"
+used_by = ["mqttd", "mqttd-fips"]
+via = "compiled into the jq WebAssembly module that the binary embeds"
+source = "https://github.com/emqx/jqc/tree/4c60b10c8db2bc83b24dbc46f1e1858a7e23689e"
+files = ["licenses/texts/jq-1.8.1/COPYING", "licenses/texts/jq-1.8.1/DECNUMBER-COPYRIGHT"]
+pin = ["crates/mqtt-wasm-sandbox/jq-module/build.sh", "JQC_COMMIT=4c60b10c8db2bc83b24dbc46f1e1858a7e23689e"]
+sbom = { name = "jq", version = "1.8.1", license = "MIT AND ICU AND BSD-2-Clause AND LicenseRef-dtoa", purl = "pkg:github/emqx/jqc@4c60b10c8db2bc83b24dbc46f1e1858a7e23689e", cpe = "cpe:2.3:a:jqlang:jq:1.8.1:*:*:*:*:*:*:*", embedded_by = "mqtt-wasm-sandbox" }
+
+[[components]]
+name = "Oniguruma"
+version = "6.9.10, as kkos/oniguruma 4ef89209a239c1aea328cf13c05a2807e5c146d1"
+license = "BSD-2-Clause"
+used_by = ["mqttd", "mqttd-fips"]
+via = "compiled into the jq WebAssembly module that the binary embeds"
+source = "https://github.com/kkos/oniguruma/tree/4ef89209a239c1aea328cf13c05a2807e5c146d1"
+files = ["licenses/texts/oniguruma/COPYING", "licenses/texts/oniguruma/OTHER-COPYRIGHT-HOLDERS"]
+pin = ["crates/mqtt-wasm-sandbox/jq-module/build.sh", "ONIG_COMMIT=4ef89209a239c1aea328cf13c05a2807e5c146d1"]
+sbom = { name = "oniguruma", version = "6.9.10", license = "BSD-2-Clause", purl = "pkg:github/kkos/oniguruma@4ef89209a239c1aea328cf13c05a2807e5c146d1", cpe = "cpe:2.3:a:oniguruma_project:oniguruma:6.9.10:*:*:*:*:*:*:*", embedded_by = "mqtt-wasm-sandbox" }
+
+[[components]]
+name = "emqx/jq"
+version = "0.4.1 (c_src/port_nif_common.c, which jq-module/shim.c follows)"
+license = "Apache-2.0"
+used_by = ["mqttd", "mqttd-fips"]
+via = "jq-module/shim.c, compiled into the jq WebAssembly module, follows its NIF; Copyright 2021, Shawn"
+source = "https://github.com/emqx/jq/tree/v0.4.1"
+files = ["licenses/texts/emqx-jq-0.4.1/LICENSE"]
+pin = ["crates/mqtt-wasm-sandbox/jq-module/shim.c", "emqx/jq v0.4.1"]
+
+[[components]]
+name = "wasi-libc"
+version = "as bundled by zig 0.16.0 (lib/libc/wasi), including parts of musl and cloudlibc"
+license = "MIT (wasi-libc is Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT), musl MIT, cloudlibc BSD-2-Clause, musl-fts BSD-3-Clause"
+used_by = ["mqttd", "mqttd-fips"]
+via = "linked into the jq WebAssembly module by zig cc"
+source = "https://github.com/WebAssembly/wasi-libc (zig 0.16.0, commit 24fdd5b7a4c1c8b5deb5b56756b9dbc8e08c86a8)"
+files = [
+  "licenses/texts/zig-0.16.0/wasi-libc-LICENSE",
+  "licenses/texts/zig-0.16.0/wasi-libc-LICENSE-MIT",
+  "licenses/texts/zig-0.16.0/musl-COPYRIGHT",
+  "licenses/texts/zig-0.16.0/wasi-libc-cloudlibc-LICENSE",
+  "licenses/texts/zig-0.16.0/wasi-libc-musl-fts-COPYING",
+]
+pin = ["crates/mqtt-wasm-sandbox/jq-module/build.sh", "ZIG_VERSION=0.16.0"]
+
+[[components]]
+name = "Zig compiler-rt and libzigc"
+version = "zig 0.16.0"
+license = "MIT"
+used_by = ["mqttd", "mqttd-fips"]
+via = "the runtime routines and C library functions zig cc links into the jq WebAssembly module"
+source = "https://ziglang.org/download/0.16.0/ (commit 24fdd5b7a4c1c8b5deb5b56756b9dbc8e08c86a8)"
+files = ["licenses/texts/zig-0.16.0/LICENSE"]
+pin = ["crates/mqtt-wasm-sandbox/jq-module/build.sh", "ZIG_VERSION=0.16.0"]

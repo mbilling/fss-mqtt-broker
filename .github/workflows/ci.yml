@@ -715,6 +715,15 @@ jobs:
         run: cargo install cargo-deny --locked
       - name: cargo-deny
         run: cargo deny check
+      # The third-party notices every release binary and image carries (licenses/README.md).
+      # The release generates them from its tag; this runs the same generator on every
+      # change, so a dependency whose licence it cannot resolve (a crate with no licence
+      # file, a bundled licence file nobody classified, a jq-module pin that moved past its
+      # texts) fails here, not on release day.
+      - name: Third-party notices resolve
+        run: |
+          python3 scripts/release/gen-third-party-notices.py --self-test
+          python3 scripts/release/gen-third-party-notices.py --out target/THIRD-PARTY-NOTICES.txt
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: cargo-audit

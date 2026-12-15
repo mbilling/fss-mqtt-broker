@@ -1,0 +1,82 @@
+# Licences of the third-party material
+
+mqttd is licensed under the [Apache License 2.0](../LICENSE): every crate, binary and
+image. This directory is about everything else: the code of other people that is
+compiled into the binaries, and the few third-party files kept in this tree. Each keeps
+its own licence, and most of those licences ask whoever redistributes it to pass the
+licence text and the copyright notices along.
+
+## What ships with every release
+
+| Where | What |
+|---|---|
+| GitHub Release assets | `LICENSE` and `THIRD-PARTY-NOTICES-X.Y.Z.txt`, beside the binaries, cosign-signed like every asset |
+| Each container image | `/usr/share/doc/<binary>/LICENSE` and `/usr/share/doc/<binary>/THIRD-PARTY-NOTICES.txt` (`mqttd`, `mqtt-bridge`, `mqttd-operator`) |
+| The base image | gcr.io/distroless/static-debian12 keeps its Debian packages' copyright files under `/usr/share/doc/<package>/copyright` |
+
+`THIRD-PARTY-NOTICES.txt` covers the four release binaries (mqttd, mqttd-fips,
+mqtt-bridge, mqttd-operator) on both release targets, and names which binaries contain
+each component. It is generated, never edited:
+
+```sh
+python3 scripts/release/gen-third-party-notices.py --out dist/THIRD-PARTY-NOTICES.txt
+```
+
+The generator ([scripts/release/gen-third-party-notices.py](../scripts/release/gen-third-party-notices.py))
+reads what each binary contains from `cargo tree` over `Cargo.lock`, and each crate's
+licence files from the crate as cargo fetched it. It is not committed: the lockfile moves
+every week, so the release generates the file from its own tag, and CI runs the generator
+on every change (the `supply-chain` job). It stops, and CI fails, when:
+
+- a crate ships no licence file and its licence has a copyright line of its own (for
+  Apache-2.0 the canonical text is the whole licence, so the generator stands in with it);
+- a crate holds a licence file below its root that [notices.toml](notices.toml) does not
+  classify. Such files belong to code the crate bundles (AWS-LC, PCRE2, zlib, liblz4,
+  mimalloc), and each is either `include`d, because that code is compiled in, or `ignore`d;
+- a pin that a hand-kept entry was checked against moves: the jq module's sources and zig
+  version in `crates/mqtt-wasm-sandbox/jq-module/build.sh`, or PCRE2's version inside
+  `pcre2-sys`.
+
+When it stops, read what changed, fetch the new licence files from the upstream at the
+exact version, put them under `texts/` and update `notices.toml`.
+
+### What cargo cannot see
+
+The broker embeds a WebAssembly module built from C by
+`crates/mqtt-wasm-sandbox/jq-module/build.sh` ([ADR 0086](../docs/adr/0086-wasm-rule-functions.md)).
+Its parts and their licence texts, each fetched at the pinned version:
+
+| Component | Version | Licence | Texts |
+|---|---|---|---|
+| jq (emqx/jqc), with decNumber, dtoa, and code from Heimdal and NetBSD | jq 1.8.1, `4c60b10` | MIT, ICU, BSD-2-Clause, dtoa notice | [texts/jq-1.8.1/COPYING](texts/jq-1.8.1/COPYING), and decNumber's own copyright lines in [DECNUMBER-COPYRIGHT](texts/jq-1.8.1/DECNUMBER-COPYRIGHT) |
+| Oniguruma | 6.9.10, `4ef8920` | BSD-2-Clause | [texts/oniguruma/COPYING](texts/oniguruma/COPYING), and two sources' further copyright holders in [OTHER-COPYRIGHT-HOLDERS](texts/oniguruma/OTHER-COPYRIGHT-HOLDERS) |
+| emqx/jq, whose NIF `jq-module/shim.c` follows | v0.4.1 | Apache-2.0, Copyright 2021, Shawn | [texts/emqx-jq-0.4.1/LICENSE](texts/emqx-jq-0.4.1/LICENSE) |
+| wasi-libc, with parts of musl, cloudlibc and musl-fts | as bundled by zig 0.16.0 | MIT (one of its three), BSD-2-Clause, BSD-3-Clause | [texts/zig-0.16.0/](texts/zig-0.16.0/) |
+| zig's compiler-rt and C library functions | zig 0.16.0 | MIT | [texts/zig-0.16.0/LICENSE](texts/zig-0.16.0/LICENSE) |
+
+The zig texts were taken from zig's source at its 0.16.0 release commit
+(`24fdd5b7a4c1c8b5deb5b56756b9dbc8e08c86a8`). `scripts/release/build-repro.sh` compares
+them with the zig each release builds the module with, and stops the release if one
+differs. The broker's SBOM lists jq and Oniguruma too, with CPEs, so a vulnerability
+scanner matches their advisories against mqttd.
+
+`texts/pcre2-10.46/LICENCE.md` is PCRE2's licence, which the `pcre2-sys` crate compiles
+in without carrying it. `texts/spdx/Apache-2.0-WITH-LLVM-exception.txt` is the canonical
+text the generator stands in with for a crate under that licence that ships no file.
+
+### The FIPS variant
+
+mqttd-fips contains AWS-LC's FIPS module, part of which is under the OpenSSL and SSLeay
+licences. They ask that advertising which mentions the software's features or use carries
+these acknowledgments, which the notices also print:
+
+> This product includes software developed by the OpenSSL Project for use in the OpenSSL
+> Toolkit. (http://www.openssl.org/)
+>
+> This product includes cryptographic software written by Eric Young (eay@cryptsoft.com).
+>
+> This product includes software written by Tim Hudson (tjh@cryptsoft.com).
+
+CI's licence gate (`cargo deny check`, [deny.toml](../deny.toml)) checks the dependency
+graph with every feature on, so this module is checked as well, and `OpenSSL` is allowed
+by name for it.

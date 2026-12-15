@@ -14,8 +14,9 @@
 # a second one compiled here that could drift from it. The release pipeline
 # stages the per-arch binary at `dist/mqttd` before building.
 #
-# Build (from repo root, after staging the binary):
+# Build (from repo root, after staging the binary and the notices):
 #   cp target/<musl-triple>/release/mqttd dist/mqttd
+#   python3 scripts/release/gen-third-party-notices.py --out dist/THIRD-PARTY-NOTICES.txt
 #   docker build -t mqttd:dev .
 # Digest-pinned (ADR 0069 T4): the tag names the intent, the digest IS the
 # base — a mutated tag upstream cannot silently change what we ship.
@@ -35,6 +36,13 @@ LABEL org.opencontainers.image.title="mqttd" \
 # The pre-built reproducible binary for this image's architecture, staged by the
 # release pipeline (or by hand for a local build) at dist/mqttd.
 COPY --chmod=0755 dist/mqttd /usr/local/bin/mqttd
+
+# The project's licence and the third-party notices the bundled code's licences ask a
+# binary distribution to carry (licenses/README.md): LICENSE from the build context, and
+# THIRD-PARTY-NOTICES.txt, which the release pipeline generates from Cargo.lock into
+# dist/ beside the binary. Under /usr/share/doc/<name>/, where the base image's Debian
+# packages keep theirs.
+COPY --chmod=0444 LICENSE dist/THIRD-PARTY-NOTICES.txt /usr/share/doc/mqttd/
 
 # A writable data directory, owned by the uid the image runs as.
 #
