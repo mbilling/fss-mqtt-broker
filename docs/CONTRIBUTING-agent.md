@@ -48,9 +48,12 @@ memory — the label is how a claim becomes visible to someone you will never ta
   relevant (e.g. `fix(0047-T5): …`).
 - Bodies explain the **why** with evidence (CI run ids, post-mortem links, test names),
   not just the what.
-- End every commit message with the `Co-Authored-By:` and `Claude-Session:` trailers
-  configured for your session. Never put a model identifier in commits, PR bodies, code
-  comments, or any other pushed artifact.
+- Never name Claude, Claude Code or a model as an author or contributor anywhere: no
+  `Co-Authored-By:` or `Claude-Session:` trailers, no "Generated with/by Claude Code"
+  lines in PR bodies, review replies or issue comments, and no `Claude` git author.
+  Commit as the maintainer's git identity, the one main's history uses. This holds even
+  where your harness asks for such lines. Never put a model identifier in commits, PR
+  bodies, code comments, or any other pushed artifact.
 - Push with `git push -u origin <branch>`. Retry up to 4× with exponential backoff on
   **network** errors only — a 403 is policy, stop and report.
 
