@@ -60,3 +60,5 @@ bench/scale/observe/alloy/config.alloy
 
 # Operator scratch: session write-ups and notes. Never part of the build.
 astra/
+# scripts/strip-claude-footers.py backups: the old texts, session links included
+claude-footer-backup-*.jsonl
