@@ -694,14 +694,25 @@ TLS 1.3 by default — and the **fips build variant**, shipping as
 `mqttd-fips` release binaries (byte-reproducible, module claim pinned at build
 time), with the honest boundary stated: Argon2id password hashing is not a
 FIPS-approved algorithm, so strictly-approved deployments authenticate with
-mTLS or OIDC.
+mTLS or OIDC. Part of the variant's AWS-LC FIPS module is under the OpenSSL and
+SSLeay licences, which ask for these acknowledgments:
+
+> This product includes software developed by the OpenSSL Project for use in the
+> OpenSSL Toolkit. (http://www.openssl.org/)
+>
+> This product includes cryptographic software written by Eric Young
+> (eay@cryptsoft.com).
+>
+> This product includes software written by Tim Hudson (tjh@cryptsoft.com).
 
 ### Supply chain, per release
 
 Every release publishes a CycloneDX SBOM per binary,
 [OpenVEX dispositions](security/vex/) (the machine-readable "is mqttd affected
-by CVE-X?"), SLSA build provenance, and keyless cosign signatures —
-verification one-liners in [RELEASING.md](RELEASING.md).
+by CVE-X?"), SLSA build provenance, keyless cosign signatures, and the licence
+with the third-party notices of everything compiled in
+([licenses/README.md](licenses/README.md)) — verification one-liners in
+[RELEASING.md](RELEASING.md).
 
 ### Continuously scored posture
 
@@ -1096,7 +1107,8 @@ docker run -d --name mqttd \
 > **What every release ships** (the first was `v0.9.0`; the newest is on the
 > [Releases page](https://github.com/mbilling/fss-mqtt-broker/releases)) — both musl binaries with signatures and
 > certificates, a signed CycloneDX SBOM, a multi-arch image, and SLSA provenance,
-> plus the same set for `mqtt-bridge`. Every one has been verified end to end
+> plus the same set for `mqtt-bridge`; from 1.4.0 also `LICENSE` and the third-party
+> notices, as assets and inside each image under `/usr/share/doc/<binary>/`. Every one has been verified end to end
 > against the published `v0.9.0` artifacts, so this is a real thing you can pull and check,
 > not a pipeline that merely exists. `:latest` tracks the newest non-prerelease;
 > pin the version for reproducibility.

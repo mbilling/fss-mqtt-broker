@@ -1,3 +1,25 @@
+// Parts of this file are a Rust translation of Erlang/OTP's lib/stdlib/src/string.erl
+// (https://github.com/erlang/otp, branch maint-28, commit
+// cde008a07ac977d607a1a1f0d335b0d4b4a5e25c), which carries this notice:
+//
+//   Copyright Ericsson AB 1996-2026. All Rights Reserved.
+//
+//   Licensed under the Apache License, Version 2.0 (the "License");
+//   you may not use this file except in compliance with the License.
+//   You may obtain a copy of the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+//   Unless required by applicable law or agreed to in writing, software
+//   distributed under the License is distributed on an "AS IS" BASIS,
+//   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//   See the License for the specific language governing permissions and
+//   limitations under the License.
+//
+// Modified: translated from Erlang to Rust over &str and Unicode segmentation; only the
+// binary-argument paths of trim_t/3, bin_search_loop, bin_search_inv, prefix_1/2,
+// bin_search_str/4, find_r/3, split_1/6 and lexeme_pick are kept.
+
 //! Erlang's `string` module, as EMQX's string functions call it on a UTF-8 binary.
 //!
 //! Erlang counts and matches **grapheme clusters** (Unicode 16 in OTP 28), not code

@@ -1,3 +1,27 @@
+// Parts of this file are a Rust translation of Erlang/OTP's lib/stdlib/src/
+// io_lib_format.erl, io_lib.erl and io_lib_pretty.erl (https://github.com/erlang/otp,
+// branch maint-28, commit cde008a07ac977d607a1a1f0d335b0d4b4a5e25c), which carry these
+// notices:
+//
+//   io_lib_format.erl: Copyright Ericsson AB 1996-2026. All Rights Reserved.
+//   io_lib.erl:        Copyright Ericsson AB 1996-2025. All Rights Reserved.
+//   io_lib_pretty.erl: Copyright Ericsson AB 1996-2026. All Rights Reserved.
+//
+//   Licensed under the Apache License, Version 2.0 (the "License");
+//   you may not use this file except in compliance with the License.
+//   You may obtain a copy of the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+//   Unless required by applicable law or agreed to in writing, software
+//   distributed under the License is distributed on an "AS IS" BASIS,
+//   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//   See the License for the specific language governing permissions and
+//   limitations under the License.
+//
+// Modified: translated from Erlang to Rust over this engine's values; io_lib_pretty's
+// line breaking is not reproduced.
+
 //! Erlang's `io_lib:format/2`, which EMQX's `sprintf(Format, ...)` calls as
 //! `iolist_to_binary(io_lib:format(binary_to_list(Format), Args))`.
 //!

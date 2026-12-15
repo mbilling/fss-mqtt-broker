@@ -2,6 +2,8 @@
 //! the statement, input and expected output are taken from EMQX's rule SQL reference
 //! (`rule-sql-syntax.md`, `rule-sql-builtin-functions.md`,
 //! `rule-sql-events-and-fields.md`); those examples are the compatibility oracle.
+//! They are reproduced as facts about EMQX's behaviour, for interoperability testing:
+//! emqx/emqx-docs carries no licence file, and no documentation prose is copied.
 
 use super::*;
 

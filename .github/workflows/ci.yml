@@ -64,7 +64,7 @@ jobs:
               docs/*) ;;                                        # prose
               *.md) case "$f" in */*) CODE=true; break ;; *) ;; esac ;;  # root-level .md only
               .github/*.md|.github/ISSUE_TEMPLATE/*) ;;         # templates/prose
-              LICENSE) ;;
+              LICENSE) CODE=true; break ;;                      # the notices generator's input
               *) CODE=true; break ;;
             esac
           done <<< "$FILES"

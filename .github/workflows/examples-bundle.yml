@@ -49,6 +49,9 @@ jobs:
           # binary's embedded manifest predates, and serde ignores fields it does not know,
           # so an older binary reads a newer manifest safely.
           cp tools/mqttui/tasks.toml "$STAGE/tasks.toml"
+          # The project's Apache-2.0 licence travels with the files it covers; the
+          # third-party files inside keep theirs beside them (licenses/README.md).
+          cp LICENSE "$STAGE/LICENSE"
           # Provenance the client can show: which commit, when. The signature proves who
           # built it; this says what it is.
           printf 'commit=%s\nbuilt=%s\n' "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

@@ -80,3 +80,24 @@ these acknowledgments, which the notices also print:
 CI's licence gate (`cargo deny check`, [deny.toml](../deny.toml)) checks the dependency
 graph with every feature on, so this module is checked as well, and `OpenSSL` is allowed
 by name for it.
+
+## Third-party files in this tree
+
+These are not compiled into a release binary; they ship with the source (and, for the
+first two rows, in the mqttui examples bundle, which copies `demo/` and `scripts/migrate/`).
+Each carries its notice where it stands.
+
+| Files | Origin | Licence | Notice |
+|---|---|---|---|
+| `demo/playground/web/mqtt.min.js` | MQTT.js 5.15.1 from npm, unmodified, an esbuild bundle of 45 more packages | MIT, ISC, BSD-3-Clause, Apache-2.0 | every licence and copyright line in `mqtt.min.js.LICENSE.txt` beside it |
+| `scripts/migrate/fixtures/emqx-5.8.9-vendor-verbatim.conf`, `emqx-acl-5.8.9.conf`, and the vendor parts of `emqx-5.8.9.conf` and `emqx-acl-documented-examples.conf` | EMQX v5.8.9 (`a8319fe2`), `rel/config/examples/` and `apps/emqx_auth/etc/acl.conf` | Apache-2.0 | each header; EMQX's NOTICE is `NOTICE.emqx-v5.8.9` beside them |
+| `scripts/migrate/fixtures/hivemq-2026.5-*.xml` (vendor parts) | HiveMQ Community Edition 2026.5 configuration samples | Apache-2.0, Copyright 2019-present HiveMQ GmbH | the vendor's header, kept in each file |
+| `scripts/migrate/fixtures/hivemq-credentials-4.6.16.xml` | hivemq-file-rbac-extension 4.6.16, the README's example | Apache-2.0 | the extension's NOTICE, in the file's header |
+| `crates/mqtt-rules/src/funcs/{erl_string,io_format,re}.rs` and `erlang_replacement` in `funcs.rs` | Rust translations of Erlang/OTP's `string.erl`, `io_lib_format.erl`, `io_lib.erl`, `io_lib_pretty.erl` and `re.erl` (maint-28) | Apache-2.0, Copyright Ericsson AB | each file's header; also in the release notices, since this code is in mqttd |
+| `crates/mqtt-wasm-sandbox/jq-module/shim.c` | follows emqx/jq v0.4.1's NIF | Apache-2.0, Copyright 2021, Shawn | its header; also in the release notices |
+
+Everything else under `scripts/migrate/fixtures/` was written here, and each header says so.
+The rule engine's EMQX compatibility tests (`crates/mqtt-rules/src/tests.rs`,
+`tests_emqx_examples.rs`) use EMQX's documented examples as facts, an expression and its
+value; emqx/emqx-docs carries no licence file, and no documentation prose is copied
+beyond short quotations, each attributed where it stands.

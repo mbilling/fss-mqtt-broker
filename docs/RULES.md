@@ -53,15 +53,16 @@ an `unknown config key`, but `MQTTD_RULES_FILE` is ignored without a word. A bro
 runs your rules logs a `rule engine:` line at startup (step 3); no line, no rules.
 
 **For Docker**, use `ghcr.io/mbilling/fss-mqtt-broker:1.2.0` or later wherever this page
-says `mqttd:rules`, or build an image from the same checkout. That needs Linux and the musl C
-toolchain (`apt install musl-tools` on Debian/Ubuntu); it is what
-`scripts/image-smoke.sh` does:
+says `mqttd:rules`, or build an image from the same checkout. That needs Linux, the musl C
+toolchain (`apt install musl-tools` on Debian/Ubuntu) and Python 3.11 or later for the
+third-party notices the image carries; it is what `scripts/image-smoke.sh` does:
 
 ```sh
 TARGET="$(uname -m)-unknown-linux-musl"
 rustup target add "$TARGET"
 cargo build --release -p mqttd --target "$TARGET"
 mkdir -p dist && cp "target/$TARGET/release/mqttd" dist/mqttd
+python3 scripts/release/gen-third-party-notices.py --out dist/THIRD-PARTY-NOTICES.txt
 docker build -t mqttd:rules .
 ```
 

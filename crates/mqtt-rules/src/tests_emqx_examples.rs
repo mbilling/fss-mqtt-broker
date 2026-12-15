@@ -36,6 +36,12 @@
 //! reference shows, against the wall clock read around the call.
 //! [`every_implemented_function_has_an_example`] keeps every function the engine
 //! implements in some row.
+//!
+//! The rows are facts about EMQX's behaviour (an expression and its value), reproduced
+//! for interoperability testing. emqx/emqx-docs carries no licence file (checked at
+//! `release-6.2` b0701c4d9ff1685ea126f8156cc37f0d5977f497), so no documentation prose is
+//! copied beyond the few short quotations that justify a typo correction, each
+//! attributed where it stands.
 
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};

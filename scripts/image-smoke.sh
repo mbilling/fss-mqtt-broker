@@ -19,7 +19,8 @@
 #      mounted certs + ACL, TLS 1.3 + mTLS round-trip inside the grant, a client
 #      with no certificate refused at the handshake, and no INSECURE log line;
 #   6. the image carries the project's LICENSE and the third-party notices
-#      (licenses/README.md) under /usr/share/doc/mqttd/. Images before 1.4.0 do not.
+#      (licenses/README.md) under /usr/share/doc/mqttd/. Images before 1.4.0 do not
+#      carry them, so this check fails on one (MQTTD_IMAGE set to an older tag).
 #
 # Needs docker + mosquitto-clients + openssl. Set MQTTD_IMAGE to test a prebuilt
 # image (e.g. a published tag) instead of building one from the working tree.

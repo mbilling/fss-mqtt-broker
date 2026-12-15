@@ -14,10 +14,12 @@
   https://github.com/hivemq/hivemq-community-edition:
 
   VERBATIM PARTS — element for element and value for value as the vendor ships them.
-  Nothing but comments was dropped: each part's Apache-2.0 licence header, and the
-  vendor's inline explanatory comments inside <mqtt> and <restrictions> ("256 MB",
-  "-1 = unlimited", and so on), both for length. Re-verified 2026-08-14 by parsing this
-  file and each cited vendor file and comparing every leaf path and value: equal.
+  Modified for this repository: the parts were merged into one document, the vendor's
+  inline explanatory comments inside <mqtt> and <restrictions> ("256 MB",
+  "-1 = unlimited", and so on) were removed for length, and the COMPOSED PARTS below
+  were added. The vendor's Apache-2.0 licence header, the same in all five files, is
+  kept once, after this comment. Re-verified 2026-08-14 by parsing this file and each
+  cited vendor file and comparing every leaf path and value: equal.
     <listeners><tcp-listener> + <websocket-listener>
         src/distribution/conf/examples/configuration/config-sample-tcp-and-websockets.xml
     <listeners><tls-tcp-listener>
@@ -56,6 +58,21 @@
   one was used. HiveMQ Enterprise's config schema is not open source — nothing here
   came from it.
 -->
+<!--
+  ~ Copyright 2019-present HiveMQ GmbH
+  ~
+  ~ Licensed under the Apache License, Version 2.0 (the "License");
+  ~ you may not use this file except in compliance with the License.
+  ~ You may obtain a copy of the License at
+  ~
+  ~     http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~ Unless required by applicable law or agreed to in writing, software
+  ~ distributed under the License is distributed on an "AS IS" BASIS,
+  ~ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  ~ See the License for the specific language governing permissions and
+  ~ limitations under the License.
+  -->
 <hivemq>
     <listeners>
         <tcp-listener>

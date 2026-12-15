@@ -131,3 +131,15 @@ via = "the runtime routines and C library functions zig cc links into the jq Web
 source = "https://ziglang.org/download/0.16.0/ (commit 24fdd5b7a4c1c8b5deb5b56756b9dbc8e08c86a8)"
 files = ["licenses/texts/zig-0.16.0/LICENSE"]
 pin = ["crates/mqtt-wasm-sandbox/jq-module/build.sh", "ZIG_VERSION=0.16.0"]
+
+# ── Erlang/OTP code translated into the rule engine ──────────────────────────────
+
+[[components]]
+name = "Erlang/OTP stdlib (translated parts)"
+version = "maint-28, commit cde008a07ac977d607a1a1f0d335b0d4b4a5e25c"
+license = "Apache-2.0"
+used_by = ["mqttd", "mqttd-fips"]
+via = "crates/mqtt-rules translates parts of string.erl, io_lib_format.erl, io_lib.erl, io_lib_pretty.erl and re.erl to Rust"
+source = "https://github.com/erlang/otp/tree/cde008a07ac977d607a1a1f0d335b0d4b4a5e25c/lib/stdlib/src"
+files = ["licenses/texts/erlang-otp-28/COPYRIGHT", "LICENSE"]
+pin = ["crates/mqtt-rules/src/funcs/re.rs", "cde008a07ac977d607a1a1f0d335b0d4b4a5e25c"]
