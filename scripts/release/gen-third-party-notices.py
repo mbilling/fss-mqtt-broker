@@ -26,10 +26,14 @@ What is in a binary comes from the lockfile, not from a list a person keeps:
     it does not classify stops the run, so a dependency update that starts bundling
     new code cannot pass unseen.
   * What cargo knows nothing about — the jq WebAssembly module every mqttd embeds,
-    built from C sources by crates/mqtt-wasm-sandbox/jq-module/build.sh — is listed
-    in licenses/notices.toml with its licence texts under licenses/texts/. Each
-    entry names the pin in the build that it was checked against, and the run stops
-    when that pin moves.
+    built from C sources by crates/mqtt-wasm-sandbox/jq-module/build.sh; code
+    translated from Erlang/OTP; the Rust standard library, musl libc and libunwind
+    that the static musl toolchain links into every binary — is listed in
+    licenses/notices.toml with its licence texts under licenses/texts/. Each entry
+    names the pin in the tree that it was checked against, and the run stops when
+    that pin moves.
+  * A crate's licence files must hold a licence's own words; a file that only
+    points at texts kept elsewhere stops the run until notices.toml includes them.
 
 The output is deterministic for a given lockfile and tree. It is generated at
 release time, not committed: the lockfile moves every week (Dependabot), and a
@@ -82,6 +86,22 @@ TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 # PATENTS, with any suffix (LICENSE-MIT, LICENSE.md, LICENCE.md, NOTICE.txt). Source
 # files that happen to start with one of those words (copying.rs) are not.
 LICENCE_NAME = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense|patents)", re.I)
+# A folder of licence texts (LICENSES/, .licenses/): every file in it is one, whatever
+# its name (granit-parser keeps `ChenYuheng-MIT` and the like there).
+LICENCE_DIR = re.compile(r"^\.?licen[cs]es?$", re.I)
+# Words each licence's own text contains, so a licence file that only points elsewhere
+# ("see .licenses/ChenYuheng-MIT") is not taken for the licence.
+LICENCE_BODY = re.compile("|".join((
+    r"Permission is hereby granted",                                     # MIT, BSL-1.0, Unicode
+    r"TERMS AND CONDITIONS FOR USE, REPRODUCTION,\s+AND DISTRIBUTION",   # Apache-2.0
+    r"Redistribution and use in source and binary forms",                # BSD
+    r"Permission to use, copy, modify,? and(/or)? distribute",           # ISC, 0BSD
+    r"This is free and unencumbered software",                           # Unlicense
+    r"Mozilla Public License,? [Vv]ersion 2\.0",                         # MPL-2.0
+    r"Community Data License Agreement",                                 # CDLA
+    r"CC0 1\.0 Universal|Creative Commons",                              # CC0
+    r"This software is provided 'as-is'",                                # Zlib
+)))
 SOURCE_SUFFIXES = {
     ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".s", ".asm", ".py", ".go", ".js",
     ".ts", ".java", ".pl", ".pm", ".sh", ".toml", ".json", ".yml", ".yaml", ".html",
@@ -126,9 +146,12 @@ class Component:
 
 
 def run(cmd: list[str]) -> str:
+    # The workflows set CARGO_TERM_COLOR=always, and cargo tree then colours its
+    # `(*)` marks even into a pipe; this script reads that output as text.
+    env = {**os.environ, "CARGO_TERM_COLOR": "never"}
     try:
         return subprocess.run(
-            cmd, cwd=REPO, check=True, capture_output=True, text=True
+            cmd, cwd=REPO, check=True, capture_output=True, text=True, env=env
         ).stdout
     except subprocess.CalledProcessError as e:
         raise Stop(f"{' '.join(cmd)} failed:\n{e.stderr.strip()}") from e
@@ -181,10 +204,14 @@ def crate_texts(crate: Crate, rules: dict) -> None:
     for root, dirs, files in os.walk(d):
         dirs[:] = sorted(x for x in dirs if x not in (".git", "target"))
         rel_root = os.path.relpath(root, d)
+        in_licence_dir = rel_root != "." and any(
+            LICENCE_DIR.match(part) for part in Path(rel_root).parts
+        )
         for f in sorted(files):
-            if not is_licence_file(f):
-                continue
             rel = f if rel_root == "." else f"{rel_root}/{f}".replace(os.sep, "/")
+            if not (is_licence_file(f) or in_licence_dir
+                    or any(fnmatch.fnmatchcase(rel, g) for g in include)):
+                continue
             if rel_root == ".":
                 found.append(rel)
             elif any(fnmatch.fnmatchcase(rel, g) for g in include):
@@ -223,6 +250,14 @@ def crate_texts(crate: Crate, rules: dict) -> None:
         crate.texts.append((extra, read_text(p)))
 
     if crate.texts:
+        if not any(LICENCE_BODY.search(text) for _, text in crate.texts):
+            raise Stop(
+                f"{crate.name} {crate.version} ({crate.license}): its licence files "
+                f"({', '.join(label for label, _ in crate.texts)}) hold no licence text, "
+                f"only words about one. Find the texts they point to and add them to "
+                f"[crates.{crate.name}] include in licenses/notices.toml (or commit them "
+                f"under licenses/texts/ and name them in extra)."
+            )
         return
     for choice in offered_licences(crate.license):
         if choice in FALLBACK:
@@ -243,8 +278,8 @@ def crate_texts(crate: Crate, rules: dict) -> None:
 
 def tree(target: str, package: str, features: tuple[str, ...]) -> set[tuple[str, str, bool]]:
     cmd = [
-        "cargo", "tree", "--locked", "-e", "normal", "--target", target, "-p", package,
-        "--prefix", "none", "-f", "{p}",
+        "cargo", "tree", "--locked", "--color", "never", "-e", "normal", "--target",
+        target, "-p", package, "--prefix", "none", "-f", "{p}",
     ]
     for f in features:
         cmd += ["--features", f]
@@ -377,7 +412,8 @@ def render(crates: dict[tuple[str, str], Crate], ours: list[str],
         "notices follow."))
     w("")
     w(wrap(
-        "This file is generated from Cargo.lock and the crates' own licence files by "
+        "This file is generated from Cargo.lock, the crates' own licence files and "
+        "licenses/notices.toml (for what cargo does not list) by "
         "scripts/release/gen-third-party-notices.py, for the "
         + " and ".join(TARGETS) + " builds. Our own crates ("
         + ", ".join(ours) + ") are under the project's Apache-2.0 licence."))
@@ -409,7 +445,7 @@ def render(crates: dict[tuple[str, str], Crate], ours: list[str],
     w("Contents")
     w("--------")
     w("")
-    w(f"1. Components that are not Rust crates ({len(components)})")
+    w(f"1. Components cargo does not list ({len(components)})")
     w("")
     for comp in components:
         w(wrap(f"{comp.name} {comp.version}", "   "))
@@ -535,21 +571,37 @@ def self_test() -> None:
                 return
             raise AssertionError(f"{c.name}: expected a Stop containing {needle!r}")
 
+        m = "Copyright (c) A\nPermission is hereby granted, free of charge.\n"
+        z = "This software is provided 'as-is', without any warranty.\n"
         # Root licence files are taken; a source file named copying.rs is not one.
-        c = crate("plain", "MIT", {"LICENSE-MIT": "MIT text\r\n\r\n", "src/copying.rs": "x"})
+        c = crate("plain", "MIT", {"LICENSE-MIT": m.replace("\n", "\r\n") + "\r\n",
+                                   "src/copying.rs": "x"})
         crate_texts(c, {})
-        assert c.texts == [("LICENSE-MIT", "MIT text\n")], c.texts
+        assert c.texts == [("LICENSE-MIT", m)], c.texts
         # A nested licence file must be classified.
-        stops(crate("bundles", "MIT", {"LICENSE": "m", "vendor/zlib/LICENSE": "z"}), {},
+        stops(crate("bundles", "MIT", {"LICENSE": m, "vendor/zlib/LICENSE": z}), {},
               "does not classify: vendor/zlib/LICENSE")
-        c = crate("bundles2", "MIT", {"LICENSE": "m", "vendor/zlib/LICENSE": "z",
+        c = crate("bundles2", "MIT", {"LICENSE": m, "vendor/zlib/LICENSE": z,
                                        "vendor/other/COPYING": "o"})
         crate_texts(c, {"bundles2": {"include": ["vendor/zlib/LICENSE"],
                                      "ignore": ["vendor/other/*"]}})
         assert [l for l, _ in c.texts] == ["LICENSE", "vendor/zlib/LICENSE"], c.texts
         # An include that no longer matches stops the run.
-        stops(crate("moved", "MIT", {"LICENSE": "m"}), {"moved": {"include": ["c/LICENSE"]}},
+        stops(crate("moved", "MIT", {"LICENSE": m}), {"moved": {"include": ["c/LICENSE"]}},
               "no longer has")
+        # A licence file that only points at the texts stops the run; the texts in a
+        # licence folder, whatever their names, must then be classified and included.
+        pointer = {"LICENSE": "Licensed under [MIT](.licenses/A-MIT).\n", ".licenses/A-MIT": m}
+        stops(crate("pointer", "MIT", pointer), {}, "does not classify: .licenses/A-MIT")
+        stops(crate("pointer2", "MIT", pointer),
+              {"pointer2": {"ignore": [".licenses/*"]}}, "hold no licence text")
+        c = crate("pointer3", "MIT", pointer)
+        crate_texts(c, {"pointer3": {"include": [".licenses/*"]}})
+        assert [l for l, _ in c.texts] == ["LICENSE", ".licenses/A-MIT"], c.texts
+        # An include names any file, whatever its name.
+        c = crate("odd", "MIT", {"LICENSE": "see vendor/terms\n", "vendor/terms": m})
+        crate_texts(c, {"odd": {"include": ["vendor/terms"]}})
+        assert [l for l, _ in c.texts] == ["LICENSE", "vendor/terms"], c.texts
         # No file: the Apache-2.0 fallback, chosen from a disjunction; MIT alone stops.
         c = crate("bare", "MIT OR Apache-2.0", {})
         crate_texts(c, {})
@@ -562,11 +614,11 @@ def self_test() -> None:
         stops(crate("bare-mit", "MIT", {}), {}, "ships no licence file")
         stops(crate("bare-and", "MIT AND Apache-2.0", {}), {}, "ships no licence file")
         # expect guards an extra text.
-        stops(crate("pinned", "MIT", {"LICENSE": "m", "up/v.h": "VERSION 2"}),
+        stops(crate("pinned", "MIT", {"LICENSE": m, "up/v.h": "VERSION 2"}),
               {"pinned": {"expect": [["up/v.h", "VERSION 1"]],
                           "extra": ["LICENSE"]}},
               "expects up/v.h")
-        stops(crate("typo", "MIT", {"LICENSE": "m"}), {"typo": {"inclde": []}}, "unknown key")
+        stops(crate("typo", "MIT", {"LICENSE": m}), {"typo": {"inclde": []}}, "unknown key")
     assert offered_licences("MIT/Apache-2.0") == ["MIT", "Apache-2.0"]
     assert offered_licences("(MIT OR Apache-2.0) AND Unicode-3.0") == [
         "(MIT OR Apache-2.0) AND Unicode-3.0"]

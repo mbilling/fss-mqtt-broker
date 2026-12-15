@@ -102,7 +102,7 @@ HiveMQ sells in its commercial edition, as
 | Rule engine | ✅ EMQX rule SQL, no sinks | ✖ | ✅ | ✖ | ✖ | ✅ |
 | **Build & licence** | | | | | | |
 | Signed reproducible builds + SBOM | ✅ | ✖ | n/v | n/v | ✖ | ✖ |
-| FIPS variant | ✅ | ✖ | n/v | 💰 | ✖ | ✖ |
+| FIPS variant | ✅ ([OpenSSL acknowledgments](../licenses/README.md#the-fips-variant)) | ✖ | n/v | 💰 | ✖ | ✖ |
 | Language | Rust | C | Erlang | Java | Erlang | C |
 | **License** | **Apache-2.0** | EPL/EDL | BSL 1.1 | Apache-2.0 | Apache src / EULA bin | MIT |
 
@@ -159,7 +159,7 @@ What one mqttd build contains, by area. This was the README's Features section u
 ### Open == Enterprise
 
 - **One build.** Clustering, quorum durability, mTLS/OIDC, live eviction, audit chain, metrics, Helm, operator, bridge, FIPS variant — all in it.
-- **License:** [Apache-2.0](../LICENSE), binaries and images included. Commercial use, modification, embedding, redistribution: yes.
+- **License:** [Apache-2.0](../LICENSE), binaries and images included; the third-party code compiled in keeps its own permissive licences, whose texts ship with every release from 1.4.0 ([licenses/](../licenses/README.md)). Commercial use, modification, embedding, redistribution: yes.
 - **Paid, ever:** support, SLAs, certified builds. **Never features.**
 - **Procurement:** [SUPPORT.md](../SUPPORT.md) · [compliance/](compliance/) (EU CRA, IEC 62443, SOC 2 / ISO 27001) · SBOM + [VEX](../security/vex/) + SLSA per release.
 

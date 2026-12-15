@@ -22,8 +22,9 @@
 #      (licenses/README.md) under /usr/share/doc/mqttd/. Images before 1.4.0 do not
 #      carry them, so this check fails on one (MQTTD_IMAGE set to an older tag).
 #
-# Needs docker + mosquitto-clients + openssl. Set MQTTD_IMAGE to test a prebuilt
-# image (e.g. a published tag) instead of building one from the working tree.
+# Needs docker + mosquitto-clients + openssl, and to build from the working tree also
+# cargo and Python 3.11 or later. Set MQTTD_IMAGE to test a prebuilt image (e.g. a
+# published tag) instead of building one from the working tree.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -51,6 +52,10 @@ cleanup
 if [[ -z "$IMAGE" ]]; then
   IMAGE=mqttd:image-smoke
   echo "building $IMAGE from the working tree…"
+  # Building from the tree needs cargo, and Python 3.11 or later for the notices
+  # generator (tomllib); say so here rather than fail halfway through.
+  cargo --version >/dev/null 2>&1 || { echo "FATAL: 'cargo' not found on PATH (needed to build from the working tree)"; exit 2; }
+  python3 -c 'import tomllib' 2>/dev/null || { echo "FATAL: python3 3.11 or later is needed to generate the third-party notices"; exit 2; }
   ARCH="$(uname -m)"
   TARGET="${ARCH}-unknown-linux-musl"
   # The Dockerfile copies a prebuilt static binary; the release pipeline stages it

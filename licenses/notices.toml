@@ -39,8 +39,8 @@ acknowledgments = [
 ]
 
 [crates.pcre2-sys]
-why = "PCRE2 10.46 (with its JIT, sljit) is compiled from upstream/; the crate's package leaves out PCRE2's own licence file. The source headers carry the same BSD terms."
-extra = ["licenses/texts/pcre2-10.46/LICENCE.md"]
+why = "PCRE2 10.46 (with its JIT, sljit) is compiled from upstream/; the crate's package leaves out PCRE2's own licence file. The source headers carry the same BSD terms. Its Unicode tables (src/pcre2_ucd.c, compiled with SUPPORT_UNICODE) are generated from Unicode 16.0 data, which the Unicode licence covers."
+extra = ["licenses/texts/pcre2-10.46/LICENCE.md", "licenses/texts/spdx/Unicode-3.0.txt"]
 expect = [["upstream/include/pcre2.h", "#define PCRE2_MINOR           46"]]
 
 [crates.libz-sys]
@@ -72,6 +72,12 @@ include = ["src/unicode_tables/LICENSE-UNICODE"]
 why = "A vendored copy of spin's Once/Mutex."
 include = ["src/spin/LICENSE"]
 
+# ── crates whose licence file points at texts kept elsewhere in the crate ────────
+
+[crates.granit-parser]
+why = "Its LICENSE only points at the licences it inherits from Chen Yuheng's and Ethiraric's code, kept in .licenses/, and asks that every one of them travels with the work."
+include = [".licenses/*"]
+
 # ── the jq WebAssembly module, compiled from C and embedded in mqttd (ADR 0086) ──
 
 [[components]]
@@ -88,11 +94,15 @@ sbom = { name = "jq", version = "1.8.1", license = "MIT AND ICU AND BSD-2-Clause
 [[components]]
 name = "Oniguruma"
 version = "6.9.10, as kkos/oniguruma 4ef89209a239c1aea328cf13c05a2807e5c146d1"
-license = "BSD-2-Clause"
+license = "BSD-2-Clause; its Unicode tables are generated from Unicode 16.0 data (Unicode-3.0)"
 used_by = ["mqttd", "mqttd-fips"]
 via = "compiled into the jq WebAssembly module that the binary embeds"
 source = "https://github.com/kkos/oniguruma/tree/4ef89209a239c1aea328cf13c05a2807e5c146d1"
-files = ["licenses/texts/oniguruma/COPYING", "licenses/texts/oniguruma/OTHER-COPYRIGHT-HOLDERS"]
+files = [
+  "licenses/texts/oniguruma/COPYING",
+  "licenses/texts/oniguruma/OTHER-COPYRIGHT-HOLDERS",
+  "licenses/texts/spdx/Unicode-3.0.txt",
+]
 pin = ["crates/mqtt-wasm-sandbox/jq-module/build.sh", "ONIG_COMMIT=4ef89209a239c1aea328cf13c05a2807e5c146d1"]
 sbom = { name = "oniguruma", version = "6.9.10", license = "BSD-2-Clause", purl = "pkg:github/kkos/oniguruma@4ef89209a239c1aea328cf13c05a2807e5c146d1", cpe = "cpe:2.3:a:oniguruma_project:oniguruma:6.9.10:*:*:*:*:*:*:*", embedded_by = "mqtt-wasm-sandbox" }
 
@@ -135,11 +145,43 @@ pin = ["crates/mqtt-wasm-sandbox/jq-module/build.sh", "ZIG_VERSION=0.16.0"]
 # ── Erlang/OTP code translated into the rule engine ──────────────────────────────
 
 [[components]]
-name = "Erlang/OTP stdlib (translated parts)"
+name = "Erlang/OTP (translated parts)"
 version = "maint-28, commit cde008a07ac977d607a1a1f0d335b0d4b4a5e25c"
 license = "Apache-2.0"
 used_by = ["mqttd", "mqttd-fips"]
-via = "crates/mqtt-rules translates parts of string.erl, io_lib_format.erl, io_lib.erl, io_lib_pretty.erl and re.erl to Rust"
-source = "https://github.com/erlang/otp/tree/cde008a07ac977d607a1a1f0d335b0d4b4a5e25c/lib/stdlib/src"
+via = "crates/mqtt-rules translates parts of string.erl, io_lib_format.erl, io_lib.erl, io_lib_pretty.erl and re.erl, and of the runtime's erl_sys_common_misc.c and big.c, to Rust"
+source = "https://github.com/erlang/otp/tree/cde008a07ac977d607a1a1f0d335b0d4b4a5e25c"
 files = ["licenses/texts/erlang-otp-28/COPYRIGHT", "LICENSE"]
 pin = ["crates/mqtt-rules/src/funcs/re.rs", "cde008a07ac977d607a1a1f0d335b0d4b4a5e25c"]
+
+# ── what the Rust toolchain links into every binary ──────────────────────────────
+# Every release binary is a static *-linux-musl build (scripts/release/build-repro.sh,
+# -C target-feature=+crt-static), so it carries the Rust standard library, musl libc
+# and LLVM's libunwind from the pinned toolchain. cargo tree lists none of them.
+
+[[components]]
+name = "Rust standard library"
+version = "1.97.0 (std, core, alloc, compiler_builtins and their dependencies), rust-lang/rust commit 2d8144b7880597b6e6d3dfd63a9a9efae3f533d3"
+license = "MIT OR Apache-2.0, with parts under Unicode-3.0, MIT (compiler_builtins' libm) and the terms in Rust's notice file below; LLVM libunwind Apache-2.0 WITH LLVM-exception"
+used_by = ["mqttd", "mqttd-fips", "mqtt-bridge", "mqttd-operator"]
+via = "linked into every binary by rustc for the *-linux-musl targets; libunwind.a with it (crt-static)"
+source = "https://github.com/rust-lang/rust/tree/1.97.0"
+files = [
+  "licenses/texts/rust-1.97.0/COPYRIGHT-library.txt",
+  "LICENSE",
+  "licenses/texts/spdx/Unicode-3.0.txt",
+  "licenses/texts/rust-1.97.0/compiler-builtins-LICENSE.txt",
+  "licenses/texts/rust-1.97.0/libm-LICENSE.txt",
+  "licenses/texts/spdx/Apache-2.0-WITH-LLVM-exception.txt",
+]
+pin = ["rust-toolchain.toml", "channel = \"1.97.0\""]
+
+[[components]]
+name = "musl libc"
+version = "1.2.5, as the Rust 1.97.0 toolchain builds it for its *-linux-musl targets (src/ci/docker/scripts/musl.sh, with its CVE patches)"
+license = "MIT"
+used_by = ["mqttd", "mqttd-fips", "mqtt-bridge", "mqttd-operator"]
+via = "linked statically into every binary (crt-static) from the toolchain's self-contained musl"
+source = "https://www.musl-libc.org/releases/musl-1.2.5.tar.gz"
+files = ["licenses/texts/musl-1.2.5/COPYRIGHT"]
+pin = ["rust-toolchain.toml", "channel = \"1.97.0\""]

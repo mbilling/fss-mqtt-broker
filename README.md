@@ -34,7 +34,8 @@ default, and ships every feature under Apache-2.0.
   Edition is single-node), EMQX licenses production clustering under BSL 1.1 since 5.9,
   and VerneMQ's official binaries need a paid licence for commercial production. In
   mqttd, clustering, durable replication, OIDC, the audit chain, the Kubernetes operator
-  and the FIPS variant are in the one Apache-2.0 build.
+  and the FIPS variant are in the one Apache-2.0 build; the code it compiles in from
+  others keeps its own licences ([License](#license)).
   [Licensing](docs/COMPARISON.md#licensing--distribution)
 - **Data safety by default.** Durable sessions keep 2 copies (configurable 2–7) without
   any extra configuration, and an acknowledged QoS 1 or 2 message survives the loss of a
@@ -256,8 +257,13 @@ mqttui --list                # There are 161 runnable scripts here: demos, smoke
 ## License
 
 [Apache-2.0](LICENSE): every crate, binary and image. No paid tier, no feature gates.
-The third-party code compiled into them keeps its own licences; every release and image
-carries their texts and notices ([licenses/README.md](licenses/README.md)). The FIPS
-variant includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit
-(http://www.openssl.org/), and cryptographic software written by Eric Young
-(eay@cryptsoft.com).
+The third-party code compiled into them keeps its own licences; from 1.4.0 every release
+and image carries their texts and notices ([licenses/README.md](licenses/README.md)). For
+the FIPS variant, whose AWS-LC module is partly under the OpenSSL and SSLeay licences:
+
+> This product includes software developed by the OpenSSL Project for use in the OpenSSL
+> Toolkit. (http://www.openssl.org/)
+>
+> This product includes cryptographic software written by Eric Young (eay@cryptsoft.com).
+>
+> This product includes software written by Tim Hudson (tjh@cryptsoft.com).

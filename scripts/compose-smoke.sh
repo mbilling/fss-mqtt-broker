@@ -52,7 +52,8 @@
 # file ships broken to Linux users. The staging step in deploy/compose/init.sh is what
 # makes it pass, and this is the only lane that runs on a native-Linux docker host.
 #
-# Needs docker (+ compose) and mosquitto-clients; SKIPS LOUDLY when docker is absent.
+# Needs docker (+ compose) and mosquitto-clients, and to build from the working tree also
+# cargo and Python 3.11 or later; SKIPS LOUDLY when docker is absent.
 # Set MQTTD_IMAGE to test a prebuilt image instead of building one from the working tree —
 # and note that whichever you do, the compose default tag stays unexercised (above).
 #
@@ -148,6 +149,10 @@ IMAGE="${MQTTD_IMAGE:-}"
 if [[ -z "$IMAGE" ]]; then
   IMAGE=mqttd:compose-smoke
   echo "building $IMAGE from the working tree…"
+  # Building from the tree needs cargo, and Python 3.11 or later for the notices
+  # generator (tomllib); say so here rather than fail halfway through.
+  cargo --version >/dev/null 2>&1 || { echo "FATAL: 'cargo' not found on PATH (needed to build from the working tree)"; exit 2; }
+  python3 -c 'import tomllib' 2>/dev/null || { echo "FATAL: python3 3.11 or later is needed to generate the third-party notices"; exit 2; }
   # `arm64` is what macOS calls it and `aarch64` is what Rust calls it, so the raw
   # `uname -m` that scripts/image-smoke.sh uses names no real target on Apple Silicon.
   # Translated here because this script is one a maintainer runs locally before merging a

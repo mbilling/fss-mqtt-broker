@@ -16,9 +16,10 @@
 //   See the License for the specific language governing permissions and
 //   limitations under the License.
 //
-// Modified: translated from Erlang to Rust over &str and Unicode segmentation; only the
+// Modified: translated from Erlang to Rust over &str and Unicode segmentation. Only the
 // binary-argument paths of trim_t/3, bin_search_loop, bin_search_inv, prefix_1/2,
-// bin_search_str/4, find_r/3, split_1/6 and lexeme_pick are kept.
+// bin_search_str/4, find_r/3 and split_1/6 are kept, and of lexeme_pick only its list
+// clause, which lexemes_latin1 follows over bytes (EMQX's tokens passes lists).
 
 //! Erlang's `string` module, as EMQX's string functions call it on a UTF-8 binary.
 //!

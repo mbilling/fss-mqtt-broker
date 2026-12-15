@@ -1107,11 +1107,11 @@ docker run -d --name mqttd \
 > **What every release ships** (the first was `v0.9.0`; the newest is on the
 > [Releases page](https://github.com/mbilling/fss-mqtt-broker/releases)) — both musl binaries with signatures and
 > certificates, a signed CycloneDX SBOM, a multi-arch image, and SLSA provenance,
-> plus the same set for `mqtt-bridge`; from 1.4.0 also `LICENSE` and the third-party
-> notices, as assets and inside each image under `/usr/share/doc/<binary>/`. Every one has been verified end to end
+> plus the same set for `mqtt-bridge`. Every one has been verified end to end
 > against the published `v0.9.0` artifacts, so this is a real thing you can pull and check,
-> not a pipeline that merely exists. `:latest` tracks the newest non-prerelease;
-> pin the version for reproducibility.
+> not a pipeline that merely exists. From 1.4.0 a release also ships `LICENSE` and the
+> third-party notices, as assets and inside each image under `/usr/share/doc/<binary>/`.
+> `:latest` tracks the newest non-prerelease; pin the version for reproducibility.
 
 ### Every way to install
 
