@@ -240,6 +240,11 @@ min_replicas = "majority"
 # value is required is a startup error.
 # Sizing a machine with a fixed RAM/disk budget: docs/SIZING.md has the arithmetic and
 # docs/examples/bounded-node.toml is a fully-set preset for a 4 GiB / 20 GiB node.
+# Which release's DEFAULT limits this node runs (ADR 0041 0041-T21a): "1.3" or "1.4". Unset,
+# the cluster id decides: a cluster founded by 1.4.0+ on an empty data directory runs 1.4's,
+# an upgraded one keeps 1.3's (/statusz limits_defaults). Prefer MQTTD_LIMITS_DEFAULTS: 1.3.0
+# refuses this key, so a rollback with it in the file would not start.
+# defaults = "1.4"
 # max_connections = 100000
 # max_connections_per_ip = 1000
 # max_sessions = 500000

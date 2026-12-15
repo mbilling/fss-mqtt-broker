@@ -6,7 +6,7 @@ Source of truth: `mqtt_config::ENV_VARS` and `Config::overlay_from` in `crates/m
 
 The annotated template is [`mqttd.example.toml`](mqttd.example.toml). Capacity arithmetic lives in [SIZING.md](SIZING.md); day-2 procedures in [OPERATIONS.md](OPERATIONS.md). This page is the inventory of knobs, not the runbook.
 
-Documented overlay variables: **137** in `ENV_VARS`, plus `MQTTD_CONFIG` (meta) and any experimental side-channel knobs below.
+Documented overlay variables: **138** in `ENV_VARS`, plus `MQTTD_CONFIG` (meta) and any experimental side-channel knobs below.
 
 ## Node identity
 
@@ -147,6 +147,7 @@ Documented overlay variables: **137** in `ENV_VARS`, plus `MQTTD_CONFIG` (meta) 
 | `MQTTD_CONN_INGRESS_BYTES` | `limits.conn_ingress_bytes` | The most of `Limits::hub_ingress_bytes` one connection may hold (`MQTTD_CONN_INGRESS_BYTES`, ADR 0082 T3), so one hot publisher cannot take the whole pool. Default 1 MiB; at least 4096; clamped to the pool. Restart-scoped. |
 | `MQTTD_INGRESS_OVERLOAD` | `limits.ingress_overload` | What a client connection does with a `QoS` 0 publish when it has no ingress credit (`MQTTD_INGRESS_OVERLOAD`, ADR 0082 §2a): `pause` (default) stops reading its socket until credit frees, so TCP pushes back and nothing is lost; `shed-qos0` keeps reading and drops it, counted as `publish_dropped{reason="hub-ingress"}`. `QoS` 1 and 2 always pause. Restart-scoped. |
 | `MQTTD_WATERMARK_POLL` | `limits.watermark_poll_secs` | How often BOTH watermark watchers sample their axis, seconds (`MQTTD_WATERMARK_POLL`, ADR 0041 T14). Default 10; a value outside `1..=300` is a startup error. This is the **detection-lag knob**, and it bounds the overshoot the watermark mechanism cannot prevent: `overshoot <= poll x peak growth rate` plus the one write already in flight. Within 10% of a mark the watchers re-check every `poll / 10` (floor 1 s), which is also how long a *cleared* brownout takes to lift — the publish outage above the mark outlives the pressure by at most that interval. One knob for both axes on purpose: a `/proc/self/status` read and four `stat` calls cost the same nothing, and no operator has a reason to sample disk and memory at different rates. Read at startup only — a reload reports the `limits` section as requires-restart (ADR 0041 §6). |
+| `MQTTD_LIMITS_DEFAULTS` | `limits.defaults` | Which release's default limits this node runs (`MQTTD_LIMITS_DEFAULTS`, ADR 0041 0041-T21a): `1.3` or `1.4`. Unset, the cluster decides: a cluster founded by 1.4.0 or later on an empty data directory runs the 1.4 defaults, an upgraded one keeps 1.3's, and a node that joins later takes its cluster's answer from the cluster id (`/statusz` shows it as `limits_defaults`). An explicit limit always wins over either column. Set, this node runs the named defaults; on a founder minting a new id it also decides what the id records, permanently. Only defaults the two releases disagree on are affected; in 1.4.0 the two columns are still equal, and later 0041-T21 stages give 1.4 its own disk, memory and backlog defaults. Renderers should set the environment variable: 1.3.0 refuses an unknown TOML key on rollback. Restart-scoped. |
 
 ## Observability
 

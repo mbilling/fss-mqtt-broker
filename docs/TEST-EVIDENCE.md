@@ -9,8 +9,8 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 
 | | |
 |---|---|
-| Tests in the inventory | **3,344**: 2,589 unit, 755 integration in 84 suites |
-| of those, first run by `ci.yml`, in a job that runs only if `needs.changes.outputs.code == 'true'` | 3,270 |
+| Tests in the inventory | **3,365**: 2,603 unit, 762 integration in 85 suites |
+| of those, first run by `ci.yml`, in a job that runs only if `needs.changes.outputs.code == 'true'` | 3,291 |
 | of those, first run by `nightly.yml` | 5 |
 | of those, run by no workflow | **69** |
 | Feature-gated test functions outside the inventory | 17, each reached by a `cargo test` line of an enabled job |
@@ -23,7 +23,7 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 
 ## Tests
 
-[test-inventory.md](test-inventory.md) names every test function in every test binary of a default-feature build: **3,344** in 107 binaries. 2,589 are unit tests, built from a crate's `src/`; 755 are integration tests in 84 suites, each a binary built from a file under a crate's `tests/`.
+[test-inventory.md](test-inventory.md) names every test function in every test binary of a default-feature build: **3,365** in 108 binaries. 2,603 are unit tests, built from a crate's `src/`; 762 are integration tests in 85 suites, each a binary built from a file under a crate's `tests/`.
 
 The inventory's own header says it is "compared in CI by `scripts/check-test-hygiene.py --check-inventory`". The jobs with a step that runs that command: for the root workspace, `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'`; for `tools/mqttui`, **no workflow**: only `ci.yml` job `mqttui (separate workspace)`, disabled.
 
@@ -32,7 +32,7 @@ The inventory's own header says it is "compared in CI by `scripts/check-test-hyg
 | `history-check` | 13 | 0 | 0 | 13 | 0 | 0 |
 | `mqtt-auth` | 149 | 0 | 0 | 149 | 0 | 0 |
 | `mqtt-bridge` | 81 | 2 | 26 | 107 | 0 | 0 |
-| `mqtt-cluster` | 457 | 4 | 44 | 501 | 4 | 1 |
+| `mqtt-cluster` | 459 | 4 | 44 | 503 | 4 | 1 |
 | `mqtt-codec` | 62 | 1 | 1 | 63 | 0 | 0 |
 | `mqtt-config` | 53 | 0 | 0 | 53 | 0 | 0 |
 | `mqtt-core` | 66 | 0 | 0 | 66 | 0 | 0 |
@@ -42,10 +42,10 @@ The inventory's own header says it is "compared in CI by `scripts/check-test-hyg
 | `mqtt-rules` | 285 | 0 | 0 | 285 | 0 | 0 |
 | `mqtt-storage` | 96 | 0 | 0 | 96 | 0 | 0 |
 | `mqtt-wasm-sandbox` | 38 | 0 | 0 | 38 | 0 | 0 |
-| `mqttd` | 1,090 | 75 | 681 | 1,771 | 18 | 26 |
+| `mqttd` | 1,102 | 76 | 688 | 1,790 | 18 | 26 |
 | `mqttd-operator` | 37 | 0 | 0 | 37 | 0 | 0 |
 | `tools/mqttui` | 49 | 2 | 3 | 52 | 0 | 0 |
-| **All** | **2,589** | **84** | **755** | **3,344** | **22** | **27** |
+| **All** | **2,603** | **85** | **762** | **3,365** | **22** | **27** |
 
 5 binaries in the inventory hold no test: `crates/history-check/src/main.rs`, `crates/mqtt-bridge/src/main.rs`, `crates/mqttd-operator/src/bin/gen_crd.rs`, `crates/mqttd-operator/src/bin/render_sample.rs`, `crates/mqttd-operator/src/main.rs`.
 
@@ -59,7 +59,7 @@ This script stops on a cargo line it cannot read; on a shell script that starts 
 
 | Tests | Count | Run by |
 |---|---:|---|
-| The root workspace, every test that is not `#[ignore]`d | 3,270 | `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'` |
+| The root workspace, every test that is not `#[ignore]`d | 3,291 | `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'` |
 | The root workspace, `#[ignore]`d: `cluster_upgrade.rs` (2) | 2 | `nightly.yml` job `two-binary rolling upgrade` |
 | The root workspace, `#[ignore]`d: `swim_formation_proc.rs` (2) | 2 | `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody` |
 | The root workspace, `#[ignore]`d: `cluster_soak.rs` (1) | 1 | `nightly.yml` job `one-hour soak (drift watermarks)` |
@@ -68,13 +68,13 @@ This script stops on a cargo line it cannot read; on a shell script that starts 
 | `crates/mqtt-net/src/tls.rs`, outside the inventory: built only with feature `fips` (`cfg(all(test, feature = "fips"))`) | 3 | `ci.yml` job `fips variant (compile + posture tests)`, only if `needs.changes.outputs.code == 'true'` |
 | `crates/mqtt-wasm-sandbox/tests/jq_module.rs`, outside the inventory: built only with feature `jq-module` (`required-features = ["jq-module"]`) | 14 | `ci.yml` job `wasm sandbox (jq module from pinned sources, EMQX oracle, limits)`, only if `needs.changes.outputs.sandbox == 'true'` |
 
-The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,361 test functions: 3,344 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
+The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,382 test functions: 3,365 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
 
 A test is listed once, under the workflow that reaches it first: a pull-request workflow before a scheduled one. These jobs also have `cargo test` lines. They run tests already counted above, again, under their own settings: `nightly.yml` job `out-of-process seed sweep`; `nightly.yml` job `in-process stress sweep`; `nightly.yml` job `cluster fault suites with two hub shards per node`; `nightly.yml` job `protocol suites against the fips binary` (with feature `fips`); `stress-repeat.yml` job `repeat` (only the tests a name filter picks, inside a shell `for` loop and `if`).
 
 ### Integration suites
 
-The 84 integration suites by name; a suite is the file `tests/<suite>.rs` of its crate. The counts are the inventory's, and the scan of the source finds the same test functions in each suite. A job is named by its workflow file and its id. "First" is as in the table above: the earliest-starting workflow with a `cargo test` line that reaches the tests.
+The 85 integration suites by name; a suite is the file `tests/<suite>.rs` of its crate. The counts are the inventory's, and the scan of the source finds the same test functions in each suite. A job is named by its workflow file and its id. "First" is as in the table above: the earliest-starting workflow with a `cargo test` line that reaches the tests.
 
 | Crate | Suite | Tests not `#[ignore]`d | First run by | `#[ignore]`d tests | Those are first run by |
 |---|---|---:|---|---:|---|
@@ -92,13 +92,13 @@ The 84 integration suites by name; a suite is the file `tests/<suite>.rs` of its
 | `mqttd` | `auth` | 8 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `backlog_overflow_proc` | 4 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `backup_bench` | 0 |  | 1 | **no workflow** |
-| `mqttd` | `backup_restore` | 8 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `backup_restore` | 9 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `binary_smoke` | 14 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `brownout_ack` | 5 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `check_config` | 18 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `cluster` | 6 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `cluster_chaos` | 6 | `ci.yml` `test` | 0 |  |
-| `mqttd` | `cluster_proc` | 8 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `cluster_proc` | 9 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `cluster_soak` | 0 |  | 1 | `nightly.yml` `soak` |
 | `mqttd` | `cluster_stress` | 17 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `cluster_upgrade` | 0 |  | 2 | `nightly.yml` `upgrade` |
@@ -115,6 +115,7 @@ The 84 integration suites by name; a suite is the file `tests/<suite>.rs` of its
 | `mqttd` | `ingress_cost` | 1 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `ingress_credit` | 2 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `keepalive_lwt` | 7 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `limit_defaults_proc` | 5 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `loadgen` | 11 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `memory_watermark` | 3 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `outbound_ack_deadlock` | 3 | `ci.yml` `test` | 0 |  |

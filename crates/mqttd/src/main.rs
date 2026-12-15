@@ -211,7 +211,7 @@ use mqtt_observability::{AuditLog, AuditSink};
 use mqtt_storage::logged::ReplicatedSessionStore;
 use mqtt_storage::persistent_log::PersistentLog;
 use mqtt_storage::persistent_retained::PersistentRetainedStore;
-use mqtt_storage::{MemorySessionStore, OverflowPolicy, QueueLimits, RetainedStore, SessionStore};
+use mqtt_storage::{MemorySessionStore, RetainedStore, SessionStore};
 use mqttd::accept::accept_backoff;
 use mqttd::{admission, cluster, config_watch, conn, hub, peer, reload};
 use mqttd::{out, outln};
@@ -588,9 +588,6 @@ async fn serve() -> Result<(), StartupError> {
     let brownout_status = Arc::new(mqttd::health::BrownoutStatus::default());
     // The hub's quarantined sessions (issue #1049), named on /statusz.
     let session_quarantine = Arc::new(mqttd::health::SessionQuarantine::default());
-    // Ingress credit for client publishes (ADR 0082 T3), shared by every connection
-    // (which acquires it) and the hub (which releases it and exports its gauges).
-    let ingress = ingress_from_config(&config);
     let store_snapshot = Arc::new(mqttd::store_watch::StoreSnapshot::default());
     // Online backup + restore state (ADR 0062), shared with /statusz and /readyz.
     let backup_status = Arc::new(mqttd::backup::BackupStatus::default());
@@ -668,20 +665,89 @@ async fn serve() -> Result<(), StartupError> {
     // Cluster identity (ADR 0054 T2): the founder (seedless) mints it, joiners adopt
     // it over gossip, and gossip from a separately-founded cluster is dropped —
     // split-brain becomes detectable (compare /statusz across nodes) AND contained.
+    //
+    // The id also records which release's default limits the cluster runs (ADR 0041
+    // 0041-T21a). What a founder would record is decided HERE, before the id or the
+    // node-id stamp is written: a fresh founder writes `cluster-id` first, so the data
+    // directory is judged before either exists.
+    let founder = config.cluster.swim.seeds.is_empty();
+    let defaults_setting = mqttd::limit_defaults::setting(&config);
+    let restoring_defaults = restore_from
+        .as_deref()
+        .filter(|_| founder)
+        .map(|from| mqttd::limit_defaults::backup_defaults(std::path::Path::new(from)));
+    let (founding_defaults, founding_why) = mqttd::limit_defaults::founding_defaults(
+        defaults_setting,
+        restoring_defaults,
+        config.node.data_dir.as_deref().map(std::path::Path::new),
+    );
     let cluster_identity = Arc::new(
-        mqtt_cluster::cluster_identity::ClusterIdentity::load_or_mint(
-            config.cluster.swim.seeds.is_empty(),
+        mqtt_cluster::cluster_identity::ClusterIdentity::load_or_mint_with(
+            founder,
             config
                 .node
                 .data_dir
                 .as_ref()
                 .map(|d| std::path::Path::new(d).join("cluster-id")),
+            founding_defaults.mint_suffix(),
         )
         // Flattened to its message so the operator gets the same one-line shape as every
         // other startup refusal. Boxing the `io::Error` itself renders as
         // `Custom { kind: NotFound, error: "…" }`, which buries the path it now carries.
         .map_err(|e| e.to_string())?,
     );
+    if cluster_identity.minted() {
+        info!(
+            limits_defaults = founding_defaults.as_str(),
+            because = %founding_why,
+            "the new cluster id records which release's default limits it runs (ADR 0041)"
+        );
+    }
+    // A restore founds with the backup's column, or the setting's. An id left in the data dir
+    // by an earlier life of the volume or an earlier attempt is kept, and if it records
+    // another column the restored cluster would silently run that one: refuse, naming the
+    // file. Setting limits.defaults to the id's column keeps it, and so does a retry of a
+    // restore that minted it under the same setting.
+    if let (Some(_), Some(id), false) = (
+        restoring_defaults,
+        cluster_identity.get(),
+        cluster_identity.minted(),
+    ) {
+        let recorded = mqttd::limit_defaults::classify_cluster_id(&id);
+        if recorded != founding_defaults {
+            return Err(format!(
+                "restore: {}/cluster-id records the {} default limits but this restore founds \
+                 the {} ones ({founding_why}). It was left by an earlier life of this volume or \
+                 an earlier restore attempt; delete it (the restore founds a new cluster id), \
+                 or set limits.defaults to {} to keep it",
+                config.node.data_dir.as_deref().unwrap_or("."),
+                recorded.as_str(),
+                founding_defaults.as_str(),
+                recorded.as_str()
+            )
+            .into());
+        }
+    }
+    // Which column this node applies: the setting, else the id, else pending (a joiner
+    // before its first adoption, which runs the tighter of the two columns).
+    let limit_defaults = Arc::new(mqttd::limit_defaults::DefaultsState::new(
+        mqttd::limit_defaults::generation(defaults_setting, cluster_identity.get().as_deref()),
+    ));
+    let applied_defaults = limit_defaults.get();
+    info!(
+        limits_defaults = applied_defaults.label(),
+        from = applied_defaults.source_label().unwrap_or("not known yet"),
+        "default limits (ADR 0041 0041-T21a): an explicit setting always wins"
+    );
+    // Every limit the defaults columns can touch, resolved once for every store arm.
+    let effective_limits = mqttd::limit_defaults::resolve(
+        &config,
+        mqttd::limit_defaults::StoreMode::of(&config),
+        applied_defaults,
+    )?;
+    // Ingress credit for client publishes (ADR 0082 T3), shared by every connection
+    // (which acquires it) and the hub (which releases it and exports its gauges).
+    let ingress = ingress_from_config(&config, effective_limits.memory_max_bytes);
     // Evidence for the re-found self-quarantine (issue #92 follow-up): set the first
     // time the gossip driver drops a datagram from a FOREIGN cluster. Created here
     // because health starts long before the gossip plane, and both need the handle.
@@ -724,14 +790,53 @@ async fn serve() -> Result<(), StartupError> {
         );
     }
     // Export cluster_info{cluster_id} once the identity is known (immediately for
-    // the founder; after gossip adoption for a joiner).
+    // the founder; after gossip adoption for a joiner), and move a pending node to the
+    // default-limits column the id records (ADR 0041 0041-T21a). A stage that makes the
+    // columns differ applies its loosening here, before the state moves. A node whose
+    // setting differs from the id says so here, whenever it learns the id.
     {
-        let (m, id) = (metrics.clone(), cluster_identity.clone());
+        let (m, id, defaults) = (
+            metrics.clone(),
+            cluster_identity.clone(),
+            limit_defaults.clone(),
+        );
         tokio::spawn(async move {
+            let since = std::time::Instant::now();
+            let mut warned = false;
             loop {
                 if let Some(v) = id.get() {
                     m.set_cluster_info(&v);
+                    if let Some(applied) = defaults.resolve_on_adoption(&v) {
+                        info!(
+                            limits_defaults = applied.label(),
+                            "learned the cluster id: this node now applies the default limits \
+                             it records (ADR 0041 0041-T21a)"
+                        );
+                    } else if let Some((set, recorded)) =
+                        mqttd::limit_defaults::setting_disagrees(defaults.get(), &v)
+                    {
+                        warn!(
+                            limits_defaults = set.as_str(),
+                            cluster_records = recorded.as_str(),
+                            "limits.defaults differs from the column this cluster's id \
+                             records: this node runs the setting, and a node without it runs \
+                             the cluster's column"
+                        );
+                    }
                     return;
+                }
+                if !warned
+                    && defaults.get() == mqttd::limit_defaults::Applied::Pending
+                    && since.elapsed() >= LIMIT_DEFAULTS_PENDING_WARN
+                {
+                    warned = true;
+                    warn!(
+                        waited_secs = since.elapsed().as_secs(),
+                        "no cluster id yet, so this node does not know which release's \
+                         default limits its cluster runs and applies the tighter of the two \
+                         (ADR 0041 0041-T21a). A node with seeds but no gossip \
+                         (cluster.swim.bind unset) never learns it: set limits.defaults"
+                    );
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -745,6 +850,7 @@ async fn serve() -> Result<(), StartupError> {
         &brownout_status,
         &session_quarantine,
         &ingress,
+        &effective_limits,
     )
     .await?;
 
@@ -905,6 +1011,7 @@ async fn serve() -> Result<(), StartupError> {
             .as_ref()
             .map(mqtt_cluster::durable_plane::DurablePlane::shard_count),
         cordon.clone(),
+        &limit_defaults,
     )
     .await?;
 
@@ -1123,12 +1230,9 @@ async fn serve() -> Result<(), StartupError> {
     // periodically, export store_bytes{store}, and drive the hub's brownout flag
     // when MQTTD_STORE_MAX_BYTES is configured.
     if let Some(dir) = &config.node.data_dir {
-        // ADR 0041 T5: the disk high-water cap. A configured zero is meaningless (it would
-        // brown out immediately), so reject it as the env path did.
-        let max_bytes = match config.durable.store_max_bytes {
-            Some(0) => return Err("store_max_bytes must be a positive integer".into()),
-            other => other,
-        };
+        // ADR 0041 T5: the disk high-water cap, as resolved (a configured zero is refused
+        // there).
+        let max_bytes = effective_limits.store_max_bytes;
         if let Some(max) = max_bytes {
             info!(
                 max,
@@ -1153,12 +1257,9 @@ async fn serve() -> Result<(), StartupError> {
     // periodically, export process_resident_bytes, and drive the hub's brownout flag on
     // the memory axis when MQTTD_MEMORY_MAX_BYTES is configured. Runs regardless of a
     // data dir — memory pressure is not a durable-store concern.
-    let memory_max_bytes = match config.limits.memory_max_bytes {
-        // A configured zero would brown out immediately and never recover; reject it
-        // rather than accept an instruction that cannot have been meant.
-        Some(0) => return Err("memory_max_bytes must be a positive integer".into()),
-        other => other,
-    };
+    // As resolved: a configured zero, which would brown out immediately and never
+    // recover, is refused there.
+    let memory_max_bytes = effective_limits.memory_max_bytes;
     if let Some(max) = memory_max_bytes {
         info!(
             max,
@@ -1217,6 +1318,7 @@ async fn serve() -> Result<(), StartupError> {
             &metrics,
             &durable_plane,
             &placement_for_backup,
+            &limit_defaults,
         )
         .await?;
     }
@@ -2342,7 +2444,7 @@ fn log_durability_mode(config: &Config, founder: bool, voter_cap: usize, failure
 
 // One branch per durability mode, each a flat wiring block; long by mode count, not
 // complexity (the same shape `start_client_listeners` carries).
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn start_hub(
     config: &Config,
     node_id: &NodeId,
@@ -2351,6 +2453,7 @@ async fn start_hub(
     brownout_status: &Arc<mqttd::health::BrownoutStatus>,
     session_quarantine: &Arc<mqttd::health::SessionQuarantine>,
     ingress: &Arc<mqttd::ingress::IngressCredit>,
+    limits: &mqttd::limit_defaults::EffectiveLimits,
 ) -> Result<HubHandle, Box<dyn std::error::Error>> {
     // Claim the data directory for this node (ADR 0018 phase 5): refuse to open another
     // node's persistent state, before any store touches disk.
@@ -2359,7 +2462,13 @@ async fn start_hub(
     }
     // Durable is the **default** (ADR 0029): the consensus-backed replicated store is on
     // unless explicitly opted out. `0/false/off/no` selects the lightweight in-memory store.
+    // The limits were resolved for the same arm (`StoreMode::of`).
     let durable = config.durable.enabled;
+    debug_assert_eq!(
+        limits.mode,
+        mqttd::limit_defaults::StoreMode::of(config),
+        "the limits were resolved for this arm"
+    );
     // Cluster-configured = peer networking is set up. Told to the hub explicitly
     // (0043-P4 exhibit ②): a restarted cluster node sees a single-member ring for
     // its first moments, and judging "clustered" by live membership would switch
@@ -2518,7 +2627,7 @@ async fn start_hub(
         // there is no data dir.
         let shared_retained = shared_memory_retained(config, retained_handle.as_ref());
         let members = config.durable.ownership_domain == OwnershipDomain::Members;
-        let read_back = backlog_read_back(config, true);
+        let read_back = limits.backlog_read_back;
         let hub_tx = start_shards(
             config,
             cluster_configured,
@@ -2526,6 +2635,7 @@ async fn start_hub(
             brownout_status,
             session_quarantine,
             ingress,
+            &limits.subscriber,
             || {
                 hub::Hub::with_config_and_placement(
                     node_id.clone(),
@@ -2569,15 +2679,13 @@ async fn start_hub(
             "PERSISTENT sessions: on-disk durable store (ADR 0018; single-node, not replicated)"
         );
         let log = PersistentLog::open(&path)?;
-        let store: Arc<dyn SessionStore> = Arc::new(ReplicatedSessionStore::with_limits(
-            log,
-            queue_limits_from_config(config)?,
-        ));
+        let store: Arc<dyn SessionStore> =
+            Arc::new(ReplicatedSessionStore::with_limits(log, limits.queue));
         // #241's `wire_hub` does the metrics/brownout wiring for all three arms (it exists
         // precisely so a knob cannot be wired into two of the three); the local binding stays
         // because this arm returns the retained handle for the backup exporter (#249).
         let retained = persistent_retained(&dir)?; // ADR 0018 phase 4
-        let read_back = backlog_read_back(config, true);
+        let read_back = limits.backlog_read_back;
         let hub_tx = start_shards(
             config,
             cluster_configured,
@@ -2585,6 +2693,7 @@ async fn start_hub(
             brownout_status,
             session_quarantine,
             ingress,
+            &limits.subscriber,
             || {
                 hub::Hub::with_config_and_placement(
                     node_id.clone(),
@@ -2603,11 +2712,9 @@ async fn start_hub(
         )?;
         Ok((hub_tx, store, Some(retained), None, None))
     } else {
-        let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::with_limits(
-            queue_limits_from_config(config)?,
-        ));
+        let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::with_limits(limits.queue));
         let shared_retained = shared_memory_retained(config, None);
-        let read_back = backlog_read_back(config, false);
+        let read_back = limits.backlog_read_back;
         let hub_tx = start_shards(
             config,
             cluster_configured,
@@ -2615,6 +2722,7 @@ async fn start_hub(
             brownout_status,
             session_quarantine,
             ingress,
+            &limits.subscriber,
             || {
                 hub::Hub::with_config_and_placement(
                     node_id.clone(),
@@ -2658,6 +2766,7 @@ async fn run_restore(
     metrics: &Arc<mqtt_observability::metrics::Metrics>,
     plane: &Option<mqtt_cluster::durable_plane::DurablePlane>,
     placement: &Arc<RwLock<Placement>>,
+    limit_defaults: &Arc<mqttd::limit_defaults::DefaultsState>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     status.set_restore(1, Some(format!("importing from {from}")));
     metrics.set_restore_state(1);
@@ -2728,6 +2837,24 @@ async fn run_restore(
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+    // A restored joiner imports only once it applies its cluster's default limits (ADR 0041
+    // 0041-T21a): a pending node runs the tighter column, and an import under it could cut
+    // queues the restored cluster's own limits keep.
+    while limit_defaults.get() == mqttd::limit_defaults::Applied::Pending {
+        if std::time::Instant::now() >= deadline {
+            return Err(fail(
+                status,
+                format!(
+                    "restore: this node did not learn its cluster id within {}s \
+                     (backup.restore_timeout_secs), so it does not know which default limits \
+                     the restored cluster runs; nothing was imported. Set limits.defaults, or \
+                     check that gossip reaches the restored founder",
+                    config.backup.restore_timeout_secs
+                ),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
     let sink = HubRetainedSink {
@@ -2815,6 +2942,10 @@ struct HubRetainedSink {
 
 /// How often a retained write still waiting on the hub says so (issue #799).
 const RESTORE_RETAINED_WARN_EVERY: Duration = Duration::from_secs(15);
+
+/// How long a node may go without learning its cluster id before it warns that it does not
+/// know which release's default limits its cluster runs (ADR 0041 0041-T21a).
+const LIMIT_DEFAULTS_PENDING_WARN: Duration = Duration::from_mins(1);
 
 #[async_trait::async_trait]
 impl mqttd::backup::RetainedSink for HubRetainedSink {
@@ -2961,6 +3092,7 @@ async fn start_health(
     writer_stats: Option<Arc<mqtt_cluster::durable_plane::WriterStats>>,
     store_shards: Option<usize>,
     cordon: Arc<std::sync::atomic::AtomicBool>,
+    limit_defaults: &Arc<mqttd::limit_defaults::DefaultsState>,
 ) -> Result<
     (
         Arc<std::sync::atomic::AtomicBool>,
@@ -2996,7 +3128,8 @@ async fn start_health(
             .data_dir
             .as_ref()
             .map(|_| store_snapshot.clone()),
-    );
+    )
+    .with_limit_defaults(limit_defaults.clone());
     // Re-found self-quarantine (issue #92 follow-up): a node that minted an identity
     // this boot AND then hears gossip from another cluster refuses to serve.
     // Online backup + restore (ADR 0062): the export's age on /statusz, and a NotReady
@@ -3225,144 +3358,19 @@ async fn start_admin(
     Ok(())
 }
 
-/// Whether a persistent session past its backlog bound reads back from its log
-/// (`limits.backlog_overflow`, ADR 0041 0041-T19) on a store arm whose default is
-/// `default`. `validate()` already constrains the value to drop-oldest|read-back.
-fn backlog_read_back(config: &Config, default: bool) -> bool {
-    let on = match config.limits.backlog_overflow.as_deref() {
-        Some("read-back") => true,
-        Some("drop-oldest") => false,
-        _ => default,
-    };
-    info!(
-        backlog_overflow = if on { "read-back" } else { "drop-oldest" },
-        "persistent sessions past the flow-control backlog bound"
-    );
-    on
-}
-
-fn queue_limits_from_config(config: &Config) -> Result<QueueLimits, Box<dyn std::error::Error>> {
-    let mut limits = QueueLimits::default();
-    if let Some(max) = config.limits.max_queued_messages {
-        limits.max_messages = usize::try_from(max)
-            .map_err(|_| format!("limits.max_queued_messages is too large: {max}"))?;
-    }
-    // `validate()` already constrains the enum to drop-oldest|reject-newest; the fallthrough
-    // stays as defence in depth.
-    if let Some(raw) = &config.limits.queue_overflow {
-        limits.overflow = match raw.as_str() {
-            "drop-oldest" => OverflowPolicy::DropOldest,
-            "reject-newest" => OverflowPolicy::RejectNewest,
-            other => {
-                return Err(format!(
-                    "limits.queue_overflow must be drop-oldest or reject-newest, got {other:?}"
-                )
-                .into())
-            }
-        };
-    }
-    info!(
-        max_queued_messages = limits.max_messages,
-        overflow = ?limits.overflow,
-        "offline session queues bounded"
-    );
-    Ok(limits)
-}
-
-/// The per-subscriber **in-memory** bounds (issue #241, ADR 0041 T10): the flow-control
-/// backlog's two dimensions, the outbound channel's byte bound, and the in-flight-window
-/// ceiling.
-///
-/// Ranges are refused in `Config::validate()` — which startup, `--check-config` and the
-/// reload precheck all run — so what remains here is the width conversion, which can only
-/// fail on a 32-bit target, and the operator-facing log line.
-///
-/// Nothing here bounds disk: the durable per-session queue is
-/// [`queue_limits_from_config`]'s business (`MQTTD_MAX_QUEUED_MESSAGES` /
-/// `MQTTD_QUEUE_OVERFLOW`), and the aggregate disk bound is the `MQTTD_STORE_MAX_BYTES`
-/// watermark.
-fn subscriber_limits_from_config(
-    config: &Config,
-) -> Result<hub::SubscriberLimits, Box<dyn std::error::Error>> {
-    let mut limits = hub::SubscriberLimits::default();
-    if let Some(n) = config.limits.max_backlog_messages {
-        limits.max_backlog_messages = usize::try_from(n)
-            .map_err(|_| format!("limits.max_backlog_messages is too large: {n}"))?;
-    }
-    for (field, raw, slot) in [
-        (
-            "limits.max_backlog_bytes",
-            config.limits.max_backlog_bytes,
-            &mut limits.max_backlog_bytes,
-        ),
-        (
-            "limits.max_outbound_bytes",
-            config.limits.max_outbound_bytes,
-            &mut limits.max_outbound_bytes,
-        ),
-    ] {
-        if let Some(n) = raw {
-            *slot = Some(usize::try_from(n).map_err(|_| format!("{field} is too large: {n}"))?);
-        }
-    }
-    // Guarded like its three siblings: an unset config must keep the struct default, not
-    // overwrite it with None. No behaviour difference today (both are None), but the change's
-    // load-bearing defaults argument is "unset == today's behaviour", and an unconditional
-    // assignment quietly makes that depend on the two defaults staying equal forever.
-    if let Some(n) = config.limits.max_inflight_messages {
-        limits.max_inflight_messages = Some(n);
-    }
-    info!(
-        max_backlog_messages = limits.max_backlog_messages,
-        max_backlog_bytes = ?limits.max_backlog_bytes,
-        max_outbound_bytes = ?limits.max_outbound_bytes,
-        max_inflight_messages = ?limits.max_inflight_messages,
-        "per-subscriber in-memory bounds (RAM per online subscriber; disk is bounded \
-         separately by max_queued_messages and store_max_bytes)"
-    );
-    // A byte cap under one maximum-size message means ONE such message evicts the whole
-    // backlog — already-acked messages, shed without telling the publisher. Legal, and
-    // occasionally intended, but it must not be an accident: warn rather than refuse,
-    // because the operator who wants a very small budget is entitled to it.
-    //
-    // The comparison MUST use the EFFECTIVE ceiling, not `config.limits.max_packet_size`:
-    // that field is `None` unless the operator sets it, while the ceiling actually enforced
-    // is `WireLimits::default().max_packet_size` (1 MiB). Gating on the raw Option meant this
-    // warning could not fire in the DEFAULT configuration — i.e. in every deployment that had
-    // not already thought about packet size — which is precisely the operator this warning
-    // exists for, and six documents promised it as the mitigation for this change's sharpest
-    // edge.
-    let effective_packet_size = u64::from(conn::WireLimits::default().max_packet_size);
-    let effective_packet_size = config
-        .limits
-        .max_packet_size
-        .unwrap_or(effective_packet_size);
-    if let Some(cap) = limits.max_backlog_bytes {
-        if u64::try_from(cap).is_ok_and(|c| c < effective_packet_size) {
-            warn!(
-                max_backlog_bytes = cap,
-                max_packet_size = effective_packet_size,
-                max_packet_size_is_default = config.limits.max_packet_size.is_none(),
-                "the backlog byte cap is smaller than one maximum-size packet: a single large \
-                 message will evict the whole backlog, so already-acked messages will be shed \
-                 routinely (MQTTD_MAX_INFLIGHT_MESSAGES bounds memory without dropping anything)"
-            );
-        }
-    }
-    Ok(limits)
-}
-
 /// The node's ingress credit from config (ADR 0082 T3): the pool (explicit, else 1/8 of
-/// the memory watermark, else 256 MiB, then at most `MAX_SHARD_POOL_BYTES` a shard), the
-/// per-connection cap and the overload mode.
-fn ingress_from_config(config: &Config) -> Arc<mqttd::ingress::IngressCredit> {
+/// the memory watermark as resolved, else 256 MiB, then at most `MAX_SHARD_POOL_BYTES` a
+/// shard), the per-connection cap and the overload mode.
+fn ingress_from_config(
+    config: &Config,
+    memory_max_bytes: Option<u64>,
+) -> Arc<mqttd::ingress::IngressCredit> {
     use mqttd::ingress::{IngressCredit, OverloadMode, DEFAULT_CONN_BYTES, MAX_SHARD_POOL_BYTES};
     let limits = &config.limits;
     // ADR 0093 D3: one pool per hub shard, so a shard behind parks only its own
     // publishers instead of holding the node's whole pool.
     let shards = usize::from(config.node.hub_shards.max(1));
-    let pool =
-        IngressCredit::pool_from_config(limits.hub_ingress_bytes, limits.memory_max_bytes, shards);
+    let pool = IngressCredit::pool_from_config(limits.hub_ingress_bytes, memory_max_bytes, shards);
     if limits.hub_ingress_bytes.is_some() && pool / shards > MAX_SHARD_POOL_BYTES {
         warn!(
             pool_bytes = pool,
@@ -3439,6 +3447,7 @@ fn start_shards(
     brownout_status: &Arc<mqttd::health::BrownoutStatus>,
     session_quarantine: &Arc<mqttd::health::SessionQuarantine>,
     ingress: &Arc<mqttd::ingress::IngressCredit>,
+    subscriber_limits: &hub::SubscriberLimits,
     make: impl Fn() -> hub::Hub,
     configure: impl Fn(&mut hub::Hub),
 ) -> Result<hub::HubTx, Box<dyn std::error::Error>> {
@@ -3493,7 +3502,8 @@ fn start_shards(
             brownout_status,
             session_quarantine,
             ingress,
-        )?;
+            subscriber_limits,
+        );
     }
     for (k, hub) in hubs.into_iter().enumerate() {
         place_hub(hub, k, config, metrics)?;
@@ -3519,12 +3529,13 @@ fn wire_hub(
     brownout_status: &Arc<mqttd::health::BrownoutStatus>,
     session_quarantine: &Arc<mqttd::health::SessionQuarantine>,
     ingress: &Arc<mqttd::ingress::IngressCredit>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    subscriber_limits: &hub::SubscriberLimits,
+) {
     hub.attach_metrics(metrics.clone());
     hub.attach_ingress(ingress.clone());
     hub.attach_brownout_status(brownout_status.clone());
     hub.attach_session_quarantine(session_quarantine.clone());
-    hub.set_subscriber_limits(subscriber_limits_from_config(config)?);
+    hub.set_subscriber_limits(*subscriber_limits);
     // ADR 0072: per-message durability tiers, only under the operator's opt-in.
     hub.set_allow_relaxed_publish(config.durable.allow_relaxed_publish);
     // ADR 0089: write elision on the durable QoS 1 path (50 ms by default since 1.3.0;
@@ -3547,7 +3558,6 @@ fn wire_hub(
     // cannot be inert on one deployment shape (issue #241, see this function's own
     // doc comment).
     hub.set_shared_local_bias_permille(config.cluster.effective_shared_local_bias_permille());
-    Ok(())
 }
 
 /// The reload half of the peer-bus TLS context (ADR 0040 T4): the `watch` senders
@@ -4737,8 +4747,7 @@ fn runtime_precheck(config: &Config) -> Result<(), String> {
         r.map(|_| ()).map_err(|e| e.to_string())
     }
     ok(wire_limits_from_config(config))?;
-    ok(queue_limits_from_config(config))?;
-    ok(subscriber_limits_from_config(config))?;
+    mqttd::limit_defaults::precheck(config)?;
     ok(quotas_from_config(config))?;
     ok(positive_cap(
         "limits.max_connections",
@@ -6688,13 +6697,11 @@ impl StopSignals {
 #[cfg(test)]
 mod tests {
     use super::{
-        accept_backoff, backlog_read_back, hub, identity_source_from_config, positive_cap,
-        queue_limits_from_config, requires_restart, resolve_write_floor, runtime_precheck,
-        subscriber_limits_from_config, unknown_flags, watched_policy_paths,
+        accept_backoff, hub, identity_source_from_config, positive_cap, requires_restart,
+        resolve_write_floor, runtime_precheck, unknown_flags, watched_policy_paths,
         wire_limits_from_config, WriteFloor,
     };
     use mqtt_config::{Config, MinReplicas};
-    use mqtt_storage::OverflowPolicy;
     use std::time::Duration;
 
     /// Issue #799: a retained write in a restore waits for the hub's answer for at most
@@ -7021,65 +7028,11 @@ mod tests {
         assert!(wire_limits_from_config(&cfg).is_err());
     }
 
-    /// The maintainer's 2026-12-14 decision: read-back or drop-oldest is a choice, and
-    /// each store arm has its own default (read-back where the log is on disk or
-    /// replicated, drop-oldest where it is RAM).
+    /// Issue #241: the per-subscriber bounds pass the reload gate, and a changed bound is a
+    /// requires-restart edit. (Their mapping is pinned in `limit_defaults`, which resolves
+    /// them for every store arm.)
     #[test]
-    fn backlog_overflow_defaults_per_store_arm_and_an_explicit_value_wins() {
-        let mut cfg = Config::default();
-        assert!(
-            backlog_read_back(&cfg, true),
-            "durable and data-directory default"
-        );
-        assert!(!backlog_read_back(&cfg, false), "in-memory default");
-        cfg.limits.backlog_overflow = Some("read-back".to_string());
-        assert!(backlog_read_back(&cfg, false));
-        cfg.limits.backlog_overflow = Some("drop-oldest".to_string());
-        assert!(!backlog_read_back(&cfg, true));
-    }
-
-    #[test]
-    fn queue_limits_read_overflow_policy_from_config() {
-        let mut cfg = Config::default();
-        cfg.limits.max_queued_messages = Some(42);
-        cfg.limits.queue_overflow = Some("reject-newest".to_string());
-        let q = queue_limits_from_config(&cfg).unwrap();
-        assert_eq!(q.max_messages, 42);
-        assert_eq!(q.overflow, OverflowPolicy::RejectNewest);
-    }
-
-    /// Issue #241: every one of the four knobs must reach the hub. A knob that is
-    /// documented and inert is worse than an absent one — the operator's arithmetic would
-    /// be wrong and nothing would say so.
-    #[test]
-    fn subscriber_limits_from_config_maps_every_knob() {
-        // Unset config = today's behaviour, exactly.
-        let cfg = Config::default();
-        assert_eq!(
-            subscriber_limits_from_config(&cfg).unwrap(),
-            hub::SubscriberLimits::default(),
-            "an unset config must produce the pre-#241 bounds"
-        );
-
-        let mut cfg = Config::default();
-        cfg.limits.max_backlog_messages = Some(4242);
-        cfg.limits.max_backlog_bytes = Some(64 * 1024 * 1024);
-        cfg.limits.max_outbound_bytes = Some(32 * 1024 * 1024);
-        cfg.limits.max_inflight_messages = Some(77);
-        let l = subscriber_limits_from_config(&cfg).unwrap();
-        assert_eq!(l.max_backlog_messages, 4242);
-        assert_eq!(l.max_backlog_bytes, Some(64 * 1024 * 1024));
-        assert_eq!(l.max_outbound_bytes, Some(32 * 1024 * 1024));
-        assert_eq!(l.max_inflight_messages, Some(77));
-
-        // A value past usize is a startup error, not a silent truncation (32-bit path).
-        let mut cfg = Config::default();
-        cfg.limits.max_backlog_bytes = Some(u64::MAX);
-        assert_eq!(
-            subscriber_limits_from_config(&cfg).is_err(),
-            usize::try_from(u64::MAX).is_err()
-        );
-
+    fn subscriber_bounds_pass_the_reload_gate_and_require_a_restart() {
         // The reload gate runs the same conversion, so a config that could not start is
         // not swapped in live.
         let mut cfg = Config::default();

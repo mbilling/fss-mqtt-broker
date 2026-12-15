@@ -1123,6 +1123,69 @@ async fn a_durable_publish_feeds_every_stage_histogram() {
     );
 }
 
+/// `/statusz` once it reports `limits_defaults` other than pending, or the last body.
+async fn resolved_statusz(health: std::net::SocketAddr) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let body = http_get(health, "/statusz").await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            let resolved = v
+                .get("limits_defaults")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|d| d != "pending");
+            if resolved || Instant::now() >= deadline {
+                return v;
+            }
+        }
+        assert!(Instant::now() < deadline, "/statusz never answered");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// ADR 0041 0041-T21a: the founder's cluster id records which release's default limits
+/// the cluster runs, and the joiners, which never mint, take its answer by adopting the
+/// id. A founder whose data directory already holds an untagged (1.3.0) id records 1.3,
+/// and so does every joiner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joiners_apply_the_default_limits_their_founders_id_records() {
+    let _serial = SERIAL.lock().await;
+    for (seed, untagged_founder) in [(244, false), (245, true)] {
+        let disk = tempfile::tempdir().expect("tempdir");
+        let mut nodes = build_topology(seed, disk.path()).await;
+        if untagged_founder {
+            std::fs::write(
+                nodes[0].data_dir.join("cluster-id"),
+                "fedcba9876543210fedcba9876543210\n",
+            )
+            .unwrap();
+        }
+        for n in &mut nodes {
+            n.spawn();
+        }
+        wait_all_ready(&mut nodes, seed).await;
+        let want = if untagged_founder { "1.3" } else { "1.4" };
+        let mut ids = Vec::new();
+        for n in &nodes {
+            let v = resolved_statusz(n.health_addr).await;
+            let field = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+            assert_eq!(field("limits_defaults"), Some(want), "{}: {v}", n.id);
+            assert_eq!(
+                field("limits_defaults_from"),
+                Some("cluster"),
+                "{}: {v}",
+                n.id
+            );
+            ids.push(field("cluster_id").expect("known").to_string());
+        }
+        assert!(
+            ids.windows(2).all(|w| w[0] == w[1]),
+            "one cluster id: {ids:?}"
+        );
+        assert_eq!(ids[0].ends_with("-1.4"), !untagged_founder, "{ids:?}");
+        drop(proc_over(seed, nodes));
+    }
+}
+
 /// The per-link work counters (`mqttd_peer_link_stat{peer, stat}`, #662) are fed
 /// by a REAL link: on a formed 3-node cluster, node 0 reports at least one peer
 /// whose single link task has done work: frames both ways, I/O calls, and busy

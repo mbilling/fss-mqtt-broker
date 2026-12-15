@@ -560,6 +560,50 @@ ordinary replace motion — wipe its data dir and give it seeds so it JOINS
 > instead of founding is tracked as ADR 0055 T9; until it lands, recovery is the
 > self-quarantine above plus the manual wipe-and-rejoin.
 
+## Which release's default limits a cluster runs (ADR 0041 0041-T21a)
+
+From 1.4.0, some limits default differently on a **new install** than on one upgraded from
+1.3.0, so an upgrade never tightens a running deployment. "New" is decided once per
+cluster, by the founder, when it mints the cluster id: a founder starting on an empty data
+directory mints an id ending in `-1.4` (for example `3f…c1-1.4`). Every other id, including
+every id 1.3.0 minted, means the 1.3 defaults. Joiners take their cluster's answer by
+adopting its id, so a pod added later runs what its peers run. An existing id is never
+rewritten: a cluster founded by 1.3.0 keeps the 1.3 defaults after every node is upgraded,
+and a 1.4-founded cluster rolled back to 1.3.0 keeps its id (1.3.0 treats it as opaque).
+
+A founder records 1.3 instead when its data directory already holds a node-id stamp or a
+store file, when it has no data directory, or when it is restoring a backup of a 1.3
+cluster (it follows the backup's cluster id).
+
+**The check:** `curl <pod>:8080/statusz | jq '{limits_defaults, limits_defaults_from, limits_defaults_cluster}'`.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `limits_defaults` | `1.3`, `1.4`, `pending` | The column this node applies. `pending`: a joiner that has not yet learned its cluster id; it applies the tighter value of each limit until it does. |
+| `limits_defaults_from` | `setting`, `cluster` | Where the column came from; absent while pending. |
+| `limits_defaults_cluster` | `1.3`, `1.4` | What the cluster id records; absent while the node knows no id. Differs from `limits_defaults` under a setting, and for up to a second while a joiner that has just learned the id is still `pending`. |
+
+In 1.4.0 the two columns hold the same values; the stages of ADR 0041 0041-T21 that follow
+give the 1.4 column its own disk, memory and backlog defaults.
+
+**The override:** `MQTTD_LIMITS_DEFAULTS=1.3` or `1.4` (`[limits] defaults` in TOML)
+makes the node apply that column whatever its cluster id records, and a warning says when
+the two differ (at startup, or when a joiner learns its id). On a founder minting a new id it also decides what the id
+records, **for the whole cluster and for good**. Prefer the environment variable to the
+TOML key: 1.3.0 refuses a config file with a key it does not know, so a rollback with the
+key in the file would not start.
+
+**A node that stays `pending`:** a node with seeds but no gossip plane
+(`cluster.swim.bind` unset) never learns its cluster id. It warns after a minute; set
+`MQTTD_LIMITS_DEFAULTS` on it. A node with static peers and no seeds founds its own id and
+decides from its own data directory.
+
+**A restore refused over `cluster-id`:** a restore founds a new cluster id, recording the
+backup's column (or `MQTTD_LIMITS_DEFAULTS`, when set). If the target data directory still
+holds a `cluster-id` from an earlier life or an earlier attempt, the restore keeps it, and if
+that id records the other column the node refuses to start and names the file. Delete the
+file, or set `MQTTD_LIMITS_DEFAULTS` to the column the file records to keep it.
+
 ## Rolling upgrades
 
 **Outside Kubernetes**, `scripts/roll-upgrade.sh` does the same motion for systemd hosts

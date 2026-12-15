@@ -706,7 +706,8 @@ Decided by the maintainer (2026-12-14):
 - shedding live `QoS` 0 during a cut resume replay, where T18 wrote it, is accepted;
 - a `$share` member that cannot keep up passes its turn (0041-T22, below).
 
-Still open: T20 and T21. T21's choices were decided on 2026-12-15 (the last amendment).
+Still open: T20 and T21. T21's choices were decided on 2026-12-15, and 0041-T21a is
+built (the last two amendments).
 
 **0041-T22: a `$share` member that cannot keep up passes its turn.** Before, the deal read
 nothing about how far behind a member was, so a slow member kept its full share, and with
@@ -871,3 +872,103 @@ things (their source, and EMQX's 6.3 documentation).
 Tasks 0041-T6 (reopened) and 0041-T21a to 0041-T21e in the
 [delivery doc](../delivery/0041-resource-governance.md), issue
 [#1235](https://github.com/mbilling/fss-mqtt-broker/issues/1235).
+
+## Amendment (2026-12-15): 0041-T21a as built — the cluster id records which defaults it runs
+
+T21b to T21d change defaults, and only for a new install. 0041-T21a decides, once per
+cluster, whether the cluster is one. It also moves every limit those stages touch into one
+resolver. Nothing a node enforces changes yet: both columns, 1.3 and 1.4, hold today's
+values.
+
+**The record is a suffix on the cluster id** ([ADR 0054](0054-operator-facing-state-surface.md)).
+A founder that decides 1.4 mints `<32 hex>-1.4` instead of `<32 hex>`. The id is the one
+fact every node already learns from its founder: every SWIM message carries it, every node
+persists it, and nothing reads inside it. `/statusz`, the metrics, the operator and the
+backup headers all treat it as an opaque string, and so does 1.3.0, which adopts a tagged
+id and keeps it. A mixed-version cluster therefore gossips it without change, and a
+rollback keeps it. An id is read as:
+
+- untagged, or any shape other than `<hex>-<major>.<minor>`: 1.3;
+- `<hex>-<major>.<minor>` at 1.4 or later, compared as integers: 1.4. A later release's
+  suffix reads as the newest column this release knows.
+
+An existing id is never rewritten, so a cluster founded by 1.3.0 stays 1.3 however many of
+its nodes are upgraded. Rejected carriers: a new SWIM field (the message is strict postcard,
+so adjacent versions would stop reading each other); a record in the lease group (only the
+durable store has one, and 1.3.0 would not read it after a rollback); the peer bus (only
+from a later protocol version, so a 1.3.0 joiner that is upgraded would never learn it); a
+file of its own (nothing would carry it to the joiners).
+
+**What a founder records**, in this order:
+
+1. `limits.defaults` (`MQTTD_LIMITS_DEFAULTS`), when set;
+2. when the founder is restoring, the backup's own cluster ids: any tagged id there gives
+   1.4, untagged ids give 1.3, and a backup naming no cluster gives 1.3, as does one whose
+   directory cannot be read (with a warning). A restored 1.3 cluster stays a 1.3 cluster;
+3. no data directory: 1.3. A memory-only node cannot tell a new install from an upgrade,
+   so it takes the upgrade's column;
+4. a data directory holding install state: 1.3;
+5. otherwise, an empty data directory: 1.4.
+
+Install state is the node-id stamp, a store file (`sessions.redb`, `retained.redb`,
+`replicas.redb`, `lease.redb`, `replicas.<k>.redb`), the segment log `replicas-log/`, or
+what an import from the redb replica store to the segment log leaves (`*.imported`,
+`replicas-log.importing`). An entry that cannot be read counts as state. Other files, among
+them `gossip-seq`, `restored-from` and `lost+found`, do not. `cluster-id` need not: where
+one exists nothing is minted, and the id decides. The check runs before anything is
+written, because a founder on a fresh directory writes `cluster-id` and then the node-id
+stamp.
+
+**A node applies** the setting if it has one, else the column its cluster id records, else
+nothing yet: it is *pending*. Only a joiner that has not learned its id is pending. It
+learns the id on its first gossip, checked every second, and switches once. A node with
+seeds but no gossip plane (`cluster.swim.bind` unset) never learns one, and warns after a
+minute that it should be told with `limits.defaults`. A node configured with static peers
+and no seeds founds its own id, and so decides for itself from its own data directory.
+
+While pending, a node takes the tighter of the two columns for each bound. When it learns
+its column, a bound only loosens: a bound that would cut held data loosens at once, a
+refusal threshold loosens at once or at the next start, and a value fixed when a store opens
+(redb's page cache) keeps its pending value until the next start. A restore waits until its
+node is not pending before it imports. Today both columns are equal, so this rule has
+nothing to choose between; the later stages follow it.
+
+**The override is permanent on a founder.** `limits.defaults` on a node always wins on that
+node, and `/statusz` and a warning (at startup, or when a joiner learns its id) show when it
+differs from what the id records. On
+a founder minting a new id, it also decides what the id records, for the whole cluster and
+for good. Deployments that render a config file should set `MQTTD_LIMITS_DEFAULTS` rather
+than the TOML key: 1.3.0 refuses a file with a key it does not know, so a rollback would not
+start.
+
+**A restore onto a stale id is refused.** A restore founds a new cluster id, unless the
+target data directory already holds one (left by an earlier life of the volume or an earlier
+attempt), which it keeps. If that id records a different column from the one the restore
+would found with (the setting, else the backup's), the node refuses to start, naming
+`<data_dir>/cluster-id`, instead of running the restored cluster on the wrong column.
+Setting `limits.defaults` to the id's column keeps the id, and so does a retry of a restore
+that minted it under the same setting.
+
+**Rollback costs nothing.** A cluster founded on 1.4 and rolled back to 1.3.0 keeps its
+tagged id and runs 1.3.0's limits. Rolled forward again, it is 1.4 again.
+
+**Where it shows:** `/statusz` gains `limits_defaults` (`1.3`, `1.4` or `pending`),
+`limits_defaults_from` (`setting` or `cluster`) and `limits_defaults_cluster` (what the id
+records, when the node knows an id). Startup logs the column, its source and, on a mint, the
+founding reason.
+
+**One resolver.** `limit_defaults::resolve` now produces every limit the columns can touch
+(the offline queue bound, the subscriber write-path bounds, backlog read-back and the two
+watermarks) for each store arm. It replaces three parsers in `main.rs`, and T21b to T21d
+add their values there. One behaviour is now reported, not changed: the durable store never
+applied `limits.max_queued_messages` or `limits.queue_overflow` (it keeps its own bound of
+100,000 messages per session until 0041-T20), and a node with either set now warns at
+startup instead of ignoring them silently.
+
+**The id file is written atomically.** It is now written to a temporary file and renamed
+into place, flushed to disk when minted. A torn write would have lost the record, and with
+it the column.
+
+Not covered: a node running 1.3.0 in a mixed cluster applies 1.3.0's limits whatever the id
+records, and a cluster whose founder lost its data directory re-founds under ADR 0054's
+rules, with the column decided again from what that directory then holds.

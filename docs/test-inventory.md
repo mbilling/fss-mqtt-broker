@@ -317,10 +317,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 457 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 459 test(s)
 
+- `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
+- `cluster_identity::tests::a_suffix_goes_on_a_minted_id_only`
 - `cluster_identity::tests::two_foundings_yield_distinct_ids`
 - `cluster_log::replica_log::tests::a_failed_compaction_append_is_retried_not_a_permanent_pin`
 - `cluster_log::replica_log::tests::a_foreign_format_or_shard_count_fails_closed`
@@ -1629,7 +1631,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1063 test(s)
+## `crates/mqttd/src/lib.rs` — 1077 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -1710,6 +1712,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `backpressure::tests::the_count_bound_still_bites_when_it_is_the_tighter_one`
 - `backpressure::tests::the_default_limits_are_todays_hard_coded_bound`
 - `backpressure::tests::with_nothing_to_read_back_from_the_queue_still_drops_its_oldest`
+- `backup::tests::a_backups_cluster_ids_decide_the_restored_clusters_default_limits`
 - `backup::tests::a_duplicate_client_resolves_to_the_highest_token_whatever_the_file_order`
 - `backup::tests::a_newer_format_version_is_refused_naming_both_versions_and_the_writer_build`
 - `backup::tests::a_partial_restore_needs_the_explicit_opt_in_and_names_what_it_forfeits`
@@ -1850,6 +1853,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `health::tests::statusz_names_where_the_hub_loop_runs`
 - `health::tests::statusz_reports_identity_members_brownout_and_proto`
 - `health::tests::statusz_reports_the_derived_write_floor_and_its_source`
+- `health::tests::statusz_reports_the_limits_defaults_column_and_its_source`
 - `health::tests::statusz_reports_the_running_rules`
 - `health::tests::statusz_reports_the_store_self_measurement`
 - `health::tests::statusz_reports_write_elision_when_it_is_on`
@@ -2479,6 +2483,18 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `ingress::tests::credit_is_returned_when_the_permit_drops_and_the_cap_bounds_one_connection`
 - `ingress::tests::peer_credit_draws_on_the_pool_alone_and_counts_what_it_sheds`
 - `ingress::tests::the_pool_follows_the_config_then_the_watermark_then_the_default`
+- `limit_defaults::tests::a_cluster_id_records_1_4_only_by_a_version_suffix_of_1_4_or_later`
+- `limit_defaults::tests::a_founder_records_1_4_only_for_an_empty_data_directory_or_when_told`
+- `limit_defaults::tests::a_pending_node_takes_the_column_of_the_id_it_adopts_once`
+- `limit_defaults::tests::a_zero_watermark_is_refused_where_it_would_run`
+- `limit_defaults::tests::backlog_overflow_defaults_per_store_arm_and_an_explicit_value_wins`
+- `limit_defaults::tests::every_column_resolves_to_todays_limits_in_every_mode`
+- `limit_defaults::tests::install_state_counts_store_files_and_the_node_stamp_only`
+- `limit_defaults::tests::only_a_setting_that_differs_from_the_id_disagrees`
+- `limit_defaults::tests::queue_limits_read_overflow_policy_from_config`
+- `limit_defaults::tests::store_mode_follows_the_start_hub_arm`
+- `limit_defaults::tests::subscriber_limits_from_config_maps_every_knob`
+- `limit_defaults::tests::the_setting_wins_then_the_cluster_id_else_pending`
 - `log_filter::tests::a_newer_override_is_not_ended_by_the_older_timer`
 - `log_filter::tests::an_override_applies_then_expires_back_to_the_base`
 - `log_filter::tests::audit_directives_are_recognized`
@@ -2695,7 +2711,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tls_expiry::tests::the_log_warns_past_the_threshold_and_errors_at_expiry_at_a_bounded_rate`
 - `tls_expiry::tests::what_is_loaded_follows_the_listeners_and_the_admin_paths_follow_the_live_config`
 
-## `crates/mqttd/src/main.rs` — 27 test(s)
+## `crates/mqttd/src/main.rs` — 25 test(s)
 
 - `runtime_workers_tests::a_sysfs_cpu_list_names_its_cpus`
 - `runtime_workers_tests::an_explicit_count_wins_as_given`
@@ -2705,7 +2721,6 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::a_reload_proposes_a_changed_replication_factor`
 - `tests::a_restore_retained_write_fails_at_its_deadline_instead_of_hanging`
 - `tests::a_vanished_peer_is_retried_immediately_not_paused`
-- `tests::backlog_overflow_defaults_per_store_arm_and_an_explicit_value_wins`
 - `tests::changing_the_identity_source_requires_a_restart`
 - `tests::cli_shape_accepts_documented_invocations`
 - `tests::cli_shape_rejects_ignored_arguments_and_conflicting_commands`
@@ -2713,10 +2728,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::every_flag_the_code_compares_is_in_the_known_set`
 - `tests::fd_exhaustion_pauses_so_the_listener_can_recover_instead_of_spinning`
 - `tests::positive_cap_rejects_zero_and_converts`
-- `tests::queue_limits_read_overflow_policy_from_config`
 - `tests::requires_restart_masks_the_live_swappable_fields`
 - `tests::runtime_precheck_rejects_what_startup_would_reject`
-- `tests::subscriber_limits_from_config_maps_every_knob`
+- `tests::subscriber_bounds_pass_the_reload_gate_and_require_a_restart`
 - `tests::the_config_and_the_authenticator_agree_on_identity_source_spellings`
 - `tests::the_peer_bus_tls_material_is_file_watched`
 - `tests::the_rules_file_is_file_watched`
@@ -2822,9 +2836,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 
 - `export_and_restore_wall_clock_at_stated_fixtures` — `#[ignore]`d
 
-## `crates/mqttd/tests/backup_restore.rs` — 8 test(s)
+## `crates/mqttd/tests/backup_restore.rs` — 9 test(s)
 
 - `a_live_cluster_export_restores_sessions_retained_and_acked_facts`
+- `a_restore_founds_the_backed_up_clusters_default_limits_and_refuses_a_stale_id`
 - `a_restore_whose_format_stamp_does_not_match_refuses_and_the_node_does_not_start`
 - `a_restored_node_restarts_with_its_own_unchanged_environment`
 - `cleanup::partially_constructed_cluster_is_reaped_when_setup_panics`
@@ -2897,11 +2912,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `retained_message_replicates_across_nodes`
 - `shared_subscription_delivers_once_cluster_wide`
 
-## `crates/mqttd/tests/cluster_proc.rs` — 8 test(s)
+## `crates/mqttd/tests/cluster_proc.rs` — 9 test(s)
 
 - `a_disk_bound_crash_mid_write_loses_no_acked_fact`
 - `a_durable_publish_feeds_every_stage_histogram`
 - `a_kill_of_the_owner_with_deliveries_held_loses_no_acked_message`
+- `joiners_apply_the_default_limits_their_founders_id_records`
 - `peer_link_work_counters_are_exported_per_link`
 - `rapid_kill_restart_flapping_loses_no_acked_fact`
 - `spawned_node_ports_come_from_outside_the_ephemeral_range`
@@ -3048,6 +3064,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `pinging_client_stays_connected_past_keepalive`
 - `session_takeover_publishes_will`
 - `zero_keepalive_is_never_idle_disconnected`
+
+## `crates/mqttd/tests/limit_defaults_proc.rs` — 5 test(s)
+
+- `a_stamped_data_directory_without_an_id_mints_a_1_3_id`
+- `an_empty_data_directory_founds_a_1_4_cluster_and_keeps_it_across_a_restart`
+- `an_upgraded_data_directory_keeps_the_1_3_defaults_and_its_id`
+- `the_setting_overrides_an_existing_id_without_rewriting_it`
+- `without_a_data_directory_the_setting_decides_and_the_id_follows_it`
 
 ## `crates/mqttd/tests/loadgen.rs` — 11 test(s)
 

@@ -1127,3 +1127,161 @@ async fn a_restored_node_restarts_with_its_own_unchanged_environment() {
     );
     restored.stop();
 }
+
+/// The `/statusz` document of `node`, parsed.
+async fn statusz(node: &Standalone) -> serde_json::Value {
+    let body = http_get(node.health, "/statusz")
+        .await
+        .unwrap_or_else(|| panic!("/statusz answered nothing:\n{}", node.log()));
+    serde_json::from_str(&body).unwrap_or_else(|e| panic!("/statusz is not JSON ({e}): {body}"))
+}
+
+/// Runs a node told `limits.defaults = 1.3`, takes an online backup of it into `backups`
+/// and returns its cluster id, which carries no suffix.
+async fn back_up_a_cluster_told_1_3(root: &Path, backup_env: &str, backups: &Path) -> String {
+    let mut source = Standalone::new(
+        root,
+        "source13",
+        &[
+            ("MQTTD_BACKUP_DIR", backup_env),
+            ("MQTTD_LIMITS_DEFAULTS", "1.3"),
+        ],
+    );
+    source.spawn();
+    assert!(
+        source.wait_ready(Duration::from_mins(1)).await,
+        "source node never ready:\n{}",
+        source.log()
+    );
+    let source_id = std::fs::read_to_string(source.data_dir.join("cluster-id"))
+        .expect("the founder wrote its cluster id")
+        .trim()
+        .to_string();
+    assert!(
+        !source_id.contains('-'),
+        "a founder told 1.3 mints an untagged id, got {source_id:?}"
+    );
+    {
+        let (mut sub, _) = common::Client::connect_v311_within(
+            source.client,
+            "limits-psub",
+            false,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("durable subscriber connects");
+        sub.subscribe(1, "ld/#", QoS::AtLeastOnce).await;
+        sub.disconnect().await;
+    }
+    let (ok, out) = take_backup(source.pid(), backups, 60);
+    assert!(ok, "the online backup failed:\n{out}\n{}", source.log());
+    source.stop();
+
+    source_id
+}
+
+/// **A restore founds its cluster with the default limits the backed-up cluster ran**
+/// (ADR 0041 0041-T21a).
+///
+/// The restore target is an empty data directory, which on its own would record 1.4. The
+/// backup's headers carry the source cluster's id, and an untagged (1.3) id there must win:
+/// a 1.3 cluster restored is still a 1.3 cluster. And an id an earlier attempt left in the
+/// target that records the other column must refuse the boot, naming the file, rather than
+/// silently found the restored cluster on the wrong column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_founds_the_backed_up_clusters_default_limits_and_refuses_a_stale_id() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().expect("test root");
+    let backups = root.path().join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    let backup_env = backups.to_string_lossy().into_owned();
+
+    // ---- a 1.3 cluster (its id carries no suffix), backed up online ----
+    let source_id = back_up_a_cluster_told_1_3(root.path(), &backup_env, &backups).await;
+
+    // ---- a target holding a 1.4 id from an earlier attempt: refused, naming the file ----
+    let mut stale = Standalone::new(root.path(), "stale", &[("MQTTD_RESTORE_FROM", &backup_env)]);
+    let stale_id = format!("{}-1.4", "ab".repeat(16));
+    std::fs::write(stale.data_dir.join("cluster-id"), &stale_id).unwrap();
+    stale.spawn();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    let status = loop {
+        if let Some(status) = stale.exited() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a restore onto a stale 1.4 id must refuse the boot, but it kept running:\n{}",
+            stale.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        !status.success(),
+        "the refusal exits non-zero:\n{}",
+        stale.log()
+    );
+    assert!(
+        stale.log().contains(
+            "cluster-id records the 1.4 default limits but this restore founds the 1.3 ones"
+        ) && stale
+            .log()
+            .contains("or set limits.defaults to 1.4 to keep it"),
+        "the refusal must name the id file, both columns and both remedies:\n{}",
+        stale.log()
+    );
+    assert_eq!(
+        std::fs::read_to_string(stale.data_dir.join("cluster-id")).unwrap(),
+        stale_id,
+        "the refusal must leave the id file as it found it"
+    );
+
+    // ---- the remedy the refusal offers: the setting names the id's column ----
+    stale.stop();
+    stale
+        .env
+        .push(("MQTTD_LIMITS_DEFAULTS".to_string(), "1.4".to_string()));
+    stale.spawn();
+    assert!(
+        stale.wait_ready(Duration::from_secs(90)).await,
+        "with limits.defaults set to the id's column the restore must go ahead:\n{}",
+        stale.log()
+    );
+    let v = statusz(&stale).await;
+    assert_eq!(v["limits_defaults"], "1.4", "{v}");
+    assert_eq!(v["limits_defaults_from"], "setting", "{v}");
+    assert_eq!(v["limits_defaults_cluster"], "1.4", "{v}");
+    assert_eq!(
+        std::fs::read_to_string(stale.data_dir.join("cluster-id"))
+            .unwrap()
+            .trim(),
+        stale_id,
+        "the setting keeps the id it agrees with"
+    );
+    stale.stop();
+
+    // ---- an empty target: the backup's column, not the empty directory's ----
+    let mut restored = Standalone::new(
+        root.path(),
+        "restored13",
+        &[("MQTTD_RESTORE_FROM", &backup_env)],
+    );
+    restored.spawn();
+    assert!(
+        restored.wait_ready(Duration::from_secs(90)).await,
+        "the restore never completed:\n{}",
+        restored.log()
+    );
+    let v = statusz(&restored).await;
+    assert_eq!(v["limits_defaults"], "1.3", "{v}");
+    assert_eq!(v["limits_defaults_from"], "cluster", "{v}");
+    let restored_id = std::fs::read_to_string(restored.data_dir.join("cluster-id"))
+        .expect("the restore founded a cluster id")
+        .trim()
+        .to_string();
+    assert!(
+        !restored_id.contains('-') && restored_id != source_id,
+        "the restore founds a NEW untagged id (source {source_id:?}), got {restored_id:?}"
+    );
+    restored.stop();
+}

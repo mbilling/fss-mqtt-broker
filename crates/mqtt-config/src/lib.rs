@@ -1135,6 +1135,18 @@ pub struct Limits {
     /// memory at different rates. Read at startup only — a reload reports the `limits`
     /// section as requires-restart (ADR 0041 §6).
     pub watermark_poll_secs: u64,
+    /// Which release's default limits this node runs (`MQTTD_LIMITS_DEFAULTS`, ADR 0041
+    /// 0041-T21a): `1.3` or `1.4`. Unset, the cluster decides: a cluster founded by
+    /// 1.4.0 or later on an empty data directory runs the 1.4 defaults, an upgraded one
+    /// keeps 1.3's, and a node that joins later takes its cluster's answer from the
+    /// cluster id (`/statusz` shows it as `limits_defaults`). An explicit limit always
+    /// wins over either column. Set, this node runs the named defaults; on a founder
+    /// minting a new id it also decides what the id records, permanently. Only defaults the two
+    /// releases disagree on are affected; in 1.4.0 the two columns are still equal, and
+    /// later 0041-T21 stages give 1.4 its own disk, memory and backlog defaults. Renderers
+    /// should set the environment variable: 1.3.0 refuses an unknown TOML key on rollback.
+    /// Restart-scoped.
+    pub defaults: Option<String>,
 }
 
 impl Default for Limits {
@@ -1163,6 +1175,7 @@ impl Default for Limits {
             conn_ingress_bytes: None,
             ingress_overload: None,
             watermark_poll_secs: 10,
+            defaults: None,
         }
     }
 }
@@ -1862,6 +1875,9 @@ impl Config {
         on!("MQTTD_WATERMARK_POLL", v, {
             self.limits.watermark_poll_secs = num("MQTTD_WATERMARK_POLL", &v)?;
         });
+        on!("MQTTD_LIMITS_DEFAULTS", v, {
+            self.limits.defaults = Some(v);
+        });
         on!("MQTTD_MAX_SESSIONS", v, {
             self.limits.max_sessions = Some(num("MQTTD_MAX_SESSIONS", &v)?);
         });
@@ -2246,6 +2262,13 @@ impl Config {
             if p != "drop-oldest" && p != "read-back" {
                 return Err(ConfigError::Invalid(format!(
                     "limits.backlog_overflow must be \"drop-oldest\" or \"read-back\", got {p:?}"
+                )));
+            }
+        }
+        if let Some(d) = &self.limits.defaults {
+            if d != "1.3" && d != "1.4" {
+                return Err(ConfigError::Invalid(format!(
+                    "limits.defaults must be \"1.3\" or \"1.4\", got {d:?}"
                 )));
             }
         }
@@ -2691,6 +2714,7 @@ pub const ENV_VARS: &[&str] = &[
     "MQTTD_CONN_INGRESS_BYTES",
     "MQTTD_INGRESS_OVERLOAD",
     "MQTTD_WATERMARK_POLL",
+    "MQTTD_LIMITS_DEFAULTS",
     "MQTTD_HTTP_AUTH_URL",
     "MQTTD_HTTP_AUTH_TIMEOUT",
     "MQTTD_HTTP_AUTH_CACHE_SECS",
@@ -3502,6 +3526,21 @@ mod tests {
         assert!(Config::from_toml("[cluster.swim]\nsigned = \"maybe\"\n").is_err());
         assert!(Config::from_toml("[limits]\nqueue_overflow = \"drop-middle\"\n").is_err());
         assert!(Config::from_toml("[limits]\nbacklog_overflow = \"reject-newest\"\n").is_err());
+        for bad in ["1.5", "1.4.0", "1", "new"] {
+            // Otherwise valid, so the refusal is this field's and not the store's.
+            let err = Config::from_toml(&format!(
+                "[limits]\ndefaults = \"{bad}\"\n[durable]\nallow_ephemeral = true\n"
+            ))
+            .expect_err(bad);
+            assert!(err.to_string().contains("limits.defaults"), "{bad}: {err}");
+        }
+        for ok in ["1.3", "1.4"] {
+            let cfg = Config::from_toml(&format!(
+                "[limits]\ndefaults = \"{ok}\"\n[durable]\nallow_ephemeral = true\n"
+            ))
+            .expect("a valid limits.defaults");
+            assert_eq!(cfg.limits.defaults.as_deref(), Some(ok));
+        }
         for ok in ["drop-oldest", "read-back"] {
             let cfg = Config::from_toml(&format!(
                 "[limits]\nbacklog_overflow = \"{ok}\"\n[durable]\nallow_ephemeral = true\n"
@@ -3902,6 +3941,7 @@ mod tests {
             "MQTTD_SWIM_SIGNED" | "MQTTD_SWIM_REPLAY" => "require",
             "MQTTD_QUEUE_OVERFLOW" => "reject-newest",
             "MQTTD_BACKLOG_OVERFLOW" => "read-back",
+            "MQTTD_LIMITS_DEFAULTS" => "1.4",
             "MQTTD_INGRESS_OVERLOAD" => "shed-qos0",
             "MQTTD_MTLS_IDENTITY_SOURCE" => "san-dns",
             // Default is "members" (ADR 0073), so only the escape hatch *changes* it.
@@ -4196,8 +4236,9 @@ mod tests {
             // plus MQTTD_HUB_HANDOFF_INFLIGHT (ADR 0093 D3),
             // plus MQTTD_HUB_YIELD_DEEP (ADR 0093 Amendment 3),
             // plus MQTTD_OIDC_REQUIRE_AT_JWT (ADR 0050, the 2026-11-19 amendment),
-            // plus MQTTD_BACKLOG_OVERFLOW (ADR 0041, 0041-T19).
-            137,
+            // plus MQTTD_BACKLOG_OVERFLOW (ADR 0041, 0041-T19),
+            // plus MQTTD_LIMITS_DEFAULTS (ADR 0041, 0041-T21a).
+            138,
             "the MQTTD_* surface changed — update ENV_VARS"
         );
         // Issue #239: MQTTD_MIN_REPLICAS was wired in `overlay_from` but never

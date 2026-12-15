@@ -965,17 +965,7 @@ pub fn load_with(path: &Path, coverage: Coverage) -> Result<RestorePlan, String>
     // the refusal below existed, ran only over the survivors, and never fired while the
     // wrong cluster's data was imported. A refusal that the step before it has already
     // hidden the evidence from is not a refusal.
-    let mut all_clusters: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for file in &found {
-        // Unreadable heads are skipped here too: a file that cannot be read tells us no
-        // cluster id AND will be skipped by generation selection, so it contributes nothing
-        // to the restore either way.
-        if let Ok(head) = read_head(file) {
-            if let Some(id) = head.cluster_id {
-                all_clusters.entry(id).or_insert_with(|| file.clone());
-            }
-        }
-    }
+    let all_clusters = cluster_ids_of(&found);
     refuse_mixed_clusters(&all_clusters)?;
     let (files, superseded) = select_generations(&found)?;
     // The composed set's freshness is its OLDEST member's, not its newest — see `skew_ms`.
@@ -1294,6 +1284,32 @@ fn refuse_mixed_clusters(clusters: &BTreeMap<String, PathBuf>) -> Result<(), Str
         clusters.len(),
         named.join(", ")
     ))
+}
+
+/// The cluster ids the exports at `path` name, each with the first file naming it. Read
+/// before the cluster identity is loaded, so a restored cluster records the defaults
+/// column of the cluster it came from (ADR 0041, 0041-T21a).
+///
+/// # Errors
+/// `path` cannot be read. An export whose header cannot be read is skipped, as the
+/// restore's own cluster check skips it.
+pub fn backup_cluster_ids(path: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
+    Ok(cluster_ids_of(&collect_files(path)?))
+}
+
+fn cluster_ids_of(found: &[PathBuf]) -> BTreeMap<String, PathBuf> {
+    let mut all_clusters: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for file in found {
+        // Unreadable heads are skipped here too: a file that cannot be read tells us no
+        // cluster id AND will be skipped by generation selection, so it contributes nothing
+        // to the restore either way.
+        if let Ok(head) = read_head(file) {
+            if let Some(id) = head.cluster_id {
+                all_clusters.entry(id).or_insert_with(|| file.clone());
+            }
+        }
+    }
+    all_clusters
 }
 
 fn read_head(path: &Path) -> Result<HeadOnly, String> {
@@ -1934,20 +1950,13 @@ pub fn restore_disposition(dir: &Path, requested_from: &str) -> Result<RestoreDi
 /// # Errors
 /// A message naming the files it found and the two ways forward.
 pub fn require_fresh_data_dir(dir: &Path) -> Result<(), String> {
-    let mut found: Vec<String> = crate::store_watch::STORE_FILES
-        .iter()
-        .map(|(_, file)| (*file).to_string())
-        // A sharded replica store (ADR 0076 T2) is store files too: missing them
-        // here would let a restore land on top of a node's existing durable
-        // copy, which is precisely what this check exists to refuse.
-        .chain(
-            (0..mqtt_cluster::cluster_log::R_MAX_SHARDS)
-                .map(mqtt_cluster::cluster_log::shard_file_name),
-        )
-        // …and so is a segment-log replica store (ADR 0078), a directory.
-        .chain(std::iter::once(
-            mqtt_cluster::cluster_log::replica_log::LOG_DIR.to_string(),
-        ))
+    // The four stores, a sharded replica store's files (ADR 0076 T2: missing them here
+    // would let a restore land on top of a node's existing durable copy, which is
+    // precisely what this check exists to refuse) and a segment-log replica store
+    // (ADR 0078), a directory. The same list decides a new install (ADR 0041 0041-T21a),
+    // which also counts the node-id stamp; a restore is a node's first use and writes it.
+    let mut found: Vec<String> = crate::limit_defaults::store_state_entries()
+        .into_iter()
         .filter(|f| dir.join(f).exists())
         .collect();
     found.sort();
@@ -3439,6 +3448,41 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    /// The cluster ids a backup names are read before the node founds (ADR 0041
+    /// 0041-T21a), skipping an export whose header cannot be read as the restore does, so
+    /// a restored cluster records the default-limits column of the cluster it came from.
+    #[test]
+    fn a_backups_cluster_ids_decide_the_restored_clusters_default_limits() {
+        use crate::limit_defaults::{backup_defaults, Defaults};
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(backup_defaults(dir.path()), None, "no exports");
+        assert!(backup_cluster_ids(&dir.path().join("absent")).is_err());
+        assert_eq!(backup_defaults(&dir.path().join("absent")), None);
+        // A truncated export names nothing and is skipped.
+        std::fs::write(
+            dir.path().join(format!("{FORMAT}-mqttd-9-1{SUFFIX}")),
+            "{\"format\":",
+        )
+        .unwrap();
+        assert_eq!(backup_defaults(dir.path()), None, "nothing readable");
+        write_export(
+            dir.path(),
+            "mqttd-0-1",
+            &header_for("mqttd-0", &["mqttd-0"], 1_000, "0123456789abcdef"),
+            &[session_line("c", 1, 1)],
+        );
+        let ids = backup_cluster_ids(dir.path()).unwrap();
+        assert_eq!(ids.keys().collect::<Vec<_>>(), ["0123456789abcdef"]);
+        assert_eq!(backup_defaults(dir.path()), Some(Defaults::V1_3));
+        write_export(
+            dir.path(),
+            "mqttd-0-2",
+            &header_for("mqttd-0", &["mqttd-0"], 2_000, "0123456789abcdef-1.4"),
+            &[session_line("c", 1, 1)],
+        );
+        assert_eq!(backup_defaults(dir.path()), Some(Defaults::V1_4));
     }
 
     /// Two clusters' exports in one directory are REFUSED, naming both ids.
