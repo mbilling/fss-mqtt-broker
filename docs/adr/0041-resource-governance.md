@@ -586,7 +586,8 @@ Three message counts bound a persistent session, and a count is not a resource:
 4. **Memory and disk defaults for new installs** (0041-T21), to be decided with the
    maintainer: whether the store-wide disk watermark (`MQTTD_STORE_MAX_BYTES`) is the disk
    limit, or each session also gets a byte limit (0041-T6's persisted per-session count),
-   and the default sizes.
+   and the default sizes. Decided on 2026-12-15: see the amendment of
+   that date.
 
 The mqtt-bridge's spool is not in this amendment: the maintainer decided the bridge keeps
 no spool at all, which is ADR 0060's to record.
@@ -705,7 +706,7 @@ Decided by the maintainer (2026-12-14):
 - shedding live `QoS` 0 during a cut resume replay, where T18 wrote it, is accepted;
 - a `$share` member that cannot keep up passes its turn (0041-T22, below).
 
-Still open: T20 and T21.
+Still open: T20 and T21. T21's choices were decided on 2026-12-15 (the last amendment).
 
 **0041-T22: a `$share` member that cannot keep up passes its turn.** Before, the deal read
 nothing about how far behind a member was, so a slow member kept its full share, and with
@@ -780,3 +781,89 @@ member's turn goes to a behind member rather than fail the publish), and `at_bou
 test in `backpressure.rs`. Each rule above was mutated out in turn, and a test failed for
 each, except one: scanning for any member with room even when the target has room
 returns the target itself, so that condition only saves the scan.
+
+## Amendment (2026-12-15): memory, disk and per-session bytes, decided (0041-T21, issue #1235)
+
+Decision 4 of 2026-11-19 left the maintainer to choose whether the store-wide disk
+watermark is the disk limit or each session also gets a byte limit, and the default sizes.
+They chose after a reading of how HiveMQ Community Edition and EMQX bound the same three
+things (their source, and EMQX's 6.3 documentation).
+
+### What the comparison found
+
+- Neither bounds a session's queue in bytes by default. Both count messages (1,000 each),
+  and both acknowledge a publish they then drop.
+- HiveMQ CE has no disk limit. EMQX's durable storage has a byte quota per storage group,
+  unlimited by default; over it the write fails and the publisher is still told it
+  succeeded.
+- HiveMQ CE caps `QoS` 0 memory at a quarter of the heap per node and 5 MiB per client.
+  EMQX raises an alarm at 70% of memory that nothing acts on, and closes a connection whose
+  process passes 32 MB.
+- Worth taking: an exact running byte total per queue; never cutting a message that was
+  sent and not yet acknowledged; measuring memory against the container's own limit; a view
+  of the largest sessions by bytes; counting every drop.
+- Worth avoiding: acknowledging a write the store refused; an alarm that does nothing; a
+  limit by count alone, under which 1,000 messages of 256 MB each are allowed.
+
+### Decided by the maintainer
+
+1. **A session can have a byte limit, off unless set.** `MQTTD_MAX_QUEUED_BYTES` bounds
+   the bytes a session holds queued, beside `MQTTD_MAX_QUEUED_MESSAGES`; whichever is
+   reached first applies. The default is 0, no limit. This is 0041-T6, reopened. Its
+   blocker, a persisted per-session counter, is not needed: each store rebuilds the total
+   from what it already holds, when it opens a session's log and, on a follower, from what
+   it replicates.
+2. **At the limit the session drops; the publisher is not refused.** The publisher is
+   acknowledged and the session loses a message by `MQTTD_QUEUE_OVERFLOW` (default
+   `drop-oldest`), as at the message count. Three rules from the design review:
+   - a message sent and not yet acknowledged is never cut; the newest is dropped instead;
+   - a `QoS` 0 message never pushes out a `QoS` 1 or 2 one;
+   - entries already acknowledged and not yet truncated go first, and are not counted as
+     lost.
+3. **A free-space floor on the store's volume, defaulting to the memory limit.**
+   `MQTTD_STORE_MIN_FREE_BYTES`: below this much free space on the data volume, the brownout
+   refuses growth as `MQTTD_STORE_MAX_BYTES` does. Unset, it is `MQTTD_MEMORY_MAX_BYTES` as
+   resolved, so what the broker holds in memory can always be written to disk. With no
+   memory limit there is no floor. In single-node data-directory mode it is off unless set,
+   for the reason in 4.
+4. **The disk limit stays off by default in single-node data-directory mode.** Its redb
+   files do not shrink when they drain: redb reuses the pages inside a file and gives back
+   only free pages at its end. A size limit, once crossed, would never lift, and nor would a
+   free-space floor once the files had filled the volume. redb can compact a file
+   (`Database::compact`) only with the database to itself, and `PersistentLog` shares it with
+   its writer thread. Set explicitly, both settings are honoured there as today. The
+   clustered store's segment log gives space back, so a new clustered install gets a disk
+   limit by default (below).
+
+### The rest of the design, unchanged by the decisions
+
+- **Disk:** `MQTTD_STORE_MAX_BYTES` also takes a share of the store's volume (`80%`). A new
+  clustered install defaults to 80% (0041-T21b, with the floor).
+- **Memory:** `MQTTD_MEMORY_MAX_BYTES` also takes a share of the container's own limit (the
+  cgroup's `memory.max`, or `memory.high` when lower). A new install defaults to 80%; with no
+  container limit it stays off and says so at startup. redb's page cache, today up to 1 GiB
+  per database file and counted by nothing, is sized from the budget (0041-T21c).
+- **"New install" is decided once per cluster.** A pod added later gets its peers' defaults;
+  decided per node, a session moving between nodes could have its queue cut. A data
+  directory counts as new only with neither a node-id stamp nor a store file, decided before
+  the stamp is written, so a 1.3.0 single-node data directory is not mistaken for one
+  (0041-T21a).
+- **The backlog keeps a bound when T20 removes the counts.** A new install bounds it at
+  16 MiB per session, so ADR 0012's "always bounded" still holds (0041-T21d).
+- **T20 ships with T21a to T21d**, so that no new install is left without a bound.
+
+### Consequences
+
+- **Good:** a session can be bounded in bytes on every store; a new clustered install is
+  bounded by its disk and its container's memory without configuration.
+- **Cost:** making room acknowledges a message the session then loses, as HiveMQ and EMQX
+  do. Each loss is counted (`publish_dropped_total`) and logged, throttled.
+- **Open:** in single-node data-directory mode a new install has no disk bound unless one is
+  set, and after T20 no message count. Nothing then bounds a queue there, and the disk can
+  fill until redb's commits fail. T20 has to settle whether the counts stay in that mode.
+
+### Delivery
+
+Tasks 0041-T6 (reopened) and 0041-T21a to 0041-T21e in the
+[delivery doc](../delivery/0041-resource-governance.md), issue
+[#1235](https://github.com/mbilling/fss-mqtt-broker/issues/1235).
