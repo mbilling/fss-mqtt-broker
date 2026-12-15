@@ -583,6 +583,8 @@ Three message counts bound a persistent session, and a count is not a resource:
    1.4.0 records it; on such an install `max_queued_messages` and `max_backlog_messages`
    default to unbounded. An existing install keeps 1.3.0's defaults unless configured, and an
    explicit setting is always honoured. The clustered store gets the configured limits.
+   Narrowed on 2026-12-15: the cluster id records a new install (0041-T21a), and
+   single-node data-directory mode keeps the counts (that day's amendment, item 5).
 4. **Memory and disk defaults for new installs** (0041-T21), to be decided with the
    maintainer: whether the store-wide disk watermark (`MQTTD_STORE_MAX_BYTES`) is the disk
    limit, or each session also gets a byte limit (0041-T6's persisted per-session count),
@@ -706,7 +708,7 @@ Decided by the maintainer (2026-12-14):
 - shedding live `QoS` 0 during a cut resume replay, where T18 wrote it, is accepted;
 - a `$share` member that cannot keep up passes its turn (0041-T22, below).
 
-Still open: T20 and T21. T21's choices were decided on 2026-12-15, and 0041-T21a is
+Still open: T20 and T21. Their choices were decided on 2026-12-15, and 0041-T21a is
 built (the last two amendments).
 
 **0041-T22: a `$share` member that cannot keep up passes its turn.** Before, the deal read
@@ -839,6 +841,14 @@ things (their source, and EMQX's 6.3 documentation).
    gives space back, so a new install on it, standalone or clustered, gets a disk limit by
    default (below). Its own redb files, `retained.redb` and `lease.redb`, keep the same
    latch; they are small beside the log unless retained messages grow large.
+5. **Single-node data-directory mode keeps 1.3.0's message counts** (0041-T20). There,
+   on a new install as on an upgrade, `max_queued_messages` stays 100,000 and
+   `max_backlog_messages` 10,000 unless set. With the disk limit off by default (4), the
+   counts are what still bounds a queue in that mode. T20 removes them only where the
+   store can bound itself by disk: the durable store, standalone or clustered. Rejected:
+   measuring redb's allocated pages so that the disk limit could default on there, which
+   still would not give the space back, and dropping the counts anyway, which leaves a
+   new install's queues unbounded until a redb commit fails.
 
 ### The rest of the design, unchanged by the decisions
 
@@ -863,9 +873,9 @@ things (their source, and EMQX's 6.3 documentation).
   store is bounded by its disk and its container's memory without configuration.
 - **Cost:** making room acknowledges a message the session then loses, as HiveMQ and EMQX
   do. Each loss is counted (`publish_dropped_total`) and logged, throttled.
-- **Open:** in single-node data-directory mode a new install has no disk bound unless one is
-  set, and after T20 no message count. Nothing then bounds a queue there, and the disk can
-  fill until redb's commits fail. T20 has to settle whether the counts stay in that mode.
+- **Settled by 5:** in single-node data-directory mode a new install has no disk bound
+  unless one is set, so it keeps the message counts. Its queues are bounded by count there,
+  not by bytes, unless `MQTTD_MAX_QUEUED_BYTES` or a disk limit is set.
 
 ### Delivery
 
