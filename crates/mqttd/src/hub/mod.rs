@@ -467,7 +467,7 @@ impl OutboundMeter {
         let _ = self
             .shared
             .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
                 Some(b.saturating_sub(n))
             });
     }
@@ -11553,7 +11553,7 @@ mod tests {
             // Fail the first `fail_remaining` calls with the transient condition.
             if self
                 .fail_remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
                 return Err(mqtt_storage::StorageError::Unavailable(
@@ -11617,7 +11617,7 @@ mod tests {
             if limit == super::REPLAY_PAGE
                 && self
                     .fail_replay
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok()
             {
                 return Err(mqtt_storage::StorageError::NoQuorum);

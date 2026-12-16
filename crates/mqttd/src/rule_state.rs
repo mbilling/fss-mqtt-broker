@@ -174,7 +174,7 @@ impl Node {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let wall_ms = Clock::System.now_ms();
         let mut began = wall_ms;
-        let _ = LAST.fetch_update(Relaxed, Relaxed, |last| {
+        let _ = LAST.try_update(Relaxed, Relaxed, |last| {
             began = wall_ms.max(last.saturating_add(1));
             Some(began)
         });
@@ -699,7 +699,7 @@ fn wide(n: usize) -> u64 {
 /// Add `n` to `total` unless that would pass `max`; whether it was added.
 fn add_within(total: &AtomicU64, n: u64, max: u64) -> bool {
     total
-        .fetch_update(Relaxed, Relaxed, |held| {
+        .try_update(Relaxed, Relaxed, |held| {
             held.checked_add(n).filter(|after| *after <= max)
         })
         .is_ok()
@@ -841,7 +841,7 @@ impl Namespace {
         let bytes = wide(bytes);
         if self
             .keys
-            .fetch_update(Relaxed, Relaxed, |keys| {
+            .try_update(Relaxed, Relaxed, |keys| {
                 (keys < max_keys).then_some(keys + 1)
             })
             .is_err()

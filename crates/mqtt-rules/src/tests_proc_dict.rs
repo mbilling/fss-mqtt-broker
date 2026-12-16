@@ -39,7 +39,7 @@ impl StateStore for Ceiling {
 
     fn dictionary_grow(&self, bytes: u64) -> Result<(), StateError> {
         self.bytes
-            .fetch_update(Relaxed, Relaxed, |held| {
+            .try_update(Relaxed, Relaxed, |held| {
                 held.checked_add(bytes).filter(|after| *after <= self.max)
             })
             .map(|_| ())

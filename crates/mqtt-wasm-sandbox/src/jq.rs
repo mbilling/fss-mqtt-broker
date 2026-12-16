@@ -693,7 +693,7 @@ impl Pool {
             // Saturating: the gauge is never left wrapped.
             let _ = self
                 .memory
-                .fetch_update(Relaxed, Relaxed, |m| Some(m.saturating_sub(before - now)));
+                .try_update(Relaxed, Relaxed, |m| Some(m.saturating_sub(before - now)));
         }
     }
 }

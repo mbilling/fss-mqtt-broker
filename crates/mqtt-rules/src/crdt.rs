@@ -257,7 +257,7 @@ impl Hlc {
         let wall = wall_ms.min(MAX_MS) << 16;
         let mut time = wall;
         // The closure always answers, so this cannot fail.
-        let _ = self.last.fetch_update(Relaxed, Relaxed, |last| {
+        let _ = self.last.try_update(Relaxed, Relaxed, |last| {
             time = wall.max(last.saturating_add(1));
             Some(time)
         });
