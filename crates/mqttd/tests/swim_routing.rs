@@ -2,6 +2,8 @@
 //! discover each other via SWIM gossip, the membership layer establishes the
 //! peer link, and a publish on one node reaches a subscriber on the other.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -19,7 +21,6 @@ use mqtt_codec::{
 use mqtt_observability::AuditLog;
 use mqtt_storage::MemorySessionStore;
 use mqttd::conn::{ConnPolicy, ProxyContext};
-use mqttd::Hub;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -61,11 +62,8 @@ async fn start_node(
         node_id.clone(),
         DEFAULT_REPLICAS,
     )));
-    let (hub, hub_tx) = Hub::with_config(
-        node_id.clone(),
-        std::sync::Arc::new(MemorySessionStore::new()),
-    );
-    tokio::spawn(hub.run());
+    // One hub loop, or `MQTTD_HUB_SHARDS` data shards (ADR 0093).
+    let hub_tx = common::spawn_node_hub(&node_id, std::sync::Arc::new(MemorySessionStore::new()));
 
     // Client listener.
     let cli = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -321,11 +319,8 @@ async fn start_proxy_node(
         ingress: None,
         rules: None,
     });
-    let (hub, hub_tx) = Hub::with_config(
-        node_id.clone(),
-        std::sync::Arc::new(MemorySessionStore::new()),
-    );
-    tokio::spawn(hub.run());
+    // One hub loop, or `MQTTD_HUB_SHARDS` data shards (ADR 0093).
+    let hub_tx = common::spawn_node_hub(&node_id, std::sync::Arc::new(MemorySessionStore::new()));
 
     // Client listener: full handle_stream path (with relocation).
     let cli = TcpListener::bind("127.0.0.1:0").await.unwrap();

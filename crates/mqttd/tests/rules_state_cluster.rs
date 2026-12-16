@@ -22,7 +22,7 @@ use common::Client;
 use mqtt_cluster::NodeId;
 use mqtt_codec::{Packet, QoS};
 use mqtt_storage::MemorySessionStore;
-use mqttd::hub::{Hub, HubCommand, HubTx};
+use mqttd::hub::{HubCommand, HubTx};
 use mqttd::rule_state::Store;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -79,8 +79,8 @@ async fn start_node_with(name: &str, rules: &str) -> Node {
     state.set_node(name);
     let id = NodeId(name.into());
     let sessions = Arc::new(MemorySessionStore::new());
-    let (hub, hub_tx) = Hub::with_config(id.clone(), sessions.clone());
-    tokio::spawn(hub.run());
+    // One hub loop, or `MQTTD_HUB_SHARDS` data shards (ADR 0093).
+    let hub_tx = common::spawn_node_hub(&id, sessions.clone());
     let set = mqtt_rules::RuleSet::parse_with(rules, &functions)
         .unwrap_or_else(|e| panic!("test rules must load: {e}"))
         .rules;

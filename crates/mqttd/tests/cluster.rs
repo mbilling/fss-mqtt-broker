@@ -1,6 +1,8 @@
 //! Two-node cluster test: a message published to one node is delivered to a
 //! subscriber connected to the *other* node, over a real peer link.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -30,12 +32,9 @@ async fn start_two_node_cluster() -> (SocketAddr, SocketAddr) {
 
     let id_a = NodeId("node-a".into());
     let id_b = NodeId("node-b".into());
-    let (hub_a, tx_a) =
-        Hub::with_config(id_a.clone(), std::sync::Arc::new(MemorySessionStore::new()));
-    let (hub_b, tx_b) =
-        Hub::with_config(id_b.clone(), std::sync::Arc::new(MemorySessionStore::new()));
-    tokio::spawn(hub_a.run());
-    tokio::spawn(hub_b.run());
+    // One hub loop each, or `MQTTD_HUB_SHARDS` data shards (ADR 0093).
+    let tx_a = common::spawn_node_hub(&id_a, std::sync::Arc::new(MemorySessionStore::new()));
+    let tx_b = common::spawn_node_hub(&id_b, std::sync::Arc::new(MemorySessionStore::new()));
 
     spawn_client_loop(cli_a, tx_a.clone());
     spawn_client_loop(cli_b, tx_b.clone());
@@ -349,15 +348,14 @@ async fn build_durable_retained_node(
     let mut p = Placement::new(id.clone(), DEFAULT_REPLICAS);
     p.observe(&NodeId(other.to_string()), MemberState::Alive, "x:1", None);
     let placement = Arc::new(RwLock::new(p));
-    let (mut hub, tx) = Hub::with_config_and_placement(
-        id.clone(),
-        Arc::new(MemorySessionStore::new()),
-        Some(placement.clone()),
+    // Every shard shares the node's session store and its durable retained authority, as
+    // `main` gives them.
+    let sessions: Arc<dyn mqtt_storage::SessionStore> = Arc::new(MemorySessionStore::new());
+    let durable = Arc::new(ReplicatedRetained::new(InMemoryReplicatedLog::new()));
+    let (tx, _loops) = common::spawn_hub_shards(
+        || Hub::with_config_and_placement(id.clone(), sessions.clone(), Some(placement.clone())).0,
+        |hub| hub.attach_durable_retained(durable.clone()),
     );
-    hub.attach_durable_retained(Arc::new(ReplicatedRetained::new(
-        InMemoryReplicatedLog::new(),
-    )));
-    tokio::spawn(hub.run());
 
     let cli = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client_addr = cli.local_addr().unwrap();
@@ -753,11 +751,10 @@ async fn an_incompatible_peer_protocol_range_is_rejected_at_hello() {
     use mqtt_cluster::peer::{encode, PeerMessage, PROTO_MAX, PROTO_MIN};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (hub, tx) = Hub::with_config(
-        NodeId("proto-a".into()),
+    let tx = common::spawn_node_hub(
+        &NodeId("proto-a".into()),
         std::sync::Arc::new(MemorySessionStore::new()),
     );
-    tokio::spawn(hub.run());
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = peer.local_addr().unwrap();
     tokio::spawn(mqttd::peer::serve_listener(
