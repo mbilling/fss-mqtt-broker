@@ -554,7 +554,7 @@ And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swati
 
 And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`.
 
-**Job `msrv`: minimum supported Rust version.** Runs on `ubuntu-24.04`. A matrix of 2 legs. Cites [ADR 0086](adr/0086-wasm-rule-functions.md).
+**Job `msrv`: minimum supported Rust version.** Runs on `ubuntu-24.04`. A matrix of 2 legs. Cites [ADR 0086](adr/0086-wasm-rule-functions.md), [#1230](https://github.com/mbilling/fss-mqtt-broker/issues/1230).
 
 - the toolchain under test really is `${{ matrix.toolchain }}`
 - cargo check on `${{ matrix.toolchain }}` (`${{ matrix.why }}`)

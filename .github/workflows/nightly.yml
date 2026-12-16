@@ -367,7 +367,9 @@ jobs:
     # The workspace declares 1.97 since wasmtime 50 (1.96 from ADR 0086): wasmtime, the runtime behind the
     # rule engine's jq, needs it, and its minimum moves with its monthly releases
     # (the current stable compiler and the two before it). mqttd-operator links
-    # neither and still declares 1.89, checked on its own.
+    # neither and declares 1.95, checked on its own: kube 5.1 raised its floor
+    # from 1.89, and this job was red every night from that bump (#1230) until
+    # the declared version followed it.
     #
     # It runs nightly rather than per-PR because an MSRV break comes from a
     # dependency bump or a new language feature — rare, and fine to learn about
@@ -387,9 +389,9 @@ jobs:
           - toolchain: "1.97.0"
             args: "--workspace"
             why: "the workspace rust-version"
-          - toolchain: "1.89.0"
+          - toolchain: "1.95.0"
             args: "-p mqttd-operator"
-            why: "mqttd-operator declares 1.89"
+            why: "mqttd-operator declares 1.95"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
