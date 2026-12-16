@@ -8,7 +8,8 @@ edition.workspace = true
 # links neither wasmtime nor the rule engine, so it does not inherit the
 # workspace's 1.97; the nightly `msrv` job checks this crate on exactly this
 # version. A dependency bump that raises it turns that job red: update this
-# line, the job's matrix, CONTRIBUTING.md and GUIDE.md together.
+# line, the job's matrix, CONTRIBUTING.md, GUIDE.md and the next release's
+# notes (docs/release-notes/) together.
 rust-version = "1.95"
 license.workspace = true
 
