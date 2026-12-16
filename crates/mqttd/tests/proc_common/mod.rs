@@ -23,7 +23,10 @@ pub struct Rng(u64);
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        Rng((seed ^ 0x9E37_79B9_7F4A_7C15) | 1)
+        // Never the zero state (xorshift's fixed point), hence `| 1`. Multiply first: with
+        // `seed ^ C` alone, seeds 2k and 2k+1 differ only in bit 0, which `| 1` erases, so
+        // each pair ran one schedule.
+        Rng((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03) | 1)
     }
     pub fn next(&mut self) -> u64 {
         let mut x = self.0;

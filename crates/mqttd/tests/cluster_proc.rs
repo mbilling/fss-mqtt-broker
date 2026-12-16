@@ -80,6 +80,15 @@ fn seeds() -> Vec<u64> {
     (0..n).collect()
 }
 
+/// Every seed of a sweep composes its own schedule: the first draws of seeds 0..1024 are
+/// pairwise distinct. The old mix, `(seed ^ C) | 1`, gave seeds 2k and 2k+1 one state,
+/// so the nightly's `MQTTD_PROC_SEEDS=8` ran four schedules, each twice.
+#[test]
+fn every_seed_of_a_sweep_draws_its_own_schedule() {
+    let firsts: std::collections::BTreeSet<u64> = (0..1024).map(|s| Rng::new(s).next()).collect();
+    assert_eq!(firsts.len(), 1024, "two seeds share a schedule");
+}
+
 /// One full seeded schedule over spawned processes: bring up a real 3-node
 /// cluster, run the seeded workload with a mid-burst SIGKILL and a restart,
 /// quiesce on `/readyz`, and run the acked-facts oracle black-box.

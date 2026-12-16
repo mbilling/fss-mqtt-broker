@@ -64,7 +64,9 @@
 //!
 //! Every ack is a **hard obligation** — acked means durable, cluster-wide
 //! (0042-T9). This harness's first schedules found six real defects, all faces
-//! of that one claim, each first waived-and-counted here and then fixed:
+//! of that one claim, each first waived-and-counted here and then fixed. The seed
+//! numbers in these notes name schedules of the seed mix before 2026-12-16, when
+//! `Rng::new` changed; they no longer replay them.
 //!
 //! - **Exhibit ⑤** (seed 0): the cross-node `QoS` 1 forward was fire-and-forget
 //!   — fixed by acked forwards (`PublishAcked`/`PublishAck`, proto 3): the
@@ -149,7 +151,10 @@ struct Rng(u64);
 
 impl Rng {
     fn new(seed: u64) -> Self {
-        Rng((seed ^ 0x9E37_79B9_7F4A_7C15) | 1)
+        // Never the zero state (xorshift's fixed point), hence `| 1`. Multiply first: with
+        // `seed ^ C` alone, seeds 2k and 2k+1 differ only in bit 0, which `| 1` erases, so
+        // each pair ran one schedule.
+        Rng((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03) | 1)
     }
     fn next(&mut self) -> u64 {
         let mut x = self.0;
@@ -169,6 +174,15 @@ impl Rng {
     fn pick(&mut self, len: usize) -> usize {
         usize::try_from(self.range(0, len as u64)).unwrap()
     }
+}
+
+/// Every seed of a sweep composes its own schedule: the first draws of seeds 0..1024 are
+/// pairwise distinct. The old mix, `(seed ^ C) | 1`, gave seeds 2k and 2k+1 one state,
+/// so the nightly's `MQTTD_STRESS_SEEDS=8` ran four schedules, each twice.
+#[test]
+fn every_seed_of_a_sweep_draws_its_own_schedule() {
+    let firsts: std::collections::BTreeSet<u64> = (0..1024).map(|s| Rng::new(s).next()).collect();
+    assert_eq!(firsts.len(), 1024, "two seeds share a schedule");
 }
 
 /// Tight SWIM timings so discovery and death detection converge quickly.

@@ -218,7 +218,7 @@ Next: the secured setup, TLS 1.3 + mTLS + ACL and CI-tested, in
 | | |
 |---|---|
 | Evidence | [EVIDENCE.md](docs/benchmarks/EVIDENCE.md) · [docs/benchmarks/](docs/benchmarks/) · [COMPARISON.md](docs/COMPARISON.md) |
-| Test evidence | [TEST-EVIDENCE.md](docs/TEST-EVIDENCE.md): 3,300+ tests in the inventory, 3,200+ of them reached by a `cargo test` line of an enabled workflow job; 10 fuzz targets; 29 enabled jobs in 7 workflows. Counted from the tree, not from a run. |
+| Test evidence | [TEST-EVIDENCE.md](docs/TEST-EVIDENCE.md): 3,300+ tests in the inventory, 3,300+ of them reached by a `cargo test` line of an enabled workflow job; 10 fuzz targets; 29 enabled jobs in 7 workflows. Counted from the tree, not from a run. |
 | Hardening | [HARDENING.md](docs/HARDENING.md) · [THREAT-MODEL.md](docs/THREAT-MODEL.md) |
 | Observability | [shipped alerting](docs/OPERATIONS.md#shipped-alerting) · [`deploy/observability/`](deploy/observability/) |
 | Rule engine | [RULES.md](docs/RULES.md) · [RULES-COOKBOOK.md](docs/RULES-COOKBOOK.md) |

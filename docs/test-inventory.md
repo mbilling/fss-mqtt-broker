@@ -779,8 +779,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim_driver::tests::an_attested_domain_overrides_and_fills_the_self_claims`
 - `swim_driver::tests::an_unsigned_message_passes_through_unchanged`
 
-## `crates/mqtt-cluster/tests/durable_sim.rs` — 4 test(s)
+## `crates/mqtt-cluster/tests/durable_sim.rs` — 5 test(s)
 
+- `every_seed_of_a_sweep_draws_its_own_schedule`
 - `fencing_and_acked_durability_hold_across_seeded_takeover_schedules`
 - `lease_minting_is_monotonic_and_replay_is_deterministic`
 - `placement_agrees_across_observation_orders_and_disrupts_minimally`
@@ -826,13 +827,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `with_ticks_on_no_grid_a_cut_of_three_seconds_less_twice_the_latency_ends_in_no_dead`
 - `without_the_last_probe_a_short_cut_ends_in_a_false_dead`
 
-## `crates/mqtt-cluster/tests/swim_sim.rs` — 6 test(s)
+## `crates/mqtt-cluster/tests/swim_sim.rs` — 7 test(s)
 
 - `a_cluster_converges_under_a_lossy_reordering_network`
 - `a_gracefully_stopped_node_rejoins_after_a_restart_and_stays`
 - `a_healed_partition_reconverges`
 - `a_restarted_node_rejoins_and_stays_alive`
 - `a_stopped_node_is_detected_as_dead_by_every_survivor`
+- `every_seed_of_a_sweep_draws_its_own_schedule`
 - `the_simulation_is_reproducible_for_a_fixed_seed`
 
 ## `crates/mqtt-codec/src/lib.rs` — 62 test(s)
@@ -2915,11 +2917,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `retained_message_replicates_across_nodes`
 - `shared_subscription_delivers_once_cluster_wide`
 
-## `crates/mqttd/tests/cluster_proc.rs` — 9 test(s)
+## `crates/mqttd/tests/cluster_proc.rs` — 10 test(s)
 
 - `a_disk_bound_crash_mid_write_loses_no_acked_fact`
 - `a_durable_publish_feeds_every_stage_histogram`
 - `a_kill_of_the_owner_with_deliveries_held_loses_no_acked_message`
+- `every_seed_of_a_sweep_draws_its_own_schedule`
 - `joiners_apply_the_default_limits_their_founders_id_records`
 - `peer_link_work_counters_are_exported_per_link`
 - `rapid_kill_restart_flapping_loses_no_acked_fact`
@@ -2931,7 +2934,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 
 - `a_soak_under_sustained_load_shows_no_drift` — `#[ignore]`d
 
-## `crates/mqttd/tests/cluster_stress.rs` — 17 test(s)
+## `crates/mqttd/tests/cluster_stress.rs` — 18 test(s)
 
 - `a_browned_out_session_owner_refuses_the_publisher_rather_than_owing_a_lost_message`
 - `a_cross_node_shared_subscriber_is_never_bypassed_by_an_ack`
@@ -2943,6 +2946,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `a_v5_publisher_on_a_healthy_node_is_told_0x97_when_the_session_owning_peer_refuses`
 - `another_tests_cluster_greeting_a_recycled_seed_address_is_not_admitted`
 - `cost_reduction_five_to_three_via_two_decommissions`
+- `every_seed_of_a_sweep_draws_its_own_schedule`
 - `growing_one_node_to_three_back_fills_and_survives_the_founder`
 - `growing_three_to_five_zone_spread_survives_losing_two_originals`
 - `growth_migrates_moved_sessions_eagerly_and_acks_stay_honest`
