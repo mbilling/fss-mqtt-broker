@@ -203,7 +203,7 @@ The jobs named in this table: `ci.yml` `test` is `ci.yml` job `build, test, lint
 |---|---|---|---:|---|
 | `acl_parse` | `crates/mqtt-auth` | ACL TOML (operator file, hot-reloaded) | 1 | `nightly.yml` job `fuzz every attacker-reachable parser (ADR 0044 P5)` |
 | `crl_parse` | `crates/mqtt-auth` | CRL DER (operator file, hot-reloaded) | 1 | `nightly.yml` job `fuzz every attacker-reachable parser (ADR 0044 P5)` |
-| `gossip_open` | `crates/mqtt-cluster` | gossip datagram (pre-auth, most exposed) | 1 | `nightly.yml` job `fuzz every attacker-reachable parser (ADR 0044 P5)` |
+| `gossip_open` | `crates/mqtt-cluster` | gossip datagram (pre-auth, most exposed) | 4 | `nightly.yml` job `fuzz every attacker-reachable parser (ADR 0044 P5)` |
 | `module_load` | `crates/mqtt-wasm-sandbox` | WebAssembly module files and what they run (operator file; ADR 0086) | 22 | `nightly.yml` job `fuzz every attacker-reachable parser (ADR 0044 P5)` |
 | `packet_decode` | `crates/mqtt-codec` | client-facing MQTT packets | 1 | `nightly.yml` job `fuzz every attacker-reachable parser (ADR 0044 P5)` |
 | `peer_decode` | `crates/mqtt-cluster` | peer-bus frames | 7 | `nightly.yml` job `fuzz every attacker-reachable parser (ADR 0044 P5)` |
