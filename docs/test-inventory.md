@@ -1593,7 +1593,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/bin/render_sample.rs` — 0 test(s)
 
 
-## `crates/mqttd-operator/src/lib.rs` — 37 test(s)
+## `crates/mqttd-operator/src/lib.rs` — 38 test(s)
 
 - `controller::tests::an_unknown_kind_has_no_gvk`
 - `controller::tests::every_rendered_kind_has_a_gvk`
@@ -1601,6 +1601,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `crd::tests::remediation_defaults_are_alert_only`
 - `crd::tests::the_chart_crd_is_the_same_bytes_as_the_generated_schema`
 - `crd::tests::the_committed_crd_matches_the_generated_schema`
+- `crd::tests::the_crd_declares_only_formats_the_api_server_knows`
 - `leader::tests::lease_timestamps_carry_microsecond_precision`
 - `observe::tests::a_healthy_cluster_is_ready_and_quiet`
 - `observe::tests::a_pod_without_an_identity_yet_does_not_split_the_verdict`

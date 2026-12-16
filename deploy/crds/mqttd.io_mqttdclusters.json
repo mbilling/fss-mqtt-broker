@@ -159,7 +159,6 @@
                       },
                       "storeMaxBytesPercent": {
                         "description": "Renders `__STORE_MAX_BYTES__` in the config template as this percentage of\nthe LARGEST current data-PVC request (floored by `size`), so the broker's\ndisk watermark follows the volume it actually has — including after a\nbrownout-driven expansion (0055-T10, issue #228). Unset = the placeholder is\nnot fed (templates that do not use it are unaffected). Pair with\n`store_max_bytes = __STORE_MAX_BYTES__` under `[durable]` in the template.",
-                        "format": "uint8",
                         "maximum": 255.0,
                         "minimum": 0.0,
                         "nullable": true,

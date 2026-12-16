@@ -116,6 +116,13 @@ fn network_policy_peers(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     })
 }
 
+/// A field's schema less its `format`. schemars types a `u8` as `format: uint8`, which
+/// the Kubernetes API server does not know: it ignores it and warns on every apply of the
+/// CRD (`unrecognized format "uint8"`). The bounds stay, and those it enforces.
+fn without_format(schema: &mut schemars::Schema) {
+    schema.remove("format");
+}
+
 /// The admin API settings (ADR 0081; `docs/ADMIN-API.md`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -207,6 +214,7 @@ pub struct Persistence {
     /// not fed (templates that do not use it are unaffected). Pair with
     /// `store_max_bytes = __STORE_MAX_BYTES__` under `[durable]` in the template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(transform = without_format)]
     pub store_max_bytes_percent: Option<u8>,
     /// Upper bound for brownout-driven PVC expansion (ADR 0055 §3.2). Unset =
     /// expansion remediation refuses to act (alert only).
@@ -385,6 +393,47 @@ mod tests {
             "the chart's crds/mqttdclusters.yaml drifted from the generated CRD — \
              regenerate it together with deploy/crds/mqttd.io_mqttdclusters.json"
         );
+    }
+
+    /// Every `format` in the CRD is one the API server knows. One it does not know is
+    /// ignored, with a warning on every apply (`unrecognized format "uint8"` was in the
+    /// nightly's operator e2e on 2026-11-17 and 2026-12-15). `int32` and `int64` are the
+    /// ones the CRD has carried with no warning on the e2e's kind node; add another only
+    /// after the same check.
+    #[test]
+    fn the_crd_declares_only_formats_the_api_server_knows() {
+        fn walk(v: &serde_json::Value, path: &str, found: &mut Vec<String>) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    for (k, child) in map {
+                        if k == "format" {
+                            if let serde_json::Value::String(f) = child {
+                                found.push(format!("{path}: {f}"));
+                            }
+                        }
+                        walk(child, &format!("{path}/{k}"), found);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for (i, child) in items.iter().enumerate() {
+                        walk(child, &format!("{path}/{i}"), found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let crd = serde_json::to_value(MqttdCluster::crd()).unwrap();
+        let mut found = Vec::new();
+        walk(&crd, "", &mut found);
+        let unknown: Vec<_> = found
+            .iter()
+            .filter(|f| !f.ends_with(": int32") && !f.ends_with(": int64"))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "formats the API server does not know: {unknown:?}"
+        );
+        assert!(!found.is_empty(), "the walk found no format at all");
     }
 
     /// Destructive remediations default OFF (ADR 0055: Alert, never Act).
