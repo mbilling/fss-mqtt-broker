@@ -99,6 +99,12 @@ jobs:
         with:
           key: fips-nightly
       - name: v5 protocol, TLS, and process smoke under fips
+        # `shell: bash` is what makes this step fail when the tests do. A step that
+        # names no shell gets `bash -e`, which takes a pipeline's status from its last
+        # command, so `cargo test … | tail -40` was green from at least 2026-09-18
+        # while a test in `tls` failed and `v5_protocol`, which cargo runs after it,
+        # never ran at all. Named, it is `bash --noprofile --norc -eo pipefail`.
+        shell: bash
         run: |
           cargo test -p mqttd --features fips \
             --test v5_protocol --test tls --test binary_smoke -- --nocapture 2>&1 | tail -40
