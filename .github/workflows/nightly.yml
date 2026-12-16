@@ -189,6 +189,12 @@ jobs:
       # baseline updated with the commit that moved it (the per-PR perf_gate
       # test is the automatic floor; this is the human-read record).
       - name: codec + durable-plane + bridge + routing-copy benches
+        # Criterion writes outside target/. The target/ the cache restores holds each
+        # bench's `base/` directory without its `sample.json`; criterion, finding the
+        # directory, tries to compare against it and logs an ERROR per bench (32 on
+        # 2026-12-15), with no comparison made. The record is BASELINE.md, not last night.
+        env:
+          CRITERION_HOME: ${{ runner.temp }}/criterion
         run: |
           cargo bench -p mqtt-codec --bench codec
           cargo bench -p mqtt-cluster --bench durable_hotpaths
