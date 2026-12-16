@@ -185,7 +185,7 @@ spec:
     enabled = true
     # 5, matching the chart default — NOT the replica count. Readiness requires that
     # this node be a lease VOTER, so a node beyond the voter cap can never become
-    # Ready; with `lease_voters = 3` the scale-up below produced a 4th pod that was
+    # Ready; with 'lease_voters = 3' the scale-up below produced a 4th pod that was
     # correctly, permanently NotReady, and OrderedReady then stalled forever.
     lease_voters = 5
 
