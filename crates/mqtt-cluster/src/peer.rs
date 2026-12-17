@@ -130,7 +130,14 @@ pub const PROTO_MIN: u32 = 6;
 /// every proto ≥ 7 build decodes, but a build that does not know it withholds on it,
 /// and the last release that does not, v1.3.0, speaks 14 — the ceiling until this
 /// bump — so nothing but a new number tells the two apart.
-pub const PROTO_MAX: u32 = 15;
+///
+/// Proto 16 (stress seed 6; ADR 0043 amendment) is additive: one frame,
+/// [`IncompleteInterest`](PeerMessage::IncompleteInterest), which a node sends in place
+/// of [`Interest`](PeerMessage::Interest) only while its own snapshot is incomplete,
+/// so a healthy cluster's frames are byte for byte proto 15's. A link below 16 is sent
+/// `Interest`, as before, and the receiver reads that as complete — which every older
+/// build meant by it.
+pub const PROTO_MAX: u32 = 16;
 
 /// The peer-bus proto at which a build computes durable ownership over all admitted
 /// members (ADR 0073). Purely a capability marker — see [`PROTO_MAX`].
@@ -188,6 +195,13 @@ pub const PROTO_SHARED_LANE_FULL: u32 = 15;
 /// delivery with another member. Never said to a publisher. Sent only on a link at
 /// [`PROTO_SHARED_LANE_FULL`] or above.
 pub const REFUSAL_SHARED_LANE_FULL: u16 = 4;
+
+/// The peer-bus proto at which a link carries
+/// [`IncompleteInterest`](PeerMessage::IncompleteInterest) (stress seed 6): a snapshot
+/// its sender knows leaves out durable sessions it could not read. Below it the sender
+/// sends the same filters as [`Interest`](PeerMessage::Interest), which the receiver
+/// reads as complete.
+pub const PROTO_INCOMPLETE_INTEREST: u32 = 16;
 
 /// The peer-bus proto at which a link carries rule state:
 /// [`StateKeys`](PeerMessage::StateKeys), [`StateDigest`](PeerMessage::StateDigest),
@@ -463,6 +477,12 @@ pub enum PeerMessage {
     ///
     /// Replacing the whole set (rather than diffing) keeps the receiver's view
     /// convergent with no add/remove bookkeeping or drift.
+    ///
+    /// The sender stands behind it as COMPLETE. A sender at proto ≥ 16 that knows its
+    /// snapshot is incomplete sends [`IncompleteInterest`](Self::IncompleteInterest)
+    /// instead, until its own bound on that runs out (a valve of 180 sweep ticks for
+    /// what #1049 quarantine cannot decide, logged at WARN); builds below 16 send only
+    /// this frame, and every receiver reads it as complete.
     Interest {
         /// Every topic filter that has at least one subscriber on the sender.
         filters: Vec<String>,
@@ -1010,6 +1030,18 @@ pub enum PeerMessage {
         /// second or before has had it raised.
         swept: u64,
     },
+    // Proto 16 (stress seed 6; ADR 0043 amendment). Appended.
+    /// A full interest snapshot that the sender KNOWS is incomplete: its last session
+    /// scan could not read every durable session it owns, and #1049 quarantine has not
+    /// accounted for the missing ones. Route to these filters exactly as for
+    /// [`Interest`](Self::Interest), but never conclude from it that nobody on the
+    /// sender is owed a publish. Sent in place of `Interest` only on a link that
+    /// negotiated [`PROTO_INCOMPLETE_INTEREST`], and followed by `SharedInterest` as
+    /// usual.
+    IncompleteInterest {
+        /// Every topic filter that has at least one subscriber the sender could read.
+        filters: Vec<String>,
+    },
 }
 
 impl PeerMessage {
@@ -1524,8 +1556,8 @@ mod tests {
     use super::{
         decode, encode, encode_legacy, negotiate_proto, ForwardVerdict, PeerCodecError,
         PeerMessage, ReplicaEntryWire, RetainedWireEntry, SharedGroupWire, SharedMemberWire,
-        WireAppProps, WireOrigin, MAX_FRAME, PROTO_FORWARD_REACHED, PROTO_MAX,
-        PROTO_MESSAGE_ORIGIN, PROTO_MIN, PROTO_OWNERSHIP_DOMAIN, PROTO_PUBLISH_ORIGIN,
+        WireAppProps, WireOrigin, MAX_FRAME, PROTO_FORWARD_REACHED, PROTO_INCOMPLETE_INTEREST,
+        PROTO_MAX, PROTO_MESSAGE_ORIGIN, PROTO_MIN, PROTO_OWNERSHIP_DOMAIN, PROTO_PUBLISH_ORIGIN,
         PROTO_REPLICATION_FACTOR, PROTO_REPLICA_READ_PAGED, PROTO_RULE_STATE,
         PROTO_SHARED_LANE_FULL, REFUSAL_SHARED_LANE_FULL, REFUSAL_SHARED_MEMBER_GONE, STATE_PARTS,
     };
@@ -1572,6 +1604,9 @@ mod tests {
             proto_max: PROTO_MAX,
         });
         roundtrip(&PeerMessage::Interest {
+            filters: vec!["a/#".into(), "b/+/c".into()],
+        });
+        roundtrip(&PeerMessage::IncompleteInterest {
             filters: vec!["a/#".into(), "b/+/c".into()],
         });
         roundtrip(&PeerMessage::Publish {
@@ -2349,10 +2384,15 @@ mod tests {
         assert_eq!(REFUSAL_SHARED_LANE_FULL, 4);
         assert_ne!(REFUSAL_SHARED_LANE_FULL, REFUSAL_SHARED_MEMBER_GONE);
         assert_eq!(PROTO_SHARED_LANE_FULL, 15);
-        assert_eq!(
-            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_MAX)),
-            Some(PROTO_SHARED_LANE_FULL),
+        assert!(
+            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_MAX))
+                >= Some(PROTO_SHARED_LANE_FULL),
             "this build must announce that it re-selects on the lane-full refusal"
+        );
+        assert_eq!(
+            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_SHARED_LANE_FULL)),
+            Some(PROTO_SHARED_LANE_FULL),
+            "a main-15 peer keeps negotiating 15"
         );
         assert_eq!(
             negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_RULE_STATE)),
@@ -2381,6 +2421,62 @@ mod tests {
         assert_eq!(lane_full[..7], brownout[..7]);
         assert_eq!((brownout[7], lane_full[7]), (1, 4));
         assert_eq!(lane_full[8..], brownout[8..]);
+    }
+
+    /// Proto 16 (stress seed 6) appends one frame, `IncompleteInterest`, after
+    /// `StateExpiry`: postcard tags a variant by its index, so appending is what keeps
+    /// every older frame's bytes. Builds speaking 15 (main before this change) or 14
+    /// (v1.3.0) decode strictly and would end the link on index 35, so the frame is
+    /// only ever put on a link that negotiated 16.
+    #[test]
+    fn incomplete_interest_is_appended_at_index_35_under_proto_16() {
+        let frame = PeerMessage::IncompleteInterest {
+            filters: vec!["st/6/1".into()],
+        };
+        roundtrip(&frame);
+        roundtrip(&PeerMessage::IncompleteInterest { filters: vec![] });
+        let mut out = Vec::new();
+        encode(&frame, &mut out).unwrap();
+        assert_eq!(out[4], 35, "appended after StateExpiry (34)");
+        assert_eq!(&out[5..], [1, 6, b's', b't', b'/', b'6', b'/', b'1']);
+        // Same body as the complete frame, under the next tag.
+        let mut complete = Vec::new();
+        encode(
+            &PeerMessage::Interest {
+                filters: vec!["st/6/1".into()],
+            },
+            &mut complete,
+        )
+        .unwrap();
+        assert_eq!(complete[5..], out[5..]);
+        // The fuzz target's seed for it (`fuzz/seeds/peer_decode`) is this frame.
+        let mut seed = BytesMut::from(
+            &include_bytes!("../fuzz/seeds/peer_decode/incomplete_interest.bin")[..],
+        );
+        assert_eq!(
+            decode(&mut seed).unwrap(),
+            Some(PeerMessage::IncompleteInterest {
+                filters: vec!["st/#".into()]
+            })
+        );
+        assert!(seed.is_empty());
+
+        assert_eq!(PROTO_INCOMPLETE_INTEREST, 16);
+        assert_eq!(PROTO_MAX, PROTO_INCOMPLETE_INTEREST);
+        assert_eq!(
+            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_MAX)),
+            Some(PROTO_INCOMPLETE_INTEREST)
+        );
+        assert_eq!(
+            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_SHARED_LANE_FULL)),
+            Some(15),
+            "a main-15 peer negotiates 15 and is never sent the frame"
+        );
+        assert_eq!(
+            negotiate_proto((PROTO_MIN, PROTO_MAX), (PROTO_MIN, PROTO_RULE_STATE)),
+            Some(14),
+            "a v1.3.0 peer negotiates 14 and is never sent the frame"
+        );
     }
 
     /// ADR 0038: version negotiation picks the newest version both sides speak,

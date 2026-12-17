@@ -232,6 +232,7 @@ impl Rig {
                         node: node.clone(),
                         conn_id: None,
                         filters: vec![],
+                        complete: true,
                     })
                     .unwrap();
             }
@@ -291,7 +292,7 @@ impl Rig {
             assert!(
                 frames
                     .iter()
-                    .any(|f| matches!(f, PeerMessage::Interest { .. })),
+                    .any(|f| matches!(f, PeerMessage::Interest { .. } | PeerMessage::IncompleteInterest { .. })),
                 "a connected peer never received the interest snapshot, so this                  arm's links are not proven registered"
             );
             assert_control_only(&frames);
@@ -598,6 +599,7 @@ pub fn assert_control_only(frames: &[PeerMessage]) {
             matches!(
                 frame,
                 PeerMessage::Interest { .. }
+                    | PeerMessage::IncompleteInterest { .. }
                     | PeerMessage::SharedInterest { .. }
                     | PeerMessage::RetainedDigest { .. }
             ),

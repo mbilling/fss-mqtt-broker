@@ -40,7 +40,10 @@ use crate::backpressure::{
 };
 use bytes::Bytes;
 use mqtt_cluster::durable_plane::DurablePlane;
-use mqtt_cluster::peer::{ForwardVerdict, PeerMessage, RetainedWireEntry, PROTO_FORWARD_REACHED};
+use mqtt_cluster::peer::{
+    ForwardVerdict, PeerMessage, RetainedWireEntry, PROTO_FORWARD_REACHED,
+    PROTO_INCOMPLETE_INTEREST,
+};
 use mqtt_cluster::placement::Placement;
 use mqtt_cluster::NodeId;
 use mqtt_codec::{
@@ -198,6 +201,27 @@ const EXPIRY_RECONCILE_EVERY: u32 = 30;
 /// milliseconds and is retried on each of the first eight ticks, so ten seconds
 /// is generous; thirty was a coincidence of numbers.
 const INTEREST_AUTHORITATIVE_BACKSTOP_TICKS: u32 = 10;
+
+/// How many sweep ticks a node advertises its interest as incomplete
+/// ([`PeerMessage::IncompleteInterest`], stress seed 6) while it is authoritative and
+/// its last counted session scan is not, before it advertises it as complete anyway,
+/// loudly.
+///
+/// #1049 quarantine decides first: a session left unread in three scans spanning
+/// [`QUARANTINE_AFTER_TICKS`](quarantine::QUARANTINE_AFTER_TICKS) ticks is counted as
+/// seen, which makes the scan complete, and the periodic scan comes every
+/// [`EXPIRY_RECONCILE_EVERY`] ticks, so quarantine has decided about 150 ticks after
+/// the first unread scan. This valve covers only what quarantine refuses to decide —
+/// a failed enumeration, more unread sessions than it names, a changing unread set —
+/// where peers would otherwise hold the zero-match acks they might owe this node's
+/// unread sessions for as long as the node's own scans fail.
+const INTEREST_INCOMPLETE_ADVERTISE_TICKS: u32 =
+    quarantine::QUARANTINE_AFTER_TICKS + 2 * EXPIRY_RECONCILE_EVERY;
+const _: () = assert!(
+    INTEREST_INCOMPLETE_ADVERTISE_TICKS
+        > quarantine::QUARANTINE_AFTER_TICKS + EXPIRY_RECONCILE_EVERY,
+    "the valve must not cut short what #1049 quarantine decides"
+);
 
 /// How long a fresh subscription's retained-delivery window stays open (issue #219).
 ///
@@ -616,6 +640,20 @@ pub const MAX_OUTBOUND_QUEUE: usize = 10_000;
 /// broadcasts are never dropped (peer caches must converge). 100k frames is about a
 /// second of a busy link's traffic and tens of MB, so a healthy link never reaches it.
 pub const PEER_QOS0_BACKLOG_CAP: usize = 100_000;
+
+/// The interest frame for a link at `proto` (stress seed 6):
+/// [`IncompleteInterest`](PeerMessage::IncompleteInterest) when the snapshot is not
+/// complete and the link negotiated [`PROTO_INCOMPLETE_INTEREST`], else
+/// [`Interest`](PeerMessage::Interest), which a link below 16 reads as complete. The
+/// ONLY builder of an interest frame: a direct `PeerMessage::Interest` send would bring
+/// seed 6 back on proto-16 links.
+fn interest_frame(filters: Vec<String>, complete: bool, proto: u32) -> PeerMessage {
+    if !complete && proto >= PROTO_INCOMPLETE_INTEREST {
+        PeerMessage::IncompleteInterest { filters }
+    } else {
+        PeerMessage::Interest { filters }
+    }
+}
 
 /// Whether `peer`'s link already holds [`PEER_QOS0_BACKLOG_CAP`] unwritten frames.
 fn peer_backlogged(peer: &Peer) -> bool {
@@ -1970,6 +2008,10 @@ pub enum HubCommand {
         conn_id: Option<u64>,
         /// Every topic filter with subscribers on that node.
         filters: Vec<String>,
+        /// Whether the peer stands behind the snapshot as complete: `false` for
+        /// [`PeerMessage::IncompleteInterest`] (stress seed 6); a legacy `Interest`
+        /// is complete.
+        complete: bool,
     },
     /// A peer's shared-subscription membership snapshot (ADR 0015 §2), used to select
     /// one member per group across the cluster.
@@ -2663,7 +2705,18 @@ struct Peer {
     /// everything the peer is owed goes out, oldest first, when it does — so what
     /// was held for it across an outage is not overtaken by what is published in
     /// the instant after the link returns ([`Hub::register_forward`]).
+    ///
+    /// An INCOMPLETE snapshot ([`PeerMessage::IncompleteInterest`], stress seed 6)
+    /// sets it too: forwards flow to the filters it names. Whether it also settles the
+    /// mesh is `interest_incomplete`'s to say.
     interest_synced: bool,
+    /// The peer said on this link that its last snapshot is incomplete
+    /// ([`PeerMessage::IncompleteInterest`]): its last session scan could not read
+    /// every durable session it owns. Its filters are applied and forwards flow, but
+    /// the link does not count toward [`Hub::mesh_settled`] until a complete snapshot
+    /// follows, which re-routes what was held meanwhile
+    /// ([`Hub::interest_announced`]).
+    interest_incomplete: bool,
     /// The same for the peer's `$share` membership snapshot, which follows its
     /// interest snapshot on every link: until it has arrived on this link, this node
     /// does not know which of the members it remembers are still there, and a
@@ -3182,6 +3235,11 @@ pub struct Hub {
     /// complete — quorum lost for good — eventually gossips its live-only
     /// interest, loudly, rather than isolating its live clients forever).
     interest_suppressed_ticks: u32,
+    /// Sweep ticks this node has advertised an incomplete interest snapshot while
+    /// authoritative (stress seed 6): at [`INTEREST_INCOMPLETE_ADVERTISE_TICKS`] the
+    /// snapshot is advertised as complete anyway, loudly. Zero whenever the node's
+    /// scans are complete or it is not yet authoritative; shard 0's alone is read.
+    interest_incomplete_ticks: u32,
     /// Whether the LAST inherited-session scan saw everything (0043-P4 exhibit
     /// ②): while it skipped keys — a restarted owner whose lease has not been
     /// reassigned back yet, a group mid-recovery — this node's routing view is
@@ -3467,6 +3525,10 @@ pub struct Hub {
     /// ADR 0093 Amendment 5: whether the board says this shard's routing view is
     /// settling, so it is written only when that changes.
     settling_published: bool,
+    /// The `last_scan_complete` this shard's last published routing partition carries
+    /// ([`RoutingPartition::scans_complete`](shards::RoutingPartition)), so a change in
+    /// it alone republishes the partition (stress seed 6).
+    partition_scans_complete: bool,
     /// Whether the board says this shard's takeover is open.
     takeover_published: bool,
     /// Prometheus metrics (ADR 0020), when enabled. Updated on the publish/deliver paths.
@@ -3783,6 +3845,7 @@ impl Hub {
                 routing_copy_cost: std::time::Duration::ZERO,
                 after_publish: Vec::new(),
                 settling_published: false,
+                partition_scans_complete: false,
                 takeover_published: false,
                 held_forwards: Vec::new(),
                 elision: Box::default(),
@@ -3854,6 +3917,7 @@ impl Hub {
                 scan_started: (0, None),
                 interest_authoritative: false,
                 interest_suppressed_ticks: 0,
+                interest_incomplete_ticks: 0,
                 last_scan_complete: false,
                 incomplete_scans: 0,
                 unread_streaks: HashMap::default(),
@@ -5320,9 +5384,10 @@ impl Hub {
                 node,
                 conn_id,
                 filters,
+                complete,
             } => {
                 if !self.arrived_on_a_replaced_link(&node, conn_id) {
-                    self.peer_announced_interest(&node, filters);
+                    self.peer_announced_interest_as(&node, filters, complete);
                 }
             }
             HubCommand::RemoteSharedInterest {
@@ -7906,9 +7971,17 @@ impl Hub {
         // Liveness backstop for the interest-authoritative gate (0043-P4 exhibit
         // ②): a node whose scans NEVER complete (quorum lost for good) must not
         // isolate its live clean-session clients forever — after a generous bound
-        // it gossips its live-only interest, loudly. In this degraded state the
-        // durable sessions it is hiding cannot be durably enqueued-to anywhere
-        // anyway (the same lost quorum withholds those acks).
+        // it gossips its live-only interest, loudly. When it is the scan that never
+        // completed, that snapshot leaves out the durable sessions this node could not
+        // read, and quorum for them may return at any moment (stress seed 6: 0.84 s
+        // after a peer had acked, on this snapshot, a publish one of them was owed),
+        // so it is no ground for a peer to ack a publish that matched nobody. On a
+        // proto-16 link it then goes as `IncompleteInterest`: the peer routes to the
+        // live filters and keeps holding zero-match acks until a complete snapshot
+        // follows — the scan, #1049 quarantine, or the valve below. A link below 16
+        // reads it as complete, as it always did (the mixed-version residual, ADR
+        // 0043 amendment of 2026-12-17). When the scan completed and only the mesh
+        // was never whole, the snapshot is complete and goes as `Interest`.
         if !self.interest_authoritative {
             self.interest_suppressed_ticks += 1;
             // Issue #613 item 2.6: its OWN constant. Borrowing the session-scan
@@ -7918,15 +7991,25 @@ impl Hub {
             // cluster before we give up on the scan". Tying them meant tuning
             // either one silently moved the other.
             if self.interest_suppressed_ticks >= INTEREST_AUTHORITATIVE_BACKSTOP_TICKS {
-                warn!(
-                    ticks = self.interest_suppressed_ticks,
-                    "interest gossip forced authoritative: the boot session scan never \
-                     completed (degraded durable plane?) — advertising live interest only"
-                );
+                if self.last_scan_complete {
+                    warn!(
+                        ticks = self.interest_suppressed_ticks,
+                        "interest gossip forced authoritative: the session scan completed \
+                         but never over a whole mesh — advertising interest as it stands"
+                    );
+                } else {
+                    warn!(
+                        ticks = self.interest_suppressed_ticks,
+                        "interest gossip forced authoritative: the boot session scan never \
+                         completed (degraded durable plane?) — advertising live interest \
+                         only, marked INCOMPLETE on links at proto >= 16"
+                    );
+                }
                 self.note_interest_authoritative();
                 self.gossip_interest();
             }
         }
+        self.incomplete_interest_valve();
 
         // Periodically inherit sessions this node did not see disconnect — those handed
         // to it by a takeover: their persisted expiry deadlines (ADR 0009 §3) AND their
@@ -9068,10 +9151,13 @@ impl Hub {
 
     /// [`mesh_whole`](Self::mesh_whole), strengthened (0043-P4 exhibit ②):
     /// every membership-alive peer has a live link AND has sent an interest
-    /// snapshot on it. A freshly-restarted peer suppresses its snapshot until
-    /// its own routing view is authoritative — so until it speaks, this node
-    /// cannot tell "it routes nothing" from "it has not finished recovering
-    /// what it routes", and no gated ack may conclude "nobody is owed this".
+    /// snapshot on it that it says is COMPLETE. A freshly-restarted peer suppresses
+    /// its snapshot until its own routing view is authoritative — so until it speaks,
+    /// this node cannot tell "it routes nothing" from "it has not finished recovering
+    /// what it routes", and no gated ack may conclude "nobody is owed this". The same
+    /// holds while the peer's snapshot is marked incomplete
+    /// ([`PeerMessage::IncompleteInterest`], stress seed 6): it names what the peer
+    /// could read, not everyone it is owed for.
     fn mesh_settled(&self) -> bool {
         self.mesh.settled(self.mesh_fingerprint())
     }
@@ -9100,7 +9186,7 @@ impl Hub {
     /// [`peer_connected`](Self::peer_connected),
     /// [`peer_disconnected`](Self::peer_disconnected),
     /// [`peer_dead`](Self::peer_dead), the `RemoteInterest` arm where a peer's
-    /// `interest_synced` flips, and the sweep tick.
+    /// `interest_synced` or `interest_incomplete` flips, and the sweep tick.
     ///
     /// The fingerprint is read FIRST, deliberately. A membership change racing
     /// between the two reads then stamps the OLD fingerprint onto the NEW answer,
@@ -9110,7 +9196,7 @@ impl Hub {
     fn recompute_mesh(&mut self) {
         let fp = self.mesh_fingerprint();
         let whole = self.peers_all(|_| true);
-        let settled = self.peers_all(|p| p.interest_synced);
+        let settled = self.peers_all(|p| p.interest_synced && !p.interest_incomplete);
         self.mesh.store(fp, whole, settled);
     }
 
@@ -9677,9 +9763,9 @@ impl Hub {
         // ADR 0093 Amendment 5: the node's interest, every shard's, once every shard's
         // boot scan has landed.
         if self.node_interest_authoritative() {
-            let filters = self.local_interest();
+            let (filters, complete) = self.interest_snapshot();
             let groups = self.shared_snapshot();
-            let _ = tx.send(PeerMessage::Interest { filters });
+            let _ = tx.send(interest_frame(filters, complete, proto));
             let _ = tx.send(PeerMessage::SharedInterest { groups });
         }
         // Register the link with the durable plane: consensus RPCs ride the CONTROL
@@ -9751,6 +9837,7 @@ impl Hub {
                 cert_serial,
                 cert_ends: LinkCertEnds::default(),
                 interest_synced: false,
+                interest_incomplete: false,
                 shared_synced: false,
                 forwards_open: false,
                 linked_at: Instant::now(),
@@ -9958,25 +10045,42 @@ impl Hub {
         }
     }
 
-    /// A peer's interest snapshot arrived ([`PeerMessage::Interest`]) on its current
-    /// link: applied here, and by every other shard (ADR 0093 Amendment 5).
+    /// A complete interest snapshot arrived ([`PeerMessage::Interest`]) on a peer's
+    /// current link: [`peer_announced_interest_as`](Self::peer_announced_interest_as)
+    /// for the frame every build sends.
+    #[cfg(test)]
     fn peer_announced_interest(&mut self, node: &NodeId, filters: Vec<String>) {
+        self.peer_announced_interest_as(node, filters, true);
+    }
+
+    /// A peer's interest snapshot arrived on its current link — complete
+    /// ([`PeerMessage::Interest`]) or, as the peer says, incomplete
+    /// ([`PeerMessage::IncompleteInterest`]): applied here, and by every other shard
+    /// (ADR 0093 Amendment 5).
+    fn peer_announced_interest_as(&mut self, node: &NodeId, filters: Vec<String>, complete: bool) {
         let filters = std::sync::Arc::new(filters);
         self.tell_shards(|| PeerView::Interest {
             node: node.clone(),
             filters: filters.clone(),
+            complete,
         });
-        self.interest_announced(node, &filters);
+        self.interest_announced(node, &filters, complete);
     }
 
     /// A peer's interest snapshot, as every shard applies it.
-    fn interest_announced(&mut self, node: &NodeId, filters: &[String]) {
-        debug!(node = %node.0, filters = filters.len(), "remote interest updated");
-        // The peer's view is AUTHORITATIVE (it never gossips before it
-        // is — 0043-P4 exhibit ②): its link now counts toward
-        // `mesh_settled`, and a scan can settle held publishes against
-        // its (possibly new) interest.
+    fn interest_announced(&mut self, node: &NodeId, filters: &[String], complete: bool) {
+        debug!(node = %node.0, filters = filters.len(), complete, "remote interest updated");
+        // A snapshot is complete unless the peer says otherwise (stress seed 6): a
+        // node whose last session scan could not read every durable session it owns
+        // sends `IncompleteInterest` on a proto-16 link, and every other snapshot —
+        // every snapshot from an older build — is read as complete. The first one on
+        // a link opens forwards to the filters it names, complete or not, so live
+        // clients on a degraded peer stay reachable. Only a complete one counts toward
+        // `mesh_settled`: from an incomplete one, a gated ack must not conclude that
+        // nobody on the peer is owed a publish that matched nothing here.
         let mut synced_now = false;
+        let mut flipped = false;
+        let mut completed_now = false;
         if let Some(peer) = self.peers.get_mut(node) {
             if !peer.interest_synced {
                 peer.interest_synced = true;
@@ -9985,13 +10089,28 @@ impl Hub {
                     self.takeover_reconcile_ticks = self.takeover_reconcile_ticks.max(2);
                 }
             }
+            if peer.interest_incomplete == complete {
+                peer.interest_incomplete = !complete;
+                flipped = true;
+                completed_now = complete && !synced_now;
+            }
+        }
+        if flipped {
+            if complete {
+                info!(peer = %node.0, "peer's interest snapshot is complete again");
+            } else {
+                info!(
+                    peer = %node.0,
+                    "peer's interest snapshot is incomplete: zero-match acks it might be owed are held"
+                );
+            }
         }
         // Mesh transition 4 of 5 (issue #613 item 1.1): the ONLY place
-        // `interest_synced` turns on, so the only place `mesh_settled`
-        // can improve without a link event. Recomputed outside the
-        // `get_mut` borrow, and only on the flip — a repeat snapshot from
-        // an already-synced peer changes nothing.
-        if synced_now {
+        // `interest_synced` turns on or `interest_incomplete` changes, so the only
+        // place `mesh_settled` can improve without a link event. Recomputed outside
+        // the `get_mut` borrow, and only on a flip — a repeat snapshot that says the
+        // same about itself changes nothing.
+        if synced_now || flipped {
             self.recompute_mesh();
         }
         self.interest.replace(node.clone(), filters);
@@ -10015,6 +10134,15 @@ impl Hub {
         // whoever announces the interest, and the settle pass did that up to a
         // tick later, behind everything published in between. So it becomes an
         // obligation here, before the link opens, and goes out in its place.
+        //
+        // The same holds when a peer that had said its snapshot was incomplete says
+        // it is complete (stress seed 6): what was held because it might be owed to
+        // a session the peer could not read is re-routed to the peer now, in this
+        // dispatch — the completeness, the filters and the re-route land together,
+        // so no settle pass sees the mesh settled against the filters from before.
+        if completed_now {
+            self.reroute_held_to(node);
+        }
         if synced_now {
             self.reroute_held_to(node);
             // Not if the sweep already sent the peer everything it was owed.
@@ -10598,6 +10726,47 @@ impl Hub {
         filters.into_iter().collect()
     }
 
+    /// The valve on an incomplete snapshot (stress seed 6), once a sweep tick. While
+    /// the node is authoritative and its last counted scan is not complete, peers at
+    /// proto ≥ 16 hold the zero-match acks this node's unread sessions might be owed.
+    /// #1049 quarantine ends that by counting the scan complete; where it cannot
+    /// decide, this ends it after [`INTEREST_INCOMPLETE_ADVERTISE_TICKS`], loudly.
+    /// Saturating, so once it has fired the snapshot stays complete until a complete
+    /// scan resets it. Shard 0's alone counts, and a node with no cluster has nobody
+    /// to tell.
+    fn incomplete_interest_valve(&mut self) {
+        if !self.peer_face() {
+            return;
+        }
+        if self.clustered() && self.node_interest_authoritative() && !self.node_scans_complete() {
+            self.interest_incomplete_ticks = self.interest_incomplete_ticks.saturating_add(1);
+            if self.interest_incomplete_ticks == INTEREST_INCOMPLETE_ADVERTISE_TICKS {
+                warn!(
+                    ticks = self.interest_incomplete_ticks,
+                    "interest snapshot advertised COMPLETE although the last session scan \
+                     is not: #1049 quarantine could not account for what it could not read \
+                     (failed enumeration, more unread sessions than it names, or a changing \
+                     unread set); peers will ack publishes only those sessions are owed"
+                );
+                self.gossip_interest();
+            }
+        } else {
+            self.interest_incomplete_ticks = 0;
+        }
+    }
+
+    /// This node's interest snapshot for cluster gossip, and whether it stands behind
+    /// it as complete (stress seed 6): every shard's last counted session scan was
+    /// complete, as the partitions the filters come from say — one refresh, so the
+    /// flag never describes partitions other than the filters' — or the valve has run
+    /// out ([`INTEREST_INCOMPLETE_ADVERTISE_TICKS`]).
+    fn interest_snapshot(&mut self) -> (Vec<String>, bool) {
+        let filters = self.local_interest();
+        let complete = self.scans_complete_as_read()
+            || self.interest_incomplete_ticks >= INTEREST_INCOMPLETE_ADVERTISE_TICKS;
+        (filters, complete)
+    }
+
     /// This node's shared-subscription membership snapshot, in the peer wire form.
     ///
     /// ADR 0093 Amendment 5: every shard's groups, merged by group and filter, each
@@ -10676,12 +10845,12 @@ impl Hub {
         if !self.node_interest_authoritative() || self.peers.is_empty() {
             return;
         }
-        let filters = self.local_interest();
+        let (filters, complete) = self.interest_snapshot();
         let groups = self.shared_snapshot();
         for peer in self.peers.values() {
-            let _ = peer.tx.send(PeerMessage::Interest {
-                filters: filters.clone(),
-            });
+            let _ = peer
+                .tx
+                .send(interest_frame(filters.clone(), complete, peer.proto));
             let _ = peer.tx.send(PeerMessage::SharedInterest {
                 groups: groups.clone(),
             });
@@ -12457,6 +12626,7 @@ mod tests {
             node: NodeId(node.into()),
             conn_id: None,
             filters: filters.iter().map(|f| (*f).to_string()).collect(),
+            complete: true,
         })
         .unwrap();
     }
@@ -21841,6 +22011,7 @@ mod tests {
             node: node.clone(),
             conn_id: None,
             filters: filters.iter().map(|f| (*f).to_string()).collect(),
+            complete: true,
         })
         .unwrap();
     }

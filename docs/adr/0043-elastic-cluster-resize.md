@@ -414,3 +414,117 @@ read and one `is_empty`.
   refused write, the failing mark of issue #1219 passes its turns on.
 - On a node with several hub loops, a misrouted subscriber that another loop owns is
   handed the publish as before.
+
+## Amendment (2026-12-17): an interest snapshot its sender knows is incomplete does not settle its peers (stress seed 6; proto 16, additive)
+
+Exhibit ② made a peer's first interest snapshot on a link do two jobs. It opens forwards
+to that peer (ADR 0087), and it counts the link toward `mesh_settled`, so a gated `QoS` 1
+publish that matched nobody may be acked once every peer has spoken. The second job
+assumed that a node never gossips before its routing view is authoritative. The
+ten-tick backstop breaks that assumption on purpose: a node whose session scans never
+complete gossips its live interest anyway, so its live clients stay reachable. That
+snapshot leaves out the durable sessions the node could not read, and its peers took
+it as complete.
+
+Stress seed 6 (row ⑪ of the ADR 0044 delivery ledger,
+`docs/delivery/0044-release-readiness-assurance.md`) is that path. `st6-a` restarts while `st6-c`'s
+inbound bus is severed, so `sub-6-2`'s replica group {a, c} has no quorum and every
+scan on `st6-a` lands incomplete. At the backstop it gossips `["st/6/1"]` without
+`st/6/2`. The joiner `st6-j1` links, receives that snapshot, counts `st6-a` as settled,
+and handles publish `m-6-7` to `st/6/2`: it matches nobody, and only `st6-j1`'s own
+join window holds its ack. When the window drains, the ack is released with no
+forward. The heal follows the ack, and 0.84 s after the ack `st6-a`'s scan completes
+and it advertises `st/6/2`. By then the entry is retired and nothing re-routes
+`m-6-7`, so `sub-6-2`'s queue replays without it.
+
+**The rule.**
+
+- A node advertises its interest as INCOMPLETE while its last counted session scan is
+  incomplete, until the valve below runs out. Counted means #1049 quarantine has had
+  its say: a session quarantine counts as seen makes the scan complete. With several hub shards, every shard's last
+  counted scan must be complete. Each shard's completeness travels inside the routing
+  partition it publishes (`RoutingPartition::scans_complete`), so shard 0 reads the
+  filters and the flag from one refresh, and a shard that has not published reads as
+  incomplete.
+- On a link that negotiated proto 16 an incomplete snapshot goes as the new frame
+  `IncompleteInterest` (postcard index 35, appended). Its body is the same as
+  `Interest`'s. On a link below 16 it goes as `Interest`, as before. `interest_frame`
+  is the only builder of either frame.
+- A receiver applies an incomplete snapshot's filters as usual: the first one on a
+  link opens forwards, and live clients on the degraded node stay reachable. The
+  link's `interest_incomplete` bit keeps it out of `mesh_settled`, so zero-match gated
+  acks stay held.
+- When the peer later sends a complete snapshot, the receiver clears the bit,
+  replaces the filters and re-routes what it holds (`reroute_held_to`), all in one
+  dispatch. Each re-routed ack then waits for that forward's verdict.
+
+**Bounds.** A receiver's hold ends at the earliest of:
+
+- the degraded node's scan landing complete;
+- #1049 quarantine, about 120–150 ticks after the session first goes unread;
+- the valve at `INTEREST_INCOMPLETE_ADVERTISE_TICKS` (180 ticks of advertising
+  incomplete, WARN). A const assert keeps the valve longer than quarantine needs to
+  decide;
+- the degraded node's death, which existing membership handling covers.
+
+The pending table's cap (65,536 entries or 64 MiB) still evicts and withholds rather
+than acking.
+
+The ten-tick backstop itself is unchanged, so ADR 0087's "a snapshot within ten
+ticks" still holds. A healthy cluster puts no new frame on the wire.
+
+**Mixed versions.** The degraded node is the one that sends the snapshot; the origin
+is the one that would ack.
+
+| Degraded node | Origin | Outcome |
+|---|---|---|
+| this build | this build | held, then re-routed |
+| this build | v1.3.0 or a main build at 15 | acked as before (residual) |
+| v1.3.0 | this build | acked as before (residual) |
+| v1.3.0 | v1.3.0 | as before |
+
+Builds at 15 or below decode strictly, and index 35 would end the link. The frame is
+therefore only put on a link that negotiated 16. Proto 15 was not reused because main
+builds already speak it. `PROTO_MIN` stays 6.
+
+**Costs.**
+
+- While any member's snapshot is incomplete, zero-match gated PUBACKs are held
+  cluster-wide, not only on the degraded node.
+- A stale-route forward is answered `Failed` (withhold, retry) on every node while a
+  third member is incomplete, because the receiver-side twin still reads
+  `routing_unsettled`.
+- A `$share` delivery to a group that has nobody holds rather than failing fast.
+
+**Residuals, stated.**
+
+- Links below proto 16, in both directions, during a roll (the table above).
+- The #1049 quarantine residual is now explicitly cluster-wide. After quarantine,
+  peers ack zero-match publishes for filters that only the quarantined session had.
+  Nothing is stored for it, and nothing is replayed when the quarantine lifts.
+- The valve class (failed enumeration, more unread sessions than the scan names, a
+  changing unread set) loses as before, at 180 ticks instead of 10, with a WARN.
+- A degraded node answers `Reached` or `Stored` to a forward that matched a live or
+  known subscriber while its own scan is incomplete. An unread session there that
+  shares the topic can still miss it. That is a separate fix: hold the answer while
+  the scan is incomplete.
+- A successor whose scan lands incomplete only after its peers' takeover window has
+  drained, and the fresh-SUBSCRIBE gossip race (#219), are unchanged.
+- `SharedInterest` carries no completeness flag. Members a node could not read stay
+  invisible to `$share` selection.
+- An incomplete snapshot still replaces a peer's older complete one. Publishes to the
+  omitted filters are held and re-routed, not forwarded and refused.
+- Settle-window replays live in memory. They are lost if the origin crashes during
+  the hold, which can now last as long as the quarantine or valve horizon.
+
+**Verified by:**
+
+- unit tests, each failing under its named mutation:
+  - `mqtt-cluster`: `incomplete_interest_is_appended_at_index_35_under_proto_16`;
+  - `mqttd` peer reader: `an_incomplete_interest_frame_reaches_the_hub_marked_incomplete`;
+  - `settle_gate`: `an_incomplete_snapshot_routes_live_interest_but_holds_a_zero_match_ack`
+    and `a_legacy_snapshot_still_settles_the_mesh`;
+  - `unreadable_session`: the backstop, quarantine, valve and later-scan cases;
+  - `cluster_shards`: `shard_0_advertises_complete_only_over_partitions_that_say_so`
+    and `a_peers_incomplete_snapshot_reaches_every_shard`;
+- `cluster_stress` seed 6, which failed 5 runs of 5 before the change.

@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 459 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 460 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -536,6 +536,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::a_frozen_frame_with_a_lying_inner_length_is_rejected`
 - `peer::tests::an_origin_without_a_username_or_an_address_round_trips`
 - `peer::tests::an_oversized_frame_is_rejected_at_encode`
+- `peer::tests::incomplete_interest_is_appended_at_index_35_under_proto_16`
 - `peer::tests::paged_replica_read_frames_roundtrip_at_appended_indices`
 - `peer::tests::partial_frame_returns_none`
 - `peer::tests::proto_negotiation_picks_the_newest_common_version_or_rejects`
@@ -1637,7 +1638,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1077 test(s)
+## `crates/mqttd/src/lib.rs` — 1086 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2145,9 +2146,11 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::cluster_shards::a_lost_link_is_lost_on_every_shard_and_what_was_owed_goes_out_on_the_next`
 - `hub::tests::cluster_shards::a_member_gone_on_another_shard_is_dealt_again_there`
 - `hub::tests::cluster_shards::a_peers_forward_is_answered_once_the_other_shard_has_stored_it`
+- `hub::tests::cluster_shards::a_peers_incomplete_snapshot_reaches_every_shard`
 - `hub::tests::cluster_shards::a_publish_on_another_shard_is_forwarded_and_its_answer_finds_that_shard`
 - `hub::tests::cluster_shards::a_publish_owed_to_a_peer_declared_dead_then_gone_is_held_then_resolved_on_its_shard`
 - `hub::tests::cluster_shards::a_value_retained_through_one_shard_is_replayed_on_the_other`
+- `hub::tests::cluster_shards::shard_0_advertises_complete_only_over_partitions_that_say_so`
 - `hub::tests::cluster_shards::shard_0_commits_every_retained_mutation_one_at_a_time`
 - `hub::tests::cluster_shards::the_nodes_interest_is_gossiped_from_shard_0_with_every_shards_filters`
 - `hub::tests::cluster_shards::the_sessions_gauge_counts_every_shard`
@@ -2309,6 +2312,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::settle_gate::a_forward_matched_during_an_open_takeover_waits_for_the_scan_and_covers_the_moved_session`
 - `hub::tests::settle_gate::a_held_ack_retires_on_the_sweep_when_the_window_closes_without_a_scan`
 - `hub::tests::settle_gate::a_held_publish_is_re_delivered_to_a_materialised_session_once_not_per_pass`
+- `hub::tests::settle_gate::a_legacy_snapshot_still_settles_the_mesh`
 - `hub::tests::settle_gate::a_new_persistent_session_created_after_a_held_publish_is_not_handed_it`
 - `hub::tests::settle_gate::a_persistent_session_born_after_a_held_forward_is_not_handed_it_when_the_scan_lands`
 - `hub::tests::settle_gate::a_persistent_session_born_after_a_held_publish_is_not_handed_it_once_it_reconnects_or_leaves`
@@ -2325,6 +2329,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::settle_gate::an_early_acked_publish_still_replays_to_a_session_the_scan_materialises`
 - `hub::tests::settle_gate::an_entry_whose_ack_is_still_held_is_never_retired`
 - `hub::tests::settle_gate::an_incomplete_scan_is_retried_on_a_node_with_no_durable_plane`
+- `hub::tests::settle_gate::an_incomplete_snapshot_routes_live_interest_but_holds_a_zero_match_ack`
 - `hub::tests::settle_gate::an_unsettled_view_releases_the_ack_of_a_publish_that_reached_a_subscriber`
 - `hub::tests::settle_gate::leaving_the_settle_window_answers_a_restore_shaped_entry`
 - `hub::tests::settle_gate::no_periodic_inherited_scan_runs_without_a_durable_plane`
@@ -2476,11 +2481,15 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::two_publishes_to_one_offline_subscriber_append_in_arrival_order`
 - `hub::tests::unreadable_session::a_failed_enumeration_is_never_quarantined`
 - `hub::tests::unreadable_session::a_held_ack_is_released_once_the_stuck_session_reads_again`
+- `hub::tests::unreadable_session::a_later_incomplete_scan_turns_the_snapshot_incomplete_again`
 - `hub::tests::unreadable_session::a_publish_to_a_known_subscription_of_a_quarantined_session_is_not_acked`
 - `hub::tests::unreadable_session::a_quarantine_is_lifted_once_the_session_reads_again`
 - `hub::tests::unreadable_session::a_stuck_session_does_not_hold_the_ack_of_a_publish_no_session_matches`
 - `hub::tests::unreadable_session::a_stuck_session_does_not_hold_the_ack_of_a_publish_that_reached_a_live_subscriber`
 - `hub::tests::unreadable_session::a_truncated_unread_list_never_counts_as_complete`
+- `hub::tests::unreadable_session::quarantine_turns_the_snapshot_complete_before_the_valve`
+- `hub::tests::unreadable_session::the_backstop_snapshot_of_an_incomplete_scan_is_incomplete_only_on_a_proto_16_link`
+- `hub::tests::unreadable_session::the_valve_ends_an_incomplete_snapshot_quarantine_cannot_decide`
 - `hub::tests::while_draining_a_rule_derived_forward_holds_the_barrier_until_the_peer_answers`
 - `hub::tests::without_no_local_a_publisher_receives_its_own_delivery`
 - `hub::yield_rule::a_deep_queue_yields_less_often_and_zero_turns_the_rule_off`
@@ -2528,6 +2537,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::a_peer_that_accepts_and_never_speaks_does_not_wedge_the_dialer`
 - `peer::tests::a_renewal_is_acted_on_within_half_the_room_left_capped`
 - `peer::tests::an_alive_that_arrives_during_an_attempt_after_confirmation_is_not_lost`
+- `peer::tests::an_incomplete_interest_frame_reaches_the_hub_marked_incomplete`
 - `peer::tests::both_ends_of_a_peer_link_probe_it_when_it_falls_quiet` — only when `cfg(target_os = "linux")`
 - `peer::tests::control_frames_jump_the_bulk_queue`
 - `peer::tests::peer_qos0_is_shed_when_the_pool_is_full_and_nothing_else_is`

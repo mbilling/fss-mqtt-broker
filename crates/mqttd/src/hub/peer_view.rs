@@ -125,6 +125,8 @@ pub enum PeerView {
         node: NodeId,
         /// The filters its sessions hold.
         filters: Arc<Vec<String>>,
+        /// Whether the peer stands behind them as complete (stress seed 6).
+        complete: bool,
     },
     /// `node`'s `$share` membership snapshot, accepted on its current link.
     Shared {
@@ -207,7 +209,11 @@ impl Hub {
                 }
                 self.gone_link_dropped(&node);
             }
-            PeerView::Interest { node, filters } => self.interest_announced(&node, &filters),
+            PeerView::Interest {
+                node,
+                filters,
+                complete,
+            } => self.interest_announced(&node, &filters, complete),
             PeerView::Shared { node, groups } => {
                 self.shared_announced(&node, Arc::unwrap_or_clone(groups));
             }

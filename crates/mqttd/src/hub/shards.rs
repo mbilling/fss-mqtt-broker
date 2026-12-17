@@ -64,6 +64,12 @@ const PUBLISH_SPACING: u32 = 9;
 pub struct RoutingPartition {
     pub(super) table: SubscriptionTable,
     pub(super) shared: SharedSubscriptionTable,
+    /// Whether the shard's last counted session scan was complete when this partition
+    /// was built (stress seed 6). Completeness travels with the filters it describes,
+    /// so shard 0 never advertises "complete" over a partition that lacks what the
+    /// scan materialised. Default `false`: a shard that has not published is not
+    /// known to be complete.
+    pub(super) scans_complete: bool,
 }
 
 /// ADR 0093 Amendment 4: where the shards of one node publish their routing partitions.
@@ -1109,7 +1115,9 @@ impl Hub {
         let Some(board) = &self.routing_board else {
             return;
         };
-        if self.routing_dirty {
+        // A change in the shard's scan completeness alone republishes too: shard 0
+        // reads it from the partition (stress seed 6).
+        if self.routing_dirty || self.partition_scans_complete != self.last_scan_complete {
             let spaced = self
                 .routing_published_at
                 .is_none_or(|at| at.elapsed() >= self.routing_copy_cost * PUBLISH_SPACING);
@@ -1117,10 +1125,12 @@ impl Hub {
                 return;
             }
             self.routing_dirty = false;
+            self.partition_scans_complete = self.last_scan_complete;
             let started = std::time::Instant::now();
             let partition = RoutingPartition {
                 table: self.table.clone(),
                 shared: self.shared.clone(),
+                scans_complete: self.last_scan_complete,
             };
             let reaped = board.publish(usize::from(self.shard), partition, self.session_count());
             let published = std::time::Instant::now();
@@ -1296,6 +1306,28 @@ impl Hub {
                 .routing_board
                 .as_ref()
                 .is_none_or(|board| board.all_authoritative())
+    }
+
+    /// Whether every shard's last counted session scan was complete: this shard's, and
+    /// every other shard's as its last published partition says (stress seed 6). Reads
+    /// the partitions as last refreshed, so a caller pairing it with filters from the
+    /// same refresh gets a flag that describes those filters.
+    pub(super) fn scans_complete_as_read(&self) -> bool {
+        let me = usize::from(self.shard);
+        self.last_scan_complete
+            && (self.routing_board.is_none()
+                || self
+                    .foreign_routing
+                    .iter()
+                    .enumerate()
+                    .all(|(k, partition)| k == me || partition.scans_complete))
+    }
+
+    /// [`scans_complete_as_read`](Self::scans_complete_as_read) over a fresh read of
+    /// the other shards' partitions.
+    pub(super) fn node_scans_complete(&mut self) -> bool {
+        self.refresh_foreign_routing();
+        self.scans_complete_as_read()
     }
 
     /// Before a publish is matched (ADR 0093 Amendment 4): the other shards' routing as

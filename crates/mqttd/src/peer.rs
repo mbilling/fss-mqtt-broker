@@ -1844,6 +1844,15 @@ fn forward_inbound(
                 node: remote.clone(),
                 conn_id: Some(conn_id),
                 filters,
+                complete: true,
+            });
+        }
+        PeerMessage::IncompleteInterest { filters } => {
+            let _ = hub.send(HubCommand::RemoteInterest {
+                node: remote.clone(),
+                conn_id: Some(conn_id),
+                filters,
+                complete: false,
             });
         }
         PeerMessage::MessageEvents { wanted } => {
@@ -2592,6 +2601,51 @@ mod tests {
             rx.try_recv(),
             Ok(HubCommand::RemotePublish { credit: None, .. })
         ));
+    }
+
+    /// Stress seed 6: the link's reader tells the hub whether the peer stands behind
+    /// its interest snapshot. `Interest` — every build's frame, and the only one a
+    /// build below proto 16 sends — arrives complete; `IncompleteInterest` arrives
+    /// incomplete. Fails if the arms are swapped, or if a legacy `Interest` is read as
+    /// incomplete, which would hold zero-match acks against every older peer forever.
+    #[test]
+    fn an_incomplete_interest_frame_reaches_the_hub_marked_incomplete() {
+        let (hub, mut rx) = mpsc::unbounded_channel();
+        let hub = HubTx::from(hub);
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel::<PeerMessage>();
+        let (bulk, _bulk_rx) = mpsc::unbounded_channel::<PeerMessage>();
+        let (ctl, bulk) = (ctl.downgrade(), bulk.downgrade());
+        let remote = NodeId("n2".into());
+        for (frame, want) in [
+            (
+                PeerMessage::Interest {
+                    filters: vec!["a/#".into()],
+                },
+                true,
+            ),
+            (
+                PeerMessage::IncompleteInterest {
+                    filters: vec!["a/#".into()],
+                },
+                false,
+            ),
+        ] {
+            forward_inbound(frame, &hub, &remote, 7, None, None, &ctl, &bulk);
+            match rx.try_recv() {
+                Ok(HubCommand::RemoteInterest {
+                    node,
+                    conn_id,
+                    filters,
+                    complete,
+                }) => {
+                    assert_eq!(node, remote);
+                    assert_eq!(conn_id, Some(7));
+                    assert_eq!(filters, vec!["a/#".to_string()]);
+                    assert_eq!(complete, want);
+                }
+                other => panic!("expected RemoteInterest, got {other:?}"),
+            }
+        }
     }
 
     /// A store with one `eventual` namespace, and that namespace as rules call it.

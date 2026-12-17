@@ -514,6 +514,7 @@ async fn an_early_acked_publish_still_re_routes_to_a_peer_that_advertises_intere
         node: NodeId("successor".into()),
         conn_id: Some(1),
         filters: Vec::new(),
+        complete: true,
     })
     .await;
 
@@ -531,6 +532,7 @@ async fn an_early_acked_publish_still_re_routes_to_a_peer_that_advertises_intere
         node: NodeId("successor".into()),
         conn_id: None,
         filters: vec!["settle/r".into()],
+        complete: true,
     })
     .await;
     assert!(
@@ -1189,6 +1191,7 @@ async fn a_proto_11_peer_gets_the_untagged_forward_and_an_untagged_replay_still_
         node: NodeId("old-peer".into()),
         conn_id: None,
         filters: vec!["q/#".into()],
+        complete: true,
     })
     .await;
     let _ack = fix.publish_gated("q/1").await;
@@ -1701,4 +1704,173 @@ async fn a_persistent_session_born_after_a_held_forward_is_not_handed_it_when_th
         tw_verdicts(&mut peer_rx),
         vec![(1, mqtt_cluster::peer::ForwardVerdict::Reached)]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Stress seed 6 — a peer's snapshot it says is incomplete routes, but does not
+// settle the mesh (ADR 0043 amendment of 2026-12-17).
+// ---------------------------------------------------------------------------
+
+/// A clustered hub whose one other member, `a`, is alive in its placement and
+/// linked at `proto`, with every term of this hub's own routing view settled: the
+/// only term of `routing_unsettled()` left to move is the mesh, which is what the
+/// seed-6 tests are about. Returns the frames this hub sends `a`.
+async fn seed6_fixture(proto: u32) -> (Fix, mpsc::UnboundedReceiver<PeerMessage>) {
+    let store = Arc::new(MemorySessionStore::new());
+    let mut placement = Placement::new(NodeId("origin".into()), DEFAULT_REPLICAS);
+    placement.observe(
+        &NodeId("a".into()),
+        MemberState::Alive,
+        "127.0.0.1:7100",
+        None,
+    );
+    let (hub, _tx) = Hub::with_config_and_placement(
+        NodeId("origin".into()),
+        store.clone() as Arc<dyn SessionStore>,
+        Some(Arc::new(RwLock::new(placement))),
+    );
+    let mut fix = Fix {
+        hub,
+        store,
+        meters: Vec::new(),
+    };
+    let (peer_tx, peer_rx): (PeerOutbound, _) = mpsc::unbounded_channel();
+    fix.dispatch(HubCommand::PeerConnected {
+        node: NodeId("a".into()),
+        conn_id: 1,
+        ctl: peer_tx.clone(),
+        tx: peer_tx,
+        cert_serial: None,
+        cert_ends: crate::hub::LinkCertEnds::default(),
+        proto,
+        depth: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    })
+    .await;
+    fix.scan_lands(&[], true).await;
+    fix.hub.takeover_reconcile_ticks = 0;
+    assert!(
+        !fix.hub.own_routing_settling(),
+        "fixture invariant: this hub's own view is settled"
+    );
+    (fix, peer_rx)
+}
+
+/// `a`'s interest snapshot, as its link delivers it.
+async fn a_announces(fix: &mut Fix, filters: &[&str], complete: bool) {
+    fix.dispatch(HubCommand::RemoteInterest {
+        node: NodeId("a".into()),
+        conn_id: Some(1),
+        filters: filters.iter().map(|f| (*f).to_string()).collect(),
+        complete,
+    })
+    .await;
+}
+
+/// The pending publish to `topic`.
+fn pending_to(fix: &Fix, topic: &str) -> u64 {
+    let ids: Vec<u64> = fix
+        .hub
+        .pending_publishes
+        .iter()
+        .filter(|(_, p)| &*p.topic == topic)
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(ids.len(), 1, "one pending publish to {topic}");
+    ids[0]
+}
+
+/// The acked forwards on `a`'s link now, as (seq, topic, replay).
+fn acked_forwards(peer_rx: &mut mpsc::UnboundedReceiver<PeerMessage>) -> Vec<(u64, String, bool)> {
+    let mut out = Vec::new();
+    while let Ok(frame) = peer_rx.try_recv() {
+        match frame {
+            PeerMessage::PublishAcked { seq, topic, .. } => out.push((seq, topic, false)),
+            PeerMessage::PublishAckedTagged {
+                seq, topic, replay, ..
+            } => out.push((seq, topic, replay)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// **The seed-6 shape.** Peer `a` is degraded: it can read the session that holds
+/// `st/6/1` and not the one that holds `st/6/2`, and says so with an incomplete
+/// snapshot. Its live interest is routed to; a publish that matches nobody is not
+/// acked on the strength of that snapshot; and the complete snapshot that follows
+/// re-routes the held publish to `a` in the same dispatch, before any settle pass,
+/// so its ack waits for `a`'s verdict.
+///
+/// Fails if the mesh counts an incomplete snapshot as settled (the zero-match ack
+/// is `Accepted` with no forward: the loss of `m-6-7`), if the dispatch drops the
+/// flag, if an incomplete snapshot is taken as no snapshot (no forward for
+/// `st/6/1`), or if the completion re-routes nothing (no forward before the sweep).
+#[tokio::test]
+async fn an_incomplete_snapshot_routes_live_interest_but_holds_a_zero_match_ack() {
+    let (mut fix, mut peer_rx) = seed6_fixture(mqtt_cluster::peer::PROTO_MAX).await;
+    a_announces(&mut fix, &["st/6/1"], false).await;
+    assert!(!fix.hub.own_routing_settling());
+    assert!(
+        !fix.hub.mesh_settled(),
+        "an incomplete snapshot settled the mesh (stress seed 6)"
+    );
+    assert!(fix.hub.routing_unsettled());
+    let _ = acked_forwards(&mut peer_rx);
+
+    let _live = fix.publish_gated("st/6/1").await;
+    assert_eq!(
+        acked_forwards(&mut peer_rx)
+            .iter()
+            .map(|(_, t, _)| t.as_str())
+            .collect::<Vec<_>>(),
+        vec!["st/6/1"],
+        "a degraded peer's live interest must still be routed to"
+    );
+
+    let mut ack = fix.publish_gated("st/6/2").await;
+    let id = pending_to(&fix, "st/6/2");
+    for _ in 0..12 {
+        sweep_once(&mut fix, true).await;
+    }
+    assert!(
+        held(&mut ack),
+        "a publish that matched nothing was answered while the only peer's snapshot \
+         is incomplete: the seed-6 loss"
+    );
+    assert!(fix.hub.pending_publishes[&id].awaiting_settle);
+    let _ = acked_forwards(&mut peer_rx);
+
+    a_announces(&mut fix, &["st/6/1", "st/6/2"], true).await;
+    assert!(fix.hub.mesh_settled());
+    let rerouted = acked_forwards(&mut peer_rx);
+    let seq = match &rerouted[..] {
+        [(seq, topic, true)] if topic == "st/6/2" => *seq,
+        other => panic!(
+            "the complete snapshot must re-route the held publish to the peer in the \
+             same dispatch, marked as a replay; on the link: {other:?}"
+        ),
+    };
+    sweep_once(&mut fix, true).await;
+    assert!(held(&mut ack), "the ack waits for the peer's verdict");
+    fix.dispatch(HubCommand::RemotePublishVerdict {
+        node: NodeId("a".into()),
+        seq,
+        verdict: mqtt_cluster::peer::ForwardVerdict::Reached,
+    })
+    .await;
+    assert_eq!(ack.try_recv(), Ok(PublishOutcome::Accepted));
+}
+
+/// **The control: a legacy link.** Every snapshot from a build below proto 16 is
+/// read as complete, so the mesh settles on it and a publish that matches nobody is
+/// acked as before. Fails if the mesh predicate asks for anything a legacy frame
+/// cannot give, which would hold such acks against every older peer forever.
+#[tokio::test]
+async fn a_legacy_snapshot_still_settles_the_mesh() {
+    let (mut fix, _peer_rx) = seed6_fixture(mqtt_cluster::peer::PROTO_SHARED_LANE_FULL).await;
+    a_announces(&mut fix, &["st/6/1"], true).await;
+    assert!(fix.hub.mesh_settled());
+    assert!(!fix.hub.routing_unsettled());
+    let mut ack = fix.publish_gated("st/6/2").await;
+    assert_eq!(ack.try_recv(), Ok(PublishOutcome::Accepted));
 }

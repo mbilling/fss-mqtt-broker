@@ -767,6 +767,11 @@ over a link that has since negotiated below 15 is said as `Failed`.
 (above). D8's frame joins 15 if no release has shipped at 15 when it is built, as the
 fourth rule-state frame joined 14 (ADR 0085), and takes the next number otherwise.*
 
+*Note (2026-12-17): proto 16 is now `IncompleteInterest` (stress seed 6, ADR 0043
+amendment of 2026-12-17). D8's interest frame takes the next unreleased number. It
+must carry the same completeness meaning, either as a flag of its own or by being sent
+only alongside complete snapshots, or it reopens seed 6.*
+
 Interest gossip carries filters only, so the hub cannot tell a durable session's filter
 (owed to the committed owner, wherever that is) from a clean session's (owed to that
 node and nobody else). Without the distinction the rule forces a choice between two

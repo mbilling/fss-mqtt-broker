@@ -31,6 +31,7 @@ fn link_peer(tx: &HubTx, conn_id: u64, filters: &[&str]) -> mpsc::UnboundedRecei
         node: peer(),
         conn_id: Some(conn_id),
         filters: filters.iter().map(|f| (*f).to_string()).collect(),
+        complete: true,
     })
     .unwrap();
     to_peer
@@ -710,4 +711,150 @@ async fn two_members_gone_in_one_gap_are_each_tried_once() {
         ),
         "withheld: the group's routing still lists members, and its publisher retries"
     );
+}
+
+/// The interest snapshots on a link now: whether each was sent as complete, and its
+/// filters, sorted (stress seed 6).
+fn interest_frames(to_peer: &mut mpsc::UnboundedReceiver<PeerMessage>) -> Vec<(bool, Vec<String>)> {
+    drain(to_peer)
+        .into_iter()
+        .filter_map(|m| match m {
+            PeerMessage::Interest { mut filters } => {
+                filters.sort();
+                Some((true, filters))
+            }
+            PeerMessage::IncompleteInterest { mut filters } => {
+                filters.sort();
+                Some((false, filters))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two unrun shards whose interest is authoritative, shard 0's last scan complete
+/// and shard 1's not, with `peer()` linked to shard 0 at the current proto: the
+/// frames shard 0 sends it.
+fn shards_with_shard_1_incomplete() -> (Hub, Hub, mpsc::UnboundedReceiver<PeerMessage>) {
+    let (mut s0, mut s1) = two_unrun_shards();
+    s0.inherit_sessions(Vec::new(), true);
+    s1.inherit_sessions(Vec::new(), false);
+    s1.note_interest_authoritative();
+    s1.publish_routing(true);
+    assert!(s0.node_interest_authoritative() && s0.last_scan_complete);
+    let (peer_tx, to_peer): (PeerOutbound, _) = mpsc::unbounded_channel();
+    s0.peer_connected(
+        &peer(),
+        1,
+        peer_tx.clone(),
+        peer_tx,
+        None,
+        mqtt_cluster::peer::PROTO_MAX,
+        Arc::default(),
+    );
+    (s0, s1, to_peer)
+}
+
+/// **Shard completeness travels with the partition it describes** (stress seed 6,
+/// ADR 0093 Amendment 5). Shard 0 advertises the node's interest as complete only
+/// once every shard's published partition says its last scan was complete, and the
+/// partition that says so carries what that scan materialised: shard 1's complete
+/// scan is not advertised as complete until shard 1 publishes, and then with its
+/// client's filter. A complete scan that changes no routing still republishes.
+///
+/// Fails if completeness travels on a channel set when the scan lands, ahead of the
+/// partition (step 2 would advertise complete without `x/1`), or if a change of
+/// completeness alone does not republish (the last step stays incomplete).
+#[tokio::test]
+async fn shard_0_advertises_complete_only_over_partitions_that_say_so() {
+    let (mut s0, mut s1, mut to_peer) = shards_with_shard_1_incomplete();
+    assert_eq!(
+        interest_frames(&mut to_peer),
+        vec![(false, Vec::new())],
+        "the link-setup snapshot: shard 1 has published no complete partition"
+    );
+    s0.gossip_interest();
+    assert_eq!(interest_frames(&mut to_peer), vec![(false, Vec::new())]);
+
+    let x = ClientId(client_on(1, "x-", 0).into());
+    let subs = vec![mqtt_core::Subscription {
+        filter: "x/1".into(),
+        max_qos: QoS::AtLeastOnce,
+        no_local: false,
+        sub_id: None,
+    }];
+    s1.inherit_sessions(vec![mqtt_storage::ScannedSession::new(x, subs, None)], true);
+    s0.gossip_interest();
+    assert_eq!(
+        interest_frames(&mut to_peer),
+        vec![(false, Vec::new())],
+        "shard 1's scan landed but its partition is not published: still incomplete, \
+         and without what the scan materialised"
+    );
+    s1.publish_routing(true);
+    s0.gossip_interest();
+    assert_eq!(
+        interest_frames(&mut to_peer),
+        vec![(true, vec!["x/1".to_string()])]
+    );
+
+    // A complete scan that changes no routing.
+    let (mut s0, mut s1, mut to_peer) = shards_with_shard_1_incomplete();
+    let _ = interest_frames(&mut to_peer);
+    s1.inherit_sessions(Vec::new(), true);
+    s1.publish_routing(true);
+    s0.gossip_interest();
+    assert_eq!(
+        interest_frames(&mut to_peer),
+        vec![(true, Vec::new())],
+        "a change of completeness alone must republish shard 1's partition"
+    );
+}
+
+/// **Every shard reads a peer's completeness** (ADR 0093 Amendment 5): the flag a
+/// peer's snapshot carries reaches the other shards with its filters, so a shard
+/// that does not hear from the links holds its zero-match acks as shard 0 does.
+///
+/// Fails if `PeerView::Interest` drops the flag.
+#[tokio::test]
+async fn a_peers_incomplete_snapshot_reaches_every_shard() {
+    async fn apply_queued(hub: &mut Hub) {
+        while let Ok(cmd) = hub.rx.try_recv() {
+            hub.dispatch(cmd).await;
+        }
+    }
+    let (mut s0, mut s1) = two_unrun_shards();
+    let (peer_tx, _to_peer): (PeerOutbound, _) = mpsc::unbounded_channel();
+    s0.dispatch(HubCommand::PeerConnected {
+        node: peer(),
+        conn_id: 1,
+        ctl: peer_tx.clone(),
+        tx: peer_tx,
+        cert_serial: None,
+        cert_ends: crate::hub::LinkCertEnds::default(),
+        proto: mqtt_cluster::peer::PROTO_MAX,
+        depth: Arc::default(),
+    })
+    .await;
+    for complete in [false, true, false] {
+        s0.dispatch(HubCommand::RemoteInterest {
+            node: peer(),
+            conn_id: Some(1),
+            filters: vec!["t/#".into()],
+            complete,
+        })
+        .await;
+        apply_queued(&mut s1).await;
+        for (shard, hub) in [(0, &s0), (1, &s1)] {
+            let link = hub
+                .peers
+                .get(&peer())
+                .expect("the link is known on every shard");
+            assert!(link.interest_synced);
+            assert_eq!(
+                link.interest_incomplete, !complete,
+                "shard {shard} does not hold the peer's completeness"
+            );
+        }
+    }
 }

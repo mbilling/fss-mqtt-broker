@@ -46,11 +46,16 @@
 //!   knowing what the unreadable session subscribes to. Before the fix the same
 //!   publish was held unacked indefinitely, which a publisher that gives up treats
 //!   no better.
-//! - The same holds cluster-wide once this node's interest gossip turns
-//!   authoritative on a complete-with-quarantine scan: peers forget filters only
-//!   the quarantined session had. The interest backstop
-//!   ([`INTEREST_AUTHORITATIVE_BACKSTOP_TICKS`]) already forced that after ten
-//!   ticks of incomplete scans, so this is not new.
+//! - The same holds cluster-wide. While this node's last counted scan is
+//!   incomplete it marks its interest snapshot incomplete on links at proto 16 or
+//!   above (`IncompleteInterest`, stress seed 6), so peers keep holding the
+//!   zero-match acks this session might be owed until this quarantine counts the
+//!   scan complete; only then do they forget filters only the quarantined session
+//!   had. Where quarantine cannot decide (a failed enumeration, more unread
+//!   sessions than the store names), the valve at
+//!   [`INTEREST_INCOMPLETE_ADVERTISE_TICKS`] ends that hold, loudly. A link below
+//!   proto 16 still reads the snapshot of the ten-tick backstop
+//!   ([`INTEREST_AUTHORITATIVE_BACKSTOP_TICKS`]) as complete, as before.
 //! - Nothing is re-delivered when the quarantine clears: what was acked during it
 //!   was never stored for the session. A publish still HELD at that moment (for
 //!   another term of `routing_unsettled()`) is re-delivered by the ordinary settle
