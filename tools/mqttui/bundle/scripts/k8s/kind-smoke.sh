@@ -114,7 +114,9 @@ kind load docker-image "$IMAGE" --name "$CLUSTER"
 docker pull busybox:1.36 && kind load docker-image busybox:1.36 --name "$CLUSTER"
 
 log "Mint the cluster-bus PKI with the SHIPPED bootstrap.sh (issue #262)"
-kubectl create namespace "$NS"
+# No `kubectl create namespace` first: bootstrap.sh applies the namespace itself, and
+# applying one that `create` made prints a warning about the missing
+# last-applied-configuration annotation.
 # The recipe is EXECUTED, not restated: bootstrap.sh mints one CA plus ONE LEAF PER NODE
 # (CN = pod name, SAN = that pod's advertise host, both EKUs, ECDSA P-256) and creates the
 # Secrets. A shipped recipe this smoke does not run is a shipped recipe nothing checks —
