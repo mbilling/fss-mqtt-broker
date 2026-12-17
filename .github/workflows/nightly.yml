@@ -247,16 +247,28 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
-      # 12 minutes per target. The first corpus dir (gitignored, ephemeral in
-      # CI) is where libFuzzer writes coverage-expanding units; the committed
-      # seed corpus is passed read-only as an additional input. A crash writes a
-      # fuzz/artifacts/ reproducer and fails the job (see SECURITY.md).
+      # The working corpus carries over from one night to the next, so a night starts
+      # from what the nights before it found. Without it every night started from the
+      # committed seeds alone and re-walked the same first minutes; most targets were
+      # still finding new coverage when their 12 minutes ran out. The action saves
+      # only when the job succeeds, so a night that found a crash leaves the cache as
+      # it was.
+      - name: the ${{ matrix.target }} corpus from earlier nights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.crate }}/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      # 12 minutes per target. The first corpus dir (gitignored; kept between nights
+      # by the step above) is where libFuzzer writes coverage-expanding units; the
+      # committed seed corpus is passed read-only as an additional input. A crash
+      # writes a fuzz/artifacts/ reproducer and fails the job (see SECURITY.md).
       - name: fuzz ${{ matrix.target }}
         working-directory: ${{ matrix.crate }}
         run: |
-          # The working corpus dir is gitignored (ephemeral), so it does not
-          # exist in a fresh checkout — and libFuzzer hard-errors on a missing
-          # explicit corpus dir ("The required directory ... does not exist").
+          # The working corpus dir is gitignored, so on a first night (no cache yet)
+          # it does not exist, and libFuzzer hard-errors on a missing explicit corpus
+          # dir ("The required directory ... does not exist").
           mkdir -p fuzz/corpus/${{ matrix.target }}
           # cargo +$FUZZ_TOOLCHAIN (not +nightly): rustup sets RUSTUP_TOOLCHAIN for the
           # inner `cargo build` cargo-fuzz spawns, so the DATED toolchain compiles the

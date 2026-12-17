@@ -520,6 +520,7 @@ And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swati
 **Job `fuzz`: fuzz every attacker-reachable parser (ADR 0044 P5).** Runs on `ubuntu-24.04`. A matrix of 10 legs. Cites [ADR 0044](adr/0044-release-readiness-assurance.md), [ADR 0083](adr/0083-rule-engine.md), [ADR 0085](adr/0085-rule-state-store.md), [ADR 0086](adr/0086-wasm-rule-functions.md).
 
 - Install cargo-fuzz
+- the `${{ matrix.target }}` corpus from earlier nights (action `actions/cache`)
 - fuzz `${{ matrix.target }}`
 
 And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`.
