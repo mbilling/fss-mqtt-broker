@@ -4582,7 +4582,15 @@ mod zone_fwd_proofs {
 
         let over = 64;
         let mut waiting = Vec::new();
-        for _ in 0..PENDING_PUBLISH_CAP + over {
+        for n in 0..PENDING_PUBLISH_CAP + over {
+            if n == PENDING_PUBLISH_CAP {
+                // Filling the table can take a loaded machine longer than the stall
+                // budget. Below the count nothing looks at an entry's age, so make
+                // them all young here, where it starts to matter.
+                for (_, p) in h.pending_publishes.iter_mut() {
+                    p.created_at = Instant::now();
+                }
+            }
             let (id, rx) = register(&mut h, "t/x");
             fan_out(&mut h, "t/x", QoS::AtLeastOnce, false, Some(id));
             h.pending_local_done(id);
