@@ -195,9 +195,8 @@ pub struct Placement {
     /// until the reconcile driver first pushes it. The tombstone reap gates on
     /// this roster, never on live gossip membership. This comment used to say
     /// that a crashed node stays on the roster because it may return holding
-    /// pre-clear retained state; `MembershipReconciler` drops it, and whether the
-    /// reap is still safe against a crashed node that returns after the drop has
-    /// not been re-examined (issue #229).
+    /// pre-clear retained state; `MembershipReconciler` drops it, so the reap is
+    /// NOT safe against a crashed node that returns after it (ADR 0037 §4).
     durable_roster: Option<(BTreeSet<NodeId>, usize)>,
     /// The policy behind the smallest replica set a durable append may commit on
     /// (issue #167, defaulted ON in issue #239). Replica sets truncate to

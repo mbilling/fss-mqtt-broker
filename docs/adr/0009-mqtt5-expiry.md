@@ -139,7 +139,8 @@ that no longer held it:
   discarding session state while the network connection is open.
 - *The CONNECT was refused* (the client id belongs to another user; the store
   unavailable). The clock had already been cancelled, so a session whose client never
-  came back was kept until the node restarted.
+  came back was kept until the node restarted. On a node with a durable plane the
+  periodic scan of the store armed it again within about 30 s.
 - *A connection that had been taken over sent its DISCONNECT late.* Its Session Expiry
   Interval replaced the newer connection's, and an interval of 0 discarded the session
   the newer connection was using.
