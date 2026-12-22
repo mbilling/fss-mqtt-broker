@@ -70,11 +70,22 @@ const VOTER_STABLE_TICKS: u32 = 3;
 /// round of re-commits can complete.
 const CATCH_UP_SWEEP_EVERY: u32 = 5;
 
-/// Sweeps to attempt per membership change before standing down. A copy that stays
-/// hollow this long (~2 minutes) is not going to heal by asking again — the next
-/// membership event re-arms the sweep anyway. Bounds steady-state chatter from a
-/// key whose only remaining copies are stale leftovers the owner has superseded.
+/// Sweeps to attempt per arming before standing down, when all that is left is copies
+/// to heal. A copy that stays hollow this long (~2 minutes) is not going to heal by
+/// asking again — the next membership event re-arms the sweep anyway. Bounds
+/// steady-state chatter from a key whose only remaining copies are stale leftovers
+/// the owner has superseded. The sweeps of an arming that wait for a member's answer
+/// are counted apart, up to the same number, before they slow down.
 const CATCH_UP_SWEEP_BUDGET: u32 = 24;
+
+/// Driver ticks between catch-up sweeps once an arming has spent
+/// [`CATCH_UP_SWEEP_BUDGET`] of them waiting for a member's answer (#1218). About a
+/// minute. A member can be linked and too loaded to answer in time, and its recovery
+/// changes nothing the sweep is armed on, so asking again is what finds it. Such a
+/// sweep costs one round of key discovery and re-commits nothing for the groups that
+/// wait, so it goes on for as long as the wait does. That is for good where a member's
+/// key list does not fit a peer frame: it is never sent.
+const CATCH_UP_SWEEP_HELD_EVERY: u32 = 60;
 
 /// Build a node's durable session store, durable retained keyspace, lease-group
 /// endpoint, and background driver. Returns the store and retained handle (for the
@@ -392,12 +403,13 @@ fn stamp_decision(
 /// copy", and that verdict is only as good as the list of members that were asked.
 #[derive(Debug)]
 struct Coverage {
-    /// Every other live member this node knows of answered. Not just the group's
-    /// own set: after a grow onto data-less nodes the new set can be all newcomers,
-    /// and the only copies of the group's history then sit on members outside it
-    /// (#390). A newcomer that stamped from its set's answers alone would certify
-    /// an empty copy, and a recovery would trust it (#755).
-    heard_everyone: bool,
+    /// The other live members this node knows of that did not answer; a full
+    /// catch-up needs it empty. Not just the group's own set: after a grow onto
+    /// data-less nodes the new set can be all newcomers, and the only copies of the
+    /// group's history then sit on members outside it (#390). A newcomer that
+    /// stamped from its set's answers alone would certify an empty copy, and a
+    /// recovery would trust it (#755).
+    silent_live: Vec<NodeId>,
     /// This node can name every member the lease group counts
     /// ([`Placement::observes_whole_roster`]). "Every live member" is only as good
     /// as this node's list of them, and that list comes from gossip: a seed's join
@@ -411,6 +423,8 @@ struct Coverage {
     /// resume was answered session present 0 (#1218). So the view is first held
     /// against the lease group's committed membership.
     whole_roster: bool,
+    /// How many committed members this node has never observed, and so cannot name.
+    unnamed: usize,
     /// The committed members, other than this node, that did not answer. Naming a
     /// member is not hearing it: one this node observed and has since buried (its
     /// own probes timing out under load, a partition) is still on the roster,
@@ -419,6 +433,31 @@ struct Coverage {
     /// no custody of its own to stand on, so it waits for these: until each
     /// answers, or the lease leader drops it from the group (#1218).
     silent_roster: Vec<NodeId>,
+}
+
+impl Coverage {
+    /// What holds the stamps of a round that left groups waiting for it.
+    fn hold(&self) -> ViewHold {
+        if !self.whole_roster {
+            return ViewHold::RosterNotWhole {
+                unnamed: self.unnamed,
+            };
+        }
+        let silent = self.silent_live.iter().chain(&self.silent_roster);
+        ViewHold::Silent(silent.cloned().collect())
+    }
+}
+
+/// What one catch-up sweep left behind.
+#[derive(Debug)]
+struct Swept {
+    /// Groups still unstamped (0 = swept clean).
+    pending: usize,
+    /// Of those, the ones that wait for this node's view of the membership or for a
+    /// member's answer, rather than for a copy to heal.
+    held: usize,
+    /// What they wait for; `None` when there are none.
+    waits_for: Option<ViewHold>,
 }
 
 /// The handles the **catch-up sweep** (ADR 0043 P1) runs over: this node's
@@ -445,9 +484,16 @@ impl CatchUp {
         BTreeMap<NodeId, Vec<String>>,
         BTreeMap<GroupId, BTreeSet<String>>,
     ) {
-        let mut responses: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        // Asked all at once: the driver waits for the round, and members that do not
+        // answer then cost it one RPC timeout between them, not one each.
+        let mut asked = tokio::task::JoinSet::new();
         for peer in self.transport.connected() {
-            if let Some(keys) = self.transport.keys_of(&peer).await {
+            let transport = self.transport.clone();
+            asked.spawn(async move { (transport.keys_of(&peer).await, peer) });
+        }
+        let mut responses: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        while let Some(answer) = asked.join_next().await {
+            if let Ok((Some(keys), peer)) = answer {
                 responses.insert(peer, keys);
             }
         }
@@ -487,11 +533,12 @@ impl CatchUp {
         let p = placement
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let heard_everyone = p
+        let silent_live = p
             .members()
             .iter()
-            .filter(|n| **n != self.node)
-            .all(|n| responses.contains_key(n));
+            .filter(|n| **n != self.node && !responses.contains_key(*n))
+            .cloned()
+            .collect();
         let silent_roster = p
             .durable_roster()
             .into_iter()
@@ -500,8 +547,9 @@ impl CatchUp {
             .cloned()
             .collect();
         Coverage {
-            heard_everyone,
+            silent_live,
             whole_roster: p.observes_whole_roster(),
+            unnamed: p.durable_roster().map_or(0, |(_, unknown)| *unknown),
             silent_roster,
         }
     }
@@ -522,14 +570,14 @@ impl CatchUp {
     ///   the owner to re-commit — or re-committing ourselves when we own the
     ///   group), and only then is the group stamped.
     ///
-    /// Returns how many groups are still pending (0 = swept clean).
-    async fn sweep(&self, placement: &Arc<RwLock<Placement>>) -> usize {
+    /// Returns how many groups are still pending, and what they wait for.
+    async fn sweep(&self, placement: &Arc<RwLock<Placement>>) -> Swept {
         let (responses, group_keys) = self.discover().await;
         let coverage = self.discovery_coverage(placement, &responses);
 
         let mut pending = 0;
-        // Groups held only because a committed member has not answered.
-        let mut awaiting_roster = 0;
+        // Of those, the ones that wait for the view or for an answer.
+        let mut held = 0;
         let mut stamps: Vec<(GroupId, Vec<NodeId>)> = Vec::new();
         for group in 0..NUM_GROUPS {
             let (set, owner) = {
@@ -561,8 +609,9 @@ impl CatchUp {
             }
             // Full catch-up: this node's view must cover the committed roster, and
             // every other live member must have answered discovery.
-            if !coverage.whole_roster || !coverage.heard_everyone {
+            if !coverage.whole_roster || !coverage.silent_live.is_empty() {
                 pending += 1;
+                held += 1;
                 continue;
             }
             // A first stamp also needs every committed member's answer. A node
@@ -572,7 +621,7 @@ impl CatchUp {
             // enough, as before.
             if first_stamp && !coverage.silent_roster.is_empty() {
                 pending += 1;
-                awaiting_roster += 1;
+                held += 1;
                 continue;
             }
             // Heal every hollow key of the group; stamp only when none is left.
@@ -592,19 +641,13 @@ impl CatchUp {
                 }
             }
         }
-        if !coverage.whole_roster && pending > 0 {
+        let waits_for = (held > 0).then(|| coverage.hold());
+        if let Some(waits_for) = &waits_for {
             debug!(
-                pending,
-                "catch-up sweep is holding its stamps: this node cannot name every member \
-                 the lease group counts yet (issue #1218)"
-            );
-        } else if awaiting_roster > 0 {
-            debug!(
-                groups = awaiting_roster,
-                silent = ?coverage.silent_roster,
-                "catch-up sweep is holding first stamps: these members of the lease group \
-                 have not answered key discovery and may hold the groups' history \
-                 (issue #1218)"
+                held,
+                ?waits_for,
+                "catch-up sweep is holding stamps: the members this node cannot name, or that \
+                 have not answered key discovery, may hold the groups' history (issue #1218)"
             );
         }
         if !stamps.is_empty() {
@@ -622,37 +665,17 @@ impl CatchUp {
             })
             .await;
         }
-        pending
+        Swept {
+            pending,
+            held,
+            waits_for,
+        }
     }
 
     fn lock_replicas(&self) -> std::sync::MutexGuard<'_, ReplicaState> {
         self.replicas
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Whether this node's view of the membership is what holds stamps back, for
-    /// the driver's stand-down warning. Read from the roster and the registered
-    /// links, not from a discovery round: a member whose link is up and whose
-    /// answer timed out is not named here.
-    fn view_hold(&self, placement: &Arc<RwLock<Placement>>) -> Option<ViewHold> {
-        let p = placement
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !p.observes_whole_roster() {
-            return Some(ViewHold::RosterNotWhole {
-                unnamed: p.durable_roster().map_or(0, |(_, unknown)| *unknown),
-            });
-        }
-        let linked: BTreeSet<NodeId> = self.transport.connected().into_iter().collect();
-        let silent: Vec<NodeId> = p
-            .durable_roster()
-            .into_iter()
-            .flat_map(|(known, _)| known)
-            .filter(|n| **n != self.node && !linked.contains(*n))
-            .cloned()
-            .collect();
-        (!silent.is_empty()).then_some(ViewHold::Silent(silent))
     }
 }
 
@@ -662,9 +685,8 @@ enum ViewHold {
     /// The committed roster has not been pushed, does not name this node, or
     /// counts `unnamed` members this process has never observed.
     RosterNotWhole { unnamed: usize },
-    /// These committed members have no link to this node, so a first stamp waits
-    /// for them.
-    Silent(Vec<NodeId>),
+    /// These members did not answer key discovery, for want of a link or in time.
+    Silent(BTreeSet<NodeId>),
 }
 
 /// What a catch-up sweep's verdicts rest on. A change to any of it can turn a
@@ -688,10 +710,13 @@ struct SweepBasis {
     roster: (BTreeSet<NodeId>, usize),
 }
 
-/// When the catch-up sweep runs (ADR 0043 P1): armed with a budget on boot and
-/// whenever its [`SweepBasis`] changes, then every [`CATCH_UP_SWEEP_EVERY`] ticks
-/// until a sweep leaves nothing pending or the budget is spent. A sweep that left
-/// groups waiting is given a new budget when a peer's link comes up.
+/// When the catch-up sweep runs (ADR 0043 P1): armed on boot and whenever its
+/// [`SweepBasis`] changes, then every [`CATCH_UP_SWEEP_EVERY`] ticks until one leaves
+/// nothing pending, or [`CATCH_UP_SWEEP_BUDGET`] of them have found only copies to
+/// heal. Sweeps held by the view or by a member's silence do not count toward that:
+/// after as many of them the held ones slow to every [`CATCH_UP_SWEEP_HELD_EVERY`]
+/// ticks, and go on. A sweep that left groups waiting is armed again when a peer's
+/// link comes up.
 #[derive(Debug, Default)]
 struct SweepSchedule {
     /// The basis the sweep was last armed on. `None` before the first tick, so
@@ -701,7 +726,15 @@ struct SweepSchedule {
     linked: BTreeSet<NodeId>,
     /// Whether the last sweep left groups unstamped.
     left_pending: bool,
-    sweeps_left: u32,
+    /// Sweeps left that find only copies to heal; at 0 the sweep stands down.
+    heals_left: u32,
+    /// Held sweeps left at the usual spacing. Counted apart from the ones above: one
+    /// budget for both was spent by a long wait before the first copy could be asked
+    /// for, and one renewed when a wait ends never runs out where a member misses an
+    /// answer now and then.
+    waits_left: u32,
+    /// Whether another sweep is to come.
+    armed: bool,
     ticks_to_sweep: u32,
 }
 
@@ -713,21 +746,17 @@ impl SweepSchedule {
         self.linked = linked;
         if self.basis.as_ref() != Some(&basis) {
             self.basis = Some(basis);
-            self.sweeps_left = CATCH_UP_SWEEP_BUDGET;
-            self.ticks_to_sweep = 0;
+            self.arm(0);
         } else if gained_link && self.left_pending {
             // A sweep waits for every member's answer, and a peer that could not
-            // be asked now can. Without this a budget spent waiting for a link
-            // was spent for good: the link coming up changes nothing in the
-            // basis, and the groups stayed unstamped until the next membership
-            // event. A new budget, at the cadence already running: the spacing
-            // between sweeps is what keeps an owner from being asked to re-commit
-            // a key faster than it can, and a flapping link must not shorten it.
-            // A lost link ends no wait, and with nothing pending a new link has
-            // nothing to answer for; neither arms.
-            self.sweeps_left = CATCH_UP_SWEEP_BUDGET;
+            // be asked now can. Armed at the usual spacing and no sooner: that is
+            // what keeps an owner from being asked to re-commit a key faster than it
+            // can, and a flapping link must not shorten it. A lost link ends no
+            // wait, and with nothing pending a new link has nothing to answer for;
+            // neither arms.
+            self.arm(CATCH_UP_SWEEP_EVERY);
         }
-        if self.sweeps_left == 0 {
+        if !self.armed {
             return false;
         }
         if self.ticks_to_sweep == 0 {
@@ -737,18 +766,36 @@ impl SweepSchedule {
         false
     }
 
-    /// Record the sweep that was due, which left `pending` groups. Returns whether
-    /// it spent the budget with groups still pending: the sweep now stands down
-    /// until its basis changes.
-    fn swept(&mut self, pending: usize) -> bool {
-        self.left_pending = pending > 0;
-        self.sweeps_left = if pending == 0 {
-            0
+    /// Give the sweep whole budgets, the next one due within `ticks`.
+    fn arm(&mut self, ticks: u32) {
+        self.heals_left = CATCH_UP_SWEEP_BUDGET;
+        self.waits_left = CATCH_UP_SWEEP_BUDGET;
+        // A sweep already waiting for its tick is not put off.
+        self.ticks_to_sweep = if self.armed {
+            self.ticks_to_sweep.min(ticks)
         } else {
-            self.sweeps_left.saturating_sub(1)
+            ticks
         };
+        self.armed = true;
+    }
+
+    /// Record the sweep that was due, which left `pending` groups, some of them
+    /// waiting for the view or for an answer when `held`. Returns whether the wait has
+    /// now used up its sweeps, which is said once per arming.
+    fn swept(&mut self, pending: usize, held: bool) -> bool {
+        self.left_pending = pending > 0;
         self.ticks_to_sweep = CATCH_UP_SWEEP_EVERY;
-        pending > 0 && self.sweeps_left == 0
+        if held {
+            let last = self.waits_left == 1;
+            self.waits_left = self.waits_left.saturating_sub(1);
+            if self.waits_left == 0 {
+                self.ticks_to_sweep = CATCH_UP_SWEEP_HELD_EVERY;
+            }
+            return last;
+        }
+        self.heals_left = self.heals_left.saturating_sub(1);
+        self.armed = self.left_pending && self.heals_left > 0;
+        false
     }
 }
 
@@ -1049,26 +1096,33 @@ async fn run_driver(
         };
         let linked = catch_up.transport.connected().into_iter().collect();
         if sweep_schedule.due(basis, linked) {
-            // Inline on the driver: bounded by per-peer RPC timeouts against
-            // *registered* (live-link) peers only, and it runs only around
-            // membership events — a short reconcile pause there is fine.
-            let pending = catch_up.sweep(&placement).await;
-            if sweep_schedule.swept(pending) {
-                // Standing down with groups unstamped is the sweep's old, quiet
-                // end for a copy that will not heal by asking again. Held by this
-                // node's view it is not that: nothing was asked, the copies vouch
-                // for nothing, and reads of those groups are refused until the
-                // view is whole. Said once per arming.
-                if let Some(hold) = catch_up.view_hold(&placement) {
-                    warn!(
-                        pending,
-                        ?hold,
-                        "catch-up sweep stood down with groups unstamped because of this \
-                         node's view of the membership: its copies of them vouch for nothing \
-                         until the lease group's membership changes or the missing members \
-                         are heard, which arms the sweep again (issue #1218)"
-                    );
-                }
+            // Inline on the driver: one RPC timeout at most for key discovery, against
+            // *registered* (live-link) peers only. A linked member that never answers
+            // makes each sweep take that long, and what else is on this loop, a lease
+            // move included, is late by as much: at the usual spacing for the first
+            // [`CATCH_UP_SWEEP_BUDGET`] sweeps, then about once a minute.
+            let Swept {
+                pending,
+                held,
+                waits_for,
+            } = catch_up.sweep(&placement).await;
+            // A copy that will not heal by asking again ends the sweep quietly, as it
+            // always has. A wait is not that: these copies vouch for nothing until it
+            // ends. Said once per arming.
+            let report = sweep_schedule.swept(pending, held > 0);
+            if let (true, Some(waits_for)) = (report, waits_for) {
+                warn!(
+                    held,
+                    pending,
+                    ?waits_for,
+                    rounds = CATCH_UP_SWEEP_BUDGET,
+                    "catch-up sweep still holds groups unstamped: this node cannot name every \
+                     member of the lease group, or is not in it yet, or the members named here \
+                     do not answer key discovery. Its copies of those groups vouch for nothing \
+                     until that changes, and durable operations on a group are refused where no \
+                     other member's copy vouches for it. It goes on asking about once a minute \
+                     (issue #1218)"
+                );
             }
         }
     }
@@ -1909,7 +1963,7 @@ mod tests {
         // `old` has no link yet: nothing is known to be missing, but that proves
         // nothing, so the group must not be stamped. Nor is the group this node
         // held re-stamped for its new set: a live member has not answered.
-        assert!(sweep.sweep(&placement).await > 0);
+        assert!(sweep.sweep(&placement).await.pending > 0);
         assert_eq!(stamped(group), None);
         assert_eq!(stamped(held_group), Some(earlier));
 
@@ -1918,7 +1972,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         transport.register(old.clone(), tx);
         answer_keys(transport.clone(), old_state, rx);
-        assert!(sweep.sweep(&placement).await > 0);
+        assert!(sweep.sweep(&placement).await.pending > 0);
         assert_eq!(stamped(group), None);
         assert_eq!(stamped(held_group), Some(held_set));
     }
@@ -1999,7 +2053,7 @@ mod tests {
 
         // Every member the newcomer knows of has answered, and none holds a key of
         // the group. With no roster to hold that view against, it proves nothing.
-        assert!(sweep.sweep(&placement).await > 0);
+        assert!(sweep.sweep(&placement).await.pending > 0);
         assert_eq!(stamped(group), None, "no roster has been pushed yet");
 
         // A roster from before the lease group admitted this node is no better: it
@@ -2008,7 +2062,7 @@ mod tests {
             .write()
             .unwrap()
             .set_durable_roster(roster(&[&mate]), 0);
-        assert!(sweep.sweep(&placement).await > 0);
+        assert!(sweep.sweep(&placement).await.pending > 0);
         assert_eq!(stamped(group), None, "the roster does not name this node");
 
         // The lease group has admitted the newcomer and counts three members; the
@@ -2017,17 +2071,18 @@ mod tests {
             .write()
             .unwrap()
             .set_durable_roster(roster(&[&newcomer, &mate]), 1);
-        assert!(sweep.sweep(&placement).await > 0);
+        let swept = sweep.sweep(&placement).await;
+        assert!(swept.pending > 0);
+        assert_eq!(
+            swept.waits_for,
+            Some(super::ViewHold::RosterNotWhole { unnamed: 1 })
+        );
         assert_eq!(
             stamped(group),
             None,
             "a committed member this node cannot name may hold the group's history"
         );
         assert_eq!(stamped(empty_group), None);
-        assert_eq!(
-            sweep.view_hold(&placement),
-            Some(super::ViewHold::RosterNotWhole { unnamed: 1 })
-        );
 
         // Gossip names `old`. Its link is not up yet, so it has not answered (#755).
         {
@@ -2035,7 +2090,7 @@ mod tests {
             p.observe(&old, MemberState::Alive, "old:7000", None);
             p.set_durable_roster(roster(&[&newcomer, &mate, &old]), 0);
         }
-        assert!(sweep.sweep(&placement).await > 0);
+        assert!(sweep.sweep(&placement).await.pending > 0);
         assert_eq!(stamped(group), None);
 
         // The link comes up and `old` answers: the session's key is discovered and
@@ -2044,7 +2099,12 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         transport.register(old.clone(), tx);
         answer_keys(transport.clone(), old_state, rx);
-        assert!(sweep.sweep(&placement).await > 0);
+        let swept = sweep.sweep(&placement).await;
+        assert!(swept.pending > 0);
+        assert_eq!(
+            swept.waits_for, None,
+            "what is left is a copy to heal, not an answer to wait for"
+        );
         assert_eq!(stamped(group), None);
         let want: BTreeSet<NodeId> = placement
             .read()
@@ -2122,7 +2182,13 @@ mod tests {
         // Every live member answered and nothing is hollow. The first stamp still
         // waits: `old` is a committed member and was not heard. The group this node
         // already held is re-stamped on the live members' answers.
-        assert!(sweep.sweep(&placement).await > 0);
+        let swept = sweep.sweep(&placement).await;
+        assert!(swept.pending > 0);
+        assert_eq!(
+            swept.waits_for,
+            Some(ViewHold::Silent([old.clone()].into())),
+            "and it says whom it waits for"
+        );
         assert_eq!(
             stamped(fresh_group),
             None,
@@ -2134,10 +2200,6 @@ mod tests {
             Some(BTreeSet::new()),
             "a cleared stamp is no custody: re-entering waits like a first stamp"
         );
-        assert_eq!(
-            sweep.view_hold(&placement),
-            Some(ViewHold::Silent(vec![old.clone()]))
-        );
 
         // The lease leader drops `old` from the group: the cluster no longer counts
         // it, and nothing is left to wait for.
@@ -2145,10 +2207,80 @@ mod tests {
             .write()
             .unwrap()
             .set_durable_roster(roster(&[&newcomer, &mate]), 0);
-        assert_eq!(sweep.sweep(&placement).await, 0);
+        let swept = sweep.sweep(&placement).await;
+        assert_eq!((swept.pending, swept.waits_for), (0, None));
         assert_eq!(stamped(fresh_group), Some(want.clone()));
         assert_eq!(stamped(left_group), Some(want));
-        assert_eq!(sweep.view_hold(&placement), None);
+    }
+
+    /// A member can be linked and still not answer: overloaded, or wedged. The
+    /// sweep waits for it as for one with no link, and has to say so, because that
+    /// is what the driver warns with and what keeps it asking. It was read from the
+    /// registered links once, and a linked member that did not answer was then
+    /// neither named nor waited for: the sweep stood down without a word. Here both
+    /// `mute` members are linked and silent, one of them live and one buried by this
+    /// node. Both are named, the round costs the driver one timeout and not two, and
+    /// the groups are stamped once they answer.
+    #[tokio::test(start_paused = true)]
+    async fn linked_members_that_do_not_answer_are_what_the_sweep_waits_for() {
+        use super::{CatchUp, ViewHold};
+        use crate::cluster_log::ReplicaState;
+        use crate::repl_net::PeerReplicaTransport;
+        use crate::swim::MemberState;
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use tokio::sync::mpsc;
+
+        let node = |name: &str| NodeId(name.into());
+        let (newcomer, mate) = (node("new"), node("mate"));
+        let (live, buried) = (node("mute-live"), node("mute-buried"));
+        let mut p = Placement::new(newcomer.clone(), 2);
+        for peer in [&mate, &live, &buried] {
+            p.observe(peer, MemberState::Alive, &format!("{}:7000", peer.0), None);
+        }
+        p.observe(&buried, MemberState::Dead, "mute-buried:7000", None);
+        let roster = [&newcomer, &mate, &live, &buried];
+        p.set_durable_roster(roster.into_iter().cloned().collect(), 0);
+        let placement = Arc::new(RwLock::new(p));
+
+        let empty = || Arc::new(Mutex::new(ReplicaState::new()));
+        let timeout = Duration::from_secs(5);
+        let transport = Arc::new(PeerReplicaTransport::with_timeout(timeout));
+        let link = |peer: &NodeId| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            transport.register(peer.clone(), tx);
+            rx
+        };
+        answer_keys(transport.clone(), empty(), link(&mate));
+        let (from_live, from_buried) = (link(&live), link(&buried));
+        let sweep = CatchUp {
+            node: newcomer.clone(),
+            transport: transport.clone(),
+            replicas: empty(),
+            source: Arc::new(NoSource),
+        };
+
+        let started = tokio::time::Instant::now();
+        let swept = sweep.sweep(&placement).await;
+        assert_eq!(started.elapsed(), timeout, "asked together, not in turn");
+        assert!(swept.pending > 0);
+        assert_eq!(
+            swept.waits_for,
+            Some(ViewHold::Silent([live.clone(), buried.clone()].into()))
+        );
+
+        // The live one answers. A first stamp still waits for the buried one.
+        answer_keys(transport.clone(), empty(), from_live);
+        let swept = sweep.sweep(&placement).await;
+        assert!(swept.pending > 0);
+        assert_eq!(
+            swept.waits_for,
+            Some(ViewHold::Silent([buried.clone()].into()))
+        );
+
+        answer_keys(transport.clone(), empty(), from_buried);
+        let swept = sweep.sweep(&placement).await;
+        assert_eq!((swept.pending, swept.waits_for), (0, None));
     }
 
     /// What the hold of #1218 must not touch. Only a full catch-up waits for the
@@ -2212,7 +2344,12 @@ mod tests {
         };
         let stamped = |group| replicas.lock().unwrap().caught_up_set(group).cloned();
 
-        assert!(sweep.sweep(&placement).await > 0);
+        let swept = sweep.sweep(&placement).await;
+        assert!(swept.pending > 0);
+        assert_eq!(
+            swept.waits_for,
+            Some(ViewHold::RosterNotWhole { unnamed: 1 })
+        );
         assert_eq!(
             stamped(left_group),
             Some(BTreeSet::new()),
@@ -2227,10 +2364,6 @@ mod tests {
             stamped(fresh_group),
             None,
             "a full catch-up waits for the view"
-        );
-        assert_eq!(
-            sweep.view_hold(&placement),
-            Some(ViewHold::RosterNotWhole { unnamed: 1 })
         );
     }
 
@@ -2308,7 +2441,7 @@ mod tests {
         };
         let stamped = |group| replicas.lock().unwrap().caught_up_set(group).cloned();
 
-        assert!(sweep.sweep(&placement).await > 0);
+        assert!(sweep.sweep(&placement).await.pending > 0);
         assert_eq!(stamped(group), None, "`old` has not answered");
 
         // `old` was alive all along. Its link comes up and it answers: the key is
@@ -2317,7 +2450,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         transport.register(old.clone(), tx);
         answer_keys(transport.clone(), old_state, rx);
-        assert!(sweep.sweep(&placement).await > 0);
+        assert!(sweep.sweep(&placement).await.pending > 0);
         assert_eq!(stamped(group), None, "the discovered key is hollow here");
         let other_group = (0..crate::placement::NUM_GROUPS)
             .find(|g| *g != group)
@@ -2348,7 +2481,10 @@ mod tests {
         let linked = BTreeSet::new;
         let first = basis(&[1, 2], 2, &["a"], 1);
         assert!(schedule.due(first.clone(), linked()), "the first tick arms");
-        assert!(!schedule.swept(0), "a clean sweep ends the arming quietly");
+        assert!(
+            !schedule.swept(0, false),
+            "a clean sweep ends the arming quietly"
+        );
         assert!(
             !schedule.due(first.clone(), linked()),
             "nothing changed, nothing to do"
@@ -2381,7 +2517,7 @@ mod tests {
                 schedule.due(next.clone(), linked()),
                 "{what}: the sweep runs on that tick"
             );
-            assert!(!schedule.swept(0));
+            assert!(!schedule.swept(0, false));
             assert!(
                 !schedule.due(next, linked()),
                 "{what}: and once is enough when it is clean"
@@ -2403,15 +2539,15 @@ mod tests {
         let links = |names: &[&str]| ids(names).into_iter().collect::<BTreeSet<_>>();
         let every = CATCH_UP_SWEEP_EVERY as usize;
 
-        // Spend the budget with `c` unlinked and a group waiting on its answer.
+        // Spend the budget on a copy that does not heal, with `c` unlinked.
         let mut schedule = SweepSchedule::default();
         assert!(schedule.due(same.clone(), links(&["b"])));
         for _ in 1..CATCH_UP_SWEEP_BUDGET {
-            assert!(!schedule.swept(1));
+            assert!(!schedule.swept(1, false));
             let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["b"])));
             assert_eq!(next, Some(every));
         }
-        assert!(schedule.swept(1), "the budget is spent");
+        assert!(!schedule.swept(1, false));
         for _ in 0..3 * every {
             assert!(!schedule.due(same.clone(), links(&["b"])), "stood down");
         }
@@ -2432,17 +2568,21 @@ mod tests {
             "armed, and the spacing between sweeps kept"
         );
         for _ in 1..CATCH_UP_SWEEP_BUDGET {
-            assert!(!schedule.swept(1));
+            assert!(!schedule.swept(1, false));
             let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["c"])));
             assert_eq!(next, Some(every));
         }
-        assert!(schedule.swept(1), "a whole budget, spent again");
+        assert!(!schedule.swept(1, false));
+        for _ in 0..3 * every {
+            let due = schedule.due(same.clone(), links(&["c"]));
+            assert!(!due, "a whole budget, spent again");
+        }
 
         // Clean: `c` answered and nothing is left waiting. A link that comes up
         // after that has nothing to answer for.
         let mut schedule = SweepSchedule::default();
         assert!(schedule.due(same.clone(), links(&["b"])));
-        assert!(!schedule.swept(0));
+        assert!(!schedule.swept(0, false));
         for _ in 0..3 * every {
             assert!(
                 !schedule.due(same.clone(), links(&["b", "c"])),
@@ -2452,10 +2592,9 @@ mod tests {
     }
 
     /// An armed sweep that leaves groups pending runs again every
-    /// `CATCH_UP_SWEEP_EVERY` ticks, `CATCH_UP_SWEEP_BUDGET` times in all, and says
-    /// so on the sweep that spends the budget (the driver warns there when this
-    /// node's view is what holds the stamps). It then stands down until its basis
-    /// changes, and a change gives it a whole budget again.
+    /// `CATCH_UP_SWEEP_EVERY` ticks, `CATCH_UP_SWEEP_BUDGET` times in all when what is
+    /// left is copies to heal. It then stands down, quietly, until its basis changes,
+    /// and a change gives it a whole budget again.
     #[test]
     fn an_armed_sweep_repeats_until_clean_or_out_of_budget() {
         use super::{SweepSchedule, CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_EVERY};
@@ -2464,7 +2603,7 @@ mod tests {
 
         assert!(schedule.due(same.clone(), BTreeSet::new()));
         for sweep in 1..CATCH_UP_SWEEP_BUDGET {
-            assert!(!schedule.swept(1), "sweep {sweep} leaves budget");
+            assert!(!schedule.swept(1, false), "sweep {sweep} leaves budget");
             for tick in 0..CATCH_UP_SWEEP_EVERY {
                 assert!(
                     !schedule.due(same.clone(), BTreeSet::new()),
@@ -2476,7 +2615,10 @@ mod tests {
                 "the next sweep is due"
             );
         }
-        assert!(schedule.swept(1), "the last sweep spends the budget");
+        assert!(
+            !schedule.swept(1, false),
+            "the last sweep, and no wait to report"
+        );
         for _ in 0..3 * CATCH_UP_SWEEP_EVERY {
             assert!(!schedule.due(same.clone(), BTreeSet::new()), "stood down");
         }
@@ -2484,18 +2626,133 @@ mod tests {
         // A change re-arms it with a whole budget; a clean sweep ends that early.
         let changed = basis(&[1, 2], 2, &["a"], 0);
         assert!(schedule.due(changed.clone(), BTreeSet::new()));
-        assert!(!schedule.swept(1));
+        assert!(!schedule.swept(1, false));
         for _ in 0..CATCH_UP_SWEEP_EVERY {
             assert!(!schedule.due(changed.clone(), BTreeSet::new()));
         }
         assert!(schedule.due(changed.clone(), BTreeSet::new()));
-        assert!(!schedule.swept(0));
+        assert!(!schedule.swept(0, false));
         for _ in 0..3 * CATCH_UP_SWEEP_EVERY {
             assert!(
                 !schedule.due(changed.clone(), BTreeSet::new()),
                 "clean: nothing left to sweep"
             );
         }
+    }
+
+    /// A sweep whose groups wait for a member's answer does not stand down: the member
+    /// can be linked and answer again without a change in anything the sweep is armed
+    /// on, and the groups stayed unstamped until some unrelated membership event.
+    /// After a budget of sweeps it says so, once, and goes on at the slow cadence for
+    /// as long as the wait lasts. The wait has not used up what is there for copies to
+    /// heal: when it ends that starts whole, at the usual cadence, and then does stand
+    /// down.
+    #[test]
+    fn a_held_sweep_goes_on_past_its_budget_and_says_so_once() {
+        use super::{
+            SweepSchedule, CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_EVERY, CATCH_UP_SWEEP_HELD_EVERY,
+        };
+        let same = basis(&[1, 2], 2, &["a", "b"], 0);
+        let (every, slow) = (
+            CATCH_UP_SWEEP_EVERY as usize,
+            CATCH_UP_SWEEP_HELD_EVERY as usize,
+        );
+        let next = |schedule: &mut SweepSchedule| {
+            (0..=2 * slow).position(|_| schedule.due(same.clone(), BTreeSet::new()))
+        };
+
+        let mut schedule = SweepSchedule::default();
+        assert_eq!(next(&mut schedule), Some(0));
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.swept(1, true));
+            assert_eq!(next(&mut schedule), Some(every));
+        }
+        assert!(schedule.swept(1, true), "the budget is spent: it says so");
+        for _ in 0..3 * CATCH_UP_SWEEP_BUDGET {
+            assert_eq!(next(&mut schedule), Some(slow), "and goes on asking");
+            assert!(!schedule.swept(1, true), "once is enough");
+        }
+
+        // The member answered, and copies are left to heal.
+        assert_eq!(next(&mut schedule), Some(slow));
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.swept(1, false));
+            assert_eq!(next(&mut schedule), Some(every));
+        }
+        assert!(!schedule.swept(1, false));
+        assert_eq!(next(&mut schedule), None, "nothing to wait for: stood down");
+    }
+
+    /// A member that misses an answer now and then must not keep a sweep going for a
+    /// copy that never heals: every sweep makes every member list its keys, and asks
+    /// the owner again. The two counts are apart so that neither renews the other, and
+    /// the sweep stands down after a budget of each at most. Nor is a wait reported
+    /// that was only a missed answer among many that came.
+    #[test]
+    fn a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going() {
+        use super::{SweepSchedule, CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_HELD_EVERY};
+        let same = basis(&[1, 2], 2, &["a", "b"], 0);
+        for one_miss_in in [2, 3, CATCH_UP_SWEEP_BUDGET - 1, CATCH_UP_SWEEP_BUDGET] {
+            let mut schedule = SweepSchedule::default();
+            let (mut sweeps, mut reported) = (0, 0);
+            while (0..=CATCH_UP_SWEEP_HELD_EVERY)
+                .any(|_| schedule.due(same.clone(), BTreeSet::new()))
+            {
+                sweeps += 1;
+                assert!(sweeps < 2 * CATCH_UP_SWEEP_BUDGET, "1 in {one_miss_in}");
+                reported += u32::from(schedule.swept(1, sweeps % one_miss_in == 0));
+            }
+            assert!(sweeps >= CATCH_UP_SWEEP_BUDGET);
+            assert_eq!(reported, 0, "1 in {one_miss_in}");
+        }
+    }
+
+    /// A slow sweep is not a deaf one. A link that comes up brings the next sweep
+    /// back to the usual spacing, no sooner, and a change to the basis runs one on
+    /// that tick; either is a new arming, which says so again if it is spent. A
+    /// sweep that ends clean stops.
+    #[test]
+    fn a_slow_sweep_is_brought_forward_by_a_link_or_a_changed_basis() {
+        use super::{
+            SweepSchedule, CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_EVERY, CATCH_UP_SWEEP_HELD_EVERY,
+        };
+        let same = basis(&[1, 2, 3], 2, &["a", "b", "c"], 0);
+        let changed = basis(&[1, 2], 2, &["a", "b"], 0);
+        let every = CATCH_UP_SWEEP_EVERY as usize;
+        let slow = CATCH_UP_SWEEP_HELD_EVERY as usize;
+        let link = || ids(&["b"]).into_iter().collect::<BTreeSet<_>>();
+        // Spend a budget held, on `with` and `linked`; the sweep is due on entry.
+        let spend =
+            |schedule: &mut SweepSchedule, with: &super::SweepBasis, linked: BTreeSet<NodeId>| {
+                for _ in 1..CATCH_UP_SWEEP_BUDGET {
+                    assert!(!schedule.swept(1, true));
+                    let at = (0..=slow).position(|_| schedule.due(with.clone(), linked.clone()));
+                    assert_eq!(at, Some(every));
+                }
+                assert!(schedule.swept(1, true), "a new arming says so again");
+            };
+
+        let mut schedule = SweepSchedule::default();
+        assert!(schedule.due(same.clone(), BTreeSet::new()));
+        spend(&mut schedule, &same, BTreeSet::new());
+
+        let at = (0..=slow).position(|_| schedule.due(same.clone(), link()));
+        assert_eq!(at, Some(every), "a link came up");
+        spend(&mut schedule, &same, link());
+
+        assert!(schedule.due(changed.clone(), link()), "the basis changed");
+        spend(&mut schedule, &changed, link());
+
+        // A link that comes up just before the next sweep does not put it off.
+        for _ in 0..slow - 1 {
+            assert!(!schedule.due(changed.clone(), BTreeSet::new()));
+        }
+        assert!(!schedule.due(changed.clone(), link()));
+        assert!(schedule.due(changed.clone(), link()));
+
+        assert!(!schedule.swept(0, false));
+        let at = (0..=2 * slow).position(|_| schedule.due(changed.clone(), link()));
+        assert_eq!(at, None, "clean: nothing left to ask for");
     }
 
     /// #1218 at the store, as a resume drives it. A session's record sits on the two
@@ -2687,7 +2944,7 @@ mod tests {
             transport.register(node.clone(), tx);
             serve_replica(transport.clone(), state.clone(), rx, view_of(node));
         }
-        assert!(sweep.sweep(&placement).await > 0);
+        assert!(sweep.sweep(&placement).await.pending > 0);
         let claim = store.claim_session(&client, "alice").await;
         assert!(
             refused(&claim),
@@ -2705,7 +2962,7 @@ mod tests {
                 .collect(),
             0,
         );
-        assert!(sweep.sweep(&placement).await > 0);
+        assert!(sweep.sweep(&placement).await.pending > 0);
         assert_eq!(replicas.lock().unwrap().caught_up_set(group), None);
         assert_eq!(
             store.claim_session(&client, "alice").await.unwrap(),

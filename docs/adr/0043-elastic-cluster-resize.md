@@ -132,6 +132,21 @@ sweep that left groups waiting is also given a new budget when a peer's link com
 member that can now be asked is what it was waiting for, and a budget spent before the
 link arrived was otherwise spent until the next membership event.
 
+A member can also be linked and not answer, being overloaded or wedged, and its recovery
+changes nothing the sweep is armed on. So a sweep whose groups wait does not stand down.
+After 24 such rounds (two to four minutes) it warns once, naming the members that did not
+answer, and goes on asking every 60 driver ticks, about a minute. Rounds that find only
+copies to heal are counted apart, 24 of them, and then the sweep stands down as before: a
+member that misses an answer now and then does not keep it going for a copy that will not
+heal. The members are asked all at once, so a round that some never answer costs one RPC
+timeout (5 s) and not one for each. The sweep runs on the driver, so while a linked member
+stays silent, whatever else the driver does, a lease move included, can be up to 5 s late:
+about every 11 s during the first 24 rounds, as before this change, then about once a
+minute. One wait does not end by asking: a member whose key list exceeds one
+peer frame (16 MiB) cannot send it, which was so before this change. (Amended 2026-12-22:
+as first written, the sweep stood down here too, and without a warning, because the
+warning was judged by links and not by answers.)
+
 What this costs, and what it leaves:
 
 - A joiner vouches later: not before every member has been named to it and, for a first
@@ -166,7 +181,7 @@ What this costs, and what it leaves:
   returns or those members are seen alive, where before this change it stamped once every
   live member had answered. That is deliberate. Such a process cannot tell a member that
   is gone from one it has not heard of yet, and the second is the defect. The driver
-  warns once when a sweep stands down held by the node's view.
+  warns once when a sweep has spent its budget held by the node's view, and goes on asking.
 - Not closed, stamps already on disk. A read trusts a stored stamp that equals the set the
   node computes from its current view, with no roster check. A node restarted with its
   data directory and a partial view can therefore vouch for a copy that went stale while

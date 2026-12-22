@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 460 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 464 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -428,9 +428,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_first_stamp_finds_the_history_once_the_buried_member_answers`
 - `durable_node::tests::a_first_stamp_waits_for_every_committed_member_not_only_the_live_ones`
 - `durable_node::tests::a_founded_factor_is_adopted_and_outlives_a_different_setting`
+- `durable_node::tests::a_held_sweep_goes_on_past_its_budget_and_says_so_once`
 - `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`
+- `durable_node::tests::a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going`
 - `durable_node::tests::a_newcomer_with_a_partial_view_refuses_a_resume_it_cannot_vouch_for`
 - `durable_node::tests::a_persistent_durable_node_restarts_from_its_data_dir`
+- `durable_node::tests::a_slow_sweep_is_brought_forward_by_a_link_or_a_changed_basis`
 - `durable_node::tests::a_stamp_is_cleared_on_leaving_the_set_and_never_revived_by_reentry`
 - `durable_node::tests::a_view_that_is_not_whole_holds_full_catch_ups_and_nothing_else`
 - `durable_node::tests::admit_desired_admits_local_and_reachable_members_only`
@@ -438,6 +441,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::admit_desired_keeps_a_current_voter_through_a_link_blip`
 - `durable_node::tests::an_armed_sweep_repeats_until_clean_or_out_of_budget`
 - `durable_node::tests::current_and_pure_shrink_still_apply_while_the_node_stays_in_the_set`
+- `durable_node::tests::linked_members_that_do_not_answer_are_what_the_sweep_waits_for`
 - `durable_node::tests::single_node_durable_store_bootstraps_and_serves`
 - `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
