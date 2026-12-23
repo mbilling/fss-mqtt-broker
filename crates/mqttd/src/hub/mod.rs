@@ -11329,6 +11329,7 @@ mod tests {
     mod read_back;
     mod remote_group_index;
     mod replay_dup;
+    mod retained_return;
     mod scaling_locality;
     mod scaling_mesh;
     pub(super) mod settle_gate;

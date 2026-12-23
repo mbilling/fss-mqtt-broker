@@ -1642,7 +1642,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1086 test(s)
+## `crates/mqttd/src/lib.rs` — 1088 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2293,6 +2293,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::retain_as_published_preserves_the_retain_flag_only_for_rap_subscribers`
 - `hub::tests::retain_handling_controls_the_replay_at_subscribe`
 - `hub::tests::retained_digest_is_offered_and_a_request_pulls_the_snapshot`
+- `hub::tests::retained_return::a_held_clear_refuses_an_untokened_value`
+- `hub::tests::retained_return::an_untokened_value_yields_to_the_clear_in_the_log_once_it_is_readable`
 - `hub::tests::retained_snapshot_does_not_overwrite_existing`
 - `hub::tests::retained_sys_leftovers_are_purged_at_boot`
 - `hub::tests::scaling_locality::a_fractional_bias_delivers_the_exact_specified_local_schedule`

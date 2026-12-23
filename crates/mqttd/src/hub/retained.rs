@@ -502,7 +502,11 @@ impl Hub {
                 // after the store accepts the value, for the reason in
                 // `apply_retained_update`: a fence with no value behind it is
                 // unrepairable, including by this very path.
-                pending_token = Some(token);
+                //
+                // An untokened value is never recorded at all: `(0, 0)` in the map would
+                // read as "this topic is settled", and the warm would then leave it
+                // standing against a clear in a log that could not be read just now.
+                pending_token = (token != (0, 0)).then_some(token);
             } else if held_value.is_some() || payload.is_empty() {
                 // Gap-fill only (ADR 0014 §3); a tombstone entry has nothing to fill.
                 continue;
@@ -591,8 +595,9 @@ impl Hub {
     ///
     /// * **untokened** (`(0, 0)`, an uncommitted / durable-off cache): gap-fill an
     ///   ABSENT topic only — never overwrite, a tombstone has nothing to fill — and
-    ///   only where no committed record fences the absence (a committed clear stays
-    ///   cleared, issue #87 item 4);
+    ///   only where no committed clear fences the absence: neither one this node holds
+    ///   the token of (all a node that cannot read the topic's log has to go by) nor
+    ///   one in the log (issue #87 item 4);
     /// * a token this process **already applied** must be strictly beaten — an equal
     ///   one is a duplicate;
     /// * against the durable AUTHORITY (no in-memory token — a fresh process) an
@@ -617,6 +622,7 @@ impl Hub {
         if token == (0, 0) {
             return !value_held
                 && !payload_is_empty
+                && !self.retained_tokens.contains_key(topic)
                 && self.durable_retained_authority(topic).await.is_none();
         }
         if let Some(applied) = self.retained_tokens.get(topic).copied() {
