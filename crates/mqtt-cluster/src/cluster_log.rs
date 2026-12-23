@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use mqtt_storage::repl::{DurabilityTier, LogEntry, PendingAppend, ReplError, ReplicatedLog};
 use mqtt_storage::Offset;
 use redb::{Database, Durability, ReadableTable, TableDefinition};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included};
 use std::path::Path;
 use std::sync::Arc;
@@ -2308,6 +2308,135 @@ impl<T: ReplicaTransport> ClusterLog<T> {
 }
 
 impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
+    /// Send `op` to `nodes` at once, this node's own copy included if it is one of them.
+    /// Yields each node's index with whether it accepted.
+    fn send_to(&self, nodes: &[NodeId], op: &ReplOp) -> tokio::task::JoinSet<(usize, bool)> {
+        let mut sends = tokio::task::JoinSet::new();
+        let epoch = self.lease.epoch;
+        for (i, node) in nodes.iter().enumerate() {
+            if *node == self.local {
+                match self.local_ack_split(epoch, op) {
+                    LocalAck::Done(accepted) => sends.spawn(async move { (i, accepted) }),
+                    LocalAck::Pending(rx) => {
+                        sends.spawn(async move { (i, rx.await.unwrap_or(false)) })
+                    }
+                };
+                continue;
+            }
+            let (transport, node, op) = (self.transport.clone(), node.clone(), op.clone());
+            sends.spawn(async move { (i, transport.deliver(&node, epoch, &op).await) });
+        }
+        sends
+    }
+
+    /// Start `key`'s offsets above `floor`, unless it has a record or got past `floor`
+    /// already. A write quorum has the start on disk first, as a truncation up to
+    /// `floor`: a copy that begins above offset 1 without one reads as a copy with a
+    /// hole ([`ReplicaState::complete`]).
+    ///
+    /// Nothing may append to `key` until this returns: the truncation would drop it.
+    ///
+    /// # Errors
+    /// [`ReplError::NoQuorum`]; the key's offsets have not moved then.
+    pub async fn start_above(&self, key: &str, floor: Offset) -> Result<(), ReplError> {
+        {
+            let state = self.state.lock().await;
+            let committed = match state.get(key) {
+                Some(ks) if !ks.entries.is_empty() || ks.pending > 0 => return Ok(()),
+                Some(ks) => ks.committed,
+                None => 0,
+            };
+            if committed >= floor {
+                return Ok(());
+            }
+        }
+        let op = ReplOp::Truncate {
+            key: key.to_string(),
+            up_to: floor,
+        };
+        let mut set = vec![self.local.clone()];
+        set.extend(self.followers.iter().cloned());
+        let mut sends = self.send_to(&set, &op);
+        let mut acks = Tally::default();
+        while !self.quorum.met(acks) {
+            match sends.join_next().await {
+                Some(Ok((0, true))) => acks.add(self.local_in_prefix),
+                Some(Ok((i, true))) => acks.add(self.followers_in_prefix[i - 1]),
+                Some(_) => {}
+                None => return Err(ReplError::NoQuorum),
+            }
+        }
+        sends.detach_all(); // the rest still get theirs
+        let mut state = self.state.lock().await;
+        let ks = state.entry(key.to_string()).or_default();
+        ks.committed = ks.committed.max(floor);
+        ks.truncated = ks.truncated.max(floor);
+        ks.assigned = ks.assigned.max(floor);
+        Ok(())
+    }
+
+    /// Let go of `key`, whose one live record is at `last`, on this node and every one
+    /// of `members`. First each of them confirms, durably, that it dropped everything
+    /// before `last`; only then does the record itself go, without waiting to hear that
+    /// it did. So what a member that misses the second step keeps is the record at
+    /// `last` or a truncation mark, never something older.
+    ///
+    /// `members` are asked whether they are in the replica set or not. One outside it
+    /// can hold a copy from when it was, and come back into the set with it.
+    ///
+    /// Answers `false`, with the record still there, when it is no longer the last one.
+    ///
+    /// # Errors
+    /// [`ReplError::Backend`] naming the members that did not confirm; the record stays.
+    pub async fn retire_on(
+        &self,
+        members: &BTreeSet<NodeId>,
+        key: &str,
+        last: Offset,
+    ) -> Result<bool, ReplError> {
+        let mut nodes: BTreeSet<&NodeId> = members.iter().chain(&self.followers).collect();
+        nodes.insert(&self.local);
+        let nodes: Vec<NodeId> = nodes.into_iter().cloned().collect();
+        let mut sends = self.send_to(
+            &nodes,
+            &ReplOp::Truncate {
+                key: key.to_string(),
+                up_to: last.saturating_sub(1),
+            },
+        );
+        let mut silent: BTreeSet<usize> = (0..nodes.len()).collect();
+        while let Some(answer) = sends.join_next().await {
+            if let Ok((i, true)) = answer {
+                silent.remove(&i);
+            }
+        }
+        if !silent.is_empty() {
+            let silent: Vec<&str> = silent.iter().map(|i| nodes[*i].0.as_ref()).collect();
+            return Err(ReplError::Backend(format!(
+                "{} did not confirm letting go of what came before offset {last}",
+                silent.join(", ")
+            )));
+        }
+        {
+            let mut state = self.state.lock().await;
+            if state
+                .get(key)
+                .is_none_or(|ks| ks.committed != last || ks.pending > 0)
+            {
+                return Ok(false);
+            }
+            state.remove(key);
+        }
+        let mut sends = self.send_to(
+            &nodes,
+            &ReplOp::Remove {
+                key: key.to_string(),
+            },
+        );
+        while sends.join_next().await.is_some() {}
+        Ok(true)
+    }
+
     /// Re-commit a recovered log to a **write quorum** at this owner's epoch
     /// ([ADR 0042](../../../docs/adr/0042-durable-plane-stress-harness.md) T6,
     /// exhibit ②).

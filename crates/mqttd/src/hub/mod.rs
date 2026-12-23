@@ -19244,7 +19244,11 @@ mod tests {
         }
 
         /// Reap a topic's record — tombstone discharge (issue #229).
-        async fn reap(&self, topic: &str) -> Result<(), mqtt_storage::StorageError> {
+        async fn reap(
+            &self,
+            topic: &str,
+            _token: (u64, u64),
+        ) -> Result<(), mqtt_storage::StorageError> {
             self.committed
                 .lock()
                 .unwrap()

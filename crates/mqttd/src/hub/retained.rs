@@ -1469,7 +1469,8 @@ impl Hub {
             let mut failed = false;
             for some in due.chunks(RETAINED_REAPS_AT_ONCE) {
                 let results = futures_util::future::join_all(
-                    some.iter().map(|(topic, _)| durable.reap(topic)),
+                    some.iter()
+                        .map(|(topic, token)| durable.reap(topic, *token)),
                 )
                 .await;
                 for (clear, result) in some.iter().zip(results) {

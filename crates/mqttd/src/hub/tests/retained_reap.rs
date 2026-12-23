@@ -2,18 +2,22 @@
 //! the same topic, only after a digest match that came after the clear, and not in a
 //! tight loop while a member does not answer.
 
+use super::retained_return::{exported, remote_update};
 use super::*;
 use mqtt_storage::retained_log::{DurableRetained, RetainedEntry};
 use mqtt_storage::StorageError;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// A durable keyspace whose answers can be held back and whose removals can be made to
-/// fail.
+/// A durable keyspace whose answers can be held back, whose removals can be made to
+/// fail, and which notices a commit made while a removal is out.
 #[derive(Debug)]
 struct Keyspace {
     log: TestDurableRetained,
-    /// While closed, a `set` that has committed does not answer yet.
+    /// While closed, a `set` that has committed does not answer yet, and nor does a
+    /// `reap` that has removed the record.
     answers: tokio::sync::watch::Receiver<bool>,
+    reaps_out: AtomicUsize,
+    overlaps: AtomicUsize,
     reaps_fail: AtomicBool,
     reaps: AtomicUsize,
 }
@@ -28,6 +32,8 @@ impl DurableRetained for Keyspace {
         props: &AppProps,
         expires_at: Option<u64>,
     ) -> Result<(u64, u64), StorageError> {
+        self.overlaps
+            .fetch_add(self.reaps_out.load(Ordering::SeqCst), Ordering::SeqCst);
         let token = self.log.set(topic, payload, qos, props, expires_at).await;
         let _ = self.answers.clone().wait_for(|open| *open).await;
         token
@@ -45,12 +51,16 @@ impl DurableRetained for Keyspace {
         self.log.topics().await
     }
 
-    async fn reap(&self, topic: &str) -> Result<(), StorageError> {
+    async fn reap(&self, topic: &str, token: (u64, u64)) -> Result<(), StorageError> {
         self.reaps.fetch_add(1, Ordering::SeqCst);
         if self.reaps_fail.load(Ordering::SeqCst) {
             return Err(StorageError::NoQuorum);
         }
-        self.log.reap(topic).await
+        self.reaps_out.fetch_add(1, Ordering::SeqCst);
+        let result = self.log.reap(topic, token).await;
+        let _ = self.answers.clone().wait_for(|open| *open).await;
+        self.reaps_out.fetch_sub(1, Ordering::SeqCst);
+        result
     }
 }
 
@@ -60,6 +70,7 @@ struct Node {
     keyspace: Arc<Keyspace>,
     clock: TestClock,
     answers: tokio::sync::watch::Sender<bool>,
+    cache: FailingRetainedStore,
 }
 
 impl Node {
@@ -74,6 +85,8 @@ impl Node {
                 InMemoryReplicatedLog::new(),
             )),
             answers: gate,
+            reaps_out: AtomicUsize::new(0),
+            overlaps: AtomicUsize::new(0),
             reaps_fail: AtomicBool::new(false),
             reaps: AtomicUsize::new(0),
         });
@@ -82,6 +95,8 @@ impl Node {
             Arc::new(MemorySessionStore::new()),
             Some(placement),
         );
+        let cache = FailingRetainedStore::new();
+        hub.attach_retained_store(Arc::new(cache.clone()));
         hub.attach_durable_retained(keyspace.clone());
         hub.attach_clock(Arc::new(clock.clone()));
         tokio::spawn(hub.run());
@@ -90,6 +105,7 @@ impl Node {
             keyspace,
             clock,
             answers,
+            cache,
         }
     }
 
@@ -151,6 +167,78 @@ async fn a_due_clear_does_not_delete_a_value_whose_commit_is_not_answered_yet() 
     assert_eq!(
         node.record("reap/t").await.map(|e| e.payload).as_deref(),
         Some(b"v2".as_slice())
+    );
+}
+
+/// A value that committed but could not be stored in this node's cache leaves the older
+/// clear as the newest thing the hub holds. Discharging that clear used to delete the
+/// value from the log, the only place that had it. Now it stays, and the next warm
+/// brings it into the cache.
+#[tokio::test(start_paused = true)]
+async fn a_due_clear_does_not_delete_a_value_the_cache_could_not_take() {
+    let node = Node::start(&["hub-test"]);
+    node.retain("reap/t", b"v1");
+    node.retain("reap/t", b"");
+    node.pass(1).await;
+    node.cache.fail_writes();
+    node.retain("reap/t", b"v2");
+    node.pass(1).await;
+    node.cache.heal();
+
+    node.pass(super::super::RETAINED_ANTIENTROPY_EVERY * 2 + 5)
+        .await;
+    assert_eq!(
+        node.record("reap/t").await.map(|e| e.payload).as_deref(),
+        Some(b"v2".as_slice()),
+        "the committed value is still in the log"
+    );
+    assert_eq!(
+        node.cache.held("reap/t").await[0].payload.as_ref(),
+        b"v2",
+        "and the node serves it again"
+    );
+}
+
+/// A removal that is out holds the slot: no commit starts beside it. The log leaves it to
+/// its caller to keep the two apart.
+#[tokio::test(start_paused = true)]
+async fn no_commit_starts_while_a_removal_is_out() {
+    let node = Node::start(&["hub-test"]);
+    node.retain("reap/t", b"v1");
+    node.retain("reap/t", b"");
+    node.pass(1).await;
+    node.answers.send(false).unwrap();
+    node.pass(super::super::RETAINED_ANTIENTROPY_EVERY + 1)
+        .await;
+    assert_eq!(node.keyspace.reaps_out.load(Ordering::SeqCst), 1);
+    node.retain("reap/t", b"v2");
+    node.pass(2).await;
+    assert_eq!(node.record("reap/t").await, None, "v2 waits for the slot");
+
+    node.answers.send(true).unwrap();
+    node.pass(1).await;
+    assert!(node.record("reap/t").await.is_some_and(|e| !e.tombstone));
+    assert_eq!(node.keyspace.overlaps.load(Ordering::SeqCst), 0);
+}
+
+/// A value another node committed, arriving while this node's removal of the older clear
+/// is out, keeps its token: what is let go of afterwards is the clear, not the topic.
+#[tokio::test(start_paused = true)]
+async fn a_value_that_arrives_during_a_removal_keeps_its_token() {
+    let node = Node::start(&["hub-test"]);
+    node.retain("reap/t", b"v1");
+    node.retain("reap/t", b"");
+    node.pass(1).await;
+    node.answers.send(false).unwrap();
+    node.pass(super::super::RETAINED_ANTIENTROPY_EVERY + 1)
+        .await;
+    assert_eq!(node.keyspace.reaps_out.load(Ordering::SeqCst), 1);
+    remote_update(&node.tx, "reap/t", b"v2", 5, 1);
+    node.answers.send(true).unwrap();
+    node.pass(1).await;
+    assert_eq!(
+        exported(&node.tx, "reap/t").await,
+        Some((b"v2".to_vec(), (5, 1)))
     );
 }
 

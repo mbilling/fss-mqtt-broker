@@ -138,17 +138,26 @@ impl<L: ReplicatedLog<Key = String>> ReplicatedRetained<L> {
         Ok(last.and_then(|e| decode_retained(&e.record, e.offset)))
     }
 
-    /// REAP `topic`'s committed record entirely — tombstone discharge (issue #229):
-    /// called only once the cluster has observably converged past a clear, so the
-    /// fence the record provided is no longer needed by anyone. Routed like any
-    /// write (`NotOwner` off the owner). A record that resurfaces from an old
-    /// replica after a reap merely re-arms a redundant fence — harmless by
-    /// construction, never a resurrection.
+    /// REAP the clear `topic` was given at `token` — tombstone discharge (issue #229):
+    /// called only once the cluster has observably converged past it. Routed like any
+    /// write (`NotOwner` off the owner), and like any write not to be overlapped with
+    /// another one for the same topic.
+    ///
+    /// The clear goes through [`ReplicatedLog::retire`], so the topic's tokens keep
+    /// rising after it: a node that missed the clear holds a token below that of
+    /// whatever is retained next. A value committed since the clear, or a later clear,
+    /// is not what was converged past; it stays, and that is no error.
     ///
     /// # Errors
-    /// Storage/routing errors as for any durable write.
-    pub async fn reap(&self, topic: &str) -> Result<(), StorageError> {
-        Ok(self.log.remove(&retained_key(topic)).await?)
+    /// Storage/routing errors as for any durable write, and when a member that still
+    /// counts did not confirm that it holds nothing from before the clear. The clear is
+    /// then still in the log.
+    pub async fn reap(&self, topic: &str, token: (u64, Offset)) -> Result<(), StorageError> {
+        let clear = self.get(topic).await?;
+        if clear.is_some_and(|e| e.tombstone && e.token() == token) {
+            self.log.retire(&retained_key(topic), token.1).await?;
+        }
+        Ok(())
     }
 
     /// Every topic with a committed retained record — values **and** tombstones —
@@ -215,11 +224,12 @@ pub trait DurableRetained: Send + Sync + std::fmt::Debug {
     /// As [`ReplicatedRetained::topics`].
     async fn topics(&self) -> Result<Vec<String>, StorageError>;
 
-    /// Reap `topic`'s record entirely — tombstone discharge (issue #229).
+    /// Reap the clear `topic` was given at `token` — tombstone discharge (issue #229).
+    /// Success means that clear is not in the log; a newer record may be.
     ///
     /// # Errors
     /// As [`ReplicatedRetained::reap`].
-    async fn reap(&self, topic: &str) -> Result<(), StorageError>;
+    async fn reap(&self, topic: &str, token: (u64, Offset)) -> Result<(), StorageError>;
 }
 
 #[async_trait]
@@ -247,8 +257,8 @@ impl<L: ReplicatedLog<Key = String>> DurableRetained for ReplicatedRetained<L> {
         Self::topics(self).await
     }
 
-    async fn reap(&self, topic: &str) -> Result<(), StorageError> {
-        Self::reap(self, topic).await
+    async fn reap(&self, topic: &str, token: (u64, Offset)) -> Result<(), StorageError> {
+        Self::reap(self, topic, token).await
     }
 }
 
@@ -483,6 +493,40 @@ mod tests {
             r.set("t", b"v3", 1, &AppProps::default(), None)
                 .await
                 .unwrap(),
+            (0, 3)
+        );
+    }
+
+    /// A reaped clear leaves no record, and the topic's tokens keep rising past it, also
+    /// over a restart. A value, or a clear other than the one named, is not reaped.
+    #[tokio::test]
+    async fn a_reaped_clear_is_gone_and_the_tokens_go_on() {
+        async fn check(r: &ReplicatedRetained<std::sync::Arc<impl ReplicatedLog<Key = String>>>) {
+            let none = AppProps::default();
+            r.set("t", b"v1", 0, &none, None).await.unwrap();
+            let clear = r.clear("t").await.unwrap();
+            r.reap("t", (0, 1)).await.unwrap();
+            assert_eq!(r.get("t").await.unwrap().unwrap().token(), clear);
+            r.reap("t", clear).await.unwrap();
+            assert_eq!(r.get("t").await.unwrap(), None);
+            assert!(r.topics().await.unwrap().is_empty());
+            r.reap("t", clear).await.unwrap(); // again is no error
+        }
+        let none = AppProps::default();
+        let r = ReplicatedRetained::new(std::sync::Arc::new(InMemoryReplicatedLog::new()));
+        check(&r).await;
+        let value = r.set("t", b"v2", 0, &none, None).await.unwrap();
+        assert_eq!(value, (0, 3));
+        r.reap("t", value).await.unwrap();
+        assert_eq!(r.get("t").await.unwrap().unwrap().payload, b"v2");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.redb");
+        let open =
+            || ReplicatedRetained::new(std::sync::Arc::new(PersistentLog::open(&path).unwrap()));
+        check(&open()).await;
+        assert_eq!(
+            open().set("t", b"v2", 0, &none, None).await.unwrap(),
             (0, 3)
         );
     }

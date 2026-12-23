@@ -234,8 +234,31 @@ pub trait ReplicatedLog: Send + Sync + std::fmt::Debug {
         ))
     }
 
-    /// Remove `key`'s log entirely.
+    /// Remove `key`'s log entirely. Its offsets may start over, and a clustered backend
+    /// sends the removal once, to the replicas it reaches: a copy that missed it is a
+    /// copy of a live log to whoever reads it later. [`retire`](Self::retire) promises
+    /// more.
     async fn remove(&self, key: &Self::Key) -> Result<(), ReplError>;
+
+    /// Let go of `key`'s one live record, the one at `last`, for good:
+    ///
+    /// * a later append to `key` gets an offset above `last`, and
+    /// * on a clustered backend, no member that still counts keeps a record older than
+    ///   `last`. When one of them does not confirm that, this fails and the record stays.
+    ///
+    /// Answers `false`, changing nothing, when `key`'s last record is not at `last`. The
+    /// caller must not append to `key` until this returns.
+    ///
+    /// The default suits a backend with one copy, whose offsets outlive a truncation.
+    async fn retire(&self, key: &Self::Key, last: Offset) -> Result<bool, ReplError> {
+        match self.live_range(key).await? {
+            Some((_, high)) if high == last => {
+                self.truncate_durable(key, last).await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 
     /// Every key this node currently holds a (non-empty) log for. Used to enumerate
     /// sessions after a takeover so a new owner can schedule their expiry (ADR 0009 §3) —
@@ -289,6 +312,10 @@ impl<L: ReplicatedLog + ?Sized> ReplicatedLog for std::sync::Arc<L> {
 
     async fn remove(&self, key: &Self::Key) -> Result<(), ReplError> {
         (**self).remove(key).await
+    }
+
+    async fn retire(&self, key: &Self::Key, last: Offset) -> Result<bool, ReplError> {
+        (**self).retire(key, last).await
     }
 
     async fn keys(&self) -> Result<Vec<Self::Key>, ReplError> {

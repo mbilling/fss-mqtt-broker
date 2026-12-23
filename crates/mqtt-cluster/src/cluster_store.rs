@@ -30,7 +30,7 @@ use crate::cluster_log::{
 use crate::lease::{Epoch, OwnershipLease};
 use crate::lease_raft::{GroupId, RaftNodeId, ReplicationRecord};
 use crate::lease_store::LeaseStore;
-use crate::placement::{group_of_key, Placement};
+use crate::placement::{group_of_key, Placement, NUM_GROUPS};
 use crate::NodeId;
 use async_trait::async_trait;
 use mqtt_storage::repl::{DurabilityTier, LogEntry, PendingAppend, ReplError, ReplicatedLog};
@@ -217,6 +217,10 @@ pub struct GroupRoutedLog<S: LeaseSource, T: ReplicaTransport + Clone + 'static>
     /// whose recovery keeps refusing is named at WARN once a minute, not on every
     /// retry.
     refusals_warned: Mutex<HashMap<(GroupId, RecoveryRefusal), std::time::Instant>>,
+    /// Per group, whose turn it is with the group's [floor](floor_key): to raise it, or
+    /// to start a topic above it. Were the floor raised in between, a second write to
+    /// the topic would start it again above the first and drop that one.
+    floor_turns: Vec<tokio::sync::Mutex<()>>,
 }
 
 /// Why a key's recovery refused (issue #1049). Every one of these is answered
@@ -256,6 +260,41 @@ impl RecoveryRefusal {
     }
 }
 
+/// The kind prefix of a [floor key](floor_key).
+const FLOOR_PREFIX: &str = "f/";
+
+/// The kind prefix of a retained topic's key (`mqtt_storage::retained_log`), whose
+/// offsets are half of the token that orders the topic's values.
+const RETAINED_PREFIX: &str = "r/";
+
+/// Floors are raised in steps of this, so that letting go of many topics writes few of
+/// them. Offsets are 64 bits wide: a topic cleared and let go of once a second uses up
+/// its share in five hundred million years.
+const FLOOR_STEP: Offset = 1024;
+
+/// The key of `group`'s **floor**: the offset below which nothing in the group may start
+/// (ADR 0037 §4). A [retired](ReplicatedLog::retire) key leaves no record of how far its
+/// offsets got, so the group remembers one number for all of them, and a topic with no
+/// record starts above it.
+///
+/// `f/` and the smallest decimal number that hashes into the group, so that it is a key
+/// like any other of the group: recovered, handed over and replicated with the rest.
+/// Part of the stored format. A release that does not know it carries it along.
+fn floor_key(group: GroupId) -> &'static str {
+    static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        let mut keys = BTreeMap::new();
+        let mut slots = (0u64..).map(|n| format!("{FLOOR_PREFIX}{n}"));
+        while (keys.len() as u64) < NUM_GROUPS {
+            if let Some(key) = slots.next() {
+                keys.entry(group_of_key(&key)).or_insert(key);
+            }
+        }
+        keys.into_values().collect()
+    });
+    &keys[usize::try_from(group % NUM_GROUPS).unwrap_or(0)]
+}
+
 /// How often one `(group, refusal)` is warned about.
 const REFUSAL_WARN_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
 
@@ -291,7 +330,68 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             recovering: Mutex::new(HashMap::new()),
             owner_writer: None,
             refusals_warned: Mutex::new(HashMap::new()),
+            floor_turns: (0..NUM_GROUPS)
+                .map(|_| tokio::sync::Mutex::default())
+                .collect(),
         }
+    }
+
+    fn floor_turn(&self, group: GroupId) -> &tokio::sync::Mutex<()> {
+        &self.floor_turns[usize::try_from(group % NUM_GROUPS).unwrap_or(0)]
+    }
+
+    /// `group`'s floor, `0` if it never let go of anything. The record is the number,
+    /// big-endian; anything a later release adds after it is not read.
+    async fn floor(&self, group: GroupId) -> Result<Offset, ReplError> {
+        let key = floor_key(group).to_string();
+        let log = self.log_for_key(&key, false).await?;
+        let Some(last) = log.read(&key, 0, usize::MAX).await?.pop() else {
+            return Ok(0);
+        };
+        last.record
+            .first_chunk()
+            .map(|n| Offset::from_be_bytes(*n))
+            .ok_or_else(|| ReplError::Backend(format!("{key} does not hold a floor")))
+    }
+
+    /// Make `group`'s floor at least `least`. A quorum has it when this returns.
+    async fn raise_floor(&self, group: GroupId, least: Offset) -> Result<(), ReplError> {
+        let _turn = self.floor_turn(group).lock().await;
+        if self.floor(group).await? >= least {
+            return Ok(());
+        }
+        let floor = least.div_ceil(FLOOR_STEP).saturating_mul(FLOOR_STEP);
+        let key = floor_key(group).to_string();
+        let log = self.log_for_key(&key, true).await?;
+        let offset = log.append(&key, floor.to_be_bytes().to_vec()).await?;
+        // The key holds its last value, as a retained topic's does.
+        log.truncate(&key, offset - 1).await
+    }
+
+    /// Hand `record` to `key`'s log. Every append comes through here: a retained topic
+    /// without a record starts above its group's floor.
+    async fn submit(
+        &self,
+        key: &String,
+        record: Vec<u8>,
+        tier: DurabilityTier,
+    ) -> Result<PendingAppend, ReplError> {
+        // `gate_write_floor = true`: the min-replicas write floor (issues #167, #239) is
+        // applied inside `log_for_key`, against the replica set the returned log is built
+        // over and under the same placement-lock acquisition — see the note there for why
+        // a separate pre-check here was a race. It gates EVERY tier: `Local` weakens what
+        // the ack waits for, not which replica sets may accept writes (ADR 0072; the
+        // write floor is an operator safety rail, not a latency knob).
+        let log = self.log_for_key(key, true).await?;
+        if !key.starts_with(RETAINED_PREFIX) || log.live_range(key).await?.is_some() {
+            return Ok(log.submit_tiered(key, record, tier).await);
+        }
+        let group = group_of_key(key);
+        let _turn = self.floor_turn(group).lock().await;
+        let floor = self.floor(group).await?;
+        log.start_above(key, floor).await?;
+        // The offset is given out when this returns; only the wait is left.
+        Ok(log.submit_tiered(key, record, tier).await)
     }
 
     /// Refuse `key`'s recovery for `why` (issue #1049): `NoQuorum`, as always, and a
@@ -930,11 +1030,8 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
     type Key = String;
 
     async fn append(&self, key: &String, record: Vec<u8>) -> Result<Offset, ReplError> {
-        // `gate_write_floor = true`: the min-replicas write floor (issues #167, #239) is
-        // applied inside `log_for_key`, against the replica set the returned log is built
-        // over and under the same placement-lock acquisition — see the note there for why
-        // a separate pre-check here was a race. This is the ONLY caller that gates.
-        self.log_for_key(key, true).await?.append(key, record).await
+        self.append_tiered(key, record, DurabilityTier::Quorum)
+            .await
     }
 
     async fn append_tiered(
@@ -943,14 +1040,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
         record: Vec<u8>,
         tier: DurabilityTier,
     ) -> Result<Offset, ReplError> {
-        // The min-replicas write floor still gates EVERY tier: `Local` weakens
-        // what the ack waits for, not which replica sets are allowed to accept
-        // writes — a group below the floor refuses relaxed publishes too
-        // (ADR 0072; the floor is an operator safety rail, not a latency knob).
-        self.log_for_key(key, true)
-            .await?
-            .append_tiered(key, record, tier)
-            .await
+        self.submit(key, record, tier).await?.await
     }
 
     async fn submit_tiered(
@@ -959,11 +1049,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
         record: Vec<u8>,
         tier: DurabilityTier,
     ) -> PendingAppend {
-        // Two-phase append (ADR 0075), same floor gating as `append_tiered`:
-        // routing and the min-replicas write floor are decided at submit time;
-        // only the durability wait rides in the pending.
-        match self.log_for_key(key, true).await {
-            Ok(log) => log.submit_tiered(key, record, tier).await,
+        // Two-phase append (ADR 0075): routing and both floors are decided at submit
+        // time; only the durability wait rides in the pending.
+        match self.submit(key, record, tier).await {
+            Ok(pending) => pending,
             Err(e) => PendingAppend::ready(Err(e)),
         }
     }
@@ -1001,6 +1090,39 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
         self.log_for_key(key, false).await?.remove(key).await
     }
 
+    async fn retire(&self, key: &String, last: Offset) -> Result<bool, ReplError> {
+        let log = self.log_for_key(key, false).await?;
+        if log
+            .live_range(key)
+            .await?
+            .is_none_or(|(_, high)| high != last)
+        {
+            return Ok(false);
+        }
+        // Everyone the lease group counts: a crashed member leaves it only a while after
+        // gossip has buried it (ADR 0037 §4).
+        let members = {
+            let placement = self
+                .placement
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match placement.durable_roster() {
+                Some((known, 0)) => known.clone(),
+                _ => {
+                    return Err(ReplError::Backend(
+                        "the durable roster is not known, or has a member with no known name"
+                            .into(),
+                    ))
+                }
+            }
+        };
+        // Above `last` itself, and above the one offset after it: a write that failed
+        // can have left its record there, on a member that missed what followed.
+        self.raise_floor(group_of_key(key), last.saturating_add(1))
+            .await?;
+        log.retire_on(&members, key, last).await
+    }
+
     async fn keys(&self) -> Result<Vec<String>, ReplError> {
         // The replicated copies this node holds (ADR 0009 §3): the session metadata a new
         // owner inherited at takeover, and (on a persistent backend) what reopened from
@@ -1029,6 +1151,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
 #[cfg(test)]
 mod tests {
     mod restart;
+    mod retire;
 
     use super::{GroupRoutedLog, LeaseSource};
     use crate::cluster_log::{ReplOp, ReplicaState};

@@ -66,9 +66,9 @@ impl DurableRetained for OwnedElsewhere {
         self.log.topics().await
     }
 
-    async fn reap(&self, topic: &str) -> Result<(), StorageError> {
+    async fn reap(&self, topic: &str, token: (u64, u64)) -> Result<(), StorageError> {
         self.check()?;
-        self.log.reap(topic).await
+        self.log.reap(topic, token).await
     }
 }
 
@@ -83,7 +83,13 @@ fn start_over(durable: Arc<OwnedElsewhere>) -> HubTx {
     tx
 }
 
-fn remote_update(tx: &HubTx, topic: &str, payload: &'static [u8], epoch: u64, offset: u64) {
+pub(super) fn remote_update(
+    tx: &HubTx,
+    topic: &str,
+    payload: &'static [u8],
+    epoch: u64,
+    offset: u64,
+) {
     tx.send(HubCommand::RemoteRetainedUpdate {
         topic: topic.into(),
         payload: Bytes::from_static(payload),
@@ -112,7 +118,7 @@ fn returning_node_offers(tx: &HubTx, topic: &str, payload: &[u8], token: (u64, u
 }
 
 /// What this node's snapshot says of `topic`: `(payload, token)`.
-async fn exported(tx: &HubTx, topic: &str) -> Option<(Vec<u8>, (u64, u64))> {
+pub(super) async fn exported(tx: &HubTx, topic: &str) -> Option<(Vec<u8>, (u64, u64))> {
     static LINKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let link = LINKS.fetch_add(1, Ordering::SeqCst);
     let name = format!("reader-{link}");

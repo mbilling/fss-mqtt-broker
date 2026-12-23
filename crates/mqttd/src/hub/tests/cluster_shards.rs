@@ -299,8 +299,8 @@ impl mqtt_storage::retained_log::DurableRetained for GatedRetained {
         self.inner.topics().await
     }
 
-    async fn reap(&self, topic: &str) -> Result<(), mqtt_storage::StorageError> {
-        self.inner.reap(topic).await
+    async fn reap(&self, topic: &str, token: (u64, u64)) -> Result<(), mqtt_storage::StorageError> {
+        self.inner.reap(topic, token).await
     }
 }
 
