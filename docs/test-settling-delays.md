@@ -55,6 +55,8 @@ caller changes this file and the gate fails until it is regenerated and re-read.
 | `crates/mqttd/src/hub/tests/elision_behind.rs` | `a_write_in_flight_on_t` | `elision-behind-record` | 30ms | helper, 3 call site(s) |
 | `crates/mqttd/src/hub/tests/elision_late_ack.rs` | `pub_ack_after` | `elision-late-puback` | ? | helper, 1 call site(s) |
 | `crates/mqttd/src/hub/tests/elision_late_ack.rs` | `late_pubacks_into_a_shared_group_lose_nothing_a_publisher_was_acked_for` | `elision-late-ack-pacing` | 1ms | in the test itself |
+| `crates/mqttd/src/hub/tests/retained_reap.rs` | `pass` | `retained-reap-ticks` | SESSION_SWEEP_INTERVAL | helper, 32 call site(s) |
+| `crates/mqttd/src/hub/tests/retained_warm.rs` | `get` | `retained-log-read` | READ | helper, 295 call site(s) |
 | `crates/mqttd/src/peer.rs` | `wait_ns` | `peer-write-wait-hold` | ? | helper, 2 call site(s) |
 | `crates/mqttd/src/reload.rs` | `committed_config_never_returns_a_rejected_candidate` | `committed-config-reader-blocks` | 50ms | in the test itself |
 | `crates/mqttd/tests/backup_restore.rs` | `sigusr2_on_a_node_with_no_backup_dir_is_a_no_op_not_a_death` | `sigusr2-default-disposition-is-death` | 600ms | in the test itself |

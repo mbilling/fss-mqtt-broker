@@ -118,6 +118,9 @@ impl Node {
     async fn pass(&self, ticks: u32) {
         for _ in 0..ticks {
             self.clock.advance(1);
+            // SETTLE(retained-reap-ticks): virtual time (`start_paused`). The number of
+            // sweep ticks is the input of these tests: that nothing was removed or
+            // retried within so many ticks is what they check, and has no state to await.
             tokio::time::sleep(super::super::SESSION_SWEEP_INTERVAL).await;
         }
     }

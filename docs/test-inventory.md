@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 464 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 476 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -416,6 +416,18 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::recovery_of_a_truncated_key_continues_offsets_above_the_watermark`
 - `cluster_store::tests::recovery_refuses_a_quorum_of_hollow_replicas`
 - `cluster_store::tests::restart::returning_disk_copy_needs_current_authority_and_recovers_newer_history`
+- `cluster_store::tests::retire::a_first_write_without_a_quorum_does_not_start_the_offsets_over`
+- `cluster_store::tests::retire::a_leftover_of_the_clear_does_not_hide_a_later_value`
+- `cluster_store::tests::retire::a_lost_removal_leaves_no_older_value_behind`
+- `cluster_store::tests::retire::a_member_outside_the_replica_set_lets_go_too`
+- `cluster_store::tests::retire::a_member_that_does_not_answer_keeps_the_record`
+- `cluster_store::tests::retire::a_returning_old_copy_does_not_erase_the_value_retained_since`
+- `cluster_store::tests::retire::a_topic_retained_again_after_its_reap_gets_a_higher_token`
+- `cluster_store::tests::retire::an_unnameable_member_keeps_the_record`
+- `cluster_store::tests::retire::every_floor_key_is_in_its_own_group`
+- `cluster_store::tests::retire::only_the_named_clear_is_let_go_of`
+- `cluster_store::tests::retire::the_floor_applies_to_writes_of_topics_without_a_record_only`
+- `cluster_store::tests::retire::the_floor_is_written_once_for_many_topics`
 - `cluster_store::tests::takeover_recommits_an_adopted_orphan_to_a_write_quorum`
 - `cluster_store::tests::takeover_recovers_a_keys_log_from_the_shared_replica_state`
 - `cluster_store::tests::the_ownership_gate_follows_the_committed_lease_in_both_directions`
@@ -1452,7 +1464,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `value::tests::json_strings_escape_as_jiffy_escapes_them`
 - `value::tests::numbers_compare_across_int_and_float`
 
-## `crates/mqtt-storage/src/lib.rs` — 96 test(s)
+## `crates/mqtt-storage/src/lib.rs` — 97 test(s)
 
 - `app_props::tests::converts_to_and_from_core_properties_losslessly`
 - `app_props::tests::encode_decode_roundtrips_and_fails_closed`
@@ -1515,6 +1527,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `repl::tests::truncate_is_idempotent_and_ignores_stale_offsets`
 - `repl::tests::truncate_removes_up_to_inclusive`
 - `retained_log::tests::a_clear_is_a_versioned_tombstone_not_an_absence`
+- `retained_log::tests::a_reaped_clear_is_gone_and_the_tokens_go_on`
 - `retained_log::tests::a_restart_recovers_the_value_token_and_offset_high_water`
 - `retained_log::tests::a_second_set_compacts_the_key_to_the_last_value`
 - `retained_log::tests::set_then_get_returns_the_value_with_its_token`
@@ -1642,7 +1655,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1088 test(s)
+## `crates/mqttd/src/lib.rs` — 1098 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2293,10 +2306,20 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::retain_as_published_preserves_the_retain_flag_only_for_rap_subscribers`
 - `hub::tests::retain_handling_controls_the_replay_at_subscribe`
 - `hub::tests::retained_digest_is_offered_and_a_request_pulls_the_snapshot`
+- `hub::tests::retained_reap::a_due_clear_does_not_delete_a_value_the_cache_could_not_take`
+- `hub::tests::retained_reap::a_due_clear_does_not_delete_a_value_whose_commit_is_not_answered_yet`
+- `hub::tests::retained_reap::a_due_clear_gets_the_slot_between_back_to_back_commits`
+- `hub::tests::retained_reap::a_match_from_before_the_clear_does_not_discharge_it`
+- `hub::tests::retained_reap::a_removal_that_fails_keeps_the_clear_and_backs_off`
+- `hub::tests::retained_reap::a_value_that_arrives_during_a_removal_keeps_its_token`
+- `hub::tests::retained_reap::no_commit_starts_while_a_removal_is_out`
 - `hub::tests::retained_return::a_held_clear_refuses_an_untokened_value`
 - `hub::tests::retained_return::an_untokened_value_yields_to_the_clear_in_the_log_once_it_is_readable`
 - `hub::tests::retained_snapshot_does_not_overwrite_existing`
 - `hub::tests::retained_sys_leftovers_are_purged_at_boot`
+- `hub::tests::retained_warm::a_clear_is_written_to_the_cache_only_if_the_cache_has_the_topic`
+- `hub::tests::retained_warm::a_restarted_node_reads_the_log_for_many_topics_at_once`
+- `hub::tests::retained_warm::a_snapshot_is_held_against_the_log_for_many_topics_at_once`
 - `hub::tests::scaling_locality::a_fractional_bias_delivers_the_exact_specified_local_schedule`
 - `hub::tests::scaling_locality::bias_0_reproduces_prefer_local_off`
 - `hub::tests::scaling_locality::bias_1000_reproduces_todays_prefer_local`

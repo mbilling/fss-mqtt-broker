@@ -71,6 +71,8 @@ impl DurableRetained for Remote {
     async fn get(&self, topic: &str) -> Result<Option<RetainedEntry>, StorageError> {
         let reads = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
         self.most_reads.fetch_max(reads, Ordering::SeqCst);
+        // SETTLE(retained-log-read): virtual time (`start_paused`). The delay is the
+        // modeled cost of a read that asks the replicas, not a wait for a state.
         tokio::time::sleep(READ).await;
         self.reads.fetch_sub(1, Ordering::SeqCst);
         if topic == UNREADABLE {
