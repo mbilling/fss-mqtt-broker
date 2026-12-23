@@ -287,8 +287,8 @@ impl Hub {
         if ours == (count, hash, value_hash) {
             // The pair has observably converged: the instant the tombstone reap
             // gates on (issue #229).
-            self.retained_digest_matched_at
-                .insert(node.clone(), self.clock.now_epoch_secs());
+            let at = self.next_retained_event();
+            self.retained_digest_matched.insert(node.clone(), at);
             debug!(node = %node.0, topics = count, "retained sets already match; skipping back-fill");
             return;
         }
@@ -527,15 +527,7 @@ impl Hub {
             let tombstone = message.payload.is_empty();
             if self.retained.set(&message).await.is_ok() {
                 if let Some(token) = pending_token {
-                    self.retained_tokens.insert(topic_key.clone(), token);
-                    // Issue #229: same bookkeeping as the fan-out apply.
-                    if tombstone {
-                        self.retained_tombstone_observed_at
-                            .entry(topic_key)
-                            .or_insert_with(|| self.clock.now_epoch_secs());
-                    } else {
-                        self.retained_tombstone_observed_at.remove(&topic_key);
-                    }
+                    self.hold_retained_token(topic_key, token, tombstone);
                 }
                 filled += 1;
                 if value_differs {
@@ -817,7 +809,7 @@ impl Hub {
                 (m, token)
             })
             .collect();
-        for topic in self.retained_tombstone_observed_at.keys() {
+        for topic in self.retained_clears.keys() {
             let token = self.retained_tokens.get(topic).copied();
             out.push((
                 Message {
@@ -946,6 +938,11 @@ impl Hub {
         // or NACKs, so it cannot wait on another node.
         let mut own_blocked = self.retained_handoff.is_some();
         while !self.retained_commit_inflight {
+            // One bounded job per tick at most, so taking the slot ahead of the queues
+            // delays a commit and cannot starve them; behind them it could wait for ever.
+            if !self.retained_reap_due.is_empty() && self.start_retained_reap() {
+                return;
+            }
             let own_ready = !own_blocked && !self.retained_queue.is_empty();
             let routed_ready = !self.retained_routed_queue.is_empty();
             if !own_ready && !routed_ready {
@@ -1344,12 +1341,37 @@ impl Hub {
         }
     }
 
+    /// The next place in the order this hub held clears and saw peers match in. The
+    /// reap asks which of the two came first, and only an order answers that: two
+    /// events of one second share a clock reading, and a clock that steps back puts
+    /// the later event first.
+    fn next_retained_event(&mut self) -> u64 {
+        self.retained_events += 1;
+        self.retained_events
+    }
+
+    /// Record that this node applied `topic` at `token`, a clear or a value. A clear
+    /// starts the discharge wait (issue #229), and a newer clear starts it again; a
+    /// value taking the topic back ends it.
+    fn hold_retained_token(&mut self, topic: String, token: (u64, u64), clear: bool) {
+        self.retained_tokens.insert(topic.clone(), token);
+        if clear {
+            let held = HeldClear {
+                since: self.clock.now_epoch_secs(),
+                event: self.next_retained_event(),
+            };
+            self.retained_clears.insert(topic, held);
+        } else {
+            self.retained_clears.remove(&topic);
+        }
+    }
+
     /// Discharge retained tombstones the cluster has observably converged past
     /// (issue #229) — the growth bound on durable retraction. A tombstone's fence
     /// exists to stop an absent node's pre-clear value from resurrecting; once
     /// every member that could still return has been SEEN converged (its digest
-    /// matched ours after the clear was observed), the fence is discharged: the
-    /// in-memory token drops here, and the topic's group owner also removes the
+    /// matched ours after the clear was held), the fence is discharged: the
+    /// in-memory token drops, and the topic's group owner also removes the
     /// keyspace record. Gated on the durable membership ROSTER (voters and
     /// learners; members this process cannot even name block the reap outright),
     /// never on live gossip. A crashed member stays on the roster only until the
@@ -1357,63 +1379,133 @@ impl Hub {
     /// for as long as the group has no leader. So a member that crashed before the
     /// clear and returns after the reap brings the cleared value back: nothing is
     /// left here to refuse it with. Open; see ADR 0037 §4.
-    /// Each node discharges independently off
-    /// the same signals; a record resurfacing from an old replica after a reap
-    /// merely re-arms a redundant fence. Runs per tick, pay-for-use (no
-    /// tombstones = no work); one full anti-entropy period must also have passed
-    /// so a match instant is never stale-by-construction.
-    pub(super) async fn reap_discharged_tombstones(&mut self) {
-        let Some(durable) = self.durable_retained.clone() else {
+    ///
+    /// Each node discharges independently off the same signals. A topic this node does
+    /// not own is let go here; an owned one goes through
+    /// [`start_retained_reap`](Self::start_retained_reap), because its record goes too.
+    /// Runs per tick, pay-for-use (no tombstones = no work); one full anti-entropy
+    /// period must also have passed, which paces the work and decides nothing.
+    pub(super) fn reap_discharged_tombstones(&mut self) {
+        if self.durable_retained.is_none() {
             return;
-        };
-        let Some((roster, unknown)) = self.placement.as_ref().and_then(|p| {
-            p.read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .durable_roster()
-                .cloned()
-        }) else {
-            return; // the roster has never been pushed: nothing is dischargeable
-        };
-        if unknown > 0 {
-            return; // a member we cannot even name may still hold the value
         }
+        self.retained_reap_backoff = self.retained_reap_backoff.saturating_sub(1);
         let now = self.clock.now_epoch_secs();
         let period = u64::from(RETAINED_ANTIENTROPY_EVERY);
-        let discharged: Vec<String> = self
-            .retained_tombstone_observed_at
-            .iter()
-            .filter(|(_, observed)| now.saturating_sub(**observed) >= period)
-            .filter(|(_, observed)| {
-                roster.iter().filter(|n| **n != self.node_id).all(|n| {
-                    self.retained_digest_matched_at
-                        .get(n)
-                        .is_some_and(|m| m > *observed)
-                })
+        let (owned, others) = {
+            let Some(placement) = self.placement.as_ref() else {
+                return;
+            };
+            let placement = placement
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some((roster, unknown)) = placement.durable_roster() else {
+                return; // the roster has never been pushed: nothing is dischargeable
+            };
+            if *unknown > 0 {
+                return; // a member we cannot even name may still hold the value
+            }
+            // The event every roster member has matched after, or `None` while one has
+            // not matched at all.
+            let matched = roster
+                .iter()
+                .filter(|n| **n != self.node_id)
+                .map(|n| self.retained_digest_matched.get(n).copied())
+                .try_fold(u64::MAX, |least, m| m.map(|m| least.min(m)));
+            let Some(matched) = matched else {
+                return;
+            };
+            self.retained_clears
+                .iter()
+                .filter(|(_, c)| c.event < matched && now.saturating_sub(c.since) >= period)
+                .filter_map(|(t, _)| Some((t.clone(), *self.retained_tokens.get(t)?)))
+                .partition::<Vec<_>, _>(|(t, _)| placement.owner(t) == self.node_id)
+        };
+        for (topic, _) in others {
+            self.forget_clear(&topic);
+        }
+        if self.retained_reap_backoff == 0 && self.retained_reap_due.is_empty() {
+            self.retained_reap_due = owned;
+            self.retained_reap_due.truncate(RETAINED_REAP_BATCH);
+            self.kick_retained_queue();
+        }
+    }
+
+    /// Stop holding `topic`'s clear: its token and its place in the discharge wait.
+    fn forget_clear(&mut self, topic: &str) {
+        self.retained_tokens.remove(topic);
+        self.retained_clears.remove(topic);
+        info!(
+            topic = %topic,
+            "retained tombstone DISCHARGED: every durable-roster member converged \
+             past the clear (issue #229)"
+        );
+    }
+
+    /// Start removing the records of the clears that are due, off the hub loop and in
+    /// the commit slot: a removal beside a commit for the same topic could delete the
+    /// value just committed. Answers whether it took the slot. Completion posts
+    /// [`HubCommand::RetainedReapDone`]; the clears stay held until then.
+    fn start_retained_reap(&mut self) -> bool {
+        let due = std::mem::take(&mut self.retained_reap_due);
+        let Some(durable) = self.durable_retained.clone() else {
+            return false;
+        };
+        // A commit may have taken a topic back since the tick found it due.
+        let due: Vec<(String, (u64, u64))> = due
+            .into_iter()
+            .filter(|(topic, token)| {
+                self.retained_clears.contains_key(topic)
+                    && self.retained_tokens.get(topic) == Some(token)
             })
-            .map(|(t, _)| t.clone())
             .collect();
-        for topic in discharged {
-            let owned = self.placement.as_ref().is_some_and(|p| {
-                p.read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .owner(&topic)
-                    == self.node_id
-            });
-            if owned {
-                if let Err(e) = durable.reap(&topic).await {
-                    // Keep the fence and the clock; the next tick retries.
-                    debug!(topic = %topic, error = %e, "tombstone reap deferred");
-                    continue;
+        if due.is_empty() {
+            return false;
+        }
+        self.retained_commit_inflight = true;
+        let self_tx = self.self_tx.clone();
+        self.spawner().spawn(async move {
+            let mut reaped = Vec::with_capacity(due.len());
+            let mut failed = false;
+            for some in due.chunks(RETAINED_REAPS_AT_ONCE) {
+                let results = futures_util::future::join_all(
+                    some.iter().map(|(topic, _)| durable.reap(topic)),
+                )
+                .await;
+                for (clear, result) in some.iter().zip(results) {
+                    match result {
+                        Ok(()) => reaped.push(clear.clone()),
+                        Err(e) => {
+                            debug!(topic = %clear.0, error = %e, "tombstone reap deferred");
+                            failed = true;
+                        }
+                    }
+                }
+                // What stopped one stops the rest: a member that does not answer costs
+                // each of them its timeout, with every commit waiting for the slot.
+                if failed {
+                    break;
                 }
             }
-            self.retained_tokens.remove(&topic);
-            self.retained_tombstone_observed_at.remove(&topic);
-            info!(
-                topic = %topic,
-                "retained tombstone DISCHARGED: every durable-roster member converged \
-                 past the clear (issue #229)"
-            );
+            let _ = self_tx.send(HubCommand::RetainedReapDone { reaped, failed });
+        });
+        true
+    }
+
+    /// A [reap job](Self::start_retained_reap) ended: let go of the clears whose
+    /// records are gone, unless a newer commit took the topic meanwhile, and give the
+    /// slot back.
+    pub(super) fn retained_reap_done(&mut self, reaped: Vec<(String, (u64, u64))>, failed: bool) {
+        self.retained_commit_inflight = false;
+        for (topic, token) in reaped {
+            if self.retained_tokens.get(&topic) == Some(&token) {
+                self.forget_clear(&topic);
+            }
         }
+        if failed {
+            self.retained_reap_backoff = RETAINED_ANTIENTROPY_EVERY;
+        }
+        self.kick_retained_queue();
     }
 
     /// An empty payload is a committed clear — the cache drops the topic, but the
@@ -1485,16 +1577,7 @@ impl Hub {
             }
             return;
         }
-        self.retained_tokens.insert(topic.to_string(), token);
-        // Tombstone bookkeeping (issue #229): a clear starts the discharge clock;
-        // a value re-taking the topic ends it (the fence is a value token again).
-        if tombstone {
-            self.retained_tombstone_observed_at
-                .entry(topic.to_string())
-                .or_insert_with(|| self.clock.now_epoch_secs());
-        } else {
-            self.retained_tombstone_observed_at.remove(topic);
-        }
+        self.hold_retained_token(topic.to_string(), token, tombstone);
 
         // #87 item 3, delivered WINDOW-SCOPED (#219). Live delivery to an established
         // subscriber is the interest-forward path's job (`forward_to_peers` →

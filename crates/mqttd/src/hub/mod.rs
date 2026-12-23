@@ -179,6 +179,24 @@ const REHOME_CLOSES_PER_TICK: usize = 32;
 /// issue #92: a transient loss must not become a permanent divergence.
 const RETAINED_ANTIENTROPY_EVERY: u32 = 30;
 
+/// How many discharged clears one reap job removes the records of. A tick starts at most
+/// one, so this is also the rate: far above the rate at which one owner commits clears,
+/// which go one at a time.
+const RETAINED_REAP_BATCH: usize = 256;
+
+/// How many of a reap job's removals are in flight at once.
+const RETAINED_REAPS_AT_ONCE: usize = 16;
+
+/// A clear this node holds the token of, waiting to be discharged (issue #229).
+#[derive(Debug, Clone, Copy)]
+struct HeldClear {
+    /// The wall-clock second it was applied: how long to wait at least, no more.
+    since: u64,
+    /// Its place among the clears held and the digest matches seen
+    /// ([`Hub::next_retained_event`]).
+    event: u64,
+}
+
 /// For how many sweep ticks after boot the purge of retained `$SYS/` leftovers (ADR 0084)
 /// looks again for a value it could not act on yet — under durable retained, one whose
 /// group owner this node did not know yet. About a minute; subscribe-time replay skips
@@ -2122,6 +2140,14 @@ pub enum HubCommand {
         /// the committed value warms every cache as usual, and NOTHING is delivered.
         restore: bool,
     },
+    /// **Internal**: the job that removes the records of discharged clears finished
+    /// (issue #229). It ran in the retained commit slot, which this frees.
+    RetainedReapDone {
+        /// The clears whose records are gone, with the tokens they were held at.
+        reaped: Vec<(String, (u64, u64))>,
+        /// Whether a removal failed; that clear stays, and so do those after it.
+        failed: bool,
+    },
     /// ADR 0093 Amendment 5: a retained mutation another shard's publish made, for
     /// shard 0, which commits every retained mutation of the node — one in flight per
     /// node (ADR 0037 §5) — and keeps its tokens. Sent on shard 0's own sender.
@@ -2419,6 +2445,7 @@ impl HubCommand {
             | Self::RemotePublishVerdict { .. }
             | Self::RemoteRetainedCommitAck { .. }
             | Self::RetainedCommitDone { .. }
+            | Self::RetainedReapDone { .. }
             | Self::RetainedDone { .. }
             | Self::DurableFrame { .. }
             | Self::Ping { .. }
@@ -3128,16 +3155,22 @@ pub struct Hub {
     /// through the window's ledger. Empty in the steady state, so the apply path's
     /// cost is one `is_empty()` check.
     retained_windows: FastMap<ClientId, RetainedWindow>,
-    /// Per peer, the wall-clock second our retained digests last MATCHED theirs
-    /// (issue #229): the observable "this pair has converged" instant the tombstone
-    /// reap gates on. Wall clock (the clock seam), not `Instant`, so the gate is
-    /// testable and comparable with tombstone observation times.
-    retained_digest_matched_at: FastMap<NodeId, u64>,
-    /// Per tombstoned topic, the wall-clock second this node first held the clear
-    /// (issue #229). Present exactly while the fence is a tombstone (a re-set value
-    /// discharges the entry); the reap discharges it once every roster member's
-    /// digest has matched since.
-    retained_tombstone_observed_at: HashMap<String, u64>,
+    /// The clears held and the digest matches seen so far, in order: the last number
+    /// [`next_retained_event`](Self::next_retained_event) gave out.
+    retained_events: u64,
+    /// Per peer, the event at which our retained digests last MATCHED (issue #229):
+    /// the observable "this pair has converged" point the tombstone reap gates on.
+    retained_digest_matched: FastMap<NodeId, u64>,
+    /// Per tombstoned topic, when this node came to hold the clear (issue #229).
+    /// Present exactly while the fence is a tombstone (a re-set value discharges the
+    /// entry); the reap discharges it once every roster member's digest has matched
+    /// since.
+    retained_clears: HashMap<String, HeldClear>,
+    /// Clears whose records this owner is about to remove, with the tokens they are
+    /// held at; the next free commit slot takes them.
+    retained_reap_due: Vec<(String, (u64, u64))>,
+    /// Sweep ticks left before another reap is tried, after one that failed.
+    retained_reap_backoff: u32,
     /// Whether any retained value currently held MIGHT carry an expiry deadline
     /// (issue #227) — flipped on when one lands, cleared by the reap scan finding
     /// none. Keeps the per-tick reap pay-for-use: a broker with no expiring
@@ -3895,8 +3928,11 @@ impl Hub {
                 quotas: Quotas::default(),
                 retained_tokens: HashMap::default(),
                 retained_windows: HashMap::default(),
-                retained_digest_matched_at: HashMap::default(),
-                retained_tombstone_observed_at: HashMap::default(),
+                retained_events: 0,
+                retained_digest_matched: HashMap::default(),
+                retained_clears: HashMap::default(),
+                retained_reap_due: Vec::new(),
+                retained_reap_backoff: 0,
                 retained_may_expire: false,
                 reserved_purge_ticks: RESERVED_PURGE_TICKS,
                 retained_queue: VecDeque::new(),
@@ -5454,6 +5490,9 @@ impl Hub {
                     // same stale owner.
                     self.retained_queue.push_front(mutation);
                 }
+            }
+            HubCommand::RetainedReapDone { reaped, failed } => {
+                self.retained_reap_done(reaped, failed);
             }
             HubCommand::RetainedCommitDone {
                 topic,
@@ -8112,8 +8151,8 @@ impl Hub {
         if self.peer_face() && (self.retained_may_expire || self.retained_may_expire_elsewhere()) {
             self.reap_expired_retained().await;
         }
-        if !self.retained_tombstone_observed_at.is_empty() {
-            self.reap_discharged_tombstones().await;
+        if !self.retained_clears.is_empty() {
+            self.reap_discharged_tombstones();
         }
 
         if self.retained_antientropy_tick % RETAINED_ANTIENTROPY_EVERY == 0 && self.peer_face() {
@@ -9477,10 +9516,9 @@ impl Hub {
                 // Held retained tombstones (issue #229): growth here means a
                 // chronically absent roster member or chronic divergence — both
                 // alert-worthy on their own.
-                m.set_retained_tombstones(self.node_gauge(
-                    G::RetainedTombstones,
-                    self.retained_tombstone_observed_at.len(),
-                ));
+                m.set_retained_tombstones(
+                    self.node_gauge(G::RetainedTombstones, self.retained_clears.len()),
+                );
             }
         }
         // Lease-group role/epoch, read from the durable plane's raft metrics (durable mode).
@@ -11329,6 +11367,7 @@ mod tests {
     mod read_back;
     mod remote_group_index;
     mod replay_dup;
+    mod retained_reap;
     mod retained_return;
     mod scaling_locality;
     mod scaling_mesh;
