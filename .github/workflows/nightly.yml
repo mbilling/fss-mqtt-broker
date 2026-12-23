@@ -99,6 +99,12 @@ jobs:
         with:
           key: fips-nightly
       - name: v5 protocol, TLS, and process smoke under fips
+        # `shell: bash` is what makes this step fail when the tests do. A step that
+        # names no shell gets `bash -e`, which takes a pipeline's status from its last
+        # command, so `cargo test … | tail -40` was green from at least 2026-09-18
+        # while a test in `tls` failed and `v5_protocol`, which cargo runs after it,
+        # never ran at all. Named, it is `bash --noprofile --norc -eo pipefail`.
+        shell: bash
         run: |
           cargo test -p mqttd --features fips \
             --test v5_protocol --test tls --test binary_smoke -- --nocapture 2>&1 | tail -40
@@ -183,6 +189,12 @@ jobs:
       # baseline updated with the commit that moved it (the per-PR perf_gate
       # test is the automatic floor; this is the human-read record).
       - name: codec + durable-plane + bridge + routing-copy benches
+        # Criterion writes outside target/. The target/ the cache restores holds each
+        # bench's `base/` directory without its `sample.json`; criterion, finding the
+        # directory, tries to compare against it and logs an ERROR per bench (32 on
+        # 2026-12-15), with no comparison made. The record is BASELINE.md, not last night.
+        env:
+          CRITERION_HOME: ${{ runner.temp }}/criterion
         run: |
           cargo bench -p mqtt-codec --bench codec
           cargo bench -p mqtt-cluster --bench durable_hotpaths
@@ -235,16 +247,28 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
-      # 12 minutes per target. The first corpus dir (gitignored, ephemeral in
-      # CI) is where libFuzzer writes coverage-expanding units; the committed
-      # seed corpus is passed read-only as an additional input. A crash writes a
-      # fuzz/artifacts/ reproducer and fails the job (see SECURITY.md).
+      # The working corpus carries over from one night to the next, so a night starts
+      # from what the nights before it found. Without it every night started from the
+      # committed seeds alone and re-walked the same first minutes; most targets were
+      # still finding new coverage when their 12 minutes ran out. The action saves
+      # only when the job succeeds, so a night that found a crash leaves the cache as
+      # it was.
+      - name: the ${{ matrix.target }} corpus from earlier nights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.crate }}/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      # 12 minutes per target. The first corpus dir (gitignored; kept between nights
+      # by the step above) is where libFuzzer writes coverage-expanding units; the
+      # committed seed corpus is passed read-only as an additional input. A crash
+      # writes a fuzz/artifacts/ reproducer and fails the job (see SECURITY.md).
       - name: fuzz ${{ matrix.target }}
         working-directory: ${{ matrix.crate }}
         run: |
-          # The working corpus dir is gitignored (ephemeral), so it does not
-          # exist in a fresh checkout — and libFuzzer hard-errors on a missing
-          # explicit corpus dir ("The required directory ... does not exist").
+          # The working corpus dir is gitignored, so on a first night (no cache yet)
+          # it does not exist, and libFuzzer hard-errors on a missing explicit corpus
+          # dir ("The required directory ... does not exist").
           mkdir -p fuzz/corpus/${{ matrix.target }}
           # cargo +$FUZZ_TOOLCHAIN (not +nightly): rustup sets RUSTUP_TOOLCHAIN for the
           # inner `cargo build` cargo-fuzz spawns, so the DATED toolchain compiles the
@@ -367,7 +391,9 @@ jobs:
     # The workspace declares 1.97 since wasmtime 50 (1.96 from ADR 0086): wasmtime, the runtime behind the
     # rule engine's jq, needs it, and its minimum moves with its monthly releases
     # (the current stable compiler and the two before it). mqttd-operator links
-    # neither and still declares 1.89, checked on its own.
+    # neither and declares 1.95, checked on its own: kube 5.1 raised its floor
+    # from 1.89, and this job was red every night from that bump (#1230) until
+    # the declared version followed it.
     #
     # It runs nightly rather than per-PR because an MSRV break comes from a
     # dependency bump or a new language feature — rare, and fine to learn about
@@ -387,9 +413,9 @@ jobs:
           - toolchain: "1.97.0"
             args: "--workspace"
             why: "the workspace rust-version"
-          - toolchain: "1.89.0"
+          - toolchain: "1.95.0"
             args: "-p mqttd-operator"
-            why: "mqttd-operator declares 1.89"
+            why: "mqttd-operator declares 1.95"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

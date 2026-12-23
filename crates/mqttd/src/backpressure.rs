@@ -10,7 +10,7 @@
 //!
 //! | structure | bound | mechanism |
 //! |---|---|---|
-//! | flow-control backlog ([`BacklogQueue`]) | [`SubscriberLimits::max_backlog_messages`] + [`max_backlog_bytes`](SubscriberLimits::max_backlog_bytes) | drop-oldest (ADR 0012, unchanged) |
+//! | flow-control backlog ([`BacklogQueue`]) | [`SubscriberLimits::max_backlog_messages`] + [`max_backlog_bytes`](SubscriberLimits::max_backlog_bytes) | on a store that keeps the session's log, an entry the log holds is never evicted: one that does not fit stays in the log and is read back (0041-T19); otherwise drop-oldest (ADR 0012) |
 //! | in-flight window (`Inflight::pending`) | [`SubscriberLimits::max_inflight_messages`] | a pure GATE on the effective outbound Receive Maximum — the surplus diverts into the backlog, nothing is dropped |
 //! | outbound socket channel (`Outbound`) | [`SubscriberLimits::max_outbound_bytes`] | shed `QoS` 0 only, at the existing gate site (#123) |
 //!
@@ -198,6 +198,34 @@ impl BacklogEntry {
 pub struct BacklogQueue {
     q: VecDeque<BacklogEntry>,
     bytes: usize,
+    /// Resident entries with a log offset: the ones the session's log also holds.
+    logged: usize,
+}
+
+/// What [`BacklogQueue::push_back_keeping_logged`] did with an entry (0041-T19).
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // returned once per push and matched at once; a box
+                                     // would allocate on every refusal of a read-back
+pub enum Pushed {
+    /// Admitted. The entries evicted to make room, oldest first, with the bound that
+    /// evicted each; none of them has a log offset.
+    Admitted(Vec<(BacklogEntry, BacklogBound)>),
+    /// Not admitted, and nothing evicted: making room would have meant evicting an entry
+    /// the session's log holds, or the entry itself has a log offset and does not fit.
+    /// The bound is the one it would have passed.
+    Refused(BacklogEntry, BacklogBound),
+}
+
+impl Pushed {
+    /// The evicted entries of an admitted push; empty for a refusal.
+    #[cfg(test)]
+    #[must_use]
+    pub fn evicted(self) -> Vec<(BacklogEntry, BacklogBound)> {
+        match self {
+            Self::Admitted(evicted) => evicted,
+            Self::Refused(..) => Vec::new(),
+        }
+    }
 }
 
 impl BacklogQueue {
@@ -219,15 +247,10 @@ impl BacklogQueue {
         entry: BacklogEntry,
         limits: &SubscriberLimits,
     ) -> Vec<(BacklogEntry, BacklogBound)> {
-        self.bytes += entry.accounted_bytes();
-        self.q.push_back(entry);
+        self.push_back_unchecked(entry);
         let mut evicted = Vec::new();
         while self.q.len() > 1 {
-            let bound = if self.q.len() > limits.max_backlog_messages {
-                BacklogBound::Messages
-            } else if limits.max_backlog_bytes.is_some_and(|c| self.bytes > c) {
-                BacklogBound::Bytes
-            } else {
+            let Some(bound) = over(limits, self.q.len(), self.bytes) else {
                 break;
             };
             match self.pop_front() {
@@ -236,6 +259,90 @@ impl BacklogQueue {
             }
         }
         evicted
+    }
+
+    /// Append `entry` for a session whose log holds every entry that has an offset
+    /// (0041-T19): such an entry is never evicted, because it can be read back from the
+    /// log instead of being lost.
+    ///
+    /// - An empty queue, or an entry that fits both bounds, is admitted.
+    /// - An entry WITH an offset that does not fit is refused, and the caller leaves it in
+    ///   the log to be read back. The one exception is a queue holding no entry with an
+    ///   offset: the entry is admitted past the bound, so the oldest message still owed
+    ///   always has a slot and a read-back always moves (at most one such overshoot,
+    ///   because the next entry with an offset finds this one).
+    /// - An entry WITHOUT an offset evicts from the front exactly as
+    ///   [`push_back_capped`](Self::push_back_capped) would, provided none of the
+    ///   entries that would go has an offset. Otherwise it is refused and nothing is
+    ///   evicted: the newest message, which has no other copy, is shed rather than an
+    ///   older one that has.
+    pub fn push_back_keeping_logged(
+        &mut self,
+        entry: BacklogEntry,
+        limits: &SubscriberLimits,
+    ) -> Pushed {
+        let (len, bytes) = (self.q.len() + 1, self.bytes + entry.accounted_bytes());
+        let Some(first_bound) = over(limits, len, bytes).filter(|_| !self.q.is_empty()) else {
+            self.push_back_unchecked(entry);
+            return Pushed::Admitted(Vec::new());
+        };
+        if entry.offset.is_some() {
+            if self.logged == 0 {
+                self.push_back_unchecked(entry);
+                return Pushed::Admitted(Vec::new());
+            }
+            return Pushed::Refused(entry, first_bound);
+        }
+        // Walk the front the way the eviction loop would, and refuse if it would reach
+        // an entry the log holds. O(entries evicted).
+        let (mut len, mut bytes) = (len, bytes);
+        for front in &self.q {
+            if len <= 1 {
+                break;
+            }
+            let Some(bound) = over(limits, len, bytes) else {
+                break;
+            };
+            if front.offset.is_some() {
+                return Pushed::Refused(entry, bound);
+            }
+            len -= 1;
+            bytes -= front.accounted_bytes();
+        }
+        let evicted = self.push_back_capped(entry, limits);
+        debug_assert!(
+            evicted.iter().all(|(e, _)| e.offset.is_none()),
+            "an entry the session's log holds was evicted"
+        );
+        Pushed::Admitted(evicted)
+    }
+
+    /// Whether the next entry, however small, would pass a bound: a delivery now would
+    /// evict the oldest entry, be refused, or — for a session whose log holds it — be
+    /// left in the log to be read back. Never for an empty queue, which admits any entry
+    /// (the forward-progress rule of [`push_back_capped`](Self::push_back_capped)).
+    #[must_use]
+    pub fn at_bound(&self, limits: &SubscriberLimits) -> bool {
+        !self.q.is_empty() && over(limits, self.q.len() + 1, self.bytes + ENTRY_OVERHEAD).is_some()
+    }
+
+    /// Append without checking a bound.
+    fn push_back_unchecked(&mut self, entry: BacklogEntry) {
+        self.bytes += entry.accounted_bytes();
+        self.logged += usize::from(entry.offset.is_some());
+        self.q.push_back(entry);
+    }
+
+    /// Remove every entry with a log offset, keeping the order of the rest, and return
+    /// how many went. For an attach that replaces a connection without its detach: those
+    /// entries are still owed, and the new connection's replay reads them from the log
+    /// again, so keeping them as well would send them twice.
+    pub fn retain_unlogged(&mut self) -> usize {
+        let before = self.q.len();
+        self.q.retain(|e| e.offset.is_none());
+        self.bytes = self.q.iter().map(BacklogEntry::accounted_bytes).sum();
+        self.logged = 0;
+        before - self.q.len()
     }
 
     /// Return an ALREADY-ADMITTED delivery to the front, without evicting anything.
@@ -248,6 +355,7 @@ impl BacklogQueue {
     /// single-flight.
     pub fn push_front_admitted(&mut self, entry: BacklogEntry) {
         self.bytes += entry.accounted_bytes();
+        self.logged += usize::from(entry.offset.is_some());
         self.q.push_front(entry);
     }
 
@@ -255,6 +363,7 @@ impl BacklogQueue {
     pub fn pop_front(&mut self) -> Option<BacklogEntry> {
         let entry = self.q.pop_front()?;
         self.bytes -= entry.accounted_bytes();
+        self.logged -= usize::from(entry.offset.is_some());
         Some(entry)
     }
 
@@ -262,6 +371,7 @@ impl BacklogQueue {
     /// spill).
     pub fn drain_all(&mut self) -> Vec<BacklogEntry> {
         self.bytes = 0;
+        self.logged = 0;
         self.q.drain(..).collect()
     }
 
@@ -306,6 +416,28 @@ impl BacklogQueue {
     pub fn recomputed_bytes(&self) -> usize {
         self.q.iter().map(BacklogEntry::accounted_bytes).sum()
     }
+
+    /// The count of entries with an offset, and the same recounted from the queue.
+    #[cfg(test)]
+    #[must_use]
+    pub fn logged_and_recount(&self) -> (usize, usize) {
+        (
+            self.logged,
+            self.q.iter().filter(|e| e.offset.is_some()).count(),
+        )
+    }
+}
+
+/// The bound a queue of `len` entries and `bytes` accounted bytes passes, if any, in the
+/// order the eviction loop checks them.
+fn over(limits: &SubscriberLimits, len: usize, bytes: usize) -> Option<BacklogBound> {
+    if len > limits.max_backlog_messages {
+        Some(BacklogBound::Messages)
+    } else if limits.max_backlog_bytes.is_some_and(|c| bytes > c) {
+        Some(BacklogBound::Bytes)
+    } else {
+        None
+    }
 }
 
 /// A message's accounted size: the per-entry envelope plus every variable-length,
@@ -345,8 +477,8 @@ pub fn packet_bytes(p: &Packet) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        message_bytes, packet_bytes, BacklogBound, BacklogEntry, BacklogQueue, SubscriberLimits,
-        DEFAULT_MAX_BACKLOG_MESSAGES, ENTRY_OVERHEAD,
+        message_bytes, packet_bytes, BacklogBound, BacklogEntry, BacklogQueue, Pushed,
+        SubscriberLimits, DEFAULT_MAX_BACKLOG_MESSAGES, ENTRY_OVERHEAD,
     };
     use bytes::Bytes;
     use mqtt_codec::{Packet, QoS};
@@ -407,6 +539,43 @@ mod tests {
         // Drop-oldest: the survivors are the NEWEST 8, still in FIFO order.
         assert_eq!(q.front().unwrap().message.topic, "t32");
         assert_eq!(q.back().unwrap().message.topic, "t39");
+    }
+
+    /// `at_bound` answers whether the next entry, however small, would pass a bound — by
+    /// count, or by bytes with the smallest entry's envelope — and never for an empty
+    /// queue, which admits anything. The `$share` deal reads it to pass the turn of a
+    /// member whose next delivery would evict, be refused or wait in its log
+    /// (ADR 0041, 0041-T22).
+    #[test]
+    fn at_bound_means_the_smallest_next_entry_would_pass_a_bound() {
+        let mut q = BacklogQueue::default();
+        let by_count = limits(2, None);
+        assert!(!q.at_bound(&by_count), "an empty queue admits anything");
+        let _ = q.push_back_capped(entry("a", 512), &by_count);
+        assert!(!q.at_bound(&by_count), "one of two");
+        let _ = q.push_back_capped(entry("b", 512), &by_count);
+        assert!(q.at_bound(&by_count), "two of two: a third would evict");
+
+        let by_bytes = limits(DEFAULT_MAX_BACKLOG_MESSAGES, Some(1024 + ENTRY_OVERHEAD));
+        let mut q = BacklogQueue::default();
+        let _ = q.push_back_capped(entry("a", 1024), &by_bytes);
+        assert!(
+            !q.at_bound(&by_bytes),
+            "room for exactly the smallest entry is room"
+        );
+        let mut q = BacklogQueue::default();
+        let _ = q.push_back_capped(entry("a", 1025), &by_bytes);
+        assert!(
+            q.at_bound(&by_bytes),
+            "one byte short of the smallest entry is no room"
+        );
+        let solo = limits(DEFAULT_MAX_BACKLOG_MESSAGES, Some(4096));
+        let mut q = BacklogQueue::default();
+        let _ = q.push_back_capped(entry("big", 8192), &solo);
+        assert!(
+            q.at_bound(&solo),
+            "an entry admitted past the byte bound leaves the queue at it"
+        );
     }
 
     /// The count bound still bites when IT is the tighter one — the byte cap is an
@@ -634,5 +803,170 @@ mod tests {
             "the RAM definition and the wire definition must agree on EVERY forwardable \
              property, or a cap sized from one fires at the wrong size on the other"
         );
+    }
+
+    /// An entry the session's log holds, at `offset`.
+    fn logged(topic: &str, want: usize, offset: u64) -> BacklogEntry {
+        BacklogEntry::new(sized(topic, want), false, None, Some(offset))
+    }
+
+    fn topics(q: &mut BacklogQueue) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(e) = q.pop_front() {
+            out.push(e.message.topic);
+        }
+        out
+    }
+
+    fn assert_exact(q: &BacklogQueue) {
+        assert_eq!(q.bytes(), q.recomputed_bytes(), "the byte total drifted");
+        let (logged, recount) = q.logged_and_recount();
+        assert_eq!(logged, recount, "the logged count drifted");
+    }
+
+    /// 0041-T19: a durable session's backlog never evicts what its log holds. At the
+    /// count bound neither a new entry without an offset nor one with an offset makes
+    /// room by evicting one; both are refused, and nothing moves.
+    #[test]
+    fn an_entry_the_log_holds_is_never_evicted() {
+        let lim = limits(3, None);
+        let mut q = BacklogQueue::default();
+        for o in 1..=3 {
+            assert!(matches!(
+                q.push_back_keeping_logged(logged(&format!("l{o}"), 300, o), &lim),
+                Pushed::Admitted(ref e) if e.is_empty()
+            ));
+        }
+        match q.push_back_keeping_logged(entry("live", 300), &lim) {
+            Pushed::Refused(e, bound) => {
+                assert_eq!(e.message.topic, "live");
+                assert_eq!(bound, BacklogBound::Messages);
+            }
+            Pushed::Admitted(_) => panic!("an entry without an offset evicted a logged one"),
+        }
+        assert!(matches!(
+            q.push_back_keeping_logged(logged("l4", 300, 4), &lim),
+            Pushed::Refused(_, BacklogBound::Messages)
+        ));
+        assert_eq!(q.len(), 3);
+        assert_exact(&q);
+        assert_eq!(topics(&mut q), ["l1", "l2", "l3"]);
+    }
+
+    /// An entry without an offset still makes room, but only from entries without one,
+    /// and all or nothing: room that would reach a logged entry is not made at all.
+    #[test]
+    fn an_entry_without_an_offset_makes_room_only_from_entries_without_one() {
+        let lim = limits(3, None);
+        let mut q = BacklogQueue::default();
+        q.push_back_keeping_logged(entry("a", 300), &lim);
+        q.push_back_keeping_logged(logged("b", 300, 1), &lim);
+        q.push_back_keeping_logged(entry("c", 300), &lim);
+        let evicted = q.push_back_keeping_logged(entry("d", 300), &lim).evicted();
+        assert_eq!(
+            evicted
+                .iter()
+                .map(|(e, _)| e.message.topic.as_str())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert!(matches!(
+            q.push_back_keeping_logged(entry("e", 300), &lim),
+            Pushed::Refused(..)
+        ));
+        assert_exact(&q);
+        assert_eq!(topics(&mut q), ["b", "c", "d"]);
+
+        // The byte bound: two fronts without an offset go together; when the room needed
+        // reaches a logged entry, neither goes.
+        let lim = limits(DEFAULT_MAX_BACKLOG_MESSAGES, Some(1200));
+        let mut q = BacklogQueue::default();
+        q.push_back_keeping_logged(entry("x", 300), &lim);
+        q.push_back_keeping_logged(entry("y", 300), &lim);
+        q.push_back_keeping_logged(logged("z", 300, 1), &lim);
+        let evicted = q.push_back_keeping_logged(entry("w", 900), &lim).evicted();
+        assert_eq!(evicted.len(), 2, "x and y make room together");
+        assert!(evicted.iter().all(|(_, b)| *b == BacklogBound::Bytes));
+        assert_exact(&q);
+        assert!(matches!(
+            q.push_back_keeping_logged(entry("v", 300), &lim),
+            Pushed::Refused(_, BacklogBound::Bytes)
+        ));
+        assert_exact(&q);
+        assert_eq!(topics(&mut q), ["z", "w"]);
+    }
+
+    /// The forward-progress rule: a queue full of entries without an offset still admits
+    /// one logged entry past the bound, so a read-back always moves. Only one.
+    #[test]
+    fn a_backlog_of_only_unlogged_entries_admits_one_logged_entry_past_the_bound() {
+        let lim = limits(2, None);
+        let mut q = BacklogQueue::default();
+        q.push_back_keeping_logged(entry("a", 300), &lim);
+        q.push_back_keeping_logged(entry("b", 300), &lim);
+        assert!(matches!(
+            q.push_back_keeping_logged(logged("one", 300, 1), &lim),
+            Pushed::Admitted(ref e) if e.is_empty()
+        ));
+        assert_eq!(q.len(), 3, "admitted past the bound, nothing evicted");
+        assert!(matches!(
+            q.push_back_keeping_logged(logged("two", 300, 2), &lim),
+            Pushed::Refused(..)
+        ));
+        let evicted = q.push_back_keeping_logged(entry("c", 300), &lim).evicted();
+        assert_eq!(evicted.len(), 2, "a and b make room");
+        assert_exact(&q);
+        assert_eq!(topics(&mut q), ["one", "c"]);
+    }
+
+    /// An empty backlog admits a logged entry whatever its size: otherwise every page
+    /// of a read-back would refuse its first entry and be read again forever.
+    #[test]
+    fn an_empty_backlog_admits_an_entry_with_an_offset_whatever_its_size() {
+        let lim = limits(DEFAULT_MAX_BACKLOG_MESSAGES, Some(4 * 1024));
+        let mut q = BacklogQueue::default();
+        assert!(matches!(
+            q.push_back_keeping_logged(logged("huge", 64 * 1024, 7), &lim),
+            Pushed::Admitted(ref e) if e.is_empty()
+        ));
+        assert_eq!(q.len(), 1);
+        assert_exact(&q);
+    }
+
+    /// The other rule is unchanged: `push_back_capped`, for a session with nothing to
+    /// read back from, still drops its oldest, offsets and all.
+    #[test]
+    fn with_nothing_to_read_back_from_the_queue_still_drops_its_oldest() {
+        let lim = limits(2, None);
+        let mut q = BacklogQueue::default();
+        q.push_back_capped(logged("a", 300, 1), &lim);
+        q.push_back_capped(logged("b", 300, 2), &lim);
+        let evicted = q.push_back_capped(logged("c", 300, 3), &lim);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0.offset, Some(1));
+        assert_exact(&q);
+    }
+
+    /// The logged count is exact after every mutator.
+    #[test]
+    fn logged_count_stays_exact_across_every_mutator() {
+        let lim = limits(4, None);
+        let mut q = BacklogQueue::default();
+        q.push_back_keeping_logged(logged("a", 300, 1), &lim);
+        q.push_back_keeping_logged(entry("b", 300), &lim);
+        q.push_back_capped(logged("c", 300, 2), &lim);
+        assert_exact(&q);
+        q.push_front_admitted(logged("front", 300, 9));
+        assert_exact(&q);
+        let _ = q.pop_front();
+        assert_exact(&q);
+        assert_eq!(q.retain_unlogged(), 2, "a and c have offsets");
+        assert_exact(&q);
+        assert_eq!(q.len(), 1);
+        q.push_back_keeping_logged(logged("d", 300, 3), &lim);
+        assert_exact(&q);
+        let _ = q.drain_all();
+        assert_exact(&q);
+        assert_eq!(q.logged_and_recount(), (0, 0));
     }
 }

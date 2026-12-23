@@ -171,6 +171,12 @@ pub struct Placement {
     /// bootstrap) falls back to the HRW owner, so behaviour is unchanged until the
     /// driver has a committed lease to report.
     lease_owners: BTreeMap<GroupId, NodeId>,
+    /// The epoch of each group's committed lease, pushed with
+    /// [`lease_owners`](Self::lease_owners). A lease's epoch is minted only when the
+    /// group is assigned, never on renewal, so an unchanged epoch means nobody else held
+    /// the group in between. The hub reads it to decide whether its memory of a
+    /// session's sends still holds (issue #1058).
+    lease_epochs: BTreeMap<GroupId, u64>,
     /// Each peer's inter-node (peer-link) address, so the owner of a session can
     /// be reached for session relocation (ADR 0005).
     addrs: BTreeMap<NodeId, String>,
@@ -183,11 +189,14 @@ pub struct Placement {
     domains: BTreeMap<NodeId, String>,
     /// The durable raft membership roster (issue #229): every node the lease
     /// consensus still counts — voters AND learners — as `(known ids, unmappable
-    /// count)`. A CRASHED node stays on it (it may return holding pre-clear
-    /// retained state); a DECOMMISSIONED node left it deliberately. `None` until
-    /// the reconcile driver first pushes it. The tombstone reap gates on this
-    /// roster, never on live gossip membership, exactly because gossip forgets
-    /// the absent.
+    /// count)`. A CRASHED node stays on it only until the lease leader's reconcile
+    /// drops it, a few ticks after the leader's gossip buries it; while the group
+    /// has no leader it stays. A DECOMMISSIONED node leaves the same way. `None`
+    /// until the reconcile driver first pushes it. The tombstone reap gates on
+    /// this roster, never on live gossip membership. This comment used to say
+    /// that a crashed node stays on the roster because it may return holding
+    /// pre-clear retained state; `MembershipReconciler` drops it, so the reap is
+    /// NOT safe against a crashed node that returns after it (ADR 0037 §4).
     durable_roster: Option<(BTreeSet<NodeId>, usize)>,
     /// The policy behind the smallest replica set a durable append may commit on
     /// (issue #167, defaulted ON in issue #239). Replica sets truncate to
@@ -300,6 +309,7 @@ impl Placement {
             eligible,
             voters: BTreeSet::new(),
             lease_owners: BTreeMap::new(),
+            lease_epochs: BTreeMap::new(),
             addrs: BTreeMap::new(),
             local_domain: None,
             domains: BTreeMap::new(),
@@ -471,6 +481,38 @@ impl Placement {
         self.durable_roster.as_ref()
     }
 
+    /// Whether this node can name every member the lease group counts as of the
+    /// membership this node has applied, itself included (issue #1218). A member
+    /// admitted after that is not on the roster yet (ADR 0043 §1, not closed).
+    ///
+    /// Membership can reach a node piecemeal. A seed's join reply is a shortcut: it
+    /// can be lost in part, it is cut off at its bound, and a seed on an older
+    /// release names six members; gossip then fills the view over seconds. Until
+    /// then "every member I know of" is not "every member", and what follows from the first
+    /// (nobody holds a key I lack) does not follow for the second. The committed
+    /// roster is the list a view is held against, and it cannot vouch for a view
+    /// while it is
+    ///
+    /// - not pushed yet;
+    /// - without this node: it predates this node's admission, so it says nothing
+    ///   about who was a member when this node came in (#755);
+    /// - counting a member this node has never observed: that member may hold
+    ///   history nobody this node has heard from holds.
+    ///
+    /// A member that died after this process observed it stays named for as long as
+    /// the process runs, so it does not hold this back. One this process never
+    /// observed does, until it is seen alive or the lease leader's reconcile drops
+    /// it from the group, which it does a few ticks after gossip buries a member.
+    /// That needs a leader: in a lease group that has lost its majority, a process
+    /// that starts cannot name the members that are gone, and this stays false
+    /// until the majority returns or they are seen alive.
+    #[must_use]
+    pub fn observes_whole_roster(&self) -> bool {
+        self.durable_roster
+            .as_ref()
+            .is_some_and(|(known, unknown)| *unknown == 0 && known.contains(&self.local))
+    }
+
     /// Record a change that can move a group's COMMITTED owner (or this node's ability to
     /// route to it). The single bump site for both versions, so the broader
     /// `ring_version` — the replica-set memo's invalidation key —
@@ -601,6 +643,21 @@ impl Placement {
             self.note_ownership_change();
         }
         self.lease_owners = owners;
+    }
+
+    /// Replace the committed lease epochs, `group -> epoch`, pushed by the durable driver
+    /// with [`set_lease_owners`](Self::set_lease_owners). They move no ownership, so the
+    /// [`ownership_epoch`](Self::ownership_epoch) stays where the owner map put it.
+    pub fn set_lease_epochs(&mut self, epochs: BTreeMap<GroupId, u64>) {
+        self.lease_epochs = epochs;
+    }
+
+    /// The epoch of the committed lease on `client`'s group, if the group has one
+    /// (issue #1058). It changes exactly when the group is assigned again, whichever
+    /// node gets it.
+    #[must_use]
+    pub fn session_lease_epoch(&self, client: &str) -> Option<u64> {
+        self.lease_epochs.get(&group_of(client)).copied()
     }
 
     /// A monotone version of COMMITTED group ownership: it changes only when a committed
@@ -850,9 +907,11 @@ impl Placement {
     }
 
     /// The cluster size this node knows it belongs to: the durable raft roster when one
-    /// has been pushed (quorum-committed, so it cannot shrink while a majority is down,
-    /// and it shrinks on a consented decommission), else the high-water observed
-    /// membership. Never follows liveness down. Shared by the derived write floor
+    /// has been pushed (quorum-committed, so it cannot shrink while a majority is down;
+    /// it shrinks on a consented decommission and when the lease leader drops a member
+    /// its gossip has buried), else the high-water observed membership. It does not
+    /// follow liveness down by itself: with a leader, a buried member leaves it a few
+    /// ticks later; without one, nobody does. Shared by the derived write floor
     /// ([`min_replicas`](Self::min_replicas)) and the replication factor a group can be
     /// held to ([`replication_health`](Self::replication_health)).
     fn membership_witness(&self) -> usize {
@@ -1904,6 +1963,31 @@ mod tests {
         let hard = Placement::new(node("a"), DEFAULT_REPLICAS).with_min_replicas(3);
         assert_eq!(hard.min_replicas(), 3, "an absolute floor stays absolute");
         assert!(!hard.write_floor_is_derived());
+    }
+
+    /// #1218: a view can stand for the membership only when the committed roster
+    /// has been pushed, names this node, and counts nobody this node cannot name.
+    #[test]
+    fn a_view_covers_the_roster_only_when_it_names_every_member_and_this_node() {
+        use std::collections::BTreeSet;
+        let roster = |ids: &[&str]| ids.iter().map(|i| node(i)).collect::<BTreeSet<_>>();
+        let mut p = Placement::new(node("a"), 2);
+        assert!(!p.observes_whole_roster(), "no roster pushed yet");
+        // The uninitialised lease group's roster: nobody, this node included.
+        p.set_durable_roster(BTreeSet::new(), 0);
+        assert!(!p.observes_whole_roster());
+        // A roster from before this node was admitted.
+        p.set_durable_roster(roster(&["b", "c"]), 0);
+        assert!(!p.observes_whole_roster());
+        // Admitted, with one member this node has not observed.
+        p.set_durable_roster(roster(&["a", "b"]), 1);
+        assert!(!p.observes_whole_roster());
+        // Every member named.
+        p.set_durable_roster(roster(&["a", "b", "c"]), 0);
+        assert!(p.observes_whole_roster());
+        // A founder alone is its own whole roster.
+        p.set_durable_roster(roster(&["a"]), 0);
+        assert!(p.observes_whole_roster());
     }
 
     /// An EMPTY durable roster is not a membership signal — a raft group cannot have zero

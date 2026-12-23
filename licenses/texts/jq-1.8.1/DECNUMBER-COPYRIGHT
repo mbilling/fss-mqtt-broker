@@ -1,0 +1,9 @@
+The decNumber sources bundled with jq (vendor/decNumber at emqx/jqc
+4c60b10c8db2bc83b24dbc46f1e1858a7e23689e) carry these copyright lines; the ICU
+licence they refer to is the decNumber section of jq's COPYING:
+
+decNumber.c, decContext.c:
+  Copyright (c) IBM Corporation, 2000, 2009.  All rights reserved.
+
+decNumber.h, decContext.h:
+  Copyright (c) IBM Corporation, 2000, 2010.  All rights reserved.

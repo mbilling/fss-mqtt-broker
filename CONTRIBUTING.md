@@ -37,7 +37,7 @@ Those last two are **gates, not suggestions** — CI runs with `RUSTFLAGS: -D
 warnings`, so a warning is a failed build. Run both before you push; it is the
 single most common reason a first PR goes red.
 
-Minimum supported Rust is **1.97** (the `mqttd-operator` crate alone still builds on **1.89**).
+Minimum supported Rust is **1.97** (the `mqttd-operator` crate alone builds on **1.95**).
 `rust-toolchain.toml` pins **1.97.0**, which is a reproducible-build anchor, not
 a requirement on you — it is simply what `cargo` will use in this repo unless you
 override it.
@@ -49,12 +49,17 @@ to build while everything above still passes. CI covers it.
 A few checks are cheap locally and worth running if you touched what they cover:
 
 ```sh
-python3 scripts/gen-status.py --check       # delivery dashboard is current
-python3 scripts/check-issue-alignment.py    # every open delivery task names an open issue
-python3 scripts/check-readme-facts.py       # README's counts/crate table match the tree
-./scripts/quickstart-smoke.sh             # the README's own quickstarts still work
-./scripts/interop/run.sh                  # mosquitto + paho conformance
+python3 scripts/gen-status.py --check         # delivery dashboard is current
+python3 scripts/check-issue-alignment.py      # every open delivery task names an open issue
+python3 scripts/check-readme-facts.py         # README's counts/crate table match the tree
+python3 scripts/gen-test-evidence.py --check  # docs/TEST-EVIDENCE.md is what the script writes from this tree
+./scripts/quickstart-smoke.sh                 # the README's own quickstarts still work
+./scripts/interop/run.sh                      # mosquitto + paho conformance
 ```
+
+`docs/TEST-EVIDENCE.md` carries exact counts, so two branches that each add a test
+merge without a conflict and leave it stale. After rebasing onto a `main` that gained
+tests, run `python3 scripts/gen-test-evidence.py` again and commit what it writes.
 
 The heavier assurance tiers — fault-injection sweeps, an hour-long soak, fuzzing,
 kind-based Kubernetes runs, a real Keycloak — run nightly, not per-PR. You are

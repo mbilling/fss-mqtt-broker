@@ -5,16 +5,15 @@ sunshine/darksky scenario catalog the suite is working toward.
 
 ## Where we are
 
-Integration tests live in `crates/mqttd/tests/` (41 suites),
+Integration tests live in `crates/mqttd/tests/`,
 `crates/mqtt-cluster/tests/`, and `crates/mqtt-bridge/tests/` — ~25k lines in total.
 Most start an **in-process broker over real TCP loopback** (`Hub::new()` +
 `conn::handle`/`handle_stream`) and drive it through sockets; the harder suites drive
-the **real `mqttd` binary** out of process (`proc_common/`). The workspace runs ~1,180
-test functions.
+the **real `mqttd` binary** out of process (`proc_common/`).
 
-> These counts drift. They are derivable from the tree
-> (`ls crates/mqttd/tests/*.rs | wc -l`), and until a checker enforces them the way
-> `scripts/check-readme-facts.py` does for the README, treat them as indicative.
+How many suites and test functions there are is not typed here:
+[TEST-EVIDENCE.md](TEST-EVIDENCE.md) is counted from the tree by
+`scripts/gen-test-evidence.py`, and CI fails when the page differs from what that script writes.
 
 | Area | Files |
 |---|---|
@@ -417,8 +416,10 @@ tests, a rename, a deletion inside a large diff, an `#[ignore]` that retired it.
 only on some platforms are recorded with their predicate, so one inventory serves a laptop and
 the Linux runner alike.
 
-Adding a test costs one regeneration, the way `gen-status.py` costs one — and the diff *is*
-the review: a line disappearing from that file is a test disappearing from CI.
+Adding a test costs two regenerations: the inventory, the way `gen-status.py` costs one,
+and then [TEST-EVIDENCE.md](TEST-EVIDENCE.md), which `scripts/gen-test-evidence.py` recounts
+from it. The inventory's diff *is* the review: a line disappearing from that file is a test
+disappearing from CI.
 
 ### The results: what actually ran and passed
 

@@ -47,15 +47,24 @@ Every release publishes, for the tagged commit:
   therefore a deliberate decision rather than a build-flag tweak. Tracked
   separately; until then `perf` on a broker host reports bare addresses.
 
-- **Keyless signatures** — every binary, checksum, and the SBOM is
-  cosign-signed via GitHub OIDC (no long-lived key); the image is cosign-signed
-  by digest. All signatures are recorded in the public Rekor transparency log.
+- **Keyless signatures** — every release asset (the binaries, checksums, SBOMs,
+  `LICENSE` and the third-party notices) is cosign-signed via GitHub OIDC (no
+  long-lived key); the image is cosign-signed by digest. All signatures are recorded in the public Rekor transparency log.
 - **Build provenance** — SLSA build-provenance attestations for the binaries and
   the image (what commit, workflow, and inputs produced them).
 - **An SBOM per binary** — CycloneDX `sbom-X.Y.Z.cdx.json`, `sbom-bridge-X.Y.Z.cdx.json`
   and `sbom-operator-X.Y.Z.cdx.json`, each enumerating only *its* transitive graph, so the
   bridge's dependencies are not implied to be in the broker image or vice versa. Attached to
-  the release and to the matching image.
+  the release and to the matching image. The broker's SBOM also lists the C code inside its
+  jq module (jq and Oniguruma), which cargo cannot see.
+- **The licence and the third-party notices** — `LICENSE` and `THIRD-PARTY-NOTICES-X.Y.Z.txt`
+  beside the binaries, signed like every other asset, and the same two files in each image
+  under `/usr/share/doc/<binary>/`. The notices carry the licence texts and copyright notices
+  of everything compiled into the four binaries: every crate in `Cargo.lock` they link, the
+  Rust standard library and musl libc the static toolchain adds, and the C code of the jq
+  module. They are generated from the tag's tree by `scripts/release/gen-third-party-notices.py`
+  ([licenses/README.md](licenses/README.md)), which CI runs on every change, so a dependency
+  whose licence it cannot resolve fails CI before a release.
 
 The release commit must also pass the **supply-chain audit** (`cargo deny` +
 `cargo audit`) — it is the first gate in the pipeline.
@@ -242,6 +251,20 @@ cosign verify-attestation "ghcr.io/${REPO}:${VERSION}" \
 > and — as cosign itself warns — would not authenticate the SBOM even if it did.
 > The runbook used to suggest it with a trailing `|| true`, which turned the
 > failure into a silent success.
+
+### 5. Read the licence and the third-party notices (from 1.4.0)
+
+`LICENSE` and `THIRD-PARTY-NOTICES-${VERSION}.txt` are release assets, each with its
+`.sig`/`.pem`, verifiable exactly like a binary in step 1. Each image carries the same two
+files under `/usr/share/doc/<binary>/`; distroless has no shell, so copy them out:
+
+```sh
+id=$(docker create "ghcr.io/${REPO}:${VERSION}")
+docker cp "$id:/usr/share/doc/mqttd/." image-docs/ && docker rm "$id"
+cmp image-docs/THIRD-PARTY-NOTICES.txt "THIRD-PARTY-NOTICES-${VERSION}.txt"
+```
+
+`scripts/image-smoke.sh` checks the same files in a locally built image.
 
 ## The reproducibility contract
 

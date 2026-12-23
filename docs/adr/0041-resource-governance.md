@@ -583,10 +583,13 @@ Three message counts bound a persistent session, and a count is not a resource:
    1.4.0 records it; on such an install `max_queued_messages` and `max_backlog_messages`
    default to unbounded. An existing install keeps 1.3.0's defaults unless configured, and an
    explicit setting is always honoured. The clustered store gets the configured limits.
+   Narrowed on 2026-12-15: the cluster id records a new install (0041-T21a), and
+   single-node data-directory mode keeps the counts (that day's amendment, item 5).
 4. **Memory and disk defaults for new installs** (0041-T21), to be decided with the
    maintainer: whether the store-wide disk watermark (`MQTTD_STORE_MAX_BYTES`) is the disk
    limit, or each session also gets a byte limit (0041-T6's persisted per-session count),
-   and the default sizes.
+   and the default sizes. Decided on 2026-12-15: see the amendment of
+   that date.
 
 The mqtt-bridge's spool is not in this amendment: the maintainer decided the bridge keeps
 no spool at all, which is ADR 0060's to record.
@@ -606,3 +609,376 @@ no spool at all, which is ADR 0060's to record.
 Tasks 0041-T18 to 0041-T21 in the
 [delivery doc](../delivery/0041-resource-governance.md), issue
 [#1235](https://github.com/mbilling/fss-mqtt-broker/issues/1235).
+
+## Amendment (2026-12-14): 0041-T19 as built — the backlog is a window over the session's log
+
+Decision 2 of 2026-11-19 is built as follows.
+
+**The rule lives in the backlog queue.** On a store that keeps a persistent session's log
+(the durable cluster store, and the single-node data directory), an entry with a log offset
+is never evicted from the flow-control backlog. `BacklogQueue::push_back_keeping_logged`
+works like this:
+
+- It admits an entry that fits.
+- It refuses an entry with an offset that does not fit. The exception is a queue holding no
+  entry with an offset: then it admits the entry past the bound, so a read-back always moves.
+- It lets an entry without an offset evict from the front only entries without one. If it
+  could make room only by evicting one with an offset, it refuses it and evicts nothing.
+
+Which rule applies is a setting, `limits.backlog_overflow` (`MQTTD_BACKLOG_OVERFLOW`):
+`read-back` or `drop-oldest` (`Hub::set_backlog_read_back`, set per store arm in `main.rs`).
+Unset, it is `read-back` on the durable store and a data directory, and `drop-oldest` on the
+in-memory store, whose log is RAM, which the backlog bounds are there to limit. `read-back`
+on the in-memory store holds a slow session's surplus in memory, up to
+`max_queued_messages` per session. A clean session has no log and always drops its oldest.
+
+**A refused entry is read back.** It stays in the log, untracked, and a truncation ceiling
+just below it is set in the same dispatch. A cursor then reads the log from that entry by the
+resume replay's rules (0041-T18):
+
+- the next page is read on the session's lane once the backlog has drained;
+- `append_done` holds every later stored delivery, so the cursor reaches it in order;
+- write elision is off.
+
+When the bound refuses a page entry, the page is cut there, even if a smaller entry after it
+would fit, and the next page starts with that entry. One function applies every page (`Hub::apply_replay_page`), the attach's first page
+included. The cursor stays in place, marked as reading, while its page is applied, so no
+second page is read meanwhile. A read-back reads pages sized to the window: the free
+in-flight quota, plus the backlog bound, plus one, and at most 1,000.
+
+**While a cursor is active, nothing with no place in the log overtakes the unread tail.**
+
+- A store-rejected delivery (the queue cap, reject-newest), a `QoS` > 0 passthrough, and an
+  unanswerable refusal's live send (a Will under brownout, for example) are dropped and
+  reported, not sent.
+- Live `QoS` 0 depends on how the cursor started:
+  - A resume replay writes it, as in T18.
+  - A resume replay that the bound cut sheds it. Its unread tail may hold written `QoS` 0,
+    and writing more would fill the log with what is legal to drop.
+  - A read-back started by a live delivery delivers it as with no cursor, because its tail
+    holds no `QoS` 0.
+
+**Fixed on the way:**
+
+- A clean-start takeover used to leave the old connection's cursor in place, holding every
+  stored delivery to the new connection. The session discard now removes it.
+- An attach that replaces a connection without its detach used to send that connection's
+  logged backlog entries twice, the second time without DUP. It now drops them first, since
+  the replay reads them again. This applies with read-back off too.
+- A replay page larger than the backlog used to evict its own entries, which were then
+  truncated: a T18 loss.
+- A durable `QoS` 2 identity at or below what a continuing cursor has read, but matched to
+  nothing, is now handled as an orphan at once. Before, it waited for the end of the replay
+  and held a slot of the quota that the replay was waiting on.
+- The in-memory store's `pending()` scanned the session's whole queue for each page. The
+  queue is in offset order, so a page now starts at a binary search.
+
+**What an operator sees.** A persistent session on a store with a log no longer counts
+`publish_dropped{reason="backlog-overflow"}` at either backlog bound. It counts
+`mqttd_backlog_read_back_total` each time a read-back starts. Its surplus is in the log, so
+the store's queue cap is now the bound for a slow durable subscriber, not the 10,000-entry
+backlog: `MQTTD_MAX_QUEUED_MESSAGES` (drop-oldest by default) on a data directory and the
+in-memory store, and `QueueLimits::default()`'s fixed 100,000 on the durable cluster until
+T20 wires the setting there. Past that cap, the log drops its
+oldest (`queue-overflow`) and the read-back reads past the gap.
+
+`backlog-overflow` now counts the following:
+
+- evictions for a session with nothing to read back from;
+- the newest message with no copy in the log, shed because making room would have evicted
+  one that has;
+- live `QoS` 0 shed while a cut resume replay is under way.
+
+**Residuals.**
+
+- A delivery with no offset that was queued before the refusal can still go out ahead of
+  the unread tail. This covers a `QoS` 0 passthrough and a retained message sent at
+  subscribe. For `QoS` 0, MQTT's order per topic and per `QoS` still holds.
+- A read-back delivers a retained message with RETAIN = 0, as a resume replay does.
+- A `$share` member that falls behind keeps what it was already dealt in its own log. Since
+  the decision below it passes its turns to a member that keeps up (0041-T22).
+- Each page is read whole and the part past the cut is thrown away. A page is transient
+  memory of up to its entry count × `MQTTD_MAX_PACKET_SIZE`. Reading by bytes needs a
+  byte-capped `pending()`.
+
+Decided by the maintainer (2026-12-14):
+
+- read-back or drop-oldest is a choice, and unset the in-memory store drops its oldest
+  (`limits.backlog_overflow`, above);
+- shedding live `QoS` 0 during a cut resume replay, where T18 wrote it, is accepted;
+- a `$share` member that cannot keep up passes its turn (0041-T22, below).
+
+Still open: T20 and T21. Their choices were decided on 2026-12-15, and 0041-T21a is
+built (the last two amendments).
+
+**0041-T22: a `$share` member that cannot keep up passes its turn.** Before, the deal read
+nothing about how far behind a member was, so a slow member kept its full share, and with
+read-back that share waited in its log while the group's other members could be idle. Now
+`Hub::share_member_behind` decides. A member is behind in any of three cases:
+
+- it is reading its queue back from its log (a resume replay or a read-back). A `QoS` ≥ 1
+  delivery would wait behind the read. A `QoS` 0 one would wait behind a resume replay, be
+  shed during a cut one, or join the backlog that a read-back a live delivery started is
+  refilling;
+- its backlog is at its bound (`BacklogQueue::at_bound`): the next delivery, however small,
+  would evict its oldest entry, be refused, or be left in its log to be read back. So while
+  another member keeps up, a slow member passes its turns before a read-back starts;
+- for a `QoS` ≥ 1 delivery, it holds `SHARE_BEHIND_UNACKED` (1,000, one read-back page)
+  unacknowledged messages, in flight and in its backlog.
+
+The count does not depend on Receive Maximum or on the backlog bounds, so it holds when
+T20 lifts them, and it covers a clean session, which has no log. Below it a member that is
+merely busy keeps its turns, and the deal stays a rotation. The common path of a `QoS` ≥ 1
+delivery costs two more map lookups and a bound check.
+
+How a turn passes:
+
+- First to a member that keeps up, walking the rotation from the member whose turn it is.
+  While the deal prefers this node's members (`MQTTD_SHARED_PREFER_LOCAL`, inside its
+  `MQTTD_SHARED_LOCAL_BIAS` window), that scan stays on this node and reads no remote member
+  list: a behind member holds the message in its own queue, so falling behind is no reason
+  to send it to another node.
+- With no such member, the member keeps its turn, and the rotation goes on as before: with
+  every member behind, each keeps its share. Each such deal scans the group's members, as it
+  does when every lane is full.
+- A target that also cannot take the message at all (a full or failing append lane, or a
+  full outbound queue for `QoS` 0: ADR 0015, issue #1219, #482) gives it to any member that
+  can, behind or not, before it is lost; under prefer-local, one on this node first.
+- A behind member is never traded for queueing at an offline member.
+- A delivery moved after a peer's refusal passes over a behind member by the same rules,
+  prefer-local included.
+- Under a brownout, the peek that refuses a publish owed an append before any side effect
+  (`shared_plan_owes_durable`) now passes turns as the deal does. A turn moved to a
+  persistent member is refused at once, not after the publish reached the topic's other
+  subscribers. This holds for a full or failing lane too, which the peek used to read
+  before the deal's pass.
+
+The pressure path's stored cursor changed with it. It chose by rank among the members with
+room and stored a cursor that the fast path reads by position. With two of four members
+unable to take turns, one of the other two could then take every message. It now walks the
+rotation by position. At a fractional `MQTTD_SHARED_LOCAL_BIAS` it moves the phase by exactly
+one per message; before, it reset the phase into the local window, so a group under pressure
+could stop dealing to other nodes.
+
+What does not change: what a member was already dealt stays its own and arrives in order. A
+clean member whose backlog is at its bound still loses its oldest entry on its own turns
+when every member is behind, as before.
+
+What is not covered:
+
+- a member on another node, or on another hub loop, is never behind to this node: its state
+  is not here;
+- the peek still reads each group as if it were the publish's only one. An earlier matching
+  group that fills a member before the commit reaches a later one is not foreseen, as for a
+  lane;
+- no metric counts a passed turn. `mqttd_backlog_read_back_total` is node-wide and counts
+  read-backs that a live delivery started; it does not move for a resume replay, a full
+  backlog or the unacknowledged count. `/admin/v1/backlog?top=` lists the members holding the
+  most;
+- ADR 0091 D4's skip at a quarter of an append lane or outbound queue (0091-T3, #1078) is a
+  different signal, about the store and the socket rather than the consumer, and is still
+  planned.
+
+Tests: `hub/tests/shared_behind.rs` (18), one in `hub/tests/shared_failing.rs` (a failing
+member's turn goes to a behind member rather than fail the publish), and `at_bound`'s unit
+test in `backpressure.rs`. Each rule above was mutated out in turn, and a test failed for
+each, except one: scanning for any member with room even when the target has room
+returns the target itself, so that condition only saves the scan.
+
+## Amendment (2026-12-15): memory, disk and per-session bytes, decided (0041-T21, issue #1235)
+
+Decision 4 of 2026-11-19 left the maintainer to choose whether the store-wide disk
+watermark is the disk limit or each session also gets a byte limit, and the default sizes.
+They chose after a reading of how HiveMQ Community Edition and EMQX bound the same three
+things (their source, and EMQX's 6.3 documentation).
+
+### What the comparison found
+
+- Neither bounds a session's queue in bytes by default. Both count messages (1,000 each),
+  and both acknowledge a publish they then drop.
+- HiveMQ CE has no disk limit. EMQX's durable storage has a byte quota per storage group,
+  unlimited by default; over it the write fails and the publisher is still told it
+  succeeded.
+- HiveMQ CE caps `QoS` 0 memory at a quarter of the heap per node and 5 MiB per client.
+  EMQX raises an alarm at 70% of memory that nothing acts on, and closes a connection whose
+  process passes 32 MB.
+- Worth taking: an exact running byte total per queue; never cutting a message that was
+  sent and not yet acknowledged; measuring memory against the container's own limit; a view
+  of the largest sessions by bytes; counting every drop.
+- Worth avoiding: acknowledging a write the store refused; an alarm that does nothing; a
+  limit by count alone, under which 1,000 messages of 256 MB each are allowed.
+
+### Decided by the maintainer
+
+1. **A session can have a byte limit, off unless set.** `MQTTD_MAX_QUEUED_BYTES` bounds
+   the bytes a session holds queued, beside `MQTTD_MAX_QUEUED_MESSAGES`; whichever is
+   reached first applies. The default is 0, no limit. This is 0041-T6, reopened. Its
+   blocker, a persisted per-session counter, is not needed: each store rebuilds the total
+   from what it already holds, when it opens a session's log and, on a follower, from what
+   it replicates.
+2. **At the limit the session drops; the publisher is not refused.** The publisher is
+   acknowledged and the session loses a message by `MQTTD_QUEUE_OVERFLOW` (default
+   `drop-oldest`), as at the message count. Three rules from the design review:
+   - a message sent and not yet acknowledged is never cut; the newest is dropped instead;
+   - a `QoS` 0 message never pushes out a `QoS` 1 or 2 one;
+   - entries already acknowledged and not yet truncated go first, and are not counted as
+     lost.
+3. **A free-space floor on the store's volume, defaulting to the memory limit.**
+   `MQTTD_STORE_MIN_FREE_BYTES`: below this much free space on the data volume, the brownout
+   refuses growth as `MQTTD_STORE_MAX_BYTES` does. Unset, it is `MQTTD_MEMORY_MAX_BYTES` as
+   resolved, so what the broker holds in memory can always be written to disk. With no
+   memory limit there is no floor. In single-node data-directory mode it is off unless set,
+   for the reason in 4.
+4. **The disk limit stays off by default in single-node data-directory mode**
+   (`MQTTD_DURABLE_SESSIONS=0` with a data directory, sessions in `sessions.redb`). The
+   default standalone node is not in this mode: it runs the durable store as a group of one,
+   on the segment log, and takes the durable store's defaults. The redb files do not shrink
+   when they drain: redb reuses the pages inside a file and gives back only free pages at its
+   end. A size limit, once crossed, would never lift, and nor would a free-space floor once
+   the files had filled the volume. redb can compact a file (`Database::compact`) only with
+   the database to itself, and `PersistentLog` shares it with its writer thread. Set
+   explicitly, both settings are honoured there as today. The durable store's segment log
+   gives space back, so a new install on it, standalone or clustered, gets a disk limit by
+   default (below). Its own redb files, `retained.redb` and `lease.redb`, keep the same
+   latch; they are small beside the log unless retained messages grow large.
+5. **Single-node data-directory mode keeps 1.3.0's message counts** (0041-T20). There,
+   on a new install as on an upgrade, `max_queued_messages` stays 100,000 and
+   `max_backlog_messages` 10,000 unless set. With the disk limit off by default (4), the
+   counts are what still bounds a queue in that mode. T20 removes them only where the
+   store can bound itself by disk: the durable store, standalone or clustered. Rejected:
+   measuring redb's allocated pages so that the disk limit could default on there, which
+   still would not give the space back, and dropping the counts anyway, which leaves a
+   new install's queues unbounded until a redb commit fails.
+
+### The rest of the design, unchanged by the decisions
+
+- **Disk:** `MQTTD_STORE_MAX_BYTES` also takes a share of the store's volume (`80%`). A new
+  install on the durable store defaults to 80% (0041-T21b, with the floor).
+- **Memory:** `MQTTD_MEMORY_MAX_BYTES` also takes a share of the container's own limit (the
+  cgroup's `memory.max`, or `memory.high` when lower). A new install defaults to 80%; with no
+  container limit it stays off and says so at startup. redb's page cache, today up to 1 GiB
+  per database file and counted by nothing, is sized from the budget (0041-T21c).
+- **"New install" is decided once per cluster.** A pod added later gets its peers' defaults;
+  decided per node, a session moving between nodes could have its queue cut. A data
+  directory counts as new only with neither a node-id stamp nor a store file, decided before
+  the stamp is written, so a 1.3.0 single-node data directory is not mistaken for one
+  (0041-T21a).
+- **The backlog keeps a bound when T20 removes the counts.** A new install bounds it at
+  16 MiB per session, so ADR 0012's "always bounded" still holds (0041-T21d).
+- **T20 ships with T21a to T21d**, so that no new install is left without a bound.
+
+### Consequences
+
+- **Good:** a session can be bounded in bytes on every store; a new install on the durable
+  store is bounded by its disk and its container's memory without configuration.
+- **Cost:** making room acknowledges a message the session then loses, as HiveMQ and EMQX
+  do. Each loss is counted (`publish_dropped_total`) and logged, throttled.
+- **Settled by 5:** in single-node data-directory mode a new install has no disk bound
+  unless one is set, so it keeps the message counts. Its queues are bounded by count there,
+  not by bytes, unless `MQTTD_MAX_QUEUED_BYTES` or a disk limit is set.
+
+### Delivery
+
+Tasks 0041-T6 (reopened) and 0041-T21a to 0041-T21e in the
+[delivery doc](../delivery/0041-resource-governance.md), issue
+[#1235](https://github.com/mbilling/fss-mqtt-broker/issues/1235).
+
+## Amendment (2026-12-15): 0041-T21a as built — the cluster id records which defaults it runs
+
+T21b to T21d change defaults, and only for a new install. 0041-T21a decides, once per
+cluster, whether the cluster is one. It also moves every limit those stages touch into one
+resolver. Nothing a node enforces changes yet: both columns, 1.3 and 1.4, hold today's
+values.
+
+**The record is a suffix on the cluster id** ([ADR 0054](0054-operator-facing-state-surface.md)).
+A founder that decides 1.4 mints `<32 hex>-1.4` instead of `<32 hex>`. The id is the one
+fact every node already learns from its founder: every SWIM message carries it, every node
+persists it, and nothing reads inside it. `/statusz`, the metrics, the operator and the
+backup headers all treat it as an opaque string, and so does 1.3.0, which adopts a tagged
+id and keeps it. A mixed-version cluster therefore gossips it without change, and a
+rollback keeps it. An id is read as:
+
+- untagged, or any shape other than `<hex>-<major>.<minor>`: 1.3;
+- `<hex>-<major>.<minor>` at 1.4 or later, compared as integers: 1.4. A later release's
+  suffix reads as the newest column this release knows.
+
+An existing id is never rewritten, so a cluster founded by 1.3.0 stays 1.3 however many of
+its nodes are upgraded. Rejected carriers: a new SWIM field (the message is strict postcard,
+so adjacent versions would stop reading each other); a record in the lease group (only the
+durable store has one, and 1.3.0 would not read it after a rollback); the peer bus (only
+from a later protocol version, so a 1.3.0 joiner that is upgraded would never learn it); a
+file of its own (nothing would carry it to the joiners).
+
+**What a founder records**, in this order:
+
+1. `limits.defaults` (`MQTTD_LIMITS_DEFAULTS`), when set;
+2. when the founder is restoring, the backup's own cluster ids: any tagged id there gives
+   1.4, untagged ids give 1.3, and a backup naming no cluster gives 1.3, as does one whose
+   directory cannot be read (with a warning). A restored 1.3 cluster stays a 1.3 cluster;
+3. no data directory: 1.3. A memory-only node cannot tell a new install from an upgrade,
+   so it takes the upgrade's column;
+4. a data directory holding install state: 1.3;
+5. otherwise, an empty data directory: 1.4.
+
+Install state is the node-id stamp, a store file (`sessions.redb`, `retained.redb`,
+`replicas.redb`, `lease.redb`, `replicas.<k>.redb`), the segment log `replicas-log/`, or
+what an import from the redb replica store to the segment log leaves (`*.imported`,
+`replicas-log.importing`). An entry that cannot be read counts as state. Other files, among
+them `gossip-seq`, `restored-from` and `lost+found`, do not. `cluster-id` need not: where
+one exists nothing is minted, and the id decides. The check runs before anything is
+written, because a founder on a fresh directory writes `cluster-id` and then the node-id
+stamp.
+
+**A node applies** the setting if it has one, else the column its cluster id records, else
+nothing yet: it is *pending*. Only a joiner that has not learned its id is pending. It
+learns the id on its first gossip, checked every second, and switches once. A node with
+seeds but no gossip plane (`cluster.swim.bind` unset) never learns one, and warns after a
+minute that it should be told with `limits.defaults`. A node configured with static peers
+and no seeds founds its own id, and so decides for itself from its own data directory.
+
+While pending, a node takes the tighter of the two columns for each bound. When it learns
+its column, a bound only loosens: a bound that would cut held data loosens at once, a
+refusal threshold loosens at once or at the next start, and a value fixed when a store opens
+(redb's page cache) keeps its pending value until the next start. A restore waits until its
+node is not pending before it imports. Today both columns are equal, so this rule has
+nothing to choose between; the later stages follow it.
+
+**The override is permanent on a founder.** `limits.defaults` on a node always wins on that
+node, and `/statusz` and a warning (at startup, or when a joiner learns its id) show when it
+differs from what the id records. On
+a founder minting a new id, it also decides what the id records, for the whole cluster and
+for good. Deployments that render a config file should set `MQTTD_LIMITS_DEFAULTS` rather
+than the TOML key: 1.3.0 refuses a file with a key it does not know, so a rollback would not
+start.
+
+**A restore onto a stale id is refused.** A restore founds a new cluster id, unless the
+target data directory already holds one (left by an earlier life of the volume or an earlier
+attempt), which it keeps. If that id records a different column from the one the restore
+would found with (the setting, else the backup's), the node refuses to start, naming
+`<data_dir>/cluster-id`, instead of running the restored cluster on the wrong column.
+Setting `limits.defaults` to the id's column keeps the id, and so does a retry of a restore
+that minted it under the same setting.
+
+**Rollback costs nothing.** A cluster founded on 1.4 and rolled back to 1.3.0 keeps its
+tagged id and runs 1.3.0's limits. Rolled forward again, it is 1.4 again.
+
+**Where it shows:** `/statusz` gains `limits_defaults` (`1.3`, `1.4` or `pending`),
+`limits_defaults_from` (`setting` or `cluster`) and `limits_defaults_cluster` (what the id
+records, when the node knows an id). Startup logs the column, its source and, on a mint, the
+founding reason.
+
+**One resolver.** `limit_defaults::resolve` now produces every limit the columns can touch
+(the offline queue bound, the subscriber write-path bounds, backlog read-back and the two
+watermarks) for each store arm. It replaces three parsers in `main.rs`, and T21b to T21d
+add their values there. One behaviour is now reported, not changed: the durable store never
+applied `limits.max_queued_messages` or `limits.queue_overflow` (it keeps its own bound of
+100,000 messages per session until 0041-T20), and a node with either set now warns at
+startup instead of ignoring them silently.
+
+**The id file is written atomically.** It is now written to a temporary file and renamed
+into place, flushed to disk when minted. A torn write would have lost the record, and with
+it the column.
+
+Not covered: a node running 1.3.0 in a mixed cluster applies 1.3.0's limits whatever the id
+records, and a cluster whose founder lost its data directory re-founds under ADR 0054's
+rules, with the column decided again from what that directory then holds.

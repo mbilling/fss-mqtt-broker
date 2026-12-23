@@ -473,8 +473,113 @@ pub fn filters_overlap(a: &str, b: &str) -> bool {
 mod tests {
     use super::{
         filter_covers, filters_overlap, is_reserved_filter, is_reserved_prefix, is_reserved_topic,
-        topic_matches, valid_filter, valid_topic_name,
+        topic_matches, valid_filter, valid_topic_name, ClientId, FastMap, FastSet,
     };
+
+    // --- FastMap / FastSet hash keys (ADR 0092 T3) ---------------------------------------
+    //
+    // `FastMap` promises that a client choosing its id cannot predict its bucket. That holds
+    // only while two things do, and a dependency bump or a type change could take either away
+    // with every other test still green: each map draws its own keys, and the part of those
+    // keys ahash draws once per process comes from the OS at run time (its `runtime-rng`
+    // feature), not from constants in the binary that anyone holding it can read.
+
+    /// The child-process probe the second test runs (see the helper below).
+    const KEY_PROBE_ENV: &str = "MQTT_CORE_HASH_KEY_PROBE";
+    const KEY_PROBE_TAG: &str = "hash-key-probe:";
+    const KEY_PROBE_TEST: &str = "tests::the_hash_key_probe_helper_do_not_run_directly";
+
+    /// A hash of a fixed key under `RandomState::with_seed(0)`: keys built from the
+    /// once-per-process part alone, which every map's own keys are derived from. The same
+    /// everywhere in one process; different in the next only if that part is drawn at run time.
+    fn process_key_probe() -> u64 {
+        ahash::RandomState::with_seed(0).hash_one("probe")
+    }
+
+    /// `key`'s hash under a map's hasher, through the `BuildHasher` trait, so the test still
+    /// compiles, and still tests, whatever hasher type the aliases are changed to.
+    fn hash_under<S: std::hash::BuildHasher>(hasher: &S, key: &ClientId) -> u64 {
+        hasher.hash_one(key)
+    }
+
+    /// Each map and set built the usual way (`Default`, which `#[derive(Default)]` and
+    /// `HashMap::default` use) hashes the same key differently. A fixed hasher in the alias,
+    /// such as `BuildHasherDefault<AHasher>`, would hash it the same in all of them.
+    #[test]
+    fn every_fast_map_and_set_gets_its_own_hash_keys() {
+        let key = ClientId::from("a-client-chosen-id");
+        let maps: Vec<FastMap<ClientId, u32>> = (0..8).map(|_| FastMap::default()).collect();
+        let sets: Vec<FastSet<ClientId>> = (0..8).map(|_| FastSet::default()).collect();
+        let hashes: Vec<u64> = maps
+            .iter()
+            .map(|m| hash_under(m.hasher(), &key))
+            .chain(sets.iter().map(|s| hash_under(s.hasher(), &key)))
+            .collect();
+        // One map hashes a key the same way every time, or it could not find what it stored.
+        assert_eq!(hash_under(maps[0].hasher(), &key), hashes[0]);
+        let distinct: std::collections::HashSet<u64> = hashes.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            hashes.len(),
+            "{} FastMaps and FastSets hash one key to only {} distinct values: some share hash \
+             keys, so a client that learns one map's buckets knows another's",
+            hashes.len(),
+            distinct.len()
+        );
+    }
+
+    /// The once-per-process part of the keys differs between two runs of this same binary:
+    /// it is drawn when the process starts, not fixed in the binary at build time (ahash's
+    /// `compile-time-rng`) or absent (its constants). Two children of this test binary each
+    /// take the probe, and the three values must all differ.
+    #[test]
+    fn the_hash_keys_are_drawn_when_the_process_starts() {
+        let exe = std::env::current_exe().expect("this test binary's path");
+        let probe_in_a_child = || -> u64 {
+            let out = std::process::Command::new(&exe)
+                .args([KEY_PROBE_TEST, "--exact", "--nocapture", "--test-threads=1"])
+                .env(KEY_PROBE_ENV, "1")
+                .output()
+                .expect("re-run this test binary as a child");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let report = format!("{}{stderr}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.status.success(), "the probe child failed:\n{report}");
+            let values: Vec<u64> = stderr
+                .split(KEY_PROBE_TAG)
+                .skip(1)
+                .map(|rest| {
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    digits.parse().expect("a probe value")
+                })
+                .collect();
+            assert_eq!(
+                values.len(),
+                1,
+                "the child must run the probe helper exactly once; if it was renamed, update \
+                 KEY_PROBE_TEST. Child output:\n{report}"
+            );
+            values[0]
+        };
+        let (first, second, here) = (probe_in_a_child(), probe_in_a_child(), process_key_probe());
+        assert!(
+            first != second && first != here && second != here,
+            "three runs of this binary drew the same process keys ({first}, {second}, {here}): \
+             ahash's keys are fixed when it is built, not drawn at run time, so anyone with the \
+             binary can predict every FastMap's buckets. Is ahash's `runtime-rng` feature off?"
+        );
+    }
+
+    /// The probe the test above runs in its children. In a normal run it checks what that
+    /// test relies on: the probe is the same every time within one process, so two processes'
+    /// values differing says the processes differ, not the calls.
+    #[test]
+    fn the_hash_key_probe_helper_do_not_run_directly() {
+        let probe = process_key_probe();
+        assert_eq!(probe, process_key_probe());
+        if std::env::var_os(KEY_PROBE_ENV).is_some() {
+            eprintln!("{KEY_PROBE_TAG}{probe}");
+        }
+    }
 
     /// [MQTT-4.7.1]: the structural filter rules. Each invalid case here was
     /// GRANTED by the broker before `valid_filter` existed — and then matched

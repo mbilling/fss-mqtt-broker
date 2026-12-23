@@ -688,3 +688,265 @@ async fn answer_within_the_bound(
 fn held(rx: &mut oneshot::Receiver<PublishOutcome>) -> bool {
     matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
 }
+
+// ---------------------------------------------------------------------------
+// Stress seed 6: a node whose last counted scan is incomplete says so in its
+// interest snapshot, on links that negotiated proto 16 (ADR 0043 amendment of
+// 2026-12-17), until the scan, quarantine or the valve makes it complete.
+// ---------------------------------------------------------------------------
+
+/// A peer link to `node` at `proto` on connection `conn_id`: the frames this hub
+/// sends it.
+async fn link(
+    hub: &mut Hub,
+    node: &str,
+    proto: u32,
+    conn_id: u64,
+) -> mpsc::UnboundedReceiver<PeerMessage> {
+    let (peer_tx, peer_rx): (PeerOutbound, _) = mpsc::unbounded_channel();
+    hub.dispatch(HubCommand::PeerConnected {
+        node: NodeId(node.into()),
+        conn_id,
+        ctl: peer_tx.clone(),
+        tx: peer_tx,
+        cert_serial: None,
+        cert_ends: crate::hub::LinkCertEnds::default(),
+        proto,
+        depth: Arc::default(),
+    })
+    .await;
+    quiesce(hub).await;
+    peer_rx
+}
+
+/// The interest snapshots on a link now, in order: whether each was sent as
+/// complete, and its filters, sorted.
+fn snapshots(rx: &mut mpsc::UnboundedReceiver<PeerMessage>) -> Vec<(bool, Vec<String>)> {
+    let mut out = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        match frame {
+            PeerMessage::Interest { mut filters } => {
+                filters.sort();
+                out.push((true, filters));
+            }
+            PeerMessage::IncompleteInterest { mut filters } => {
+                filters.sort();
+                out.push((false, filters));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// **Both send sites, gated by the link's proto.** The ten-tick backstop opens the
+/// stuck node's gossip with its live interest only; on a proto-16 link that goes as
+/// `IncompleteInterest`, on a proto-15 link as `Interest`, which that build reads as
+/// complete, and a peer that links afterwards is sent the incomplete frame too. Once
+/// the key reads again and a scan lands complete, the snapshot that names the
+/// recovered session goes as `Interest`.
+///
+/// Fails if the proto gate is dropped (index 35 on a link that cannot decode it), if
+/// the frame keys on authority instead of completeness (the backstop would send
+/// `Interest`: seed 6), or if either send site bypasses `interest_frame`.
+#[tokio::test]
+async fn the_backstop_snapshot_of_an_incomplete_scan_is_incomplete_only_on_a_proto_16_link() {
+    let warnings = Warnings::default();
+    let _log = warnings.capture();
+    let (mut hub, stuck) = stuck_fixture().await;
+    let (_live, _meter, _) =
+        super::settle_gate::attach_watched(&mut hub, "live", true, 0, 1, "live/#").await;
+    let mut new = link(&mut hub, "new", mqtt_cluster::peer::PROTO_MAX, 1).await;
+    let mut old = link(
+        &mut hub,
+        "old",
+        mqtt_cluster::peer::PROTO_SHARED_LANE_FULL,
+        2,
+    )
+    .await;
+    for _ in 0..crate::hub::INTEREST_AUTHORITATIVE_BACKSTOP_TICKS {
+        tick(&mut hub).await;
+    }
+    assert!(
+        hub.interest_authoritative && !hub.last_scan_complete,
+        "fixture invariant: the backstop opened gossip over an incomplete scan"
+    );
+    let live_only = vec!["live/#".to_string()];
+    let to_new = snapshots(&mut new);
+    assert!(!to_new.is_empty(), "the backstop gossiped nothing");
+    assert!(
+        to_new.iter().all(|s| *s == (false, live_only.clone())),
+        "the backstop's live-only snapshot must be marked incomplete on a proto-16 \
+         link: {to_new:?}"
+    );
+    let to_old = snapshots(&mut old);
+    assert!(
+        !to_old.is_empty() && to_old.iter().all(|s| *s == (true, live_only.clone())),
+        "a proto-15 link is sent the frame it decodes: {to_old:?}"
+    );
+
+    let mut third = link(&mut hub, "third", mqtt_cluster::peer::PROTO_MAX, 3).await;
+    assert_eq!(
+        snapshots(&mut third).first(),
+        Some(&(false, live_only.clone())),
+        "a peer that links after the backstop is sent the incomplete snapshot"
+    );
+
+    set_stuck(&stuck, &[STUCK], false);
+    for _ in 0..2 * EXPIRY_RECONCILE_EVERY {
+        tick(&mut hub).await;
+        if hub.last_scan_complete {
+            break;
+        }
+    }
+    assert!(
+        hub.last_scan_complete,
+        "fixture invariant: the key reads again"
+    );
+    assert_eq!(
+        snapshots(&mut new).last(),
+        Some(&(true, vec!["live/#".to_string(), "stuck/#".to_string()])),
+        "the complete scan's snapshot must go as Interest and name the recovered session"
+    );
+}
+
+/// **Quarantine decides first.** The stuck node's snapshot stays incomplete until
+/// #1049 quarantine counts the scan complete; the next snapshot then goes as
+/// `Interest`, well before the valve would have run out.
+///
+/// Fails if completeness is taken from the store's raw `complete` rather than the
+/// counted `last_scan_complete` (the snapshot would stay incomplete to the valve).
+#[tokio::test]
+async fn quarantine_turns_the_snapshot_complete_before_the_valve() {
+    let warnings = Warnings::default();
+    let _log = warnings.capture();
+    let (mut hub, _stuck) = stuck_fixture().await;
+    let mut new = link(&mut hub, "new", mqtt_cluster::peer::PROTO_MAX, 1).await;
+    let mut complete_at = None;
+    let mut incomplete = 0;
+    for t in 1..=BOUND_TICKS {
+        tick(&mut hub).await;
+        for (complete, _) in snapshots(&mut new) {
+            if complete {
+                assert!(
+                    hub.quarantined_sessions
+                        .contains_key(&ClientId(STUCK.into())),
+                    "a complete snapshot at tick {t} before the session was quarantined"
+                );
+                complete_at.get_or_insert(t);
+            } else {
+                incomplete += 1;
+            }
+        }
+        if complete_at.is_some() {
+            break;
+        }
+    }
+    assert!(incomplete > 0, "the snapshot was never sent as incomplete");
+    let at = complete_at.expect("the snapshot never turned complete within the bound");
+    assert!(
+        !warnings.text().contains("advertised COMPLETE"),
+        "the snapshot turned complete at tick {at} because the valve ran out, not \
+         because quarantine counted the scan complete"
+    );
+    assert!(
+        hub.interest_incomplete_ticks < crate::hub::INTEREST_INCOMPLETE_ADVERTISE_TICKS
+            && hub.last_scan_complete,
+        "complete at tick {at} with the valve at {} and last_scan_complete = {}",
+        hub.interest_incomplete_ticks,
+        hub.last_scan_complete
+    );
+}
+
+/// **The valve bounds the hold.** A store that cannot even enumerate is never
+/// quarantined (`a_failed_enumeration_is_never_quarantined`), so only the valve
+/// ends peers' hold: incomplete snapshots up to its last tick, then `Interest`
+/// with a WARN. The node itself still holds its own unmatched acks.
+///
+/// Fails if the valve is removed (the hold on peers is unbounded); a valve at or
+/// below quarantine's horizon is refused at build time.
+#[tokio::test]
+async fn the_valve_ends_an_incomplete_snapshot_quarantine_cannot_decide() {
+    let warnings = Warnings::default();
+    let _log = warnings.capture();
+    let mut fix = fixture(&[STUCK], false).await;
+    fix.keys_fail
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut new = link(&mut fix.hub, "new", mqtt_cluster::peer::PROTO_MAX, 1).await;
+    let valve = crate::hub::INTEREST_INCOMPLETE_ADVERTISE_TICKS;
+    let mut seen = Vec::new();
+    for _ in 0..valve + crate::hub::INTEREST_AUTHORITATIVE_BACKSTOP_TICKS {
+        tick(&mut fix.hub).await;
+        seen.extend(snapshots(&mut new));
+        if fix.hub.interest_incomplete_ticks == valve - 1 {
+            break;
+        }
+    }
+    assert_eq!(
+        fix.hub.interest_incomplete_ticks,
+        valve - 1,
+        "fixture invariant: the valve is one tick from running out"
+    );
+    assert!(
+        !seen.is_empty() && seen.iter().all(|(complete, _)| !complete),
+        "every snapshot before the valve runs out is incomplete: {seen:?}"
+    );
+    assert!(!warnings.text().contains("advertised COMPLETE"));
+
+    tick(&mut fix.hub).await;
+    assert_eq!(
+        snapshots(&mut new).last().map(|(complete, _)| *complete),
+        Some(true),
+        "the valve ran out and nothing was advertised complete"
+    );
+    assert!(
+        warnings
+            .text()
+            .contains("interest snapshot advertised COMPLETE although the last session scan"),
+        "the valve must say so at WARN; logged:\n{}",
+        warnings.text()
+    );
+    assert!(
+        !fix.hub.last_scan_complete && fix.hub.routing_unsettled(),
+        "the valve changes what peers are told, not this node's own hold"
+    );
+}
+
+/// **A later incomplete scan, as after a takeover.** A node whose boot scan was
+/// complete, and whose snapshots went as `Interest`, sends `IncompleteInterest`
+/// again once a later scan lands incomplete.
+///
+/// Fails if completeness is tied to "authority was forced by the backstop" rather
+/// than to the last counted scan.
+#[tokio::test]
+async fn a_later_incomplete_scan_turns_the_snapshot_incomplete_again() {
+    let warnings = Warnings::default();
+    let _log = warnings.capture();
+    let mut fix = fixture(&[STUCK], false).await;
+    let mut new = link(&mut fix.hub, "new", mqtt_cluster::peer::PROTO_MAX, 1).await;
+    for _ in 0..EXPIRY_RECONCILE_EVERY {
+        tick(&mut fix.hub).await;
+        if fix.hub.interest_authoritative {
+            break;
+        }
+    }
+    assert!(fix.hub.interest_authoritative && fix.hub.last_scan_complete);
+    assert_eq!(
+        snapshots(&mut new).last(),
+        Some(&(true, vec!["stuck/#".to_string()])),
+        "fixture invariant: the complete boot scan's snapshot went as Interest"
+    );
+
+    set_stuck(&fix.stuck, &[STUCK], true);
+    fix.hub.takeover_reconcile_ticks = 2;
+    tick(&mut fix.hub).await;
+    assert!(
+        !fix.hub.last_scan_complete,
+        "fixture invariant: the scan landed incomplete"
+    );
+    assert_eq!(
+        snapshots(&mut new).last().map(|(complete, _)| *complete),
+        Some(false),
+        "a later incomplete scan must mark the snapshot incomplete again"
+    );
+}

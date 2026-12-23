@@ -560,6 +560,50 @@ ordinary replace motion — wipe its data dir and give it seeds so it JOINS
 > instead of founding is tracked as ADR 0055 T9; until it lands, recovery is the
 > self-quarantine above plus the manual wipe-and-rejoin.
 
+## Which release's default limits a cluster runs (ADR 0041 0041-T21a)
+
+From 1.4.0, some limits default differently on a **new install** than on one upgraded from
+1.3.0, so an upgrade never tightens a running deployment. "New" is decided once per
+cluster, by the founder, when it mints the cluster id: a founder starting on an empty data
+directory mints an id ending in `-1.4` (for example `3f…c1-1.4`). Every other id, including
+every id 1.3.0 minted, means the 1.3 defaults. Joiners take their cluster's answer by
+adopting its id, so a pod added later runs what its peers run. An existing id is never
+rewritten: a cluster founded by 1.3.0 keeps the 1.3 defaults after every node is upgraded,
+and a 1.4-founded cluster rolled back to 1.3.0 keeps its id (1.3.0 treats it as opaque).
+
+A founder records 1.3 instead when its data directory already holds a node-id stamp or a
+store file, when it has no data directory, or when it is restoring a backup of a 1.3
+cluster (it follows the backup's cluster id).
+
+**The check:** `curl <pod>:8080/statusz | jq '{limits_defaults, limits_defaults_from, limits_defaults_cluster}'`.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `limits_defaults` | `1.3`, `1.4`, `pending` | The column this node applies. `pending`: a joiner that has not yet learned its cluster id; it applies the tighter value of each limit until it does. |
+| `limits_defaults_from` | `setting`, `cluster` | Where the column came from; absent while pending. |
+| `limits_defaults_cluster` | `1.3`, `1.4` | What the cluster id records; absent while the node knows no id. Differs from `limits_defaults` under a setting, and for up to a second while a joiner that has just learned the id is still `pending`. |
+
+In 1.4.0 the two columns hold the same values; the stages of ADR 0041 0041-T21 that follow
+give the 1.4 column its own disk, memory and backlog defaults.
+
+**The override:** `MQTTD_LIMITS_DEFAULTS=1.3` or `1.4` (`[limits] defaults` in TOML)
+makes the node apply that column whatever its cluster id records, and a warning says when
+the two differ (at startup, or when a joiner learns its id). On a founder minting a new id it also decides what the id
+records, **for the whole cluster and for good**. Prefer the environment variable to the
+TOML key: 1.3.0 refuses a config file with a key it does not know, so a rollback with the
+key in the file would not start.
+
+**A node that stays `pending`:** a node with seeds but no gossip plane
+(`cluster.swim.bind` unset) never learns its cluster id. It warns after a minute; set
+`MQTTD_LIMITS_DEFAULTS` on it. A node with static peers and no seeds founds its own id and
+decides from its own data directory.
+
+**A restore refused over `cluster-id`:** a restore founds a new cluster id, recording the
+backup's column (or `MQTTD_LIMITS_DEFAULTS`, when set). If the target data directory still
+holds a `cluster-id` from an earlier life or an earlier attempt, the restore keeps it, and if
+that id records the other column the node refuses to start and names the file. Delete the
+file, or set `MQTTD_LIMITS_DEFAULTS` to the column the file records to keep it.
+
 ## Rolling upgrades
 
 **Outside Kubernetes**, `scripts/roll-upgrade.sh` does the same motion for systemd hosts
@@ -1741,6 +1785,7 @@ not its mean.
 | `mqttd_durable_elision_hold_seconds` | how long a discharged delivery was held: the subscribers' acknowledgement latency, censored at the window |
 | `mqttd_durable_elision_backoff_total` | sessions backed off for missing the window |
 | `mqttd_durable_elision_behind_total` | deliveries that waited, unsent, behind a write in flight on their topic instead of being written too (Amendment 3) |
+| `mqttd_backlog_read_back_total` | times a persistent session's flow-control backlog was full and its newest messages were left in its log, to be read back as it catches up, instead of its oldest being dropped (ADR 0041, 0041-T19). Durable store and data directory only. A rising rate is a subscriber that keeps falling behind: its surplus is in its log and counts against `MQTTD_MAX_QUEUED_MESSAGES` |
 | `mqttd_delivery_outbound_wait_seconds` | how long a QoS 1 or 2 delivery waited in its subscriber's outbound queue before the connection took it for the socket |
 | `mqttd_delivery_flushed_seconds` | how long from the hub's hand-off of a QoS 1 or 2 delivery until the socket write carrying it completed (one sample per write, its oldest delivery): the broker's whole part of the hold on the way out. A hold far above it and `puback_hub_wait` is spent on the wire or in the subscriber |
 | `mqttd_puback_hub_wait_seconds` | how long a subscriber's PUBACK waited between its connection reading it and the hub acting on it: the broker's part of the hold on the way back |
@@ -1798,7 +1843,27 @@ can now be bypassed before enqueue (#482), using the same packet/byte bounds as
 the send path. If no alternative exists it still sheds and counts `outbound-full`.
 At any QoS, so is a member whose durable-append lane is full (#1219), as a session's
 lane fills while its group moves to a joining node: with no alternative the publish
-fails closed and counts `append-backlog-full`, as before.
+fails closed and counts `append-backlog-full`, as before. A member on another node is
+dealt to without that check; over a link at peer protocol 15 its node refuses a `QoS` 1
+or 2 delivery its lane cannot take, and the dealing node moves it to another member, at
+most 8 in all, before it fails the publish closed and counts it. Since 1.4.0 a member
+on the publishing node that cannot keep up is passed over for one that keeps up. It cannot
+keep up while it reads its queue back from its log, while its backlog is full, or, for a
+`QoS` 1/2 delivery, while it holds 1,000 unacknowledged messages. With nobody else it keeps
+its turn, and under prefer-local the turn stays on the node; a target that also cannot take
+the message at all goes to any member that can. No metric counts a passed turn.
+`mqttd_backlog_read_back_total` is node-wide and counts only read-backs a live delivery
+started (not a resume replay, a full backlog or the unacknowledged count);
+`/admin/v1/backlog?top=` lists the members holding the most.
+A member on the dealing node (on its dealing hub loop) whose durable writes are failing
+(`mqttd_durable_append_failures_total` rising: not the owner any more, or no quorum, as
+while its group moves to a joining node; for a QoS 2 member also
+`mqttd_publish_dropped_total{reason="outbound-id-write-failed"}`) is passed over the
+same way for a delivery that owes an append (a persistent member at QoS 1 or 2): for
+about five to six seconds after each failure, then for as long as a delivery to it is
+still in its lane, so it is dealt one probe at a time until one is stored or about 30
+seconds pass without a failure. With nobody else to take the message it is still dealt
+to, and the store answers.
 This is not downstream credit: remote capacity is unknown, and bridge live queues
 are not covered by the disconnected-spool cap. Track subscriber/downstream receipts,
 not enqueue/forward-attempt counters; [evidence and limits](benchmarks/SHARED-CAPACITY.md).
@@ -1972,13 +2037,13 @@ the human-readable superset.
 
 **Rule:** `increase(mqttd_publish_dropped_total{reason="backlog-overflow"}[5m]) > 0` (warn), alongside `mqttd_backlog_bytes` — also in the chart `PrometheusRule` (`deploy/helm/mqttd/templates/prometheusrule.yaml`) when `metrics.prometheusRule.enabled` is true.
 
-**When it fires / what to do:** A subscriber is not keeping up and the broker is truncating **already-acked** messages out of its in-memory flow-control backlog — the publisher was told nothing (issue #241, ADR 0041 T10). The WARN line names which bound fired (`bound="messages"`, `"bytes"`, or `"messages+bytes"` when one arrival tripped both), how many entries went (`dropped`), and the configured caps. Non-zero right after you set `MQTTD_MAX_BACKLOG_BYTES` means the cap is tighter than the subscriber's lag: raise it, or bound memory with `MQTTD_MAX_INFLIGHT_MESSAGES`, which gates the wire window rather than shedding — but note it does NOT remove this risk: the surplus it holds back waits in this same drop-oldest backlog, so a tight in-flight ceiling with a tight backlog bound sheds MORE, not less. `mqttd_backlog_bytes_max` (sampled on the session sweep) is the number to size the cap against — it is the LARGEST single session's backlog, which is what a per-subscriber cap must cover; `mqttd_backlog_bytes` sums every session and is the node's total RAM in backlogs, not a per-subscriber number, and a rising value with a flat counter is the warning *before* shedding starts. `queue-overflow` is a different arm — the DURABLE offline queue — and does not move with this one
+**When it fires / what to do:** A subscriber is not keeping up and the broker is truncating **already-acked** messages out of its in-memory flow-control backlog — the publisher was told nothing (issue #241, ADR 0041 T10). Since 1.4.0 (0041-T19), a persistent session on the durable store or a data directory does not fire this: what does not fit stays in its log and is read back, counted on `mqttd_backlog_read_back_total`. Its surplus then counts against the store's queue cap, `MQTTD_MAX_QUEUED_MESSAGES` (on a durable cluster a fixed 100,000 until 0041-T20 wires the setting there), and past that the log drops its oldest (`queue-overflow`). Here it fires for clean sessions, for the in-memory store unless `MQTTD_BACKLOG_OVERFLOW=read-back`, and on any store with `MQTTD_BACKLOG_OVERFLOW=drop-oldest`. On a store with a log it also fires for the newest message with no copy in the log (a Will, a store-rejected delivery or a `QoS` 0 parked for order) when the backlog is full of logged ones, and for live `QoS` 0 shed while a resume replay cut by the bound is under way. The WARN line names which bound fired (`bound="messages"`, `"bytes"`, or `"messages+bytes"` when one arrival tripped both), how many entries went (`dropped`), and the configured caps. Non-zero right after you set `MQTTD_MAX_BACKLOG_BYTES` means the cap is tighter than the subscriber's lag: raise it, or bound memory with `MQTTD_MAX_INFLIGHT_MESSAGES`, which gates the wire window rather than shedding — but note it does NOT remove this risk: the surplus it holds back waits in this same drop-oldest backlog, so a tight in-flight ceiling with a tight backlog bound sheds MORE, not less. `mqttd_backlog_bytes_max` (sampled on the session sweep) is the number to size the cap against — it is the LARGEST single session's backlog, which is what a per-subscriber cap must cover; `mqttd_backlog_bytes` sums every session and is the node's total RAM in backlogs, not a per-subscriber number, and a rising value with a flat counter is the warning *before* shedding starts. `queue-overflow` is a different arm — the DURABLE offline queue — and does not move with this one
 
 ### Alert: Append lane saturating
 
 **Rule:** `mqttd_append_lane_jobs` growing sustained (warn); `rate(mqttd_publish_dropped_total{reason="append-backlog-full"}[5m]) > 0` (page) — also in the chart `PrometheusRule` (`deploy/helm/mqttd/templates/prometheusrule.yaml`) when `metrics.prometheusRule.enabled` is true.
 
-**When it fires / what to do:** A session's placement group is not keeping up (degraded follower set: each append or QoS 2 outbound-id record is bounded by the 5s replication RPC timeout, FIFO per session — 256 queued jobs max per session, then the NEWEST publish is withheld so its publisher retries; a detach spill past the cap+headroom sheds into this same counter). A `$share` group passes a full member's turn to a member with room (issue #1219), so for a shared subscription this counts a delivery only when no member could take it, or when a peer dealt it to a member here (the peer's publisher is withheld and retries). Only that group's sessions are affected — connects, subscribes and other groups' publishes keep flowing (issue #242). The degraded-group signals are per-session ones: this gauge/counter pair, `rate(mqttd_publish_dropped_total{reason="outbound-id-write-failed"}[5m])` (a QoS 2 outbound-id record write failed; the delivery is re-queued and retried on the next drain), and end-to-end QoS 2 delivery latency to that group's subscribers — NOT hub dispatch tails, which stay flat by design. Find the degraded group's followers: `mqttd_replica_groups_tracked - mqttd_replica_groups_current`, `mqttd_durable_append_failures_total`, and the *Durable writes refused* row
+**When it fires / what to do:** A session's placement group is not keeping up (degraded follower set: each append or QoS 2 outbound-id record is bounded by the 5s replication RPC timeout, FIFO per session — 256 queued jobs max per session, then the NEWEST publish is withheld so its publisher retries; a detach spill past the cap+headroom sheds into this same counter). A `$share` group passes a full member's turn to a member with room (issue #1219), so for a shared subscription this counts a delivery only when no member could take it. For a delivery dealt to a member on another node, the count is then on the node that DEALT it, after every member it was offered to (at most 8) had a full lane: the full lanes are on those members' nodes, so read `mqttd_append_lane_jobs` on every node, not only the one that pages. A peer below peer protocol 15 (1.3.0) is answered as before, and for it the count is on the member's node while the peer's publisher is withheld and retries. Only that group's sessions are affected — connects, subscribes and other groups' publishes keep flowing (issue #242). The degraded-group signals are per-session ones: this gauge/counter pair, `rate(mqttd_publish_dropped_total{reason="outbound-id-write-failed"}[5m])` (a QoS 2 outbound-id record write failed; the delivery is re-queued and retried on the next drain), and end-to-end QoS 2 delivery latency to that group's subscribers — NOT hub dispatch tails, which stay flat by design. Find the degraded group's followers: `mqttd_replica_groups_tracked - mqttd_replica_groups_current`, `mqttd_durable_append_failures_total`, and the *Durable writes refused* row
 
 ### Alert: Ingress credit saturated
 

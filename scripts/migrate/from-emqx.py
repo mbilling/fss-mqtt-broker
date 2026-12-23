@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Translate an EMQX deployment into an mqttd configuration DRAFT (fixtures: emqx/emqx @ 6.2.2; a reviewed draft, never a validated migration).
+"""Translate an EMQX deployment into an mqttd configuration DRAFT (fixtures: emqx/emqx @ v5.8.9; a reviewed draft, never a validated migration).
 
 Reads EMQX's HOCON configuration (`emqx.conf`, or the dashboard-managed
 `data/configs/cluster.hocon`) and, with `--acl-file`, the Erlang-term `acl.conf`.
@@ -40,13 +40,16 @@ carries `# from: <the EMQX key>`.
 
 ## Provenance, and what was NOT verified
 
-The mappings and the fixtures were built from EMQX's own shipped, documented
-example configuration at tag **6.2.2** — `rel/config/examples/*.conf.example` and
+The mappings were built from EMQX's own shipped, documented example
+configuration at tag **6.2.2** — `rel/config/examples/*.conf.example` and
 `apps/emqx_auth/etc/acl.conf` — plus the documented HOCON shape of
-`authentication` / `authorization`. **No live EMQX broker was run**, and no
-ground-truth config produced by one was used. 5.x is expected to parse because the
-parser is tolerant, not because it was tested. Treat the output as a draft to
-review, not as a validated migration.
+`authentication` / `authorization`. The fixtures that test them are the same files
+at the open-source tag **v5.8.9**, which is Apache-2.0 (EMQX is under the Business
+Source License from 5.9.0, so its 6.x files are not copied here): nine of the ten
+example files are byte-identical at both tags, and the differences in the tenth
+and in `acl.conf` are covered by inputs written here. **No live EMQX broker was
+run**, and no ground-truth config produced by one was used. Treat the output as a
+draft to review, not as a validated migration.
 
 **If your auth is managed from the dashboard or the REST API**, EMQX persists it to
 `data/configs/cluster.hocon`, *not* to `emqx.conf`. Pass that file too (this tool
@@ -77,7 +80,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 VERSIONS = (
-    "fixtures/mappings built from emqx/emqx @ 6.2.2 "
+    "mappings built from emqx/emqx @ 6.2.2, fixtures @ v5.8.9 "
     "(rel/config/examples/*.conf.example, apps/emqx_auth/etc/acl.conf); "
     "no live EMQX broker was run"
 )
@@ -1979,7 +1982,7 @@ def convert_authn(tree: dict, conv: Conversion) -> None:
             # without saying WHICH server, database and query it read leaves the operator
             # unable to check that the source they believe was in force is the source this
             # converter could not translate — and this branch is what the repository's OWN
-            # pinned fixture exercises (emqx-6.2.2.conf's `backend = mysql`), so
+            # pinned fixture exercises (emqx-5.8.9.conf's `backend = mysql`), so
             # `server = "mysql:3306"` and its SELECT appeared NOWHERE in the output while a
             # CI fixture test asserted that nothing is silently dropped. Found 2026-08-15.
             report_unread_authn_keys(conv, entry, label, AUTHN_COMMON_READ)
@@ -3449,7 +3452,7 @@ def convert_topic(topic: str, todos: list[str], where: str) -> str | None:
     # A LITERAL %c OR %i, checked BEFORE any placeholder is rewritten so a %c that this
     # function itself produces from ${clientid} is never confused with one the source
     # carried. EMQX substitutes nothing of that shape: the vendor's own acl.conf schema
-    # (scripts/migrate/fixtures/emqx-acl-6.2.2.conf, "Supported placeholders are:") lists
+    # (EMQX 6.2.2's apps/emqx_auth/etc/acl.conf, "Supported placeholders are:") lists
     # ${username}, ${clientid}, ${cert_common_name}, ${client_attrs.NAME} and ${zone} —
     # `%c`/`%i` are not placeholders in EMQX 5/6, so a topic carrying them matched those
     # BYTES literally. mqttd substitutes %c (client id) and %i (identity) in EVERY rule's

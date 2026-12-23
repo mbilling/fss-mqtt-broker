@@ -35,10 +35,15 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Re-exported so the binary wires the hub's own bounds type (issue #241).
 pub use crate::backpressure::SubscriberLimits;
-use crate::backpressure::{message_bytes, packet_bytes, BacklogBound, BacklogEntry, BacklogQueue};
+use crate::backpressure::{
+    message_bytes, packet_bytes, BacklogBound, BacklogEntry, BacklogQueue, Pushed,
+};
 use bytes::Bytes;
 use mqtt_cluster::durable_plane::DurablePlane;
-use mqtt_cluster::peer::{ForwardVerdict, PeerMessage, RetainedWireEntry, PROTO_FORWARD_REACHED};
+use mqtt_cluster::peer::{
+    ForwardVerdict, PeerMessage, RetainedWireEntry, PROTO_FORWARD_REACHED,
+    PROTO_INCOMPLETE_INTEREST,
+};
 use mqtt_cluster::placement::Placement;
 use mqtt_cluster::NodeId;
 use mqtt_codec::{
@@ -71,7 +76,9 @@ use tracing::{debug, info, warn};
 // the operator actions, answered on the loop so they see one consistent state.
 pub mod admin;
 mod forwarding;
-use forwarding::{ForwardKind, ForwardObligation, InterestIndex, PendingPublish, Reselect};
+use forwarding::{
+    ForwardKind, ForwardObligation, HeldShare, InterestIndex, PendingPublish, Reselect,
+};
 mod delivery;
 mod elision;
 /// The rule engine's message events, as far as the hub decides them (ADR 0083).
@@ -87,7 +94,9 @@ mod replay;
 use lanes::*;
 pub use lanes::{AppendJob, AppendThen, LaneJob, LaneOutcome, LaneWork};
 pub use qos2::{Qos2LaneOp, Qos2OpOutcome};
-use replay::{ReplayCursor, ReplayState, REPLAY_PAGE};
+#[cfg(test)]
+use replay::REPLAY_PAGE;
+use replay::{Qos0Mode, ReplayCursor, ReplayState};
 mod policy;
 pub use policy::BrownoutAxis;
 /// Relay streams (ADR 0005) held to the certificates they were admitted under (#1016).
@@ -192,6 +201,27 @@ const EXPIRY_RECONCILE_EVERY: u32 = 30;
 /// milliseconds and is retried on each of the first eight ticks, so ten seconds
 /// is generous; thirty was a coincidence of numbers.
 const INTEREST_AUTHORITATIVE_BACKSTOP_TICKS: u32 = 10;
+
+/// How many sweep ticks a node advertises its interest as incomplete
+/// ([`PeerMessage::IncompleteInterest`], stress seed 6) while it is authoritative and
+/// its last counted session scan is not, before it advertises it as complete anyway,
+/// loudly.
+///
+/// #1049 quarantine decides first: a session left unread in three scans spanning
+/// [`QUARANTINE_AFTER_TICKS`](quarantine::QUARANTINE_AFTER_TICKS) ticks is counted as
+/// seen, which makes the scan complete, and the periodic scan comes every
+/// [`EXPIRY_RECONCILE_EVERY`] ticks, so quarantine has decided about 150 ticks after
+/// the first unread scan. This valve covers only what quarantine refuses to decide —
+/// a failed enumeration, more unread sessions than it names, a changing unread set —
+/// where peers would otherwise hold the zero-match acks they might owe this node's
+/// unread sessions for as long as the node's own scans fail.
+const INTEREST_INCOMPLETE_ADVERTISE_TICKS: u32 =
+    quarantine::QUARANTINE_AFTER_TICKS + 2 * EXPIRY_RECONCILE_EVERY;
+const _: () = assert!(
+    INTEREST_INCOMPLETE_ADVERTISE_TICKS
+        > quarantine::QUARANTINE_AFTER_TICKS + EXPIRY_RECONCILE_EVERY,
+    "the valve must not cut short what #1049 quarantine decides"
+);
 
 /// How long a fresh subscription's retained-delivery window stays open (issue #219).
 ///
@@ -461,7 +491,7 @@ impl OutboundMeter {
         let _ = self
             .shared
             .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
                 Some(b.saturating_sub(n))
             });
     }
@@ -610,6 +640,20 @@ pub const MAX_OUTBOUND_QUEUE: usize = 10_000;
 /// broadcasts are never dropped (peer caches must converge). 100k frames is about a
 /// second of a busy link's traffic and tens of MB, so a healthy link never reaches it.
 pub const PEER_QOS0_BACKLOG_CAP: usize = 100_000;
+
+/// The interest frame for a link at `proto` (stress seed 6):
+/// [`IncompleteInterest`](PeerMessage::IncompleteInterest) when the snapshot is not
+/// complete and the link negotiated [`PROTO_INCOMPLETE_INTEREST`], else
+/// [`Interest`](PeerMessage::Interest), which a link below 16 reads as complete. The
+/// ONLY builder of an interest frame: a direct `PeerMessage::Interest` send would bring
+/// seed 6 back on proto-16 links.
+fn interest_frame(filters: Vec<String>, complete: bool, proto: u32) -> PeerMessage {
+    if !complete && proto >= PROTO_INCOMPLETE_INTEREST {
+        PeerMessage::IncompleteInterest { filters }
+    } else {
+        PeerMessage::Interest { filters }
+    }
+}
 
 /// Whether `peer`'s link already holds [`PEER_QOS0_BACKLOG_CAP`] unwritten frames.
 fn peer_backlogged(peer: &Peer) -> bool {
@@ -1153,7 +1197,9 @@ struct Inflight {
     /// `QoS` > 0 messages waiting for quota; drained FIFO as PUBACK/PUBCOMP frees slots.
     ///
     /// Bounded in **both** messages and bytes by the operator's [`SubscriberLimits`]
-    /// (issue #241), drop-oldest at either bound (ADR 0012, policy unchanged). The
+    /// (issue #241). On a store that keeps the session's log, an entry the log holds is
+    /// never evicted: one that does not fit stays in the log and is read back
+    /// (0041-T19). Otherwise drop-oldest at either bound (ADR 0012). The
     /// running byte total lives inside [`BacklogQueue`] with private fields precisely so
     /// this 18 000-line module cannot mutate the queue without adjusting it.
     backlog: BacklogQueue,
@@ -1172,8 +1218,10 @@ struct Inflight {
     /// treats everything at or below the watermark as settled from then on. The
     /// `QoS` 2 retire path moves `acked_through` without pruning this set; what it
     /// leaves below the watermark is redundant there and pruned by the next advance.
-    /// Memory-only: a restart or an ownership move while a hole stands starts empty
-    /// (the residual is #1058's).
+    /// Memory-only: a restart or an ownership move while a hole stands starts empty,
+    /// and such an entry is replayed again. Since issue #1058 a `QoS` 1 one goes out
+    /// with `DUP` ([`unknown_through`](Self::unknown_through) covers it): a redelivery
+    /// at-least-once allows, marked as one.
     released: BTreeSet<Offset>,
     /// The highest offset ever tracked, so a fully drained session truncates its whole
     /// log rather than stalling at the last released offset.
@@ -1200,6 +1248,35 @@ struct Inflight {
     banked_base: Option<u16>,
     /// A single-flight `reserve_packet_ids` task is in flight for this session.
     reserve_outstanding: bool,
+    /// The highest queue offset whose send history this hub cannot vouch for (issue
+    /// #1058): a previous process, or another node, may have handed the entry to a
+    /// connection before this hub's memory of the session began, and nothing durable
+    /// says whether it did (ADR 0057 records no `QoS` 1 ids). A `QoS` 1 entry at or below
+    /// it goes out with `DUP` [MQTT-3.3.1-1]: "this might be a re-delivery" is true of it,
+    /// where `DUP = 0` would claim a first attempt nobody can vouch for. `None`: the hub
+    /// has seen every send since the queue was empty (a session it created). A new
+    /// record starts at the top and comes down to just below the first entry this hub
+    /// appends itself as a first delivery ([`note_own_append`](Self::note_own_append)),
+    /// since everything from there on it delivered or will deliver itself. A takeover
+    /// re-delivery it appends raises it again
+    /// ([`note_replayed_append`](Self::note_replayed_append)). Entries the hub queued
+    /// for an offline session before it held this record (after a restart, before the
+    /// client's first reconnect) stay under the bound: marked, though never sent.
+    unknown_through: Option<Offset>,
+    /// The epoch of the session's group lease that [`unknown_through`](Self::unknown_through)
+    /// was last vouched under (`None` outside a durable cluster, or before the group has a
+    /// lease). An attach under another epoch starts the history over: the group was
+    /// assigned again in between, perhaps to another node and back, and that owner's
+    /// sends are not in this memory. Only the session's own group counts, so a lease
+    /// moving elsewhere in the cluster changes nothing here.
+    history_epoch: Option<u64>,
+    /// When this node CREATED the session — attached it with `session_present = 0` —
+    /// or `None` for a session that existed before this node held it: resumed from
+    /// the store, or materialised by a takeover scan (issue #1014). A settle-window
+    /// re-delivery owes a publish only to a session that existed when it was made,
+    /// and a connection's own `resumed` flag cannot say so once the session born after
+    /// it has reconnected or gone offline.
+    born: Option<Instant>,
 }
 
 impl Default for Inflight {
@@ -1220,6 +1297,9 @@ impl Default for Inflight {
             records_pending: 0,
             banked_base: None,
             reserve_outstanding: false,
+            unknown_through: Some(Offset::MAX),
+            history_epoch: None,
+            born: None,
         }
     }
 }
@@ -1236,6 +1316,47 @@ impl Inflight {
     /// never truncate those entries.
     fn note_offset(&mut self, offset: Offset) {
         self.high_water = self.high_water.max(offset);
+    }
+
+    /// Whether the queue entry at `offset` may already have been handed to a connection
+    /// by a process or node whose memory this hub does not have (issue #1058).
+    fn may_have_been_sent(&self, offset: Offset) -> bool {
+        self.unknown_through
+            .is_some_and(|through| offset <= through)
+    }
+
+    /// This hub appended `offset` to the session's queue as a first delivery (issue
+    /// #1058). It sends what it appends, or parks it, or leaves it to its own replay, so
+    /// it vouches for every entry from here on; only what came before the first such
+    /// append while it held this record can have been sent elsewhere. A first delivery
+    /// only lowers the bound, so the first one sets it.
+    fn note_own_append(&mut self, offset: Offset) {
+        if let Some(through) = self.unknown_through {
+            self.unknown_through = Some(through.min(offset.saturating_sub(1)));
+        }
+    }
+
+    /// This hub appended `offset` as a re-delivery (issue #1058): a takeover re-delivery
+    /// or re-route (#784) of a publish another node may already have handed to the
+    /// session's client before it died. The entry may have been sent, so the bound rises
+    /// to cover it. Anything this hub queued below it is marked with it: legal, and only
+    /// around a takeover.
+    fn note_replayed_append(&mut self, offset: Offset) {
+        self.unknown_through = Some(self.unknown_through.map_or(offset, |t| t.max(offset)));
+    }
+
+    /// The attach of a connection to this session (issue #1058), under the session's
+    /// group lease `epoch`. A session the attach created has an empty queue, so its
+    /// history is whole. A resumed one keeps what this hub knew, unless the group was
+    /// assigned again since: then another owner may have served it, and nothing it sent
+    /// is in this memory.
+    fn attach_history(&mut self, session_present: bool, epoch: Option<u64>) {
+        if !session_present {
+            self.unknown_through = None;
+        } else if self.history_epoch != epoch {
+            self.unknown_through = Some(Offset::MAX);
+        }
+        self.history_epoch = epoch;
     }
 
     /// Record that `offset` is owed to the subscriber until it acknowledges (#124).
@@ -1290,19 +1411,27 @@ impl Inflight {
         })
     }
 
-    /// Append to the flow-control backlog, evicting the oldest entries until BOTH the
-    /// message and the byte bound hold (drop-oldest, ADR 0012, issue #241). Returns the
-    /// evicted entries oldest-first with the bound that evicted each — the caller must
-    /// [`release`](Self::release) every offset, since nothing will deliver those
-    /// messages and an offset owed forever would stop the log ever being truncated.
+    /// Append to the flow-control backlog. With `keep_logged` (0041-T19) an entry the
+    /// session's log holds is never evicted, and an entry that would need one evicted is
+    /// [refused](Pushed::Refused) instead
+    /// ([`BacklogQueue::push_back_keeping_logged`]). Without it, the oldest entries are
+    /// evicted until BOTH the message and the byte bound hold (drop-oldest, ADR 0012,
+    /// issue #241), and the caller must [`release`](Self::release) every evicted offset,
+    /// since nothing will deliver those messages and an offset owed forever would stop
+    /// the log ever being truncated.
     ///
     /// The byte bound may evict several entries where the count bound evicts one.
     fn push_backlog(
         &mut self,
         entry: BacklogEntry,
         limits: &SubscriberLimits,
-    ) -> Vec<(BacklogEntry, BacklogBound)> {
-        self.backlog.push_back_capped(entry, limits)
+        keep_logged: bool,
+    ) -> Pushed {
+        if keep_logged {
+            self.backlog.push_back_keeping_logged(entry, limits)
+        } else {
+            Pushed::Admitted(self.backlog.push_back_capped(entry, limits))
+        }
     }
 }
 
@@ -1879,6 +2008,10 @@ pub enum HubCommand {
         conn_id: Option<u64>,
         /// Every topic filter with subscribers on that node.
         filters: Vec<String>,
+        /// Whether the peer stands behind the snapshot as complete: `false` for
+        /// [`PeerMessage::IncompleteInterest`] (stress seed 6); a legacy `Interest`
+        /// is complete.
+        complete: bool,
     },
     /// A peer's shared-subscription membership snapshot (ADR 0015 §2), used to select
     /// one member per group across the cluster.
@@ -2572,7 +2705,18 @@ struct Peer {
     /// everything the peer is owed goes out, oldest first, when it does — so what
     /// was held for it across an outage is not overtaken by what is published in
     /// the instant after the link returns ([`Hub::register_forward`]).
+    ///
+    /// An INCOMPLETE snapshot ([`PeerMessage::IncompleteInterest`], stress seed 6)
+    /// sets it too: forwards flow to the filters it names. Whether it also settles the
+    /// mesh is `interest_incomplete`'s to say.
     interest_synced: bool,
+    /// The peer said on this link that its last snapshot is incomplete
+    /// ([`PeerMessage::IncompleteInterest`]): its last session scan could not read
+    /// every durable session it owns. Its filters are applied and forwards flow, but
+    /// the link does not count toward [`Hub::mesh_settled`] until a complete snapshot
+    /// follows, which re-routes what was held meanwhile
+    /// ([`Hub::interest_announced`]).
+    interest_incomplete: bool,
     /// The same for the peer's `$share` membership snapshot, which follows its
     /// interest snapshot on every link: until it has arrived on this link, this node
     /// does not know which of the members it remembers are still there, and a
@@ -3091,6 +3235,11 @@ pub struct Hub {
     /// complete — quorum lost for good — eventually gossips its live-only
     /// interest, loudly, rather than isolating its live clients forever).
     interest_suppressed_ticks: u32,
+    /// Sweep ticks this node has advertised an incomplete interest snapshot while
+    /// authoritative (stress seed 6): at [`INTEREST_INCOMPLETE_ADVERTISE_TICKS`] the
+    /// snapshot is advertised as complete anyway, loudly. Zero whenever the node's
+    /// scans are complete or it is not yet authoritative; shard 0's alone is read.
+    interest_incomplete_ticks: u32,
     /// Whether the LAST inherited-session scan saw everything (0043-P4 exhibit
     /// ②): while it skipped keys — a restarted owner whose lease has not been
     /// reassigned back yet, a group mid-recovery — this node's routing view is
@@ -3155,6 +3304,18 @@ pub struct Hub {
     /// skipped entirely — the steady-state cost of rehome-on-settle is one `u64` read
     /// under a short lock per tick, not a scan.
     ownership_epoch_seen: Option<u64>,
+    /// Persistent sessions this shard keeps whose group's COMMITTED lease another
+    /// node holds (issue #1054). The store refuses every durable append for one of
+    /// them `NotOwner`, so a gated publish that owes one an append is decided Failed
+    /// at the plan pass, before any side effect, instead of after its live copies and
+    /// forwards went out. Rebuilt when the placement's ownership epoch moves, seeded
+    /// by `finish_attach` for a session that arrives misrouted; empty in the steady
+    /// state, so the publish path pays one epoch read and one `is_empty` for it.
+    misrouted: FastSet<ClientId>,
+    /// The [`Placement::ownership_epoch`] [`misrouted`](Self::misrouted) was built at
+    /// — its own watermark, not [`ownership_epoch_seen`](Self::ownership_epoch_seen)
+    /// or [`sweep_epoch_seen`](Self::sweep_epoch_seen), whose readers skip work on it.
+    misrouted_epoch: Option<u64>,
     /// Connected peer nodes.
     peers: FastMap<NodeId, Peer>,
     /// Each peer's last-announced subscription interest, stored INVERTED
@@ -3184,7 +3345,8 @@ pub struct Hub {
     /// Per-session durable-append lanes (issue #242 / ADR 0061): the publish path's
     /// store writes run in these workers, off the command loop, so one placement
     /// group's degraded followers stall only its own sessions' appends — never every
-    /// client on the node. Spawned on first submission; reaped by the sweep when idle.
+    /// client on the node. Spawned on first submission; reaped by the sweep once idle
+    /// and its failing mark (issue #1219) has run out.
     append_lanes: FastMap<ClientId, AppendLane>,
     /// Resume replays that have not reached the end of their session's queue yet (issue
     /// #1235): the next page is read on the session's lane when the subscriber has room.
@@ -3206,6 +3368,10 @@ pub struct Hub {
     /// owed, to the reason a `$share` delivery left with nobody to take it is
     /// counted under (`no-shared-member`, ADR 0087 D9). `false` everywhere else.
     resolving_unreachable: bool,
+    /// Set while [`retry_held_shares`](Self::retry_held_shares) places a held `$share`
+    /// delivery again (issue #1028), to the sweep ticks it has left if it is still
+    /// unplaced; `None` everywhere else.
+    share_hold_ticks: Option<u8>,
     /// Unanswered publishes the pending-publish bound evicted during the drain, which the
     /// barrier therefore did not wait for; reported with its answer.
     drain_evicted: u64,
@@ -3359,6 +3525,10 @@ pub struct Hub {
     /// ADR 0093 Amendment 5: whether the board says this shard's routing view is
     /// settling, so it is written only when that changes.
     settling_published: bool,
+    /// The `last_scan_complete` this shard's last published routing partition carries
+    /// ([`RoutingPartition::scans_complete`](shards::RoutingPartition)), so a change in
+    /// it alone republishes the partition (stress seed 6).
+    partition_scans_complete: bool,
     /// Whether the board says this shard's takeover is open.
     takeover_published: bool,
     /// Prometheus metrics (ADR 0020), when enabled. Updated on the publish/deliver paths.
@@ -3377,6 +3547,12 @@ pub struct Hub {
     /// (ADR 0041 §6), so this is never swapped mid-flight. `Default` is exactly the
     /// former hard-coded behaviour.
     subscriber_limits: SubscriberLimits,
+    /// Whether this hub's session store keeps a persistent session's log, so an entry
+    /// with a log offset that does not fit in the flow-control backlog can be left there
+    /// and read back instead of evicted (0041-T19). On for the durable cluster store and
+    /// the single-node data directory; off for the in-memory store, whose queue is RAM
+    /// that the backlog's bounds are there to limit (ADR 0041 decision 2).
+    backlog_read_back: bool,
     /// Test-only work counters (issue #613): the proof that removed per-publish
     /// work stays removed. `Arc` because [`run`](Self::run) consumes the hub by
     /// value, so a test takes its handle through [`probe`](Self::probe) first.
@@ -3534,12 +3710,12 @@ enum VerdictHold {
     /// does not clear this. Only an `Alive` does ([`HubCommand::PeerAlive`]): the
     /// node is a member again, and its lost link is a member's.
     ///
-    /// **Bounded by its own countdown**, in both modes: nothing else ends a
-    /// half-open peer link in a bounded time. The link has no keepalive frame, no
-    /// read deadline and no TCP keepalive; a write to a host that is gone without a
-    /// reset is retransmitted until the kernel gives up (on Linux's defaults, about
-    /// fifteen minutes), and an idle link — nothing owed in either direction, no
-    /// lease group riding it in plain mode — is never written to at all. So when
+    /// **Bounded by its own countdown**, in both modes. A half-open peer link now
+    /// ends on its own too — the peer socket's TCP keepalive and, on Linux,
+    /// `TCP_USER_TIMEOUT` end one whose other end has vanished within about 30 s
+    /// (issue #1022, `peer::tune_peer_stream`) — but the link of a process that is
+    /// going can stay up and answered by its kernel, and the protocol has no
+    /// keepalive frame or read deadline to notice. So when
     /// [`REROUTE_GRACE_TICKS`] sweeps pass with the link still up and no `Alive` —
     /// a live peer answers the parting greeting, or its new life is reported, well
     /// inside that — the link is dropped and the node resolved as at a
@@ -3633,6 +3809,7 @@ impl Hub {
                 drain_gating: false,
                 drain_gated: HashSet::default(),
                 resolving_unreachable: false,
+                share_hold_ticks: None,
                 drain_evicted: 0,
                 owned_tasks: tokio::task::JoinSet::new(),
                 spawner: None,
@@ -3668,6 +3845,7 @@ impl Hub {
                 routing_copy_cost: std::time::Duration::ZERO,
                 after_publish: Vec::new(),
                 settling_published: false,
+                partition_scans_complete: false,
                 takeover_published: false,
                 held_forwards: Vec::new(),
                 elision: Box::default(),
@@ -3739,6 +3917,7 @@ impl Hub {
                 scan_started: (0, None),
                 interest_authoritative: false,
                 interest_suppressed_ticks: 0,
+                interest_incomplete_ticks: 0,
                 last_scan_complete: false,
                 incomplete_scans: 0,
                 unread_streaks: HashMap::default(),
@@ -3758,6 +3937,8 @@ impl Hub {
                 sweep_epoch_seen: None,
                 misplaced: HashMap::default(),
                 ownership_epoch_seen: None,
+                misrouted: HashSet::default(),
+                misrouted_epoch: None,
                 peers: HashMap::default(),
                 interest: InterestIndex::default(),
                 interest_scratch: Vec::new(),
@@ -3767,6 +3948,7 @@ impl Hub {
                 ingress: None,
                 clock: crate::clock::system_clock(),
                 subscriber_limits: SubscriberLimits::default(),
+                backlog_read_back: false,
                 #[cfg(test)]
                 probe: std::sync::Arc::default(),
             },
@@ -3946,6 +4128,14 @@ impl Hub {
     /// queues that are already at it.
     pub fn set_subscriber_limits(&mut self, limits: SubscriberLimits) {
         self.subscriber_limits = limits;
+    }
+
+    /// Whether the session store keeps a persistent session's log for a read-back
+    /// (0041-T19): past the backlog bound, a message the log holds stays there and is
+    /// read back as the window frees, instead of the oldest being evicted. Startup-only,
+    /// like [`set_subscriber_limits`](Self::set_subscriber_limits).
+    pub fn set_backlog_read_back(&mut self, on: bool) {
+        self.backlog_read_back = on;
     }
 
     /// Replace the wall-clock source before [`run`](Self::run). Production uses the
@@ -4298,10 +4488,8 @@ impl Hub {
         // Retransmit / re-route acked publish forwards (ADR 0042 T9,
         // exhibit ⑤); no-op when none are pending.
         self.sweep_pending_forwards();
-        // Reap idle append lanes (issue #242): dropping the sender ends
-        // the worker; a later submission re-spawns one. Only with zero
-        // outstanding jobs, so no completion is ever orphaned.
-        self.append_lanes.retain(|_, lane| lane.outstanding > 0);
+        // Age the append lanes' failing marks and reap the idle lanes.
+        self.sweep_append_lanes();
         // Reap the reaped lanes' finished workers too: a JoinSet holds a
         // completed task's slot until polled, so without this the set grows
         // by one per lane ever spawned.
@@ -4970,6 +5158,29 @@ impl Hub {
                     self.finish_peer_verdict(&node, seq, DurableOutcome::Ok, false, false);
                     return;
                 }
+                // The named member's append lane is full (issue #1219). What follows
+                // would be rejected at submit, counted as a loss and answered `Failed`,
+                // and the origin would withhold its publisher's ack though the group
+                // may have a member with room. Nothing has been done for the delivery
+                // yet, and it names one member, so no other append can have stored it
+                // (ADR 0061 §4): the origin is told so and places it with another
+                // member. Not counted here: nothing is lost unless the origin finds no
+                // member, and then the origin counts it. After the repeat check, so a
+                // retransmission is answered from the window, the same way.
+                if self.refuses_for_full_lane(&node, &client) {
+                    debug!(
+                        origin = %node.0, seq, member = %client.0,
+                        "shared delivery for a member whose append lane is full; refused"
+                    );
+                    self.answer_forward(
+                        &node,
+                        seq,
+                        ForwardVerdict::Refused {
+                            code: mqtt_cluster::peer::REFUSAL_SHARED_LANE_FULL,
+                        },
+                    );
+                    return;
+                }
                 // The answerable form of `RemoteSharedDeliver` (0041-T12, issue #238):
                 // the outcome is no longer discarded. A gated cross-node shared delivery
                 // is durability-gated on the OWNING node and answered, so the origin can
@@ -5173,9 +5384,10 @@ impl Hub {
                 node,
                 conn_id,
                 filters,
+                complete,
             } => {
                 if !self.arrived_on_a_replaced_link(&node, conn_id) {
-                    self.peer_announced_interest(&node, filters);
+                    self.peer_announced_interest_as(&node, filters, complete);
                 }
             }
             HubCommand::RemoteSharedInterest {
@@ -5447,6 +5659,13 @@ impl Hub {
                 return DurableOutcome::Refused(r);
             }
         }
+        // Issue #1054: an append the store is certain to refuse `NotOwner` withholds
+        // this publish anyway, so that withhold is decided here too, effect-free.
+        if let AppendGate::Pending(id) = append_gate {
+            if self.owes_misrouted_append(id, topic, qos, retain, publisher) {
+                return DurableOutcome::Failed;
+            }
+        }
         let (mut durable, matched) = self
             .deliver(
                 topic,
@@ -5665,9 +5884,13 @@ impl Hub {
     /// (ADR 0017) so the possibly-seconds-long lease/quorum wait cannot freeze the
     /// single-threaded hub. Recovery completes back on the loop via `SessionRecovered`.
     fn attach(&mut self, pending: PendingAttach, clean_start: bool) {
-        // A reconnect cancels any pending expiry for this session (ADR 0009).
-        self.expiring.remove(&pending.client);
-
+        // A reconnect cancels any pending expiry for this session (ADR 0009), and it
+        // does so when it SUCCEEDS: `finish_attach` clears the clock, and until then
+        // the sweep leaves a session with an attach in flight alone. Clearing it here
+        // let a refused attach (store unavailable, another principal's CONNECT for
+        // this client id, a failed identity read) cancel the expiry of a session it
+        // never resumed, and a node that does not rescan its store never armed it
+        // again. A clean start discards the session below, clock included.
         if clean_start {
             // Clean Start: wipe the in-memory session immediately (fast), then discard
             // the *durable* prior state **off the loop** (ADR 0017). The durable
@@ -5948,6 +6171,13 @@ impl Hub {
         // The previous connection's session expiry, before this one replaces it: a
         // takeover ends a session of expiry 0, which the old Will's fate depends on.
         let prior_expiry = self.session_expiry.get(&client).copied().unwrap_or(0);
+        // The session is attached from here on, so no expiry clock may run against it
+        // (ADR 0009). Cleared here and not when the attach began: the previous
+        // connection's detach can land while this attach's recovery is in flight, and
+        // it arms the clock again. Left armed, the sweep discarded the session while
+        // its client was connected, and the client's next connect was answered
+        // session present 0 (found while tracing issue #1218).
+        self.expiring.remove(&client);
         // Record this session's retention: it survives disconnect iff the expiry
         // interval is non-zero. A zero interval (or v3.1.1 clean_session=1) means the
         // session is dropped at disconnect.
@@ -6085,6 +6315,11 @@ impl Hub {
                     .is_some_and(|owner| owner != self.node_id);
                 if elsewhere {
                     self.misplaced.entry(client.clone()).or_default();
+                    // The same edge moves no lease, so the epoch-keyed rebuild of
+                    // `misrouted` would not see this session either (issue #1054).
+                    if self.durable_plane.is_some() {
+                        self.misrouted.insert(client.clone());
+                    }
                 }
             }
         }
@@ -6095,6 +6330,19 @@ impl Hub {
             reply,
             AttachOutcome::Present(session_present),
         ));
+
+        // What this hub can vouch for of the session's sends (issue #1058), settled
+        // before the resume and the replay below read it. Any session that can hold
+        // queued entries gets its record now, so no later default can mistake a
+        // session this hub created for one it knows nothing of.
+        if session_expiry != 0 || session_present {
+            let epoch = self.session_lease_epoch(&client);
+            let inf = self.inflight.entry(client.clone()).or_default();
+            inf.attach_history(session_present, epoch);
+            if !session_present {
+                inf.born = Some(Instant::now());
+            }
+        }
 
         // Resume in-flight QoS state: unacked PUBLISHes go out again with DUP
         // [MQTT-4.4.0-1]; half-completed QoS 2 deliveries resume at PUBREL.
@@ -6157,8 +6405,9 @@ impl Hub {
         }
 
         // Replay queued messages (they land in the channel after CONNACK), a page at a
-        // time (#1235): this attach reads the first page; a longer queue keeps a cursor
-        // whose next page is read on the session's lane as the subscriber makes room. The
+        // time (#1235): this attach reads the first page (inline, or on the session's lane
+        // when writes are still in it, issue #1275); a longer queue keeps a cursor whose
+        // next page is read on the session's lane as the subscriber makes room. The
         // lease is usually warm (recovery just succeeded), so the reads are fast and
         // local. A message whose MQTT 5.0 expiry deadline has passed is dropped, not
         // delivered, and the remaining interval is forwarded on the rest (ADR 0009 §3).
@@ -6166,11 +6415,52 @@ impl Hub {
             // A takeover mid-replay: the old connection's cursor is superseded, and until
             // this replay has read something, truncation stops where it stands.
             self.replays.remove(&client);
-            self.inflight
-                .entry(client.clone())
-                .or_default()
-                .replay_ceiling = Some(0);
-            let pending = match self.store.pending(&client, 0, REPLAY_PAGE).await {
+            let inf = self.inflight.entry(client.clone()).or_default();
+            inf.replay_ceiling = Some(0);
+            // An attach that replaced a connection without its detach finds that
+            // connection's backlog still here. The entries the log holds are owed and the
+            // replay below reads them again; kept, they would go out twice (0041-T19).
+            let superseded = inf.backlog.retain_unlogged();
+            if superseded > 0 {
+                debug!(client = %client.0, superseded,
+                       "dropped the replaced connection's backlog entries the replay reads again");
+            }
+            let state = ReplayState {
+                restored,
+                resumed_offsets,
+                revoked_grants,
+            };
+            // A write still in this session's lane can land before the read below, and
+            // its completion waits behind this attach. A write-elision fallback is the
+            // case that matters (issue #1275): its in-flight entry, resumed above with
+            // DUP, gets its offset only when that completion is handled, so the read
+            // would find an entry it cannot match and send it again under a fresh id
+            // with DUP 0. Read the first page on the lane instead, behind that write:
+            // its completion links the offset, which the cursor then skips. A lane whose
+            // worker has gone would never read it; the inline read still works there.
+            if self
+                .append_lanes
+                .get(&client)
+                .is_some_and(|lane| lane.outstanding > 0 && !lane.tx.is_closed())
+            {
+                debug!(client = %client.0,
+                       "writes in the session's lane: reading the first replay page behind them");
+                self.replays.insert(
+                    client.clone(),
+                    ReplayCursor {
+                        conn_id,
+                        after: 0,
+                        reading: false,
+                        limit: 0,
+                        qos0: Qos0Mode::Write,
+                        state,
+                    },
+                );
+                self.read_next_replay_page(&client);
+                return;
+            }
+            let limit = self.page_limit(&client);
+            let pending = match self.store.pending(&client, 0, limit).await {
                 Ok(pending) => pending,
                 Err(error) => {
                     // The warm-up in `recover_once` is not a lock: the group's lease
@@ -6188,49 +6478,21 @@ impl Hub {
                     return;
                 }
             };
-            let full = pending.len() >= REPLAY_PAGE;
-            let mut state = ReplayState {
-                restored,
-                resumed_offsets,
-                revoked_grants,
-            };
-            let now = self.clock.now_epoch_secs();
-            let mut last = 0;
-            for qm in pending {
-                last = qm.offset;
-                self.replay_entry(&client, &outbound, &qm, now, &mut state);
-            }
-            if full {
-                // More than a page queued: read on, a page at a time. Live deliveries
-                // to this session are written meanwhile, and reached in order.
-                self.inflight
-                    .entry(client.clone())
-                    .or_default()
-                    .replay_ceiling = Some(last);
-                self.replays.insert(
-                    client.clone(),
-                    ReplayCursor {
-                        conn_id,
-                        after: last,
-                        reading: false,
-                        state,
-                    },
-                );
-                self.truncate_acked(&client);
-                self.read_next_replay_page(&client);
-                return;
-            }
-            if let Some(inf) = self.inflight.get_mut(&client) {
-                inf.replay_ceiling = None;
-            }
-            if last > 0 {
-                debug!(client = %client.0, up_to = last, "replayed queued messages");
-                // Truncate only the entries this replay let go of — a `QoS` > 0
-                // message that went on the wire is truncated when the subscriber
-                // acknowledges it, not when it was sent (#124).
-                self.truncate_acked(&client);
-            }
-            self.finish_replay(&client, &outbound, state.restored);
+            // The page is applied under a cursor, as every later page is: a long queue,
+            // or a backlog bound that cuts the page (0041-T19), keeps it, and a short
+            // page that went out whole ends it.
+            self.replays.insert(
+                client.clone(),
+                ReplayCursor {
+                    conn_id,
+                    after: 0,
+                    reading: true,
+                    limit,
+                    qos0: Qos0Mode::Write,
+                    state,
+                },
+            );
+            self.apply_replay_page(&client, conn_id, &outbound, pending);
         }
     }
 
@@ -7169,8 +7431,14 @@ impl Hub {
             // persistent one is still here. Honour a DISCONNECT Session Expiry
             // override against that remainder before the parked will, so delay
             // is bounded by the revised lifetime [MQTT-3.14.2-2 / §3.1.3.2.2].
-            let still_here =
-                self.session_expiry.contains_key(client) || self.has_materialized_subs(client);
+            //
+            // Only when NO connection holds the session. If a newer one does, this
+            // one was taken over, and the terms in force are the ones the newer
+            // connection agreed at its CONNECT: an interval from this one's late
+            // DISCONNECT would end (0) or put a clock on a session that is online.
+            let taken_over = self.online.contains_key(client);
+            let still_here = !taken_over
+                && (self.session_expiry.contains_key(client) || self.has_materialized_subs(client));
             if still_here {
                 if let Some(secs) = session_expiry_override {
                     if secs == 0 {
@@ -7577,6 +7845,14 @@ impl Hub {
         self.routing_changed();
         self.inflight.remove(client);
         self.session_expiry.remove(client);
+        // A clean-start takeover discards the session here, and its attach keeps a
+        // replay cursor only when it resumes: the old connection's cursor would otherwise
+        // hold every stored delivery of the new one (`append_done`) and keep write
+        // elision off for good (0041-T19).
+        self.replays.remove(client);
+        // Hygiene, not correctness: a session discarded here owes no append, but a
+        // set nothing shrank between lease moves would grow with session churn.
+        self.misrouted.remove(client);
         self.expiring.remove(client);
         self.retained_windows.remove(client);
         self.forget_qos2_isolation(client);
@@ -7695,9 +7971,17 @@ impl Hub {
         // Liveness backstop for the interest-authoritative gate (0043-P4 exhibit
         // ②): a node whose scans NEVER complete (quorum lost for good) must not
         // isolate its live clean-session clients forever — after a generous bound
-        // it gossips its live-only interest, loudly. In this degraded state the
-        // durable sessions it is hiding cannot be durably enqueued-to anywhere
-        // anyway (the same lost quorum withholds those acks).
+        // it gossips its live-only interest, loudly. When it is the scan that never
+        // completed, that snapshot leaves out the durable sessions this node could not
+        // read, and quorum for them may return at any moment (stress seed 6: 0.84 s
+        // after a peer had acked, on this snapshot, a publish one of them was owed),
+        // so it is no ground for a peer to ack a publish that matched nobody. On a
+        // proto-16 link it then goes as `IncompleteInterest`: the peer routes to the
+        // live filters and keeps holding zero-match acks until a complete snapshot
+        // follows — the scan, #1049 quarantine, or the valve below. A link below 16
+        // reads it as complete, as it always did (the mixed-version residual, ADR
+        // 0043 amendment of 2026-12-17). When the scan completed and only the mesh
+        // was never whole, the snapshot is complete and goes as `Interest`.
         if !self.interest_authoritative {
             self.interest_suppressed_ticks += 1;
             // Issue #613 item 2.6: its OWN constant. Borrowing the session-scan
@@ -7707,15 +7991,25 @@ impl Hub {
             // cluster before we give up on the scan". Tying them meant tuning
             // either one silently moved the other.
             if self.interest_suppressed_ticks >= INTEREST_AUTHORITATIVE_BACKSTOP_TICKS {
-                warn!(
-                    ticks = self.interest_suppressed_ticks,
-                    "interest gossip forced authoritative: the boot session scan never \
-                     completed (degraded durable plane?) — advertising live interest only"
-                );
+                if self.last_scan_complete {
+                    warn!(
+                        ticks = self.interest_suppressed_ticks,
+                        "interest gossip forced authoritative: the session scan completed \
+                         but never over a whole mesh — advertising interest as it stands"
+                    );
+                } else {
+                    warn!(
+                        ticks = self.interest_suppressed_ticks,
+                        "interest gossip forced authoritative: the boot session scan never \
+                         completed (degraded durable plane?) — advertising live interest \
+                         only, marked INCOMPLETE on links at proto >= 16"
+                    );
+                }
                 self.note_interest_authoritative();
                 self.gossip_interest();
             }
         }
+        self.incomplete_interest_valve();
 
         // Periodically inherit sessions this node did not see disconnect — those handed
         // to it by a takeover: their persisted expiry deadlines (ADR 0009 §3) AND their
@@ -7831,22 +8125,47 @@ impl Hub {
             self.broadcast_retained_digest().await;
         }
 
+        self.expire_due_sessions();
+    }
+
+    /// Discard every session whose expiry deadline has passed and whose client is
+    /// away (ADR 0009 §2). A session with a connection does not expire, and one
+    /// whose attach is in flight is left for the attach to settle.
+    fn expire_due_sessions(&mut self) {
         let now = self.clock.now_epoch_secs();
-        let expired: Vec<ClientId> = self
+        let due: Vec<ClientId> = self
             .expiring
             .iter()
             .filter(|(_, deadline)| **deadline <= now)
             .map(|(client, _)| client.clone())
             .collect();
-        if expired.is_empty() {
-            return;
-        }
-        for client in &expired {
+        let mut expired_any = false;
+        for client in &due {
+            // A session whose client is connected does not expire, whatever armed
+            // this clock: `finish_attach` clears it, so one found here is a defect,
+            // and discarding on it would wipe a session in use.
+            if self.online.contains_key(client) {
+                self.expiring.remove(client);
+                warn!(
+                    client = %client.0,
+                    "an expiry clock was running against a connected session; dropped it \
+                     and kept the session"
+                );
+                continue;
+            }
+            // An attach is in flight: it clears the clock if it succeeds, and the
+            // deadline stands, for the next tick, if it is refused.
+            if self.connecting.contains_key(client) {
+                continue;
+            }
             self.discard_session(client);
             info!(client = %client.0, "session expired and discarded");
+            expired_any = true;
         }
-        // Interest may have shrunk now that expired subscriptions are gone.
-        self.gossip_interest();
+        if expired_any {
+            // Interest may have shrunk now that expired subscriptions are gone.
+            self.gossip_interest();
+        }
     }
 
     /// Whether the periodic session scan runs (see its call site in
@@ -7892,6 +8211,115 @@ impl Hub {
             p.read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .ownership_epoch()
+        })
+    }
+
+    /// Bring [`misrouted`](Hub::misrouted) up to the placement's ownership epoch
+    /// (issue #1054): one epoch read while it has not moved, one pass over this
+    /// shard's persistent sessions when it has. Only a durable node is ever refused
+    /// `NotOwner`, so anywhere else the set stays empty.
+    fn refresh_misrouted(&mut self) {
+        if self.durable_plane.is_none() {
+            return;
+        }
+        let Some(placement) = &self.placement else {
+            return;
+        };
+        let p = placement
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let epoch = p.ownership_epoch();
+        if self.misrouted_epoch == Some(epoch) {
+            return;
+        }
+        let local = &self.node_id;
+        self.misrouted = self
+            .session_expiry
+            .keys()
+            .filter(|c| {
+                p.committed_session_owner(&c.0)
+                    .is_some_and(|owner| owner != *local)
+            })
+            .cloned()
+            .collect();
+        drop(p);
+        self.misrouted_epoch = Some(epoch);
+    }
+
+    /// Whether gated publish `id` owes a durable append to a session whose group
+    /// another node's committed lease holds (issue #1054). The store refuses that
+    /// append `NotOwner` and the publisher's ack is withheld whatever else happens —
+    /// so the withhold is decided HERE, in the plan pass, under the #238 rule that a
+    /// refusal is effect-free. Decided after the fan-out instead, the session's
+    /// co-subscribers already had their live copies and peers had stored theirs, and
+    /// the publisher's retry handed every one of them the message again.
+    ///
+    /// Only for a publish whose publisher retries a withhold: a client's gated
+    /// publish. Not one the hub gated itself during a drain (nobody retries it, so it
+    /// still goes out to whoever can take it), not a relaxed one (its ack does not wait
+    /// for the append), and never a peer's forward, a settle re-delivery or a shard
+    /// hand-off — each of those answers an origin that may already have answered its
+    /// publisher, and a prediction there could lose a copy that today is delivered.
+    /// Each doomed append is counted as the store would have counted it.
+    fn owes_misrouted_append(
+        &mut self,
+        id: u64,
+        topic: &str,
+        qos: QoS,
+        retain: bool,
+        publisher: Option<&ClientId>,
+    ) -> bool {
+        if qos == QoS::AtMostOnce
+            || self.durable_plane.is_none()
+            || self.drain_gating
+            || self.drain_gated.contains(&id)
+        {
+            return false;
+        }
+        if self.pending_publishes.get(id).is_none_or(|p| p.relaxed) {
+            return false;
+        }
+        self.refresh_misrouted();
+        if self.misrouted.is_empty() {
+            return false;
+        }
+        let (targets, _) = self.ordinary_targets(topic, publisher, retain);
+        let doomed = targets
+            .iter()
+            .filter(|(c, granted, _)| {
+                self.misrouted.contains(c) && self.owes_durable(c, min_qos(qos, *granted))
+            })
+            .count();
+        if doomed == 0 {
+            return false;
+        }
+        if let Some(m) = &self.metrics {
+            for _ in 0..doomed {
+                m.durable_append_failed("not-owner");
+            }
+        }
+        debug!(topic = %topic, doomed,
+               "publish owes appends this node cannot make (NotOwner); withheld before delivery (issue #1054)");
+        true
+    }
+
+    /// Whether `client`'s session was created on this node after `since` (issue #1014):
+    /// a settle-window re-delivery of a publish made at `since` owes it nothing, whether
+    /// it is online, resumed by a later connection, or offline.
+    fn born_after(&self, client: &ClientId, since: Instant) -> bool {
+        self.inflight
+            .get(client)
+            .and_then(|i| i.born)
+            .is_some_and(|born| born > since)
+    }
+
+    /// The epoch of the committed lease on `client`'s group (`None` without a placement,
+    /// or before the group has a lease), for the session's send history (issue #1058).
+    fn session_lease_epoch(&self, client: &ClientId) -> Option<u64> {
+        self.placement.as_ref().and_then(|p| {
+            p.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .session_lease_epoch(&client.0)
         })
     }
 
@@ -8723,10 +9151,13 @@ impl Hub {
 
     /// [`mesh_whole`](Self::mesh_whole), strengthened (0043-P4 exhibit ②):
     /// every membership-alive peer has a live link AND has sent an interest
-    /// snapshot on it. A freshly-restarted peer suppresses its snapshot until
-    /// its own routing view is authoritative — so until it speaks, this node
-    /// cannot tell "it routes nothing" from "it has not finished recovering
-    /// what it routes", and no gated ack may conclude "nobody is owed this".
+    /// snapshot on it that it says is COMPLETE. A freshly-restarted peer suppresses
+    /// its snapshot until its own routing view is authoritative — so until it speaks,
+    /// this node cannot tell "it routes nothing" from "it has not finished recovering
+    /// what it routes", and no gated ack may conclude "nobody is owed this". The same
+    /// holds while the peer's snapshot is marked incomplete
+    /// ([`PeerMessage::IncompleteInterest`], stress seed 6): it names what the peer
+    /// could read, not everyone it is owed for.
     fn mesh_settled(&self) -> bool {
         self.mesh.settled(self.mesh_fingerprint())
     }
@@ -8755,7 +9186,7 @@ impl Hub {
     /// [`peer_connected`](Self::peer_connected),
     /// [`peer_disconnected`](Self::peer_disconnected),
     /// [`peer_dead`](Self::peer_dead), the `RemoteInterest` arm where a peer's
-    /// `interest_synced` flips, and the sweep tick.
+    /// `interest_synced` or `interest_incomplete` flips, and the sweep tick.
     ///
     /// The fingerprint is read FIRST, deliberately. A membership change racing
     /// between the two reads then stamps the OLD fingerprint onto the NEW answer,
@@ -8765,7 +9196,7 @@ impl Hub {
     fn recompute_mesh(&mut self) {
         let fp = self.mesh_fingerprint();
         let whole = self.peers_all(|_| true);
-        let settled = self.peers_all(|p| p.interest_synced);
+        let settled = self.peers_all(|p| p.interest_synced && !p.interest_incomplete);
         self.mesh.store(fp, whole, settled);
     }
 
@@ -9226,8 +9657,10 @@ impl Hub {
         //     only by `settle_pending_publishes` at window close).
         // An entry between the two is ANSWERED BUT ALIVE: `done` is `None`, so
         // nothing that later drops it can be read as a withhold.
-        let obligations_done = self.pending_publishes.get(id).is_some_and(|p| {
-            p.local_done
+        // Issue #1028: nor while a `$share` delivery of it is held for a new owner.
+        let obligations_done = !self.pending_publishes.holds_share(id)
+            && self.pending_publishes.get(id).is_some_and(|p| {
+                p.local_done
                 // ADR 0092 T5: a hand-off to another shard is awaited as a peer's
                 // answer is, relaxed or not.
                 && p.shard_outstanding == 0
@@ -9251,7 +9684,7 @@ impl Hub {
                         && !p.awaiting_retained
                         && p.awaiting.is_empty()
                         && p.reroute_grace.unwrap_or(0) == 0))
-        });
+            });
         if !obligations_done {
             return;
         }
@@ -9330,9 +9763,9 @@ impl Hub {
         // ADR 0093 Amendment 5: the node's interest, every shard's, once every shard's
         // boot scan has landed.
         if self.node_interest_authoritative() {
-            let filters = self.local_interest();
+            let (filters, complete) = self.interest_snapshot();
             let groups = self.shared_snapshot();
-            let _ = tx.send(PeerMessage::Interest { filters });
+            let _ = tx.send(interest_frame(filters, complete, proto));
             let _ = tx.send(PeerMessage::SharedInterest { groups });
         }
         // Register the link with the durable plane: consensus RPCs ride the CONTROL
@@ -9404,6 +9837,7 @@ impl Hub {
                 cert_serial,
                 cert_ends: LinkCertEnds::default(),
                 interest_synced: false,
+                interest_incomplete: false,
                 shared_synced: false,
                 forwards_open: false,
                 linked_at: Instant::now(),
@@ -9611,25 +10045,42 @@ impl Hub {
         }
     }
 
-    /// A peer's interest snapshot arrived ([`PeerMessage::Interest`]) on its current
-    /// link: applied here, and by every other shard (ADR 0093 Amendment 5).
+    /// A complete interest snapshot arrived ([`PeerMessage::Interest`]) on a peer's
+    /// current link: [`peer_announced_interest_as`](Self::peer_announced_interest_as)
+    /// for the frame every build sends.
+    #[cfg(test)]
     fn peer_announced_interest(&mut self, node: &NodeId, filters: Vec<String>) {
+        self.peer_announced_interest_as(node, filters, true);
+    }
+
+    /// A peer's interest snapshot arrived on its current link — complete
+    /// ([`PeerMessage::Interest`]) or, as the peer says, incomplete
+    /// ([`PeerMessage::IncompleteInterest`]): applied here, and by every other shard
+    /// (ADR 0093 Amendment 5).
+    fn peer_announced_interest_as(&mut self, node: &NodeId, filters: Vec<String>, complete: bool) {
         let filters = std::sync::Arc::new(filters);
         self.tell_shards(|| PeerView::Interest {
             node: node.clone(),
             filters: filters.clone(),
+            complete,
         });
-        self.interest_announced(node, &filters);
+        self.interest_announced(node, &filters, complete);
     }
 
     /// A peer's interest snapshot, as every shard applies it.
-    fn interest_announced(&mut self, node: &NodeId, filters: &[String]) {
-        debug!(node = %node.0, filters = filters.len(), "remote interest updated");
-        // The peer's view is AUTHORITATIVE (it never gossips before it
-        // is — 0043-P4 exhibit ②): its link now counts toward
-        // `mesh_settled`, and a scan can settle held publishes against
-        // its (possibly new) interest.
+    fn interest_announced(&mut self, node: &NodeId, filters: &[String], complete: bool) {
+        debug!(node = %node.0, filters = filters.len(), complete, "remote interest updated");
+        // A snapshot is complete unless the peer says otherwise (stress seed 6): a
+        // node whose last session scan could not read every durable session it owns
+        // sends `IncompleteInterest` on a proto-16 link, and every other snapshot —
+        // every snapshot from an older build — is read as complete. The first one on
+        // a link opens forwards to the filters it names, complete or not, so live
+        // clients on a degraded peer stay reachable. Only a complete one counts toward
+        // `mesh_settled`: from an incomplete one, a gated ack must not conclude that
+        // nobody on the peer is owed a publish that matched nothing here.
         let mut synced_now = false;
+        let mut flipped = false;
+        let mut completed_now = false;
         if let Some(peer) = self.peers.get_mut(node) {
             if !peer.interest_synced {
                 peer.interest_synced = true;
@@ -9638,13 +10089,28 @@ impl Hub {
                     self.takeover_reconcile_ticks = self.takeover_reconcile_ticks.max(2);
                 }
             }
+            if peer.interest_incomplete == complete {
+                peer.interest_incomplete = !complete;
+                flipped = true;
+                completed_now = complete && !synced_now;
+            }
+        }
+        if flipped {
+            if complete {
+                info!(peer = %node.0, "peer's interest snapshot is complete again");
+            } else {
+                info!(
+                    peer = %node.0,
+                    "peer's interest snapshot is incomplete: zero-match acks it might be owed are held"
+                );
+            }
         }
         // Mesh transition 4 of 5 (issue #613 item 1.1): the ONLY place
-        // `interest_synced` turns on, so the only place `mesh_settled`
-        // can improve without a link event. Recomputed outside the
-        // `get_mut` borrow, and only on the flip — a repeat snapshot from
-        // an already-synced peer changes nothing.
-        if synced_now {
+        // `interest_synced` turns on or `interest_incomplete` changes, so the only
+        // place `mesh_settled` can improve without a link event. Recomputed outside
+        // the `get_mut` borrow, and only on a flip — a repeat snapshot that says the
+        // same about itself changes nothing.
+        if synced_now || flipped {
             self.recompute_mesh();
         }
         self.interest.replace(node.clone(), filters);
@@ -9668,6 +10134,15 @@ impl Hub {
         // whoever announces the interest, and the settle pass did that up to a
         // tick later, behind everything published in between. So it becomes an
         // obligation here, before the link opens, and goes out in its place.
+        //
+        // The same holds when a peer that had said its snapshot was incomplete says
+        // it is complete (stress seed 6): what was held because it might be owed to
+        // a session the peer could not read is re-routed to the peer now, in this
+        // dispatch — the completeness, the filters and the re-route land together,
+        // so no settle pass sees the mesh settled against the filters from before.
+        if completed_now {
+            self.reroute_held_to(node);
+        }
         if synced_now {
             self.reroute_held_to(node);
             // Not if the sweep already sent the peer everything it was owed.
@@ -9939,6 +10414,49 @@ impl Hub {
             self.count_down_verdict_holds();
         }
         self.move_shared_from_unreachable();
+        self.retry_held_shares();
+    }
+
+    /// Place every held `$share` delivery again (issue #1028), as a first placement is:
+    /// with a member that has been announced since — the moved persistent session
+    /// under its new owner, or the resolved node's next life — or, with none, held
+    /// for one tick fewer; and with no ticks left, the publisher is answered as one
+    /// whose group has nobody ([`shared_placement_exhausted`](Self::shared_placement_exhausted)).
+    /// One delivery at a time, so an entry with another still held is not answered
+    /// by a placement of the first. With nothing held — the steady state — one
+    /// `is_empty`.
+    fn retry_held_shares(&mut self) {
+        for (id, count) in self.pending_publishes.held_shares() {
+            for _ in 0..count {
+                let Some(held) = self.pending_publishes.take_held_share(id) else {
+                    break;
+                };
+                let HeldShare {
+                    key,
+                    gone_from,
+                    member,
+                    qos,
+                    tried,
+                    ticks,
+                } = held;
+                self.share_hold_ticks = Some(ticks.saturating_sub(1));
+                self.reselect_shared(
+                    id,
+                    ForwardObligation {
+                        node: gone_from,
+                        kind: ForwardKind::Shared {
+                            key,
+                            client: member,
+                            qos,
+                            tried,
+                            sent: false,
+                        },
+                    },
+                    Reselect::MemberGone,
+                );
+            }
+        }
+        self.share_hold_ticks = None;
     }
 
     /// Shard 0's countdown of the holds, ending those whose time is up.
@@ -10005,10 +10523,11 @@ impl Hub {
     /// one in non-durable mode (O4 as decided: acknowledged and counted at
     /// confirmation, not held longer) — is discharged, and its publisher answered
     /// after one last look for a successor; a `$share` delivery is placed with a
-    /// member that is left, and acknowledged if there is none. A durable session's
-    /// forward has normally been discharged before this by its new owner's answer;
-    /// one that has not is resolved as the rest are (until 0087-T5 the hub cannot
-    /// tell it apart).
+    /// member that is left, and acknowledged if there is none — in durable mode once
+    /// a countdown for a new owner to announce one has passed (issue #1028). A
+    /// durable session's forward has normally been discharged before this by its new
+    /// owner's answer; one that has not is resolved as the rest are (until 0087-T5
+    /// the hub cannot tell it apart).
     fn peer_gone(&mut self, node: &NodeId) {
         self.tell_shards(|| PeerView::Gone { node: node.clone() });
         self.gone(node);
@@ -10073,7 +10592,10 @@ impl Hub {
     /// node's hold or lost link. Discharging it here acknowledged a publish that a
     /// member on a node which then returned was never offered ("b expires, c
     /// returns" — issue #973). Only a group with nobody left ends as a publish
-    /// nobody subscribes to does: acknowledged.
+    /// nobody subscribes to does: acknowledged — in durable mode not before
+    /// [`REROUTE_GRACE_TICKS`] sweep ticks in which nobody announced a member of it
+    /// (issue #1028: the members may be persistent sessions on their way to a new
+    /// owner).
     fn erase_peer(&mut self, node: &NodeId, why: Resolution) {
         // A dead origin retransmits nothing: its forwards died with it, and a
         // successor sends under its own seqs (issue #648).
@@ -10204,6 +10726,47 @@ impl Hub {
         filters.into_iter().collect()
     }
 
+    /// The valve on an incomplete snapshot (stress seed 6), once a sweep tick. While
+    /// the node is authoritative and its last counted scan is not complete, peers at
+    /// proto ≥ 16 hold the zero-match acks this node's unread sessions might be owed.
+    /// #1049 quarantine ends that by counting the scan complete; where it cannot
+    /// decide, this ends it after [`INTEREST_INCOMPLETE_ADVERTISE_TICKS`], loudly.
+    /// Saturating, so once it has fired the snapshot stays complete until a complete
+    /// scan resets it. Shard 0's alone counts, and a node with no cluster has nobody
+    /// to tell.
+    fn incomplete_interest_valve(&mut self) {
+        if !self.peer_face() {
+            return;
+        }
+        if self.clustered() && self.node_interest_authoritative() && !self.node_scans_complete() {
+            self.interest_incomplete_ticks = self.interest_incomplete_ticks.saturating_add(1);
+            if self.interest_incomplete_ticks == INTEREST_INCOMPLETE_ADVERTISE_TICKS {
+                warn!(
+                    ticks = self.interest_incomplete_ticks,
+                    "interest snapshot advertised COMPLETE although the last session scan \
+                     is not: #1049 quarantine could not account for what it could not read \
+                     (failed enumeration, more unread sessions than it names, or a changing \
+                     unread set); peers will ack publishes only those sessions are owed"
+                );
+                self.gossip_interest();
+            }
+        } else {
+            self.interest_incomplete_ticks = 0;
+        }
+    }
+
+    /// This node's interest snapshot for cluster gossip, and whether it stands behind
+    /// it as complete (stress seed 6): every shard's last counted session scan was
+    /// complete, as the partitions the filters come from say — one refresh, so the
+    /// flag never describes partitions other than the filters' — or the valve has run
+    /// out ([`INTEREST_INCOMPLETE_ADVERTISE_TICKS`]).
+    fn interest_snapshot(&mut self) -> (Vec<String>, bool) {
+        let filters = self.local_interest();
+        let complete = self.scans_complete_as_read()
+            || self.interest_incomplete_ticks >= INTEREST_INCOMPLETE_ADVERTISE_TICKS;
+        (filters, complete)
+    }
+
     /// This node's shared-subscription membership snapshot, in the peer wire form.
     ///
     /// ADR 0093 Amendment 5: every shard's groups, merged by group and filter, each
@@ -10282,12 +10845,12 @@ impl Hub {
         if !self.node_interest_authoritative() || self.peers.is_empty() {
             return;
         }
-        let filters = self.local_interest();
+        let (filters, complete) = self.interest_snapshot();
         let groups = self.shared_snapshot();
         for peer in self.peers.values() {
-            let _ = peer.tx.send(PeerMessage::Interest {
-                filters: filters.clone(),
-            });
+            let _ = peer
+                .tx
+                .send(interest_frame(filters.clone(), complete, peer.proto));
             let _ = peer.tx.send(PeerMessage::SharedInterest {
                 groups: groups.clone(),
             });
@@ -10755,19 +11318,25 @@ mod tests {
     mod cluster_shards;
     mod elision_behind;
     mod elision_late_ack;
+    mod elision_reattach;
+    mod expiry_reattach;
     mod forward_repeat;
     mod held_credit;
     mod message_events;
     mod pending_gauges;
     mod pkid_ahead;
     mod qos2_retirement;
+    mod read_back;
     mod remote_group_index;
+    mod replay_dup;
     mod scaling_locality;
     mod scaling_mesh;
     pub(super) mod settle_gate;
     mod sharded;
     mod share_obligations;
+    mod shared_behind;
     mod shared_capacity;
+    mod shared_failing;
     mod shared_lanes;
     mod truncate_flusher;
     mod unreadable_session;
@@ -11153,7 +11722,7 @@ mod tests {
             // Fail the first `fail_remaining` calls with the transient condition.
             if self
                 .fail_remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
                 return Err(mqtt_storage::StorageError::Unavailable(
@@ -11217,7 +11786,7 @@ mod tests {
             if limit == super::REPLAY_PAGE
                 && self
                     .fail_replay
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok()
             {
                 return Err(mqtt_storage::StorageError::NoQuorum);
@@ -12057,6 +12626,7 @@ mod tests {
             node: NodeId(node.into()),
             conn_id: None,
             filters: filters.iter().map(|f| (*f).to_string()).collect(),
+            complete: true,
         })
         .unwrap();
     }
@@ -16064,12 +16634,16 @@ mod tests {
         };
         for i in 0..DEFAULT_MAX_BACKLOG_MESSAGES {
             assert!(
-                inf.push_backlog(entry(format!("t{i}")), &limits).is_empty(),
+                inf.push_backlog(entry(format!("t{i}")), &limits, false)
+                    .evicted()
+                    .is_empty(),
                 "no eviction under the cap"
             );
         }
         // At the cap, the next push evicts the oldest (t0) and stays bounded.
-        let evicted = inf.push_backlog(entry("overflow".into()), &limits);
+        let evicted = inf
+            .push_backlog(entry("overflow".into()), &limits, false)
+            .evicted();
         assert_eq!(
             evicted.len(),
             1,
@@ -20970,9 +21544,10 @@ mod tests {
              (the reconcile scan releases the moved session's routing)"
         );
         // The live co-subscriber genuinely got the publish — "at least one"
-        // holds. (Earlier withheld attempts may also have delivered live
-        // copies; `recv_packet` is itself bounded at 300ms, so this drain
-        // terminates on quiet.)
+        // holds. (The earlier withheld attempts delivered nothing: since issue
+        // #1054 the NotOwner withhold is decided before any live send.
+        // `recv_packet` is itself bounded at 300ms, so this drain terminates on
+        // quiet.)
         let mut delivered = false;
         while let Some(p) = recv_packet(&mut live_rx).await {
             if payload_of(&p) == b"gap" {
@@ -21354,6 +21929,20 @@ mod tests {
         Vec<NodeId>,
         Arc<mqtt_observability::metrics::Metrics>,
     ) {
+        start_rehome_hub_full(remote_addrs, false).await
+    }
+
+    /// [`start_rehome_hub_with`], honouring per-message durability tiers (ADR 0072)
+    /// when `relaxed` is set.
+    async fn start_rehome_hub_full(
+        remote_addrs: &[&str],
+        relaxed: bool,
+    ) -> (
+        HubTx,
+        Arc<RwLock<Placement>>,
+        Vec<NodeId>,
+        Arc<mqtt_observability::metrics::Metrics>,
+    ) {
         let local = NodeId("rehome-local".into());
         let placement = Arc::new(RwLock::new(Placement::new(local.clone(), DEFAULT_REPLICAS)));
         let remotes: Vec<NodeId> = (0..remote_addrs.len())
@@ -21398,6 +21987,7 @@ mod tests {
         driver.abort();
         hub.attach_durable_plane(plane);
         hub.attach_metrics(metrics.clone());
+        hub.set_allow_relaxed_publish(relaxed);
         tokio::spawn(hub.run());
         (tx, placement, remotes, metrics)
     }
@@ -21421,6 +22011,7 @@ mod tests {
             node: node.clone(),
             conn_id: None,
             filters: filters.iter().map(|f| (*f).to_string()).collect(),
+            complete: true,
         })
         .unwrap();
     }
@@ -22107,6 +22698,344 @@ mod tests {
                     "no acked forward of {topic} reached this peer"
                 ),
             }
+        }
+    }
+
+    /// Commit several groups' leases at once (`client`'s group to `holder`): unlike
+    /// [`commit_lease`], which replaces the whole map with one entry, so a test can
+    /// move one session's group while another's stays put.
+    fn commit_leases(placement: &Arc<RwLock<Placement>>, leases: &[(&str, &NodeId)]) {
+        let owners = leases
+            .iter()
+            .map(|(client, holder)| (mqtt_cluster::placement::group_of(client), (*holder).clone()))
+            .collect();
+        placement.write().unwrap().set_lease_owners(owners);
+    }
+
+    /// Fail if a forward of `topic` reaches this peer link within half a second.
+    async fn assert_no_forward_of(rx: &mut mpsc::UnboundedReceiver<PeerMessage>, topic: &str) {
+        let quiet = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(frame) = tokio::time::timeout_at(quiet, rx.recv()).await {
+            if let Some(
+                PeerMessage::Publish { topic: t, .. }
+                | PeerMessage::PublishAcked { topic: t, .. }
+                | PeerMessage::PublishAckedTagged { topic: t, .. },
+            ) = frame
+            {
+                assert_ne!(t, topic, "a withheld publish was forwarded to a peer");
+            }
+        }
+    }
+
+    /// How many PUBLISH packets carrying `payload` reach `rx` before it falls quiet
+    /// (each wait is bounded by [`recv_packet`]).
+    async fn copies_of(rx: &mut crate::hub::OutboundRx, payload: &[u8]) -> usize {
+        let mut copies = 0;
+        while let Some(p) = recv_packet(rx).await {
+            if matches!(p, Packet::Publish(_)) && payload_of(&p) == payload {
+                copies += 1;
+            }
+        }
+        copies
+    }
+
+    /// The `not-owner` durable-append failures counted so far.
+    fn not_owner_failures(metrics: &mqtt_observability::metrics::Metrics) -> u64 {
+        let rendered = metrics.render();
+        rendered
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("mqttd_durable_append_failures_total{reason=\"not-owner\"} ")
+            })
+            .map_or(0, |n| n.trim().parse().unwrap())
+    }
+
+    /// The fixture of the issue #1054 tests: a rehome hub whose one peer has NO address
+    /// (so a misplaced session here is never closed and stays online), linked and
+    /// settled; `moved` (persistent) and `clean` (clean session) subscribed to `m/1054`,
+    /// and both groups' leases on this node.
+    async fn start_misrouted_fixture(
+        relaxed: bool,
+    ) -> (
+        HubTx,
+        Arc<RwLock<Placement>>,
+        NodeId,
+        Arc<mqtt_observability::metrics::Metrics>,
+        mpsc::UnboundedReceiver<PeerMessage>,
+        crate::hub::OutboundRx,
+        crate::hub::OutboundRx,
+    ) {
+        let (tx, placement, mut remotes, metrics) = start_rehome_hub_full(&[""], relaxed).await;
+        let remote = remotes.remove(0);
+        let local = NodeId("rehome-local".into());
+        let peer = connect_peer(&tx, &remote.0, 1);
+        peer_gossips_interest(&tx, &remote, &[]);
+        commit_leases(&placement, &[(MOVED_1054, &local)]);
+        await_routing_settled(&tx).await;
+        let moved = attach_persistent_v5(&tx, MOVED_1054, 700).await;
+        subscribe_qos(&tx, MOVED_1054, "m/1054", QoS::AtLeastOnce);
+        let (clean, _) = attach(&tx, "clean-1054", 701, true).await;
+        subscribe_qos(&tx, "clean-1054", "m/1054", QoS::AtLeastOnce);
+        (tx, placement, remote, metrics, peer, moved, clean)
+    }
+
+    /// The persistent session the issue #1054 tests move away.
+    const MOVED_1054: &str = "moved-1054";
+
+    /// Issue #1054 — **a publish this node cannot enqueue for one of its targets reaches
+    /// NOBODY, until it can.**
+    ///
+    /// A persistent session whose group's committed lease has moved to another node is
+    /// still routed here until it is released or rehomed — indefinitely, when its owner
+    /// has no address to send it to. Every durable append for it is refused `NotOwner`,
+    /// so a gated publish toward it is withheld and its publisher retries. The refusal
+    /// used to be decided AFTER the fan-out: the session's live co-subscriber had its
+    /// copy and a peer advertising the filter had stored one, and every retry handed
+    /// both the message again. (The session itself never got one: its send waits on
+    /// the append.) The withhold is now decided in the plan pass
+    /// (the #238 rule), so each withheld attempt is effect-free.
+    ///
+    /// Also pins the two edges that keep the prediction exact: a session this node still
+    /// owns is not caught by its neighbour's move, and the lease coming back ends it.
+    #[tokio::test]
+    async fn a_publish_toward_a_session_this_node_cannot_enqueue_for_reaches_nobody_until_it_can() {
+        let (tx, placement, remote, metrics, mut peer, mut moved, mut clean) =
+            start_misrouted_fixture(false).await;
+        let local = NodeId("rehome-local".into());
+        let owned = "owned-1054";
+        assert_ne!(
+            mqtt_cluster::placement::group_of(owned),
+            mqtt_cluster::placement::group_of(MOVED_1054),
+            "the owned session must not share the moved session's group"
+        );
+        commit_leases(&placement, &[(MOVED_1054, &local), (owned, &local)]);
+        let mut owned_rx = attach_persistent_v5(&tx, owned, 702).await;
+        subscribe_qos(&tx, owned, "o/1054", QoS::AtLeastOnce);
+        subscribe_qos(&tx, MOVED_1054, "q0/1054", QoS::AtMostOnce);
+        // The owner advertises the filter too, so a publish here owes it an acked
+        // forward: the third place a withheld attempt used to leave a copy.
+        peer_gossips_interest(&tx, &remote, &["m/1054"]);
+
+        // The lease moves away. The session stays online here: its owner has no
+        // address, so it is never closed for a relocation it could not make.
+        commit_leases(&placement, &[(MOVED_1054, &remote), (owned, &local)]);
+        let before = not_owner_failures(&metrics);
+        for attempt in 1..=3u64 {
+            let out = publish_gated(&tx, "m/1054", b"owed", QoS::AtLeastOnce, true);
+            assert!(
+                matches!(timeout(Duration::from_secs(5), out).await, Ok(Err(_))),
+                "attempt {attempt}: a publish owing an append the store refuses must be \
+                 withheld"
+            );
+            assert_no_forward_of(&mut peer, "m/1054").await;
+            assert_eq!(
+                copies_of(&mut moved, b"owed").await,
+                0,
+                "attempt {attempt}: the moved session got a copy of a withheld publish"
+            );
+            assert_eq!(
+                copies_of(&mut clean, b"owed").await,
+                0,
+                "attempt {attempt}: the co-subscriber got a copy of a withheld publish"
+            );
+            assert_eq!(
+                not_owner_failures(&metrics) - before,
+                attempt,
+                "each withheld attempt counts its refused append once"
+            );
+        }
+
+        // A neighbour this node still owns is not caught by the move.
+        let out = publish_gated(&tx, "o/1054", b"kept", QoS::AtLeastOnce, true);
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(20), out).await,
+                Ok(Ok(PublishOutcome::Accepted))
+            ),
+            "a publish owing appends only to sessions this node owns is accepted"
+        );
+        assert_eq!(copies_of(&mut owned_rx, b"kept").await, 1);
+        // Nor is a delivery to the moved session that owes no append: a `QoS` 0 grant.
+        let out = publish_gated(&tx, "q0/1054", b"q0", QoS::AtLeastOnce, true);
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(20), out).await,
+                Ok(Ok(PublishOutcome::Accepted))
+            ),
+            "a publish that owes the moved session no append is accepted"
+        );
+        assert_eq!(copies_of(&mut moved, b"q0").await, 1);
+
+        // The lease comes back: the next publish goes everywhere, exactly once.
+        commit_leases(&placement, &[(MOVED_1054, &local), (owned, &local)]);
+        let out = publish_gated(&tx, "m/1054", b"back", QoS::AtLeastOnce, true);
+        let seq = next_forward_seq(&mut peer, "m/1054").await;
+        tx.send(ordered(HubCommand::RemotePublishVerdict {
+            node: remote.clone(),
+            seq,
+            verdict: ForwardVerdict::Stored,
+        }))
+        .unwrap();
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(20), out).await,
+                Ok(Ok(PublishOutcome::Accepted))
+            ),
+            "once the lease is back the publish is accepted"
+        );
+        assert_eq!(copies_of(&mut moved, b"back").await, 1);
+        assert_eq!(copies_of(&mut clean, b"back").await, 1);
+    }
+
+    /// Issue #1054 — a session that becomes misrouted by **ARRIVING** moves no lease, so
+    /// the epoch-keyed rebuild never sees it; the attach seeds it, as it seeds the rehome
+    /// observation (issue #284).
+    #[tokio::test]
+    async fn a_session_that_arrives_misrouted_is_withheld_before_delivery() {
+        let (tx, placement, mut remotes, _metrics) = start_rehome_hub_full(&[""], false).await;
+        let remote = remotes.remove(0);
+        let _peer = connect_peer(&tx, &remote.0, 1);
+        peer_gossips_interest(&tx, &remote, &[]);
+        // The lease is elsewhere BEFORE the session exists, and the settle probes'
+        // gated publishes absorb the epoch with nothing here to mark.
+        commit_lease(&placement, "late-1054", Some(&remote));
+        await_routing_settled(&tx).await;
+        let mut late = attach_persistent_v5(&tx, "late-1054", 710).await;
+        subscribe_qos(&tx, "late-1054", "l/1054", QoS::AtLeastOnce);
+        let (mut clean, _) = attach(&tx, "clean-late-1054", 711, true).await;
+        subscribe_qos(&tx, "clean-late-1054", "l/1054", QoS::AtLeastOnce);
+
+        let out = publish_gated(&tx, "l/1054", b"owed", QoS::AtLeastOnce, true);
+        assert!(
+            matches!(timeout(Duration::from_secs(5), out).await, Ok(Err(_))),
+            "a publish owing an append the store refuses must be withheld"
+        );
+        assert_eq!(copies_of(&mut late, b"owed").await, 0);
+        assert_eq!(
+            copies_of(&mut clean, b"owed").await,
+            0,
+            "the co-subscriber got a copy of a withheld publish"
+        );
+    }
+
+    /// Issue #1054 — what the plan-pass withhold must NOT touch. A publish nobody retries
+    /// still goes out to whoever can take it: an ungated one, and one the hub gated
+    /// itself during a drain (ADR 0083). The moved session's copy is lost either way, as
+    /// before (its send waits on the refused append); predicting a withhold for these
+    /// would lose the co-subscriber's too.
+    #[tokio::test]
+    async fn a_publish_nobody_retries_still_goes_out_live_toward_a_misrouted_session() {
+        let (tx, placement, remote, _metrics, _peer, mut moved, mut clean) =
+            start_misrouted_fixture(false).await;
+        commit_lease(&placement, MOVED_1054, Some(&remote));
+
+        publish_qos1(&tx, "m/1054", b"ungated");
+        assert_eq!(copies_of(&mut clean, b"ungated").await, 1);
+        // The moved session's send waits on its append, which is refused: nothing,
+        // as before.
+        assert_eq!(copies_of(&mut moved, b"ungated").await, 0);
+
+        tx.send(HubCommand::Draining).unwrap();
+        tx.send(HubCommand::RuleDerived(Box::new(super::DerivedPublish {
+            rule: Arc::from("presence"),
+            publish: HubCommand::Publish {
+                topic: "m/1054".into(),
+                payload: Bytes::from_static(b"derived"),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                message_expiry: None,
+                app: AppProperties::default(),
+                done: None,
+                v5: false,
+                publisher: None,
+                credit: None,
+            },
+            gated: false,
+        })))
+        .unwrap();
+        assert_eq!(
+            copies_of(&mut clean, b"derived").await,
+            1,
+            "a drain-gated publish has nobody to retry it, so it still goes out"
+        );
+        assert_eq!(copies_of(&mut moved, b"derived").await, 0);
+    }
+
+    /// Issue #1054 — a RELAXED publish (ADR 0072) is answered at the local fan-out, not
+    /// at the append, so its answer never waited on the refused append and is not
+    /// predicted from it either.
+    #[tokio::test]
+    async fn a_relaxed_publish_toward_a_misrouted_session_is_not_predicted() {
+        let (tx, placement, remote, _metrics, _peer, mut moved, mut clean) =
+            start_misrouted_fixture(true).await;
+        commit_lease(&placement, MOVED_1054, Some(&remote));
+        let (done_tx, done_rx) = oneshot::channel();
+        tx.send(HubCommand::Publish {
+            topic: "m/1054".into(),
+            payload: Bytes::from_static(b"relaxed"),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            message_expiry: None,
+            app: AppProperties {
+                user_properties: vec![(
+                    mqtt_storage::repl::DURABILITY_PROPERTY.into(),
+                    "relaxed".into(),
+                )],
+                ..AppProperties::default()
+            },
+            done: Some(done_tx),
+            v5: true,
+            publisher: None,
+            credit: None,
+        })
+        .unwrap();
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(20), done_rx).await,
+                Ok(Ok(PublishOutcome::Accepted))
+            ),
+            "a relaxed publish is answered at the local fan-out, as before"
+        );
+        assert_eq!(copies_of(&mut clean, b"relaxed").await, 1);
+        assert_eq!(copies_of(&mut moved, b"relaxed").await, 0);
+    }
+
+    /// Issue #1054 — the PEER paths are deliberately left as they were. A peer's forward
+    /// toward a misrouted session is answered `Failed` (the origin withholds), and this
+    /// node's other targets still get their copies: the forward may be a takeover
+    /// re-route, or a drain-gated publish's, whose origin would never send it again — a
+    /// prediction here could lose a copy that is delivered today. The duplicate a third
+    /// node's retry causes is the documented residual of issue #1054.
+    #[tokio::test]
+    async fn a_forward_toward_a_misrouted_session_is_failed_but_still_reaches_this_nodes_other_targets(
+    ) {
+        let (tx, placement, remote, _metrics, mut peer, _moved, mut clean) =
+            start_misrouted_fixture(false).await;
+        commit_lease(&placement, MOVED_1054, Some(&remote));
+        for (seq, replay) in [(9_001u64, false), (9_002, true)] {
+            tx.send(HubCommand::RemotePublishAcked {
+                node: remote.clone(),
+                seq,
+                topic: "m/1054".into(),
+                payload: Bytes::from_static(b"forwarded"),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                message_expiry: None,
+                app: mqtt_core::AppProperties::default(),
+                origin: None,
+                replay,
+            })
+            .unwrap();
+            assert_eq!(
+                next_verdict(&mut peer, seq).await,
+                ForwardVerdict::Failed,
+                "replay={replay}: the refused append fails the forward"
+            );
+            assert_eq!(
+                copies_of(&mut clean, b"forwarded").await,
+                1,
+                "replay={replay}: this node's other target still gets its copy"
+            );
         }
     }
 
@@ -23012,6 +23941,18 @@ mod tests {
         /// client id → number of upcoming enqueues to answer `Rejected` (the
         /// queue-cap reject-newest model, for the detach-spill tests).
         reject_next: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+        /// Enqueues that land in the store and then wait to return (issue #1275).
+        after_write_gates:
+            std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+        /// Clients whose durable append fails with `NoQuorum` while they are listed
+        /// (issue #1219): a session whose placement group cannot store for it.
+        failing: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Clients whose `record_outbound` fails with `NoQuorum` while they are listed
+        /// (issue #1219): ADR 0057's outbound-id write is a write on the lane too.
+        failing_records: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Clients whose queue answers a replay's `holds_origin` with "held"
+        /// (issue #1219): the #784 read that makes a lane job `Held`, with no write.
+        holding: std::sync::Mutex<std::collections::HashSet<String>>,
         /// client id → release gate for `ack` (ADR 0074): the stand-in for a slow
         /// quorum truncate, parking the DETACHED flusher rather than the hub loop.
         ack_gates:
@@ -23053,6 +23994,10 @@ mod tests {
                 outbound_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
                 reserve_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
                 reject_next: std::sync::Mutex::new(std::collections::HashMap::default()),
+                after_write_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
+                failing: std::sync::Mutex::new(std::collections::HashSet::default()),
+                failing_records: std::sync::Mutex::new(std::collections::HashSet::default()),
+                holding: std::sync::Mutex::new(std::collections::HashSet::default()),
                 ack_gates: std::sync::Mutex::new(std::collections::HashMap::default()),
                 ack_entered: std::sync::Mutex::new(std::collections::HashMap::default()),
                 ack_panics: std::sync::Mutex::new(0),
@@ -23079,6 +24024,18 @@ mod tests {
         fn park(&self, client: &str) -> tokio::sync::watch::Sender<bool> {
             let (tx, rx) = tokio::sync::watch::channel(false);
             self.gates.lock().unwrap().insert(client.into(), rx);
+            tx
+        }
+
+        /// Let every future enqueue for `client` land in the store, then hold its return
+        /// until released: the write is readable while the hub has not yet handled its
+        /// completion (issue #1275).
+        fn park_after_write(&self, client: &str) -> tokio::sync::watch::Sender<bool> {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            self.after_write_gates
+                .lock()
+                .unwrap()
+                .insert(client.into(), rx);
             tx
         }
 
@@ -23119,6 +24076,28 @@ mod tests {
         /// cap under reject-newest, ADR 0001 §6).
         fn reject_next_enqueue(&self, client: &str, n: usize) {
             self.reject_next.lock().unwrap().insert(client.into(), n);
+        }
+
+        /// Fail every durable append for `client` with `NoQuorum`, after any park,
+        /// until [`heal_appends`](Self::heal_appends) (issue #1219).
+        fn fail_appends(&self, client: &str) {
+            self.failing.lock().unwrap().insert(client.into());
+        }
+
+        /// End [`fail_appends`](Self::fail_appends) for `client`.
+        fn heal_appends(&self, client: &str) {
+            self.failing.lock().unwrap().remove(client);
+        }
+
+        /// Fail every `record_outbound` for `client` with `NoQuorum`, after any park
+        /// (issue #1219).
+        fn fail_records(&self, client: &str) {
+            self.failing_records.lock().unwrap().insert(client.into());
+        }
+
+        /// Answer every replay's `holds_origin` for `client` with "held" (issue #1219).
+        fn hold_replays(&self, client: &str) {
+            self.holding.lock().unwrap().insert(client.into());
         }
 
         /// Await the release gate in `map` for `client`, if one is set.
@@ -23233,6 +24212,9 @@ mod tests {
                 // store slower, which is still a valid instance of the fault.
                 tokio::time::sleep(delay).await;
             }
+            if self.failing.lock().unwrap().contains(client.as_str()) {
+                return Err(mqtt_storage::StorageError::NoQuorum);
+            }
             // The queue-cap reject-newest model (issue #242 finding C): the next
             // `n` enqueues are answered `Rejected` — a live-only delivery whose
             // backlog entry carries no offset, the one shape the detach spill owes.
@@ -23270,6 +24252,19 @@ mod tests {
                         String::from_utf8_lossy(message.payload.as_ref())
                     ),
                 );
+            }
+            let gate = self
+                .after_write_gates
+                .lock()
+                .unwrap()
+                .get(client.as_str())
+                .cloned();
+            if let Some(mut rx) = gate {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break; // sender dropped: released
+                    }
+                }
             }
             out
         }
@@ -23341,6 +24336,16 @@ mod tests {
         ) -> Result<Vec<u16>, mqtt_storage::StorageError> {
             self.inner.received(client).await
         }
+        async fn holds_origin(
+            &self,
+            client: &ClientId,
+            origin: &mqtt_storage::PublishOrigin,
+        ) -> Result<bool, mqtt_storage::StorageError> {
+            if self.holding.lock().unwrap().contains(client.as_str()) {
+                return Ok(true);
+            }
+            self.inner.holds_origin(client, origin).await
+        }
         async fn record_outbound(
             &self,
             client: &ClientId,
@@ -23348,6 +24353,14 @@ mod tests {
             offset: mqtt_storage::Offset,
         ) -> Result<(), mqtt_storage::StorageError> {
             Self::await_gate(&self.outbound_gates, client).await;
+            if self
+                .failing_records
+                .lock()
+                .unwrap()
+                .contains(client.as_str())
+            {
+                return Err(mqtt_storage::StorageError::NoQuorum);
+            }
             let out = self.inner.record_outbound(client, packet_id, offset).await;
             if out.is_ok() {
                 self.log("record", format!("{} {packet_id}", client.0));
@@ -24970,10 +25983,10 @@ mod tests {
     }
 
     /// A subscriber that ATTACHES while its append is in flight still receives the
-    /// message exactly once (issue #242): the attach replay reads the queue before
-    /// the append lands, so the completion handler delivers it — but only because the
-    /// replayed high-water provably excludes the new offset; had the replay seen it,
-    /// the completion would stay silent.
+    /// message exactly once (issue #242). The attach finds the append in the session's
+    /// lane, so it reads its first replay page there, behind the append (issue #1275):
+    /// the page delivers the message, and the completion, handled while the replay
+    /// cursor is open, stays silent.
     #[tokio::test]
     async fn attach_during_inflight_append_delivers_the_message_exactly_once() {
         let store = ParkingStore::new();
@@ -24986,8 +25999,8 @@ mod tests {
 
         let done = publish_gated(&tx, "mid/t", b"inflight", QoS::AtLeastOnce, true);
 
-        // The subscriber reattaches while the append is parked; its replay sees an
-        // empty queue. The CONNACK is not held hostage by the stalled group.
+        // The subscriber reattaches while the append is parked; its replay waits behind
+        // it. The CONNACK is not held hostage by the stalled group.
         let (mut rx2, present) = timeout(Duration::from_secs(1), attach(&tx, "s", 2, false))
             .await
             .expect("a reattach must not wait behind the session's stalled append");

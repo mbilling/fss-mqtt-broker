@@ -1345,9 +1345,13 @@ impl Hub {
     /// matched ours after the clear was observed), the fence is discharged: the
     /// in-memory token drops here, and the topic's group owner also removes the
     /// keyspace record. Gated on the durable membership ROSTER (voters and
-    /// learners — crashed members stay on it until decommissioned, and members
-    /// this process cannot even name block the reap outright), never on live
-    /// gossip, which forgets the absent. Each node discharges independently off
+    /// learners; members this process cannot even name block the reap outright),
+    /// never on live gossip. A crashed member stays on the roster only until the
+    /// lease leader's reconcile drops it, a few ticks after gossip buries it, and
+    /// for as long as the group has no leader. So a member that crashed before the
+    /// clear and returns after the reap brings the cleared value back: nothing is
+    /// left here to refuse it with. Open; see ADR 0037 §4.
+    /// Each node discharges independently off
     /// the same signals; a record resurfacing from an old replica after a reap
     /// merely re-arms a redundant fence. Runs per tick, pay-for-use (no
     /// tombstones = no work); one full anti-entropy period must also have passed

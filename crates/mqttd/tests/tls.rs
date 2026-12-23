@@ -1204,6 +1204,10 @@ async fn a_reconnecting_client_resumes_its_tls_session() {
 /// 1.2-only client is REFUSED — the README's "TLS 1.3 only" stays true out of the box.
 /// Opted in: the same client connects, and the negotiated version is 1.2 — the flag
 /// does what it says for the fleets that need it, on that listener only.
+///
+/// The fips variant (ADR 0068) has no TLS 1.2: there the opt-in is refused when the
+/// listener is configured, naming the reason, and the default half is unchanged. The
+/// nightly runs this file with `--features fips`.
 #[tokio::test]
 async fn tls12_is_refused_by_default_and_admitted_only_by_opt_in() {
     let (pki, _ca) = mint_pki("tls12");
@@ -1235,28 +1239,46 @@ async fn tls12_is_refused_by_default_and_admitted_only_by_opt_in() {
          posture is broken"
     );
 
-    // Opted in: the same client completes the handshake, and the wire says 1.2.
-    let permissive = mqtt_net::tls::server_acceptor_versions(
+    let opted_in = mqtt_net::tls::server_acceptor_versions(
         &pki.cert,
         &pki.key,
         None,
         None,
         64,
         mqtt_net::tls::Tls12::Hardened,
-    )
-    .unwrap();
-    let addr = start_tls_node(permissive).await;
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let tls = TlsConnector::from(client12)
-        .connect(name, tcp)
-        .await
-        .expect("the opted-in listener must admit the 1.2 client");
-    assert_eq!(
-        tls.get_ref().1.protocol_version(),
-        Some(rustls::ProtocolVersion::TLSv1_2)
     );
-    let mut c = Client::connect(tls, "tls12-probe").await;
-    c.subscribe("tls12/t").await;
+
+    // fips: the opt-in is refused at configuration time, for the stated reason.
+    #[cfg(feature = "fips")]
+    {
+        let err = match opted_in {
+            Ok(_) => panic!("a fips build configured a TLS 1.2 listener"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("fips build") && err.contains("TLS 1.2"),
+            "the fips build refused the opt-in for another reason: {err}"
+        );
+    }
+
+    // Standard build, opted in: the same client completes the handshake, and the wire
+    // says 1.2.
+    #[cfg(not(feature = "fips"))]
+    {
+        let permissive = opted_in.unwrap();
+        let addr = start_tls_node(permissive).await;
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = TlsConnector::from(client12)
+            .connect(name, tcp)
+            .await
+            .expect("the opted-in listener must admit the 1.2 client");
+        assert_eq!(
+            tls.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_2)
+        );
+        let mut c = Client::connect(tls, "tls12-probe").await;
+        c.subscribe("tls12/t").await;
+    }
 }
 
 // --- both factors: certificate AND password (issue #670) ---------------------------

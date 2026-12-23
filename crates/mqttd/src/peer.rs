@@ -264,6 +264,66 @@ const HELD_DEAD_REDIAL_MAX: Duration = Duration::from_secs(5);
 /// in those retransmissions, and — since a verdict no longer ends the dialer — it is
 /// that attempt a returning peer would have to wait out.
 const MEMBER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a peer link may carry nothing before TCP probes the other end (issue
+/// #1022). See [`tune_peer_stream`].
+const PEER_KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
+/// The spacing of those probes.
+const PEER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// How many unanswered probes end the link.
+const PEER_KEEPALIVE_PROBES: u32 = 3;
+/// How long data written to a peer may go unacknowledged before the link is ended
+/// (Linux, `TCP_USER_TIMEOUT`). See [`tune_peer_stream`].
+const PEER_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Set up a peer link's socket, dialed or accepted, before anything else is done
+/// with it: no Nagle delay, and a bound on how long a link whose other end has
+/// vanished stays up (issue #1022).
+///
+/// The peer protocol has no keepalive frame and no read deadline, so without this
+/// nothing ended a half-open link — a host that lost power, a partition that sends
+/// no reset, a firewall or conntrack entry that forgot the flow — while SWIM, on
+/// another path, kept the peer alive. An idle link was never written to and stayed
+/// up for good; one that was written to lasted until the kernel gave up
+/// retransmitting, about fifteen minutes. All that while the hub treated it as up:
+/// its copy of the peer's interest and `$share` members stood still, and what it
+/// forwarded on the link waited on an answer that could not come.
+///
+/// Two kernel bounds now end it, and the dialer redials as after any lost link:
+/// - an idle link is probed after [`PEER_KEEPALIVE_IDLE`], every
+///   [`PEER_KEEPALIVE_INTERVAL`], and ended after [`PEER_KEEPALIVE_PROBES`]
+///   unanswered probes;
+/// - on Linux, data unacknowledged for [`PEER_TCP_USER_TIMEOUT`] ends it, which
+///   bounds a link that is written to (and, since `TCP_USER_TIMEOUT` overrides the
+///   probe count when both are set, the idle case too): about 30 s either way.
+///
+/// A live peer is not cut by this unless its receive window stays shut for the
+/// whole 30 s (Linux 5.11 and later count that as unacknowledged): its link's pump
+/// never stops reading except while it writes, so that is a peer frozen, or both
+/// ends blocked writing to each other. Not covered: a peer whose kernel answers
+/// while its process is wedged — that needs a keepalive in the peer protocol.
+fn tune_peer_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let socket = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(PEER_KEEPALIVE_IDLE)
+        .with_interval(PEER_KEEPALIVE_INTERVAL)
+        .with_retries(PEER_KEEPALIVE_PROBES);
+    if let Err(e) = socket.set_tcp_keepalive(&keepalive) {
+        warn!(error = %e, "could not set TCP keepalive on a peer link; a half-open link will not end on its own");
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(e) = socket.set_tcp_user_timeout(Some(PEER_TCP_USER_TIMEOUT)) {
+        warn!(error = %e, "could not set TCP_USER_TIMEOUT on a peer link");
+    }
+}
+
+/// Dial a peer at `addr`, its socket set up as [`tune_peer_stream`] says.
+async fn connect_peer(addr: &str) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(addr).await?;
+    tune_peer_stream(&stream);
+    Ok(stream)
+}
 /// How long a dialer stays away from an address where a node other than its member
 /// answered ([`LinkOutcome::WrongNode`]), unless the member's standing changes first:
 /// a `Dead` verdict lands, or one is withdrawn. (A further `Alive` for a member
@@ -460,7 +520,7 @@ pub async fn serve_listener_with_ingress(
                 let ingress = ingress.clone();
                 let state = state.clone();
                 tokio::spawn(async move {
-                    let _ = stream.set_nodelay(true);
+                    tune_peer_stream(&stream);
                     // Read the CURRENT acceptor per accept (ADR 0040 T4): a reload's
                     // rebuilt material is served on the next handshake. (Bound first:
                     // the watch guard must not live across an await.)
@@ -850,11 +910,10 @@ async fn try_renewed_link(
     handshake_within: Duration,
     ends: crate::hub::LinkCertEnds,
 ) -> Option<(tokio_rustls::client::TlsStream<TcpStream>, LinkCert)> {
-    let stream = tokio::time::timeout(MEMBER_CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let stream = tokio::time::timeout(MEMBER_CONNECT_TIMEOUT, connect_peer(addr))
         .await
         .ok()?
         .ok()?;
-    let _ = stream.set_nodelay(true);
     let connector = t.connector.borrow().clone();
     let secured = tokio::time::timeout(handshake_within, connector.connect(name.clone(), stream))
         .await
@@ -1007,7 +1066,7 @@ async fn dial(
         }
         let connected = match target.as_mut() {
             // A static peer: as ever, for as long as the operating system tries.
-            None => TcpStream::connect(&addr).await,
+            None => connect_peer(&addr).await,
             Some(target) => {
                 // What membership has said up to here is taken as read; what it says
                 // while this connect is under way cuts it short. A connect begun for
@@ -1015,8 +1074,7 @@ async fn dial(
                 // verdict lands — and when the verdict is withdrawn again — and the
                 // peer that has just returned must not wait for the next one.
                 target.standing.borrow_and_update();
-                let connecting =
-                    tokio::time::timeout(MEMBER_CONNECT_TIMEOUT, TcpStream::connect(&addr));
+                let connecting = tokio::time::timeout(MEMBER_CONNECT_TIMEOUT, connect_peer(&addr));
                 tokio::pin!(connecting);
                 let timed_out = || Err(std::io::ErrorKind::TimedOut.into());
                 tokio::select! {
@@ -1032,7 +1090,6 @@ async fn dial(
         let attempt = match connected {
             Ok(stream) => {
                 debug!(%addr, "dialed peer");
-                let _ = stream.set_nodelay(true);
                 let expected_node = target.as_ref().map(|t| &t.node);
                 let dialed = || Dialed {
                     expect: expected_node,
@@ -1787,6 +1844,15 @@ fn forward_inbound(
                 node: remote.clone(),
                 conn_id: Some(conn_id),
                 filters,
+                complete: true,
+            });
+        }
+        PeerMessage::IncompleteInterest { filters } => {
+            let _ = hub.send(HubCommand::RemoteInterest {
+                node: remote.clone(),
+                conn_id: Some(conn_id),
+                filters,
+                complete: false,
             });
         }
         PeerMessage::MessageEvents { wanted } => {
@@ -2537,6 +2603,51 @@ mod tests {
         ));
     }
 
+    /// Stress seed 6: the link's reader tells the hub whether the peer stands behind
+    /// its interest snapshot. `Interest` — every build's frame, and the only one a
+    /// build below proto 16 sends — arrives complete; `IncompleteInterest` arrives
+    /// incomplete. Fails if the arms are swapped, or if a legacy `Interest` is read as
+    /// incomplete, which would hold zero-match acks against every older peer forever.
+    #[test]
+    fn an_incomplete_interest_frame_reaches_the_hub_marked_incomplete() {
+        let (hub, mut rx) = mpsc::unbounded_channel();
+        let hub = HubTx::from(hub);
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel::<PeerMessage>();
+        let (bulk, _bulk_rx) = mpsc::unbounded_channel::<PeerMessage>();
+        let (ctl, bulk) = (ctl.downgrade(), bulk.downgrade());
+        let remote = NodeId("n2".into());
+        for (frame, want) in [
+            (
+                PeerMessage::Interest {
+                    filters: vec!["a/#".into()],
+                },
+                true,
+            ),
+            (
+                PeerMessage::IncompleteInterest {
+                    filters: vec!["a/#".into()],
+                },
+                false,
+            ),
+        ] {
+            forward_inbound(frame, &hub, &remote, 7, None, None, &ctl, &bulk);
+            match rx.try_recv() {
+                Ok(HubCommand::RemoteInterest {
+                    node,
+                    conn_id,
+                    filters,
+                    complete,
+                }) => {
+                    assert_eq!(node, remote);
+                    assert_eq!(conn_id, Some(7));
+                    assert_eq!(filters, vec!["a/#".to_string()]);
+                    assert_eq!(complete, want);
+                }
+                other => panic!("expected RemoteInterest, got {other:?}"),
+            }
+        }
+    }
+
     /// A store with one `eventual` namespace, and that namespace as rules call it.
     fn rule_state(node: &str) -> (Arc<RuleState>, Arc<dyn mqtt_rules::state::StateNamespace>) {
         use mqtt_rules::state::{Consistency, NamespaceSettings, StateStore};
@@ -3235,5 +3346,112 @@ mod tests {
         let mut seconds: Vec<i64> = tries.iter().map(|t| t / 1000).collect();
         seconds.dedup();
         assert!(seconds.len() > 1);
+    }
+
+    /// One end of a TCP connection as the kernel lists it in `/proc/net/tcp`: its
+    /// timer (`2` = the keepalive timer is pending) and that timer's time left, in
+    /// clock ticks (`USER_HZ`, 100 a second).
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct KernelTimer {
+        timer: u8,
+        ticks_left: u64,
+    }
+
+    /// The established IPv4 loopback connection with the end whose local port is
+    /// `local` (`Some`) or whose remote port is `remote`, as `/proc/net/tcp` lists it.
+    #[cfg(target_os = "linux")]
+    fn kernel_timer(local: Option<u16>, remote: Option<u16>) -> Option<KernelTimer> {
+        let table = std::fs::read_to_string("/proc/net/tcp").expect("/proc/net/tcp");
+        table.lines().skip(1).find_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let port = |addr: &str| u16::from_str_radix(addr.rsplit(':').next()?, 16).ok();
+            let (Some(l), Some(r)) = (port(f.get(1)?), port(f.get(2)?)) else {
+                return None;
+            };
+            let established = *f.get(3)? == "01";
+            let ours = local.is_none_or(|p| p == l) && remote.is_none_or(|p| p == r);
+            if !established || !ours {
+                return None;
+            }
+            let (timer, when) = f.get(5)?.split_once(':')?;
+            Some(KernelTimer {
+                timer: u8::from_str_radix(timer, 16).ok()?,
+                ticks_left: u64::from_str_radix(when, 16).ok()?,
+            })
+        })
+    }
+
+    /// Issue #1022: both ends of a peer link — the one the listener accepted and the
+    /// one the dialer opened — have the kernel's keepalive armed, at
+    /// [`PEER_KEEPALIVE_IDLE`] rather than the system's two hours. Until this a peer
+    /// socket had no keepalive at all, and an idle half-open link never ended.
+    ///
+    /// Read from the kernel's own connection table, because the sockets are inside
+    /// the listener's and the dialer's tasks. The renewal dial
+    /// ([`try_renewed_link`]) opens its socket through the same [`connect_peer`].
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn both_ends_of_a_peer_link_probe_it_when_it_falls_quiet() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hub_tx, _hub_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_listener(
+            listener,
+            NodeId("b".into()),
+            HubTx::from(hub_tx),
+            None,
+            None,
+            None,
+        ));
+        let (_standing, target) = dial_target("b", DialStanding::Member);
+        let (dialer, _hub) = spawn_dialer(addr, target);
+
+        let idle_ticks = PEER_KEEPALIVE_IDLE.as_secs() * 100;
+        let armed =
+            |t: Option<KernelTimer>| t.is_some_and(|t| t.timer == 2 && t.ticks_left <= idle_ticks);
+        let deadline = std::time::Instant::now() + MUST;
+        loop {
+            let accepted_end = kernel_timer(Some(addr.port()), None);
+            let dialing_end = kernel_timer(None, Some(addr.port()));
+            if armed(accepted_end) && armed(dialing_end) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "both ends of the link should have the keepalive armed within {}s of idle: \
+                 accepted {accepted_end:?}, dialed {dialing_end:?}",
+                PEER_KEEPALIVE_IDLE.as_secs()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        dialer.abort();
+        server.abort();
+    }
+
+    /// Issue #1022: what [`tune_peer_stream`] sets, read back from the socket.
+    #[tokio::test]
+    async fn a_peer_socket_carries_the_keepalive_and_user_timeout_it_is_given() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = connect_peer(&listener.local_addr().unwrap().to_string())
+            .await
+            .unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(stream.nodelay().unwrap());
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), PEER_KEEPALIVE_IDLE);
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            PEER_KEEPALIVE_INTERVAL
+        );
+        assert_eq!(
+            socket.tcp_keepalive_retries().unwrap(),
+            PEER_KEEPALIVE_PROBES
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            socket.tcp_user_timeout().unwrap(),
+            Some(PEER_TCP_USER_TIMEOUT)
+        );
     }
 }

@@ -1,3 +1,27 @@
+// Three functions in this file are Rust translations of Erlang/OTP's C runtime
+// (https://github.com/erlang/otp, branch maint-28, commit
+// cde008a07ac977d607a1a1f0d335b0d4b4a5e25c): float_to_decimals and trim_trailing_zeros
+// of sys_double_to_chars_fast and find_first_trailing_zero in
+// erts/emulator/sys/common/erl_sys_common_misc.c, and big_to_f64 of big_to_double in
+// erts/emulator/beam/big.c. Those files carry these notices:
+//
+//   Copyright Ericsson AB 2006-2025. All Rights Reserved.   (erl_sys_common_misc.c)
+//   Copyright Ericsson AB 1996-2025. All Rights Reserved.   (big.c)
+//
+//   Licensed under the Apache License, Version 2.0 (the "License");
+//   you may not use this file except in compliance with the License.
+//   You may obtain a copy of the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+//   Unless required by applicable law or agreed to in writing, software
+//   distributed under the License is distributed on an "AS IS" BASIS,
+//   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//   See the License for the specific language governing permissions and
+//   limitations under the License.
+//
+// Modified: translated from C to Rust; the rest of this file is this project's own.
+
 //! Numbers as EMQX has them: Erlang integers, which never overflow, and IEEE doubles,
 //! converted, compared, parsed and printed the way the Erlang VM (and jiffy, the JSON
 //! library EMQX decodes and encodes with) does.

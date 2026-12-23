@@ -100,7 +100,10 @@ What it does not cover:
 - **Retries and resumed sessions.** A publish the publisher sends again after a
   reconnect arrives when it is sent again. A session that resumes — on the same node
   or, when its node is lost, on another — gets its unacknowledged messages again
-  (`DUP` set) before or among new ones.
+  (`DUP` set) before or among new ones. At `QoS` 1 a message re-sent after a restart or
+  a move has a new packet id. Since the new process cannot tell what the old one sent,
+  a message queued before the restart can carry `DUP` even if it was never sent
+  (MQTT allows that: `DUP` means "might be a re-delivery").
 - **Shared subscriptions**, below.
 
 ## Refusal behaviour
@@ -148,6 +151,14 @@ same group can be selected. Locals with room remain preferred; remote capacity i
 unknown. No alternative means a counted QoS 0 drop, not unlimited buffering or a
 retry after an ambiguous send. This does not yet make the group an end-to-end
 capacity-aware bridge pool; see [the measured scope](benchmarks/SHARED-CAPACITY.md).
+
+**A member that cannot keep up (1.4.0):** a member is passed over for one that keeps up
+while it is reading its queue back from its log, while its backlog is full, or, for a QoS 1/2
+message, while it holds 1,000 unacknowledged messages. What it was already dealt stays its
+own and arrives in order. With no other member able to take a message, it still gets it.
+Under `MQTTD_SHARED_PREFER_LOCAL` such a turn stays with members on the same node, apart from
+the share `MQTTD_SHARED_LOCAL_BIAS` sends to other nodes anyway. Only members on the
+publishing node (and hub loop) are judged this way.
 
 **A QoS 1/2 publish is acknowledged when a member took it**
 ([ADR 0087](adr/0087-delivery-across-a-false-dead-verdict.md)). If the chosen member

@@ -69,6 +69,7 @@ The README's documentation table until 2026-10-25.
 |---|---|---|
 | [test-inventory.md](test-inventory.md) | Contributor / CI | Every test function the binaries contain; `check-test-hygiene.py` holds it. |
 | [test-settling-delays.md](test-settling-delays.md) | Contributor / CI | Deliberate wall-clock waits in tests, catalogued by the same gate. |
+| [TEST-EVIDENCE.md](TEST-EVIDENCE.md) | Evaluator / auditor | Tests, fuzz targets, benchmarks and CI steps counted from the tree, with what no workflow runs; `gen-test-evidence.py` holds it. |
 
 ## Directories
 

@@ -112,11 +112,16 @@ async fn start_node_at(
 ) -> (Broker, TcpListener, NodeId) {
     let store = Arc::new(MemorySessionStore::with_limits(limits));
     let id = NodeId(name.into());
-    let (mut hub, hub_tx) = Hub::with_config(id.clone(), store.clone());
-    if let Some(clock) = clock {
-        hub.attach_clock(clock);
-    }
-    tokio::spawn(hub.run());
+    // One hub loop, or `MQTTD_HUB_SHARDS` data shards (ADR 0093), each on the test's clock
+    // when it gives one.
+    let (hub_tx, _loops) = common::spawn_hub_shards(
+        || Hub::with_config(id.clone(), store.clone()).0,
+        |hub| {
+            if let Some(clock) = &clock {
+                hub.attach_clock(clock.clone());
+            }
+        },
+    );
     let set = Arc::new(
         mqtt_rules::RuleSet::parse(rules)
             .unwrap_or_else(|e| panic!("test rules must load: {e}"))

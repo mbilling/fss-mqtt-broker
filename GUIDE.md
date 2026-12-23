@@ -694,14 +694,25 @@ TLS 1.3 by default — and the **fips build variant**, shipping as
 `mqttd-fips` release binaries (byte-reproducible, module claim pinned at build
 time), with the honest boundary stated: Argon2id password hashing is not a
 FIPS-approved algorithm, so strictly-approved deployments authenticate with
-mTLS or OIDC.
+mTLS or OIDC. Part of the variant's AWS-LC FIPS module is under the OpenSSL and
+SSLeay licences, which ask for these acknowledgments:
+
+> This product includes software developed by the OpenSSL Project for use in the
+> OpenSSL Toolkit. (http://www.openssl.org/)
+>
+> This product includes cryptographic software written by Eric Young
+> (eay@cryptsoft.com).
+>
+> This product includes software written by Tim Hudson (tjh@cryptsoft.com).
 
 ### Supply chain, per release
 
 Every release publishes a CycloneDX SBOM per binary,
 [OpenVEX dispositions](security/vex/) (the machine-readable "is mqttd affected
-by CVE-X?"), SLSA build provenance, and keyless cosign signatures —
-verification one-liners in [RELEASING.md](RELEASING.md).
+by CVE-X?"), SLSA build provenance, keyless cosign signatures, and the licence
+with the third-party notices of everything compiled in
+([licenses/README.md](licenses/README.md)) — verification one-liners in
+[RELEASING.md](RELEASING.md).
 
 ### Continuously scored posture
 
@@ -953,7 +964,7 @@ be found. Each is tracked; none is a silent surprise.
 
 - **Minimum supported Rust: 1.97** for the broker and its libraries (what the
   WebAssembly runtime behind the rule engine's `jq` needs, ADR 0086; it follows that
-  runtime's releases); the `mqttd-operator` crate alone still builds on **1.89**.
+  runtime's releases); the `mqttd-operator` crate alone builds on **1.95**.
   Both are verified nightly against those exact toolchains rather than asserted — see the `msrv` job in
   [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml).
 - **Builds** are produced with a pinned **1.97.0** toolchain
@@ -1098,8 +1109,9 @@ docker run -d --name mqttd \
 > certificates, a signed CycloneDX SBOM, a multi-arch image, and SLSA provenance,
 > plus the same set for `mqtt-bridge`. Every one has been verified end to end
 > against the published `v0.9.0` artifacts, so this is a real thing you can pull and check,
-> not a pipeline that merely exists. `:latest` tracks the newest non-prerelease;
-> pin the version for reproducibility.
+> not a pipeline that merely exists. From 1.4.0 a release also ships `LICENSE` and the
+> third-party notices, as assets and inside each image under `/usr/share/doc/<binary>/`.
+> `:latest` tracks the newest non-prerelease; pin the version for reproducibility.
 
 ### Every way to install
 

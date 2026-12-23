@@ -146,6 +146,7 @@ impl Mesh {
                 node: node.clone(),
                 conn_id: None,
                 filters: filters.iter().map(|f| (*f).to_string()).collect(),
+                complete: true,
             })
             .await;
             peers.push((node, prx));

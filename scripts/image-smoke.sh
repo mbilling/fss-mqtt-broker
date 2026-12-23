@@ -17,10 +17,14 @@
 #   4. it still runs as nonroot (a regression to root would pass 1-3 silently);
 #   5. the README's SECURED container invocation (issue #257) works as written:
 #      mounted certs + ACL, TLS 1.3 + mTLS round-trip inside the grant, a client
-#      with no certificate refused at the handshake, and no INSECURE log line.
+#      with no certificate refused at the handshake, and no INSECURE log line;
+#   6. the image carries the project's LICENSE and the third-party notices
+#      (licenses/README.md) under /usr/share/doc/mqttd/. Images before 1.4.0 do not
+#      carry them, so this check fails on one (MQTTD_IMAGE set to an older tag).
 #
-# Needs docker + mosquitto-clients + openssl. Set MQTTD_IMAGE to test a prebuilt
-# image (e.g. a published tag) instead of building one from the working tree.
+# Needs docker + mosquitto-clients + openssl, and to build from the working tree also
+# cargo and Python 3.11 or later. Set MQTTD_IMAGE to test a prebuilt image (e.g. a
+# published tag) instead of building one from the working tree.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,6 +52,10 @@ cleanup
 if [[ -z "$IMAGE" ]]; then
   IMAGE=mqttd:image-smoke
   echo "building $IMAGE from the working tree…"
+  # Building from the tree needs cargo, and Python 3.11 or later for the notices
+  # generator (tomllib); say so here rather than fail halfway through.
+  cargo --version >/dev/null 2>&1 || { echo "FATAL: 'cargo' not found on PATH (needed to build from the working tree)"; exit 2; }
+  python3 -c 'import tomllib' 2>/dev/null || { echo "FATAL: python3 3.11 or later is needed to generate the third-party notices"; exit 2; }
   ARCH="$(uname -m)"
   TARGET="${ARCH}-unknown-linux-musl"
   # The Dockerfile copies a prebuilt static binary; the release pipeline stages it
@@ -57,6 +65,8 @@ if [[ -z "$IMAGE" ]]; then
     cargo build --release -p mqttd --target "$TARGET"
     mkdir -p dist && cp "target/${TARGET}/release/mqttd" dist/mqttd
   fi
+  # The notices the image carries beside LICENSE, generated as the release does.
+  python3 scripts/release/gen-third-party-notices.py --out dist/THIRD-PARTY-NOTICES.txt
   docker build -q -t "$IMAGE" . >/dev/null
 else
   # A registry reference has to be pulled before `docker inspect` can read it —
@@ -74,6 +84,26 @@ case "$USER_CFG" in
   nonroot*|65532*) echo "  ok   — image runs as '$USER_CFG', not root" ;;
   *) echo "  FAIL — image runs as '$USER_CFG'; it must not run as root"; exit 1 ;;
 esac
+
+# --- 6. the licence and the third-party notices ship in the image ----------
+# distroless has no shell to cat them with, so copy them out of a created container.
+DOCS_CID="$(docker create "$IMAGE")"
+for f in LICENSE THIRD-PARTY-NOTICES.txt; do
+  if ! docker cp "$DOCS_CID:/usr/share/doc/mqttd/$f" "$WORK/$f" >/dev/null 2>&1; then
+    docker rm -f "$DOCS_CID" >/dev/null
+    echo "  FAIL — the image carries no /usr/share/doc/mqttd/$f"
+    exit 1
+  fi
+done
+docker rm -f "$DOCS_CID" >/dev/null
+# The notices name the jq module's C parts, which only the generator's manifest knows.
+if ! grep -q "Apache License" "$WORK/LICENSE" \
+  || ! grep -q "^THIRD-PARTY NOTICES" "$WORK/THIRD-PARTY-NOTICES.txt" \
+  || ! grep -q "Oniguruma" "$WORK/THIRD-PARTY-NOTICES.txt"; then
+  echo "  FAIL — /usr/share/doc/mqttd/ holds a LICENSE or notices file that is not ours"
+  exit 1
+fi
+echo "  ok   — the image carries LICENSE and THIRD-PARTY-NOTICES.txt under /usr/share/doc/mqttd/"
 
 # --- 1 + 2. the data dir is writable, and state survives a restart ---------
 docker volume create "$VOL_A" >/dev/null

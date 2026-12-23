@@ -533,6 +533,12 @@ Amendment 4 found five things.
   - It is gossiped once every shard's boot scan has landed.
   - A shard whose routing changed asks shard 0 to gossip once its own publication is out.
     Shard 0 gossips once a batch, however many shards asked.
+  - It is marked incomplete (`IncompleteInterest`, on links at proto 16 or above) unless
+    every shard's last counted session scan was complete or shard 0's valve has run out
+    (stress seed 6, ADR 0043 amendment of 2026-12-17). Each shard's completeness travels inside the routing
+    partition it publishes, and a change in it alone republishes the partition. Shard 0
+    therefore never pairs "complete" with a partition that lacks what that scan
+    materialised, and a shard that has not published reads as incomplete.
 - **Retained is one per node, committed by shard 0.**
   - The shards share one store in every mode.
   - With durable retained, shard 0 commits every retained mutation of the node, one at a

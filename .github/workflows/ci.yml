@@ -64,7 +64,7 @@ jobs:
               docs/*) ;;                                        # prose
               *.md) case "$f" in */*) CODE=true; break ;; *) ;; esac ;;  # root-level .md only
               .github/*.md|.github/ISSUE_TEMPLATE/*) ;;         # templates/prose
-              LICENSE) ;;
+              LICENSE) CODE=true; break ;;                      # the notices generator's input
               *) CODE=true; break ;;
             esac
           done <<< "$FILES"
@@ -399,6 +399,15 @@ jobs:
       # is not in CONFIGURATION.md is a CI failure, not a README drift.
       - name: CONFIGURATION.md matches the config code
         run: python3 scripts/gen-configuration.py --check
+      # ADR 0070, "generation over transcription": docs/TEST-EVIDENCE.md counts the tests,
+      # fuzz targets, benchmarks and workflow steps from the tree, and says which of them no
+      # workflow runs; the README's "Test evidence" row is written from the same counts. A
+      # count that somebody types is wrong the day after a test is added, so nobody types
+      # these. This step regenerates both and fails when the result differs from what is
+      # committed. The generator reads these workflow files as text, so it also stops, and
+      # this step fails, on a workflow or cargo line written in a shape it does not read.
+      - name: TEST-EVIDENCE.md and the README's test evidence row match the tree
+        run: python3 scripts/gen-test-evidence.py --check
       # The delivery record must reflect the issue tracker, not run beside it:
       # gen-status enforces that every OPEN task names an issue (no network), and
       # this enforces that the issue agrees — open task/closed issue, or a done
@@ -706,6 +715,15 @@ jobs:
         run: cargo install cargo-deny --locked
       - name: cargo-deny
         run: cargo deny check
+      # The third-party notices every release binary and image carries (licenses/README.md).
+      # The release generates them from its tag; this runs the same generator on every
+      # change, so a dependency whose licence it cannot resolve (a crate with no licence
+      # file, a bundled licence file nobody classified, a jq-module pin that moved past its
+      # texts) fails here, not on release day.
+      - name: Third-party notices resolve
+        run: |
+          python3 scripts/release/gen-third-party-notices.py --self-test
+          python3 scripts/release/gen-third-party-notices.py --out target/THIRD-PARTY-NOTICES.txt
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: cargo-audit

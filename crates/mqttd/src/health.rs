@@ -136,6 +136,8 @@ pub struct HealthState {
     /// cluster identity (founder flag + cluster id, filled at founding or on
     /// gossip adoption). `None` = `/statusz` 404s (opt-in via [`with_status`]).
     identity: Option<(String, Arc<mqtt_cluster::cluster_identity::ClusterIdentity>)>,
+    /// Which release's default limits this node applies (ADR 0041 0041-T21a).
+    limit_defaults: Option<Arc<crate::limit_defaults::DefaultsState>>,
     /// Brownout state for `/statusz` (ADR 0054).
     brownout: Option<Arc<BrownoutStatus>>,
     /// Store-size snapshot for `/statusz` (ADR 0054).
@@ -277,6 +279,7 @@ impl HealthState {
             metrics: None,
             write_elision_ms: 0,
             identity: None,
+            limit_defaults: None,
             refound: None,
             swim_isolated: None,
             session_quarantine: None,
@@ -319,6 +322,16 @@ impl HealthState {
         self.config = Some(config);
         self.keys = Some(keys);
         self.stores = stores;
+        self
+    }
+
+    /// Report which release's default limits this node applies on `/statusz`
+    /// (ADR 0041 0041-T21a): `limits_defaults` (`1.3`, `1.4` or `pending`), where it came
+    /// from (`limits_defaults_from`: `setting` or `cluster`), and the column the cluster id
+    /// records (`limits_defaults_cluster`), which can differ under a setting.
+    #[must_use]
+    pub fn with_limit_defaults(mut self, state: Arc<crate::limit_defaults::DefaultsState>) -> Self {
+        self.limit_defaults = Some(state);
         self
     }
 
@@ -594,6 +607,22 @@ impl HealthState {
         // "every pod reports the SAME cluster_id".
         if let Some(id) = cluster.get() {
             let _ = write!(s, ",\"cluster_id\":\"{}\"", json_escape(&id));
+        }
+        // Which release's default limits apply (ADR 0041 0041-T21a). "pending" is a joiner
+        // that has not learned the cluster id yet and runs the tighter of the two columns.
+        if let Some(state) = &self.limit_defaults {
+            let applied = state.get();
+            let _ = write!(s, ",\"limits_defaults\":\"{}\"", applied.label());
+            if let Some(from) = applied.source_label() {
+                let _ = write!(s, ",\"limits_defaults_from\":\"{from}\"");
+            }
+            if let Some(id) = cluster.get() {
+                let _ = write!(
+                    s,
+                    ",\"limits_defaults_cluster\":\"{}\"",
+                    crate::limit_defaults::classify_cluster_id(&id).as_str()
+                );
+            }
         }
         // Self-quarantine (issue #92 follow-up): this node re-founded beside a live
         // cluster and has taken itself out of rotation. Reported explicitly, because a
@@ -1546,6 +1575,73 @@ mod tests {
             !body.contains("session_quarantine"),
             "gone once lifted: {body}"
         );
+    }
+
+    /// `/statusz` names the default-limits column (ADR 0041 0041-T21a): a joiner is
+    /// pending until it adopts the cluster id, shows the id's column as soon as it is
+    /// known, and applies it once resolved; a node without the state reports none of it.
+    #[tokio::test]
+    async fn statusz_reports_the_limits_defaults_column_and_its_source() {
+        use crate::limit_defaults::{Applied, Defaults, DefaultsState, Source};
+        let joiner = Arc::new(
+            mqtt_cluster::cluster_identity::ClusterIdentity::load_or_mint(false, None).unwrap(),
+        );
+        let defaults = Arc::new(DefaultsState::new(Applied::Pending));
+        let build = |cluster: Arc<mqtt_cluster::cluster_identity::ClusterIdentity>| {
+            HealthState::new(spawn_live_hub(), Some(placement(2)), None, 1).with_status(
+                "node-b".into(),
+                cluster,
+                Arc::new(super::BrownoutStatus::default()),
+                Arc::new(crate::reload::ConfigStamp::default()),
+                Arc::new(std::sync::OnceLock::new()),
+                None,
+            )
+        };
+        let state = build(joiner.clone()).with_limit_defaults(defaults.clone());
+        let (_, body, _) = super::route(&state, "/statusz").await;
+        assert!(body.contains("\"limits_defaults\":\"pending\""), "{body}");
+        assert!(!body.contains("limits_defaults_from"), "{body}");
+        assert!(!body.contains("limits_defaults_cluster"), "{body}");
+
+        assert!(joiner.adopt("0123456789abcdef-1.4"));
+        let (_, body, _) = super::route(&state, "/statusz").await;
+        assert!(
+            body.contains("\"limits_defaults\":\"pending\"")
+                && body.contains("\"limits_defaults_cluster\":\"1.4\""),
+            "the record is known before this node applies it: {body}"
+        );
+        assert_eq!(
+            defaults.resolve_on_adoption("0123456789abcdef-1.4"),
+            Some(Applied::Known(Defaults::V1_4, Source::Cluster))
+        );
+        let (_, body, _) = super::route(&state, "/statusz").await;
+        assert!(
+            body.contains(
+                "\"limits_defaults\":\"1.4\",\"limits_defaults_from\":\"cluster\",\
+                 \"limits_defaults_cluster\":\"1.4\""
+            ),
+            "{body}"
+        );
+        serde_json::from_str::<serde_json::Value>(&body).expect("valid JSON");
+
+        // A setting is reported as the source, beside the column the id records.
+        let founder = Arc::new(
+            mqtt_cluster::cluster_identity::ClusterIdentity::load_or_mint(true, None).unwrap(),
+        );
+        let state = build(founder).with_limit_defaults(Arc::new(DefaultsState::new(
+            Applied::Known(Defaults::V1_4, Source::Setting),
+        )));
+        let (_, body, _) = super::route(&state, "/statusz").await;
+        assert!(
+            body.contains(
+                "\"limits_defaults\":\"1.4\",\"limits_defaults_from\":\"setting\",\
+                 \"limits_defaults_cluster\":\"1.3\""
+            ),
+            "{body}"
+        );
+
+        let (_, body, _) = super::route(&build(joiner), "/statusz").await;
+        assert!(!body.contains("limits_defaults"), "{body}");
     }
 
     /// identity, membership view, brownout state (with a since-timestamp while

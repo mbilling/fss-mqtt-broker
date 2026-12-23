@@ -21,6 +21,7 @@ pub mod health;
 pub mod http_auth;
 pub mod hub;
 pub mod ingress;
+pub mod limit_defaults;
 pub mod log_filter;
 pub mod memory_watch;
 pub mod oidc;

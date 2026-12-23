@@ -1255,6 +1255,41 @@ pub struct FlakyStore {
     /// scan stays in flight, holding its takeover window open for as long as a test
     /// needs (issue #1031). Every other call goes through untouched.
     pub hold_scans: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Per-client append stalls (issue #1219): see [`AppendGates`].
+    pub append_gates: AppendGates,
+}
+
+/// Per-client append gates for [`FlakyStore`] (issue #1219). While a client's gate is
+/// closed, every `enqueue_with_expiry` for that client waits inside the store call: a
+/// stalled append, the shape that fills a session's append lane. The hub's lane calls
+/// reach that method through the trait's defaults, which `FlakyStore` does not
+/// override. A client with no gate goes straight through, so the fixture's other users
+/// see no change. Dropping the sender opens the gate too, so a test that panics leaves
+/// no call parked.
+#[derive(Debug, Clone, Default)]
+pub struct AppendGates(
+    std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+    >,
+);
+
+impl AppendGates {
+    /// Park `client`'s appends until the returned sender sends `true`.
+    pub fn park(&self, client: &str) -> tokio::sync::watch::Sender<bool> {
+        let (open, gate) = tokio::sync::watch::channel(false);
+        self.0.lock().unwrap().insert(client.to_string(), gate);
+        open
+    }
+
+    /// Wait while `client`'s gate is closed; the map's lock is not held across it.
+    async fn pass(&self, client: &str) {
+        let gate = self.0.lock().unwrap().get(client).cloned();
+        if let Some(mut gate) = gate {
+            // Returns at once on an open gate, and with an error (letting the append
+            // through) once the sender is gone.
+            let _ = gate.wait_for(|open| *open).await;
+        }
+    }
 }
 
 impl FlakyStore {
@@ -1263,6 +1298,7 @@ impl FlakyStore {
             inner,
             fail_writes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hold_scans: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            append_gates: AppendGates::default(),
         })
     }
 
@@ -1318,6 +1354,7 @@ impl mqtt_storage::SessionStore for FlakyStore {
         message: &mqtt_core::Message,
         expiry_at: Option<u64>,
     ) -> Result<mqtt_storage::Enqueued, mqtt_storage::StorageError> {
+        self.append_gates.pass(client.as_str()).await;
         self.check_write()?;
         self.inner
             .enqueue_with_expiry(client, message, expiry_at)

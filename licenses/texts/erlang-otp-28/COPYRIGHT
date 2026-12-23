@@ -1,0 +1,16 @@
+Parts of mqttd's rule engine (crates/mqtt-rules) are Rust translations of Erlang/OTP
+standard-library and runtime code, so that EMQX's rule functions behave as on EMQX.
+The sources are at https://github.com/erlang/otp, branch maint-28, commit
+cde008a07ac977d607a1a1f0d335b0d4b4a5e25c, under the Apache License, Version 2.0 (its
+text is the LICENSE in this distribution), with these copyright notices:
+
+lib/stdlib/src/string.erl          Copyright Ericsson AB 1996-2026. All Rights Reserved.
+lib/stdlib/src/io_lib_format.erl   Copyright Ericsson AB 1996-2026. All Rights Reserved.
+lib/stdlib/src/io_lib.erl          Copyright Ericsson AB 1996-2025. All Rights Reserved.
+lib/stdlib/src/io_lib_pretty.erl   Copyright Ericsson AB 1996-2026. All Rights Reserved.
+lib/stdlib/src/re.erl              Copyright Ericsson AB 2008-2025. All Rights Reserved.
+erts/emulator/sys/common/erl_sys_common_misc.c
+                                   Copyright Ericsson AB 2006-2025. All Rights Reserved.
+erts/emulator/beam/big.c           Copyright Ericsson AB 1996-2025. All Rights Reserved.
+
+Modified: translated from Erlang and C to Rust. Erlang/OTP has no NOTICE file.

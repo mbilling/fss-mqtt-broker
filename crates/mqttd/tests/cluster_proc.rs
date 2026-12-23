@@ -80,6 +80,15 @@ fn seeds() -> Vec<u64> {
     (0..n).collect()
 }
 
+/// Every seed of a sweep composes its own schedule: the first draws of seeds 0..1024 are
+/// pairwise distinct. The old mix, `(seed ^ C) | 1`, gave seeds 2k and 2k+1 one state,
+/// so the nightly's `MQTTD_PROC_SEEDS=8` ran four schedules, each twice.
+#[test]
+fn every_seed_of_a_sweep_draws_its_own_schedule() {
+    let firsts: std::collections::BTreeSet<u64> = (0..1024).map(|s| Rng::new(s).next()).collect();
+    assert_eq!(firsts.len(), 1024, "two seeds share a schedule");
+}
+
 /// One full seeded schedule over spawned processes: bring up a real 3-node
 /// cluster, run the seeded workload with a mid-burst SIGKILL and a restart,
 /// quiesce on `/readyz`, and run the acked-facts oracle black-box.
@@ -1121,6 +1130,69 @@ async fn a_durable_publish_feeds_every_stage_histogram() {
         "mqttd_publish_ack_seconds_count is {acks} after an acked publish\n{}",
         log_tail(&node.log_path)
     );
+}
+
+/// `/statusz` once it reports `limits_defaults` other than pending, or the last body.
+async fn resolved_statusz(health: std::net::SocketAddr) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let body = http_get(health, "/statusz").await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            let resolved = v
+                .get("limits_defaults")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|d| d != "pending");
+            if resolved || Instant::now() >= deadline {
+                return v;
+            }
+        }
+        assert!(Instant::now() < deadline, "/statusz never answered");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// ADR 0041 0041-T21a: the founder's cluster id records which release's default limits
+/// the cluster runs, and the joiners, which never mint, take its answer by adopting the
+/// id. A founder whose data directory already holds an untagged (1.3.0) id records 1.3,
+/// and so does every joiner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joiners_apply_the_default_limits_their_founders_id_records() {
+    let _serial = SERIAL.lock().await;
+    for (seed, untagged_founder) in [(244, false), (245, true)] {
+        let disk = tempfile::tempdir().expect("tempdir");
+        let mut nodes = build_topology(seed, disk.path()).await;
+        if untagged_founder {
+            std::fs::write(
+                nodes[0].data_dir.join("cluster-id"),
+                "fedcba9876543210fedcba9876543210\n",
+            )
+            .unwrap();
+        }
+        for n in &mut nodes {
+            n.spawn();
+        }
+        wait_all_ready(&mut nodes, seed).await;
+        let want = if untagged_founder { "1.3" } else { "1.4" };
+        let mut ids = Vec::new();
+        for n in &nodes {
+            let v = resolved_statusz(n.health_addr).await;
+            let field = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+            assert_eq!(field("limits_defaults"), Some(want), "{}: {v}", n.id);
+            assert_eq!(
+                field("limits_defaults_from"),
+                Some("cluster"),
+                "{}: {v}",
+                n.id
+            );
+            ids.push(field("cluster_id").expect("known").to_string());
+        }
+        assert!(
+            ids.windows(2).all(|w| w[0] == w[1]),
+            "one cluster id: {ids:?}"
+        );
+        assert_eq!(ids[0].ends_with("-1.4"), !untagged_founder, "{ids:?}");
+        drop(proc_over(seed, nodes));
+    }
 }
 
 /// The per-link work counters (`mqttd_peer_link_stat{peer, stat}`, #662) are fed

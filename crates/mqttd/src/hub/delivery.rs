@@ -172,6 +172,14 @@ pub(super) struct DeliveryTerms {
 ///   path (modulus `L * D`) and the global one (modulus `n * D`).
 const SHARED_BIAS_DEN: usize = 1000;
 
+/// Unacknowledged `QoS` ≥ 1 messages, in flight and in its backlog, at which a `$share`
+/// member counts as behind for a `QoS` ≥ 1 delivery ([`Hub::share_member_behind`]): one
+/// read-back page. Below it a member that is merely busy keeps its turns, so the deal
+/// stays a rotation; past it, a member that is not keeping up passes its turns to one
+/// that can take the message now. Independent of Receive Maximum and of the backlog
+/// bounds, which 0041-T20 may lift.
+pub(super) const SHARE_BEHIND_UNACKED: usize = 1_000;
+
 impl Hub {
     /// Whether THIS message takes the local-preference path, for a group whose
     /// cursor stands at `cursor` (issue #613 item 3.4).
@@ -211,14 +219,14 @@ impl Hub {
 
     /// THE ONE DEFINITION of the value a shared group's cursor is stored at
     /// (issue #613 item 3.4). Every writer goes through it — `plan_shared`'s local
-    /// fast path and its global path, `select_shared`'s cold re-selection, and both
-    /// returns of `shared_alternative_under_pressure` — so the four cannot drift
+    /// fast path and its global path, `select_shared`'s cold re-selection, and the
+    /// pressure path's [`cursor_past`](Self::cursor_past) — so the four cannot drift
     /// into storing cursors of different shapes, which would make the bias phase
     /// meaningless with no test able to see it.
     ///
-    /// `next` is the raw successor the site computed (`raw + 1`, or `selected + 1`
-    /// on the pressure path, which is where that path already advanced to today);
-    /// `count` is that site's own candidate count.
+    /// `next` is the raw successor the site computed (`raw + 1`, or on the pressure
+    /// path the raw cursor moved past the chosen member, see `cursor_past`); `count`
+    /// is that site's own candidate count.
     ///
     /// The width is the whole content of this function:
     ///
@@ -727,6 +735,19 @@ impl Hub {
                     // (already counted at submit): an unanswerable refusal accepts
                     // loss by definition, and reordering is what nothing permits.
                     Submitted::Refused(_) => {
+                        // A cursor is reading this session's log (0041-T18/T19): a copy
+                        // with no place in it would overtake the unread tail, and
+                        // reordering is what nothing permits.
+                        if self.replays.contains_key(client) {
+                            self.note_delivery_dropped(
+                                client,
+                                "queue_full",
+                                &message,
+                                retain,
+                                message_expiry,
+                            );
+                            return DurableOutcome::Ok;
+                        }
                         if self
                             .append_lanes
                             .get(client)
@@ -753,8 +774,31 @@ impl Hub {
                     Submitted::Full => DurableOutcome::Failed,
                 };
             }
-            if persistent && self.replays.contains_key(client) {
-                return self.write_behind_replay(client, &message, message_expiry, gate);
+            if persistent {
+                match self.replays.get(client).map(|c| c.qos0) {
+                    Some(Qos0Mode::Write) => {
+                        return self.write_behind_replay(client, &message, message_expiry, gate);
+                    }
+                    // A cut resume replay (0041-T19): its unread tail can hold written
+                    // `QoS` 0, which a live one must not overtake. At-most-once permits
+                    // the drop.
+                    Some(Qos0Mode::Drop) => {
+                        if let Some(m) = &self.metrics {
+                            m.publish_dropped("backlog-overflow");
+                        }
+                        debug!(client = %client.0, topic = %message.topic,
+                               "shedding QoS 0 for a session reading back its log");
+                        self.note_delivery_dropped(
+                            client,
+                            "queue_full",
+                            &message,
+                            retain,
+                            message_expiry,
+                        );
+                        return DurableOutcome::Ok;
+                    }
+                    Some(Qos0Mode::Live) | None => {}
+                }
             }
             // No append owed (`QoS` 0, or a clean session). If earlier appends for
             // this SAME client are still in flight, a direct send would overtake
@@ -882,7 +926,7 @@ impl Hub {
             // member's last slot since all groups were planned — in its outbound
             // queue (`QoS` 0, #482) or in its append lane (issue #1219). Never retry
             // a send; change the target only BEFORE any enqueue.
-            self.replan_shared_under_pressure(topic, &mut plan, qos0_bytes);
+            self.replan_shared_under_pressure(topic, &mut plan, qos, qos0_bytes, live_only);
             // COMMIT the plan: advance the cursor exactly as `select_shared` would
             // have — including when no member was choosable (the rotation was spent).
             // Update in place. `HashMap::insert` keeps the OLD key and drops the
@@ -1041,7 +1085,11 @@ impl Hub {
     /// from a member that is GONE (ADR 0087), to any member the group has left — one
     /// that cannot be reached included, where it is owed and held, exactly as a
     /// first placement would be — and with none left, to the publisher's
-    /// acknowledgement ([`shared_placement_exhausted`](Self::shared_placement_exhausted)).
+    /// acknowledgement ([`shared_placement_exhausted`](Self::shared_placement_exhausted));
+    /// away from a member whose append lane is full (issue #1219), as from one that
+    /// refused, but to a bounded number of members
+    /// ([`SHARED_LANE_FULL_TRIES`](super::forwarding::SHARED_LANE_FULL_TRIES)).
+    #[allow(clippy::too_many_lines)] // one re-selection loop; the group key (0041-T22) made it 101
     pub(super) fn reselect_shared(
         &mut self,
         id: u64,
@@ -1058,14 +1106,19 @@ impl Hub {
         let ForwardKind::Shared {
             key,
             client: gone_member,
+            qos: gone_qos,
             mut tried,
             ..
         } = obligation.kind
         else {
             return;
         };
+        let lane_full = matches!(why, Reselect::LaneFull);
         let mut last = match why {
             Reselect::Elsewhere(last) => Some(last),
+            // Nothing was stored and there is nothing to tell a publisher: if no
+            // member takes it, the acknowledgement is withheld.
+            Reselect::LaneFull => Some(DurableOutcome::Failed),
             Reselect::MemberGone => None,
         };
         // A member that is gone leaves the delivery free to be placed where a first
@@ -1088,32 +1141,18 @@ impl Hub {
             // member can still be listed: its node's refusal arrives before the
             // membership snapshot that drops it.)
             let others = group_has_others(&members, &gone_from, gone_here, &gone_member);
-            let candidates: Vec<SharedCandidate> = members
-                .into_iter()
-                .filter(|c| !tried.iter().any(|(n, cl)| *n == c.node && *cl == c.client))
-                // A delivery MOVES only to a member that can take it NOW. A member
-                // that cannot be reached — it stays in its group since ADR 0087 D1 —
-                // is where a publish is placed when its group has nobody else,
-                // never where one is moved to from a member that is still there:
-                // the member it would leave is not tried again, so the move could
-                // only strand it. With no member left that can take it, the pass is
-                // exhausted and the publisher hears the last answer, as it did when
-                // a lost link removed the member from the group.
-                .filter(|c| !only_now || self.shared_member_can_take_it_now(c))
-                // Nor to a member here whose append lane is full (issue #1219): the
-                // delivery would be rejected at submit and fail the publish closed,
-                // as a first placement no longer does while the group has a member
-                // with room.
-                .filter(|c| c.node.is_some() || self.lane_admits_delivery(&c.client))
-                .collect();
+            let candidates =
+                self.reselect_candidates(members, &tried, only_now, lane_full, qos, &key);
             let Some(chosen) = self.select_shared(&key, &candidates) else {
                 debug!(
                     publish = id, group = %key.0,
                     "shared re-selection exhausted; answering the publisher"
                 );
-                match last {
-                    Some(last) => self.shared_exhausted(id, &key, &tried, last),
-                    None => self.shared_placement_exhausted(id, &key, &tried, others),
+                if let Some(last) = last {
+                    self.shared_exhausted(id, &key, &tried, last, lane_full);
+                } else {
+                    let held = HeldShare::new(key, gone_from, gone_member, gone_qos, tried);
+                    self.shared_placement_exhausted(id, held, others);
                 }
                 return;
             };
@@ -1177,6 +1216,79 @@ impl Hub {
         }
     }
 
+    /// The members a re-selected delivery may go to ([`reselect_shared`](Self::reselect_shared)).
+    fn reselect_candidates(
+        &self,
+        members: Vec<SharedCandidate>,
+        tried: &[(Option<NodeId>, ClientId)],
+        only_now: bool,
+        lane_full: bool,
+        qos: QoS,
+        key: &SharedKey,
+    ) -> Vec<SharedCandidate> {
+        // A delivery full lanes keep refusing stops moving after a few tries. Every
+        // member it was offered to counts, whatever the reason it left that member.
+        if lane_full && tried.len() >= super::forwarding::SHARED_LANE_FULL_TRIES {
+            return Vec::new();
+        }
+        let mut candidates: Vec<SharedCandidate> = members
+            .into_iter()
+            .filter(|c| !tried.iter().any(|(n, cl)| *n == c.node && *cl == c.client))
+            // A delivery MOVES only to a member that can take it NOW. A member
+            // that cannot be reached — it stays in its group since ADR 0087 D1 —
+            // is where a publish is placed when its group has nobody else,
+            // never where one is moved to from a member that is still there:
+            // the member it would leave is not tried again, so the move could
+            // only strand it. With no member left that can take it, the pass is
+            // exhausted and the publisher hears the last answer, as it did when
+            // a lost link removed the member from the group.
+            .filter(|c| !only_now || self.shared_member_can_take_it_now(c))
+            // Nor to a member here whose append lane is full (issue #1219): the
+            // delivery would be rejected at submit and fail the publish closed,
+            // as a first placement no longer does while the group has a member
+            // with room.
+            .filter(|c| c.node.is_some() || self.lane_admits_delivery(&c.client))
+            .collect();
+        // Nor to a member here whose writes are failing (issue #1219), if it owes an
+        // append and another member is online and can take the delivery now — the
+        // deal's own rule, which never trades an online member for queueing at an
+        // offline one. Left with nobody else, the failing member keeps its place:
+        // the store answers, where passing it over could only withhold the publish.
+        let failing = |c: &SharedCandidate| {
+            c.node.is_none()
+                && self.owes_durable(&c.client, min_qos(qos, c.qos))
+                && !self.lane_takes_share_turn(&c.client)
+        };
+        if candidates.iter().any(failing)
+            && candidates
+                .iter()
+                .any(|c| !failing(c) && c.online && self.shared_member_can_take_it_now(c))
+        {
+            candidates.retain(|c| !failing(c));
+        }
+        // Nor to a member here that cannot keep up (`share_member_behind`), by the same
+        // rule: only while another member is online and can take the delivery now — and,
+        // while the deal prefers this node's members, one on this node, as the first deal
+        // decides (`replan_shared_under_pressure`). A member here that is behind still
+        // holds the message in its own queue.
+        let behind = |c: &SharedCandidate| {
+            c.node.is_none() && self.share_member_behind(&c.client, min_qos(qos, c.qos))
+        };
+        // The locality decision `select_shared` makes next, from the same cursor.
+        let prefer_local = self.prefer_local_now(self.shared_cursor_raw(key));
+        if candidates.iter().any(behind)
+            && candidates.iter().any(|c| {
+                !behind(c)
+                    && c.online
+                    && (!prefer_local || c.node.is_none())
+                    && self.shared_member_can_take_it_now(c)
+            })
+        {
+            candidates.retain(|c| !behind(c));
+        }
+        candidates
+    }
+
     /// Every member of group `key` was tried for pending publish `id`; `last` is the
     /// final answer. A publish the hub gated itself during the drain (ADR 0083) has
     /// nobody to retry it, however the pass ended — members refusing it (their nodes in
@@ -1187,26 +1299,45 @@ impl Hub {
     /// node died may have delivered it first, so this path is at least once, even at
     /// `QoS` 2 (as the re-selection after a peer's death already is). Anything else
     /// answers the publisher.
+    ///
+    /// `lane_full`: the pass began with a member's node refusing the delivery for a
+    /// full append lane (issue #1219). That node counted nothing, because another
+    /// member might take the message; when none did and the acknowledgement is
+    /// withheld, the lost delivery is counted here, once, under the reason a full
+    /// lane has always been counted under.
     fn shared_exhausted(
         &mut self,
         id: u64,
         key: &SharedKey,
         tried: &[(Option<NodeId>, ClientId)],
         last: DurableOutcome,
+        lane_full: bool,
     ) {
         if self.drain_gated.contains(&id) {
             self.deliver_shared_plain(id, key, tried);
             self.try_complete_pending(id);
             return;
         }
-        match last {
-            DurableOutcome::Refused(r) => self.refuse_pending(id, r),
-            _ => self.drop_pending(id),
+        if let DurableOutcome::Refused(r) = last {
+            self.refuse_pending(id, r);
+            return;
         }
+        if lane_full {
+            warn!(
+                publish = id, group = %key.0, offered = tried.len(),
+                "no $share member this publish was offered to could take it: \
+                 append lanes full; ack withheld (the publisher retries)"
+            );
+            if let Some(m) = &self.metrics {
+                m.publish_dropped("append-backlog-full");
+            }
+        }
+        self.drop_pending(id);
     }
 
     /// The member a `$share` delivery of pending publish `id` was owed to is gone,
-    /// and group `key` has no member left that it has not been offered to.
+    /// and its group (`held.key`) has no member left that it has not been offered
+    /// to (`held.tried`).
     ///
     /// `others` is whether the group still has anybody besides the member that
     /// went. With nobody, the publish has no subscriber in this group any more and
@@ -1218,17 +1349,19 @@ impl Hub {
     /// can be claimed either way, and the acknowledgement is withheld: the
     /// publisher retries, and its retry is placed afresh.
     ///
+    /// In durable mode a group left with nobody because a node was resolved is not
+    /// answered yet (issue #1028): the members that went with the node may be
+    /// persistent sessions moving to a new owner, which announces them when its
+    /// takeover lands. The delivery is held ([`HeldShare`]) and placed again at each
+    /// sweep tick ([`retry_held_shares`](Self::retry_held_shares)); the publisher is
+    /// answered as above only when [`REROUTE_GRACE_TICKS`] pass with the group still
+    /// empty. Plain mode has no new owner (ADR 0087 O4): answered at once, as before.
+    ///
     /// A publish the hub gated itself during the drain takes its fallback, as in
     /// [`shared_exhausted`](Self::shared_exhausted).
-    fn shared_placement_exhausted(
-        &mut self,
-        id: u64,
-        key: &SharedKey,
-        tried: &[(Option<NodeId>, ClientId)],
-        others: bool,
-    ) {
+    fn shared_placement_exhausted(&mut self, id: u64, mut held: HeldShare, others: bool) {
         if self.drain_gated.contains(&id) {
-            self.deliver_shared_plain(id, key, tried);
+            self.deliver_shared_plain(id, &held.key, &held.tried);
             self.try_complete_pending(id);
             return;
         }
@@ -1236,9 +1369,30 @@ impl Hub {
             self.drop_pending(id);
             return;
         }
-        // The group's last members went with a node confirmed gone (ADR 0087 D2):
+        // Issue #1028: held, for a node resolved just now in durable mode or for one
+        // still counting down; MQTT owes the message to persistent members, and a
+        // new owner announces them as its takeover lands.
+        let ticks = if self.resolving_unreachable && self.durable_plane.is_some() {
+            REROUTE_GRACE_TICKS
+        } else {
+            self.share_hold_ticks.unwrap_or(0)
+        };
+        if ticks > 0 {
+            let gone = held.gone_from.clone();
+            held.tried.retain(|(node, _)| node.as_ref() != Some(&gone));
+            held.ticks = ticks;
+            debug!(
+                publish = id, group = %held.key.0, ticks,
+                "the $share group was left with nobody when its node was resolved; \
+                 holding the delivery for a new owner to announce its members"
+            );
+            self.pending_publishes.hold_share(id, held);
+            return;
+        }
+        // The group's last members went with a node confirmed gone (ADR 0087 D2) —
+        // or, in durable mode, nobody announced them in the countdown since:
         // acknowledged, and counted (D9).
-        if self.resolving_unreachable {
+        if self.resolving_unreachable || self.share_hold_ticks.is_some() {
             if let Some(m) = &self.metrics {
                 m.publish_resolved_undeliverable_by("no-shared-member", 1);
             }
@@ -1750,11 +1904,7 @@ impl Hub {
         // owned key, so it pays the hash here rather than carrying one — this runs
         // once per refusal, not once per publish.
         let key_hash = shared_cursor_hash(&key.0, &key.1);
-        let raw = self
-            .shared_cursor
-            .get(&key_hash)
-            .filter(|(k, _)| k == key)
-            .map_or(0, |(_, c)| *c);
+        let raw = self.shared_cursor_raw(key);
         let start = raw % n;
         // Site 3 of 4 on the one stored-cursor definition (item 3.4): the cold
         // re-selection path must store the same SHAPE as the hot path, or a refusal
@@ -1763,6 +1913,15 @@ impl Hub {
         let next = self.next_stored_cursor(raw.wrapping_add(1), n);
         self.shared_cursor.insert(key_hash, (key.clone(), next));
         self.choose_shared(candidates, start, self.prefer_local_now(raw))
+    }
+
+    /// Group `key`'s stored cursor, as [`select_shared`](Self::select_shared) reads it: 0
+    /// for a group with none, or whose slot another key holds.
+    fn shared_cursor_raw(&self, key: &SharedKey) -> usize {
+        self.shared_cursor
+            .get(&shared_cursor_hash(&key.0, &key.1))
+            .filter(|(k, _)| k == key)
+            .map_or(0, |(_, c)| *c)
     }
 
     /// The selection rule itself, shared by [`select_shared`](Self::select_shared) and
@@ -1778,8 +1937,9 @@ impl Hub {
             .map(|i| candidates[i].clone())
     }
 
-    /// Keep the O(1) local-online selection when it has room; only a known-full
-    /// local target enters the pressure path, before anything is enqueued:
+    /// Keep the O(1) local-online selection when it has room; only a local target
+    /// known to be unable to take the message enters the pressure path, before
+    /// anything is enqueued:
     ///
     /// - **an append lane at its cap** (issue #1219), for any delivery: a durable
     ///   one would be rejected at submit, failing its publish closed — the
@@ -1787,27 +1947,74 @@ impl Hub {
     ///   one that rides the lane only for order (`QoS` 0, or a clean session behind
     ///   earlier appends) would be shed. A lane fills when its session's appends
     ///   stall, as they do while the session's group moves to a joining node;
-    /// - **a full outbound queue** for a `QoS` 0 delivery (`qos0_bytes`, #482).
+    /// - **an append lane whose writes are failing** (issue #1219), for a delivery
+    ///   that owes an append (a persistent member, at `QoS` ≥ 1, not live-only): an
+    ///   append or outbound-id record job on it failed within
+    ///   [`LANE_FAILING_TICKS`](super::lanes::LANE_FAILING_TICKS), and the lane is
+    ///   in the hold or has a probe outstanding
+    ///   ([`takes_share_turn`](super::lanes::AppendLane::takes_share_turn)). The
+    ///   delivery would be appended and fail its publish closed the same way. A
+    ///   member owed no append is dealt by its lane's room alone;
+    /// - **a full outbound queue** for a `QoS` 0 delivery (`qos0_bytes`, #482);
+    /// - **a member that cannot keep up** ([`share_member_behind`](Self::share_member_behind),
+    ///   ADR 0041, 0041-T22): it is reading its queue back from its log, its backlog is
+    ///   at its bound, or it holds [`SHARE_BEHIND_UNACKED`] unacknowledged messages for a
+    ///   `QoS` ≥ 1 delivery. The delivery would wait in its queue while another member
+    ///   may be idle. The turn goes first to a member that keeps up, and only to one
+    ///   on this node while the deal prefers this node's members: falling behind is no
+    ///   reason to send a message to another node. A target that also cannot take the
+    ///   message (one of the cases above) gives it to any member that can, behind or
+    ///   not, before it is lost.
     ///
-    /// Either way the group's turn passes to a member that can take the message
-    /// now. With none, the original target keeps its one counted outcome. Closed
-    /// targets still take the existing send/reap path (#504). No obligation or wire
-    /// retry changes: the plan only names a different member, as its rotation could
-    /// have.
-    fn replan_shared_under_pressure(
+    /// In each case the group's turn passes to a member that can take the message
+    /// now. With none, the original target keeps its one counted outcome — except
+    /// that a target whose lane is FULL gives the delivery to a member whose lane
+    /// has room though its writes are failing, when there is one: the store
+    /// answers, a failure is counted as the store's and not as a full backlog, and
+    /// a store that has recovered takes it. Closed targets still take the existing
+    /// send/reap path (#504), and a target that is offline is left as chosen: a
+    /// group is dealt to an offline member only when it has nobody online. No
+    /// obligation or wire retry changes: the plan only names a different member, as
+    /// its rotation could have.
+    pub(super) fn replan_shared_under_pressure(
         &self,
         topic: &str,
         plan: &mut SharedPlan,
+        qos: QoS,
         qos0_bytes: Option<usize>,
+        live_only: bool,
     ) {
         let Some(chosen) = &plan.chosen else { return };
         if chosen.node.is_some() {
-            return; // Remote capacity is unknown: this is not a distributed credit scheme.
+            // Remote capacity is unknown: this is not a distributed credit scheme.
+            // A member's node says so after the fact, and the delivery moves then
+            // (`refuses_for_full_lane`).
+            return;
         }
-        // One lookup on the common path of a `QoS` ≥ 1 delivery: a lane with room
-        // and no outbound bound to check ends it.
-        let lane_room = self.lane_admits_delivery(&chosen.client);
-        if lane_room && qos0_bytes.is_none() {
+        // A lane's failing mark concerns only a delivery that owes an append. One
+        // that does not (a `QoS` 0 publish or grant, a clean session, a live-only
+        // message) is dealt by the lane's room alone, as before.
+        let owes = |client: &ClientId, granted: QoS| {
+            !live_only && self.owes_durable(client, min_qos(qos, granted))
+        };
+        let takes = |client: &ClientId, granted: QoS| {
+            if owes(client, granted) {
+                self.lane_takes_share_turn(client)
+            } else {
+                self.lane_admits_delivery(client)
+            }
+        };
+        // A member that cannot keep up (`share_member_behind`) passes its turn to one
+        // that can take the delivery now; with nobody, it keeps it.
+        let behind = |client: &ClientId, granted: QoS| {
+            self.share_member_behind(client, min_qos(qos, granted))
+        };
+        let durable = qos0_bytes.is_none();
+        // A few lookups on the common path of a `QoS` ≥ 1 delivery: a lane that takes
+        // the turn, a member that keeps up and no outbound bound to check end it.
+        let ready = takes(&chosen.client, chosen.qos);
+        let lagging = behind(&chosen.client, chosen.qos);
+        if ready && durable && !lagging {
             return;
         }
         let Some(online) = self.online.get(&chosen.client) else {
@@ -1815,12 +2022,10 @@ impl Hub {
         };
         let outbound_room =
             |tx: &Outbound| qos0_bytes.is_none_or(|bytes| self.qos0_outbound_has_room(tx, bytes));
-        if online.tx.is_closed() || (lane_room && outbound_room(&online.tx)) {
+        let has_room = ready && outbound_room(&online.tx);
+        if online.tx.is_closed() || (has_room && !lagging) {
             return;
         }
-        let room = |client: &ClientId, tx: &Outbound| {
-            self.lane_admits_delivery(client) && outbound_room(tx)
-        };
         let existing = self.shared_cursor.get(&plan.key_hash);
         let (key, start) = if let Some(key) = &plan.key_if_new {
             (key, 0)
@@ -1833,7 +2038,36 @@ impl Hub {
         // Use the OLD cursor, not plan.next_cursor: the local fast path reduces
         // next_cursor modulo local membership. That would reset every fallback
         // to the first remote and strand the other remote members under pressure.
-        if let Some((chosen, next)) = self.shared_alternative(topic, key, start, room) {
+        let can_take = |client: &ClientId, granted: QoS, tx: &Outbound| {
+            takes(client, granted) && outbound_room(tx)
+        };
+        // First a member that keeps up. While the deal prefers this node's members the
+        // scan stays on this node and never reads a remote member list: a member here
+        // that is behind still holds the message in its own queue, so it keeps the turn
+        // rather than send it to another node.
+        let mut alternative = self.shared_alternative(
+            topic,
+            key,
+            start,
+            self.prefer_local_now(start),
+            |client, granted, tx| can_take(client, granted, tx) && !behind(client, granted),
+        );
+        // A target that cannot take the delivery at all would lose it: any member that
+        // can, behind or not, as before falling behind was read — under prefer-local, one
+        // here first.
+        if alternative.is_none() && !has_room {
+            alternative = self.shared_alternative(topic, key, start, false, can_take);
+        }
+        // Nobody takes the turn, and the target's lane is FULL: its delivery would
+        // be rejected and counted `append-backlog-full`. A member whose lane has
+        // room, though its writes are failing, gets it instead. The store answers,
+        // and the store's answer is what is counted.
+        if alternative.is_none() && durable && !self.lane_admits_delivery(&chosen.client) {
+            alternative = self.shared_alternative(topic, key, start, false, |client, _, _| {
+                self.lane_admits_delivery(client)
+            });
+        }
+        if let Some((chosen, next)) = alternative {
             plan.chosen = Some(chosen);
             plan.next_cursor = next;
         }
@@ -1850,6 +2084,68 @@ impl Hub {
             .is_none_or(super::lanes::AppendLane::admits_delivery)
     }
 
+    /// Whether the `$share` deal gives `client` a turn for a delivery that owes an
+    /// append (issue #1219): it has no lane yet, or its lane
+    /// [takes one](super::lanes::AppendLane::takes_share_turn) — room for the
+    /// delivery, and no failing mark, or one past its hold with nothing outstanding.
+    /// Read where this node chooses among a group's members, never to admit or
+    /// refuse a delivery.
+    pub(super) fn lane_takes_share_turn(&self, client: &ClientId) -> bool {
+        self.append_lanes
+            .get(client)
+            .is_none_or(super::lanes::AppendLane::takes_share_turn)
+    }
+
+    /// Whether `client`, a `$share` member on this shard, cannot keep up with one more
+    /// delivery at `delivered` `QoS` (ADR 0041, 0041-T22). Any of:
+    ///
+    /// - it is reading its queue back from its log. A `QoS` ≥ 1 delivery would wait
+    ///   behind that read; a `QoS` 0 one would wait behind a resume replay, be shed
+    ///   during a cut one, or join the backlog a live-started read-back refills;
+    /// - its backlog is [at its bound](crate::backpressure::BacklogQueue::at_bound): the
+    ///   delivery would evict its oldest entry, be refused, or be left in its log to be
+    ///   read back;
+    /// - for a `QoS` ≥ 1 delivery, it holds [`SHARE_BEHIND_UNACKED`] unacknowledged
+    ///   messages, in flight and in its backlog.
+    ///
+    /// The deal gives such a member's turn to one that can take the delivery now, and
+    /// leaves it with the member when no other can, so the rotation goes on as it did
+    /// before. A member another shard owns, or on another node, is never behind here:
+    /// its state is not on this shard.
+    pub(super) fn share_member_behind(&self, client: &ClientId, delivered: QoS) -> bool {
+        self.replays.contains_key(client)
+            || self.inflight.get(client).is_some_and(|inf| {
+                inf.backlog.at_bound(&self.subscriber_limits)
+                    || (delivered != QoS::AtMostOnce
+                        && inf.pending.len() + inf.backlog.len() >= SHARE_BEHIND_UNACKED)
+            })
+    }
+
+    /// Whether a `$share` delivery `origin` dealt to `member` here is refused
+    /// because the member's append lane is full (issue #1219). Decided before
+    /// anything is done for the delivery, by the rule this node's own deal uses for
+    /// a full lane ([`lane_admits_delivery`](Self::lane_admits_delivery)) — not the
+    /// failing mark: a member whose writes are failing is still sent what a peer
+    /// dealt it, and the peer hears the store's answer — and only on a link
+    /// whose far end moves the delivery on the refusal: an older origin would
+    /// withhold on a code it does not know, with the loss counted nowhere. A
+    /// browned-out node keeps the brownout's own answer.
+    ///
+    /// Only for a member that is HERE. A lane outlives its session: it is reaped
+    /// once idle and unmarked, and a session released because its group moved, or discarded,
+    /// can leave a full one behind. That member is gone, not busy, and its
+    /// delivery keeps the answer that says so (ADR 0087), which lets the origin
+    /// place it as a first placement and acknowledge a group with nobody left.
+    pub(super) fn refuses_for_full_lane(&self, origin: &NodeId, member: &ClientId) -> bool {
+        !self.lane_admits_delivery(member)
+            && (self.online.contains_key(member) || self.is_persistent(member))
+            && self.plan_refusal(true).is_none()
+            && self
+                .peers
+                .get(origin)
+                .is_some_and(|p| p.proto >= mqtt_cluster::peer::PROTO_SHARED_LANE_FULL)
+    }
+
     fn qos0_outbound_has_room(&self, tx: &Outbound, bytes: usize) -> bool {
         tx.depth() < MAX_OUTBOUND_QUEUE
             && self
@@ -1863,13 +2159,15 @@ impl Hub {
     /// remote member behind a usable link. Borrow candidates and clone just the
     /// chosen member, as in `plan_shared`. Remote liveness is only a hint; require a
     /// usable link, but do not claim knowledge of its consumer's capacity and do not
-    /// replay ambiguous sends.
+    /// replay ambiguous sends. `local_only` ends the scan before it reads any remote
+    /// member list.
     fn shared_alternative(
         &self,
         topic: &str,
         key: &SharedKey,
         start: usize,
-        room: impl Fn(&ClientId, &Outbound) -> bool,
+        local_only: bool,
+        room: impl Fn(&ClientId, QoS, &Outbound) -> bool,
     ) -> Option<(SharedCandidate, usize)> {
         // ONE locality decision for this message (issue #613 item 3.4), used by the
         // local-first block, the final choice and the rotation modulus below.
@@ -1879,13 +2177,21 @@ impl Hub {
         // input for the bias window.
         let prefer_local = self.prefer_local_now(start);
         let mut candidates = Vec::new();
-        let mut local_online = 0;
+        // The local fast path's rotation (`plan_local_fast`): this shard's own online
+        // members when it has any, else every online member. `GroupMembers` holds them
+        // first, in that order, so they are `candidates[..ring]`.
+        let mut ring = 0;
         if let Some((_, _, members)) = self
             .shared
             .matching_refs(topic)
             .find(|(group, filter, _)| *group == key.0 && *filter == key.1)
         {
-            local_online = members.online_count();
+            let own = if self.shard_count > 1 {
+                members.own_online_count()
+            } else {
+                0
+            };
+            ring = if own > 0 { own } else { members.online_count() };
             for (client, qos) in members.iter() {
                 candidates.push(SharedCandidateRef {
                     node: None,
@@ -1894,27 +2200,30 @@ impl Hub {
                     online: self
                         .online
                         .get(client)
-                        .is_some_and(|s| !s.tx.is_closed() && room(client, &s.tx)),
+                        .is_some_and(|s| !s.tx.is_closed() && room(client, *qos, &s.tx)),
                 });
             }
         }
-        if prefer_local {
-            if let Some(selected) = self
-                .choose_shared_index(&candidates, start, prefer_local)
-                .filter(|&i| candidates[i].online)
-            {
-                // A ready local outranks every remote. Preserve #524's important
-                // property even under pressure: do NOT scan remote member lists
-                // merely because this local group's first pick was full.
+        if prefer_local && ring > 0 {
+            // A ready local outranks every remote. Preserve #524's important property
+            // even under pressure: do NOT scan remote member lists merely because this
+            // local group's first pick was full.
+            //
+            // Walk the ring from the member the cursor names, as the fast path reads
+            // it, to the first with room. Choosing by rank among the members with room
+            // instead stored a cursor the fast path reads by position, so with two of
+            // four members unable to take turns one of the other two could take every
+            // message and the last none.
+            let at = start % ring;
+            if let Some(skipped) = (0..ring).find(|k| candidates[(at + k) % ring].online) {
                 return Some((
-                    candidates[selected].to_owned_candidate(),
-                    // Site 4a of 4 on the one stored-cursor definition (item 3.4).
-                    // Without it this path would store a value below the candidate
-                    // count and flatten the bias phase of every group that ever hit
-                    // local pressure.
-                    self.next_stored_cursor(selected + 1, local_online),
+                    candidates[(at + skipped) % ring].to_owned_candidate(),
+                    self.cursor_past(start, skipped, ring),
                 ));
             }
+        }
+        if local_only {
+            return None;
         }
         if let Some(locations) = self
             .remote_by_filter
@@ -1947,16 +2256,34 @@ impl Hub {
         if !chosen.online {
             return None; // Do not turn full-online shedding into offline queueing.
         }
-        let rotation = if prefer_local && chosen.node.is_none() {
-            local_online
-        } else {
-            candidates.len()
-        };
+        let n = candidates.len();
+        let skipped = (selected + n - start % n) % n;
         Some((
             chosen.to_owned_candidate(),
-            // Site 4b of 4 on the one stored-cursor definition (item 3.4).
-            self.next_stored_cursor(selected + 1, rotation),
+            self.cursor_past(start, skipped, n),
         ))
+    }
+
+    /// The cursor to store once the turn the cursor at `start` named went to the member
+    /// `skipped` places further round a rotation of `count`: the pressure path, issue
+    /// #1219 and 0041-T22. Site 4 of 4 on the one stored-cursor definition (item 3.4).
+    ///
+    /// At the two degenerate bias settings the next turn is the member after the one
+    /// chosen, so the members that can take a message share the turns of those that
+    /// cannot. On the global rotation that is the value this path has always stored,
+    /// `selected + 1`. A fractional bias keeps its phase instead, which must move by
+    /// exactly one per message for the local share to stay `permille/1000`:
+    /// `selected + 1` reset it to below the candidate count, inside the local window,
+    /// so a group under pressure could stop dealing to other nodes at all. There the
+    /// cursor moves one place, and the member after the skipped ones takes their turns.
+    fn cursor_past(&self, start: usize, skipped: usize, count: usize) -> usize {
+        let permille = usize::from(self.shared_local_bias_permille());
+        let step = if permille == 0 || permille >= SHARED_BIAS_DEN {
+            skipped
+        } else {
+            0
+        };
+        self.next_stored_cursor(start.wrapping_add(1).wrapping_add(step), count)
     }
 
     /// The selection policy itself, by index, over either representation (issue
@@ -2045,11 +2372,14 @@ impl Hub {
     /// (#124) — the caller appends *before* calling, so the record already exists when
     /// the packet reaches the wire. It is tracked as owed here, whether the message goes
     /// out now or waits in the flow-control backlog, and released when the subscriber
-    /// acknowledges it.
+    /// acknowledges it. A message the backlog refuses (0041-T19) is not tracked: it stays
+    /// in the log, below a truncation ceiling, and is read back from there.
     ///
-    /// Returns whether a packet was queued on the connection (or parked in the
-    /// `QoS` > 0 backlog). `false` means the client is gone or a shed-legal `QoS` 0
-    /// was dropped — the caller must not count it `delivered`.
+    /// Returns whether a packet was queued on the connection, parked in the `QoS` > 0
+    /// backlog, or left in the log to be read back. `false` means the client is gone, a
+    /// shed-legal `QoS` 0 was dropped, or the backlog shed a message that has no copy in
+    /// the log — the caller must not count it `delivered`.
+    #[allow(clippy::too_many_lines)] // one send decision; the read-back arms (0041-T19) made it 125
     pub(super) fn send_to_client(
         &mut self,
         client: &ClientId,
@@ -2071,13 +2401,9 @@ impl Hub {
             return false;
         }
         // `QoS` 0 owes no acknowledgement, so a replayed one is settled the moment it is
-        // handed to the channel — only `QoS` > 0 becomes owed.
-        if let Some(offset) = offset.filter(|_| message.qos != QoS::AtMostOnce) {
-            self.inflight
-                .entry(client.clone())
-                .or_default()
-                .track(offset);
-        }
+        // handed to the channel — only `QoS` > 0 becomes owed, once it is sent or admitted
+        // to the backlog.
+        let owed = offset.filter(|_| message.qos != QoS::AtMostOnce);
         if message.qos == QoS::AtMostOnce {
             // QoS 0 is the only path with no other bound: the QoS 1/2 backlog is
             // capped in messages and bytes below, and Receive Maximum does not apply
@@ -2149,39 +2475,79 @@ impl Hub {
         // staged behind its off-loop outbound-id record, and sending fresh traffic
         // directly would overtake it — the backlog is the per-client ordering
         // buffer, and the record's completion drains it.
+        let keep_logged = self.backlog_read_back;
         let inf = self.inflight.entry(client.clone()).or_default();
         let must_queue = inf.quota_full() || !inf.backlog.is_empty() || inf.records_pending > 0;
         if must_queue {
-            // The backlog is bounded in messages AND bytes (ADR 0012, issue #241);
-            // drop-oldest at either bound so a stalled consumer cannot force unbounded
-            // memory. The byte bound may evict several entries for one arrival.
-            let evicted = inf.push_backlog(
+            // The backlog is bounded in messages AND bytes (ADR 0012, issue #241), so a
+            // stalled consumer cannot force unbounded memory. On a store that keeps the
+            // session's log, a message the log holds is never evicted: one that does not
+            // fit stays there and is read back (0041-T19). Otherwise drop-oldest at either
+            // bound; the byte bound may evict several entries for one arrival.
+            match inf.push_backlog(
                 BacklogEntry::new(message.clone(), retain, message_expiry, offset),
                 &limits,
-            );
-            if !evicted.is_empty() {
-                let bytes = inf.backlog.bytes();
-                for (e, _) in &evicted {
-                    if let Some(offset) = e.offset {
-                        inf.release(offset);
+                keep_logged,
+            ) {
+                Pushed::Admitted(evicted) => {
+                    if let Some(o) = owed {
+                        inf.track(o);
                     }
+                    if !evicted.is_empty() {
+                        let bytes = inf.backlog.bytes();
+                        for (e, _) in &evicted {
+                            if let Some(offset) = e.offset {
+                                inf.release(offset);
+                            }
+                            if let Some(m) = &self.metrics {
+                                m.publish_dropped("backlog-overflow");
+                            }
+                        }
+                        warn_backlog_eviction(client, &evicted, bytes, &limits);
+                        for (e, _) in &evicted {
+                            self.note_delivery_dropped(
+                                client,
+                                "queue_full",
+                                &e.message,
+                                e.retain,
+                                e.message_expiry,
+                            );
+                        }
+                        // Nothing will deliver the evicted messages, so their offsets no
+                        // longer hold the truncation point back.
+                        self.truncate_acked(client);
+                    }
+                }
+                Pushed::Refused(entry, bound) => {
+                    if let Some(o) = entry.offset {
+                        // In the log already: read it back from there, in order, as the
+                        // window frees.
+                        self.read_back_from(client, o);
+                        return true;
+                    }
+                    // No copy in the log, and making room would evict one that has: the
+                    // newest message is shed instead of an older one.
                     if let Some(m) = &self.metrics {
                         m.publish_dropped("backlog-overflow");
                     }
-                }
-                warn_backlog_eviction(client, &evicted, bytes, &limits);
-                for (e, _) in &evicted {
+                    warn!(
+                        client = %client.0,
+                        bound = bound.as_str(),
+                        cap_messages = limits.max_backlog_messages,
+                        cap_bytes = ?limits.max_backlog_bytes,
+                        topic = %message.topic,
+                        "flow-control backlog full of messages the session's log holds: \
+                         shed the newest message, which has no copy in the log"
+                    );
                     self.note_delivery_dropped(
                         client,
                         "queue_full",
-                        &e.message,
-                        e.retain,
-                        e.message_expiry,
+                        message,
+                        retain,
+                        message_expiry,
                     );
+                    return false;
                 }
-                // Nothing will deliver the evicted messages, so their offsets no longer
-                // hold the truncation point back.
-                self.truncate_acked(client);
             }
             // Quota free but the backlog holds a deferred delivery: retry the drain now,
             // in order — traffic is the retry clock, so a store that recovered gets the
@@ -2194,6 +2560,9 @@ impl Hub {
                 self.drain_backlog(client);
             }
         } else {
+            if let Some(o) = owed {
+                inf.track(o);
+            }
             let _ = self.send_qos_publish(client, tx, message, retain, message_expiry, offset);
         }
         true
@@ -2320,6 +2689,13 @@ impl Hub {
             }
         }
         let inf = self.inflight.entry(client.clone()).or_default();
+        // A queued `QoS` 1 entry another process or node may already have sent goes out
+        // with `DUP` (issue #1058, [MQTT-3.3.1-1]): its id was never recorded (ADR 0057),
+        // so the id is fresh, but the flag says what is true of it. `QoS` 2 needs no
+        // such guess: an entry sent under a recorded id resumes from that record with
+        // `DUP` (`replay_entry`), and one with no record was never sent.
+        let dup =
+            message.qos == QoS::AtLeastOnce && offset.is_some_and(|o| inf.may_have_been_sent(o));
         let state = if message.qos == QoS::AtLeastOnce {
             OutState::AwaitingPubAck
         } else {
@@ -2339,7 +2715,7 @@ impl Hub {
                 message.payload.clone(),
                 message.qos,
                 Some(pkid),
-                false,
+                dup,
                 retain,
                 message_expiry,
                 &message.app,

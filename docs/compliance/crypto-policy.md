@@ -44,6 +44,14 @@ A **build variant, not a default** (ADR 0068). What changes:
   artifact's name: the startup banner logs `crypto = "aws-lc-rs (FIPS mode)"`,
   `/statusz` carries a `crypto` field, and the metric
   `crypto_module_info{module="..."} 1` exports the same fact.
+- **Licence acknowledgments.** Part of the FIPS module is under the OpenSSL and SSLeay
+  licences, which ask for these acknowledgments wherever the software's features or use are
+  advertised. The release's `THIRD-PARTY-NOTICES` file carries them with the full licence
+  texts ([licenses/README.md](../../licenses/README.md)). This product includes software
+  developed by the OpenSSL Project for use in the OpenSSL Toolkit
+  (http://www.openssl.org/). This product includes cryptographic software written by Eric
+  Young (eay@cryptsoft.com). This product includes software written by Tim Hudson
+  (tjh@cryptsoft.com).
 
 ## The claim, stated exactly
 

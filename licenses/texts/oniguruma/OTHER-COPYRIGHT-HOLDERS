@@ -1,0 +1,28 @@
+Two of the Oniguruma 6.9.10 sources compiled into the jq module name copyright
+holders that Oniguruma's COPYING does not. Their headers carry the same BSD-2-Clause
+terms as COPYING; the copyright lines, as they stand in the sources at
+kkos/oniguruma 4ef89209a239c1aea328cf13c05a2807e5c146d1:
+
+src/gb18030.c:
+ * Copyright (c) 2005-2023  KUBO Takehiro <kubo AT jiubao DOT org>
+ *                          K.Kosako
+ * All rights reserved.
+
+src/cp1251.c:
+ * Copyright (c) 2006-2020  Byte      <byte AT mail DOT kna DOT ru>
+ *                          K.Kosako
+ * All rights reserved.
+
+The other compiled sources name K.Kosako, as COPYING does, but with year ranges up to
+2024 where COPYING says 2002-2021:
+
+ * Copyright (c) 2002-2024 K.Kosako   ascii.c, regcomp.c, regexec.c, regparse.c,
+                                      regsyntax.c, utf16_be.c, utf16_le.c
+ * Copyright (c) 2017-2024 K.Kosako   unicode_fold1_key.c, unicode_fold2_key.c,
+                                      unicode_fold3_key.c, unicode_unfold_key.c
+ * Copyright (c) 2002-2022 K.Kosako   regerror.c
+ * Copyright (c) 2002-2020 K.Kosako   regenc.c, regversion.c, unicode.c and most
+                                      encodings (big5.c, euc_*.c, iso8859_*.c, ...)
+ * Copyright (c) 2002-2019 K.Kosako   regext.c, reggnu.c, regtrav.c, utf8.c and
+                                      iso8859_6.c, iso8859_8.c, iso8859_11.c
+ * Copyright (c) 2016-2019 K.Kosako   onig_init.c

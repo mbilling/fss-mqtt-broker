@@ -1661,7 +1661,7 @@ FUZZ_TARGETS = {
             "rules.toml",
         ],
         [
-            "emqx-6.2.2.conf",
+            "emqx-5.8.9.conf",
             "emqx-adversarial.conf",
             "emqx-silent-drops.conf",
             "emqx-rules.conf",

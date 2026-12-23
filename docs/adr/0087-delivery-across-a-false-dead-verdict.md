@@ -442,7 +442,8 @@ protocol, forward window and every obligation toward it. `peer_disconnected` kee
   interest it had not announced before.) *(Open: #1014. A re-route matches a peer's interest by
   topic, not by when the subscriber came into being, so a publish held for the settle
   pass and re-routed to a peer is handed to a subscriber created there after it; the
-  local re-delivery stopped doing that (#1011), the re-route still does.)* **The guarantee:** the QoS 1 and QoS 2 messages one node forwards
+  local re-delivery stopped doing that (#1011, and for a persistent session born after
+  the publish #1014, amendment of 2026-12-14), the re-route still does.)* **The guarantee:** the QoS 1 and QoS 2 messages one node forwards
   to another are applied on the receiving node in the order the origin accepted them —
   in the steady state as before (one ordered link, each forward sent as it is
   registered) and now across a lost link or a false verdict between the two as well.
@@ -741,7 +742,35 @@ nothing of the peer: every build has always sent its interest snapshot, then its
 membership snapshot, first thing on a link, and again when a boot scan made them
 authoritative (within ten ticks at the latest).
 
+**A second code (2026-12-13, issue #1219).** "The named `$share` member's append lane is
+full" is code 4 of the same field. The member's node says it before doing anything for
+the delivery, and the origin moves the delivery to another member (ADR 0015). v1.3.0
+does not know the code and speaks proto 14, which was this build's ceiling too, so the
+code needed a number of its own: **proto 15 is a capability marker with no frame**, as 8
+and 9 are, and the code is said only on a link that negotiated 15. With a v1.3.0 node
+in the mesh:
+
+| Origin | Receiver | A `QoS` ≥ 1 `$share` delivery to a member whose append lane is full |
+|---|---|---|
+| this build | this build | refused with code 4 and not counted on the receiver. The origin moves it, each member at most once and at most 8 in all. If none takes it the origin withholds the ack and counts `append-backlog-full` once |
+| v1.3.0 | this build | as before: rejected at submit, counted on the receiver, answered `Failed`; the origin withholds |
+| this build | v1.3.0 | as before: the receiver counts it and answers `Failed`; this origin withholds and counts nothing |
+| v1.3.0 | v1.3.0 | as before |
+
+One count per withheld publish in every row. Code 4 has no `PublishRefusal`, like code
+3, and is never said to a publisher. An answer kept in the forward window and repeated
+over a link that has since negotiated below 15 is said as `Failed`.
+
 ### D8 — Interest that says whether the lease plane owns it (proto 15, additive)
+
+*Note (2026-12-13): proto 15 has since been taken as the marker for refusal code 4
+(above). D8's frame joins 15 if no release has shipped at 15 when it is built, as the
+fourth rule-state frame joined 14 (ADR 0085), and takes the next number otherwise.*
+
+*Note (2026-12-17): proto 16 is now `IncompleteInterest` (stress seed 6, ADR 0043
+amendment of 2026-12-17). D8's interest frame takes the next unreleased number. It
+must carry the same completeness meaning, either as a flag of its own or by being sent
+only alongside complete snapshots, or it reopens seed 6.*
 
 Interest gossip carries filters only, so the hub cannot tell a durable session's filter
 (owed to the committed owner, wherever that is) from a clean session's (owed to that
@@ -1067,7 +1096,8 @@ gets when it reconnects to the origin with `clean_session = 0`: its session is n
 releases the ack early or discharges what the unreachable peer is owed (D1 above). MQTT owes
 a new session nothing published before it. Not covered (#1014): the re-route to a peer, which
 still hands a held publish to a subscriber created there after it, and a persistent session
-born inside the window that reconnects with `session_present = 1`.
+born inside the window that reconnects with `session_present = 1` (closed on the node by the
+amendment of 2026-12-14).
 
 ## Amendment (2026-10-14): 0087-T3 is built by mode; durable mode keeps the countdown until T5 (issue #1020)
 
@@ -1098,3 +1128,112 @@ So:
   was before T3; it is now counted (`hold-expired`) where it was silent. An episode
   pins it (`durable_a_peer_out_of_reach_is_answered_at_the_countdown_and_counted`), and
   T5 flips it. T3's acceptance in durable mode is T5's.
+
+## Amendment (2026-12-14): a `$share` group left empty by a resolution waits for a new owner, in durable mode (issue #1028)
+
+**The defect.** D2's resolution (`erase_peer`) places each `$share` delivery owed to the
+resolved node again, with a member that is left. A group left with nobody was
+acknowledged at once and counted `no-shared-member`. That is right in plain mode
+(O4: a persistent session does not outlive its node). In durable mode it is not. The
+group's members may be persistent sessions that move to the lease's new owner, which
+announces them again when its takeover lands, and MQTT still owes them the message. Two
+triggers reached it: confirmation, which is instant when a crashed node's next life joins,
+and the eight-tick countdown running out (0087-T3, durable mode). It happened when the new
+owner had not announced the moved member by then. Before either, a survivor's later
+snapshot was already used (`move_shared_from_unreachable` runs every tick).
+
+**Decided.** With a durable plane, a `$share` delivery whose group a resolution leaves
+empty is held, not answered (`HeldShare`). It is kept beside its pending entry in
+`PendingTable`, as the ingress credits are, and that entry is not answered while one is
+held. Every sweep tick places it again as a first placement is (`retry_held_shares`,
+`Reselect::MemberGone`): with any member announced since, including one on a node out of
+reach, where it is owed and held under that node's hold. The members already tried on
+the resolved node no longer count as tried. What that node announces after it was erased
+is its next life, or the node back after its countdown, and not a member that was already
+offered the message. When `REROUTE_GRACE_TICKS` (8) ticks pass with the group still
+empty, the publisher is answered as before: acknowledged, and counted `no-shared-member`.
+Plain mode is unchanged.
+
+**Rejected:**
+- *Reopening the takeover window at confirmation* (the first sketch). The window is
+  opened at the verdict and has drained by the time a countdown ends, so on that trigger
+  it waited for nothing. And opening it node-wide at every confirmation makes the node
+  answer every peer's `$share` delivery `Failed`, and hold other acknowledgements, for
+  eight more ticks on every restart in the cluster.
+- *Holding only for persistent members.* That needs a persistent flag on the wire's
+  shared membership (proto 16 or later), decided with D8/T5 (#1024). Without it the hub
+  cannot tell a persistent member from a clean one.
+
+**Consequences.** A group whose members were clean sessions on a node that died holds its
+publisher eight ticks longer before the same acknowledgement. Nothing is lost that was not
+lost before, and the wait is bounded. A message held this way and then placed is at least
+once, as every re-placement after a node's death already is: the dead node may have
+delivered it first. The counter now means what it says: `no-shared-member` is counted only
+when nobody was announced in the countdown.
+
+**Evidence** (`crates/mqttd/src/hub/tests/share_obligations.rs`, a hub with a durable
+plane):
+- `durable_a_share_group_emptied_at_confirmation_is_delivered_where_its_member_moved`:
+  the delivery goes to the moved member announced by c, or by b's next life, and its
+  owner answers the publisher.
+- `durable_a_share_group_emptied_when_its_nodes_hold_ran_out_waits_for_the_new_owner`:
+  the same after the countdown, with no confirmation.
+- `durable_a_share_group_still_empty_when_the_countdown_ends_is_acknowledged_and_counted`:
+  acknowledged at exactly the eighth tick, and counted then and not before.
+- `durable_a_held_share_delivery_keeps_the_publish_unanswered_when_its_other_forwards_land`:
+  an ordinary forward stored elsewhere does not answer the publish while its `$share`
+  delivery is held.
+
+The first three fail without the fix. The plain-mode tests that pin "acknowledged at
+confirmation, `no-shared-member`" are unchanged and pass. Eight of nine mutations of the
+fix are caught: never holding; holding in plain mode too (the plain test catches it);
+keeping the resolved node's members as tried (catches b's next life); never retrying;
+a countdown that never counts; a held entry answered by its other obligations; not
+counting at the countdown's end; a one-tick hold. The ninth, a removed entry leaving its
+hold behind, is equivalent: the next tick's retry finds no entry and drops it, and ids
+are never reused.
+
+**Not shown.** Nothing ran on a cluster: peers are simulated on one node's hub. Whether
+eight ticks covers a real takeover under load is not measured. A takeover slower than
+that still ends in the old acknowledgement, counted. The residual named in #1028's review
+remains open: a publish to a session that expires during a hold is acknowledged correctly
+but not counted.
+
+## Amendment (2026-12-14): a persistent session born after a held publish is not handed it on this node (issue #1014)
+
+The amendment of 2026-10-14 takes an online session only when its attach resumed a session.
+`resumed` belongs to the connection, not to the session. A persistent session created after
+the publish (`session_present = 0`) that reconnected inside the window attached the second time
+with `session_present = 1`, and was handed the publish. One that disconnected instead was
+offline, and was handed it as if the takeover scan had inherited it.
+
+The node now records when it created a persistent session: an attach with
+`session_present = 0`. Three settle-window paths skip a session created after the publish (or
+after the forward was held), online or offline:
+
+- the local re-delivery of a held publish (`redeliver_pending`);
+- the re-application of a held forward once the scan lands (`reapply_held_forward`, #1031);
+- the replay of a held publish on another shard of the node (`ShardTarget::Replay`).
+
+A session this node did not create has no such record and is taken as before. That covers a
+session resumed from the store and one materialised by the takeover scan, the subscribers these
+paths exist for. A clean session needs no record: it is never resumed, and it ends with its
+connection.
+
+Still open (#1014):
+
+- **The re-route to a peer.** The receiving node applies a re-routed forward like any other.
+  It does not know when the publish was made, so it cannot compare that with when its session
+  was created. Fixing it needs the publish's age or origin time in the forward, which is a
+  peer-protocol change, plus a decision on how far two nodes' clocks may be trusted.
+- **A filter added after the publish to a session that existed before it.** The session
+  passes, because it existed. MQTT owes it only what was published after it held a matching
+  subscription, which needs a time recorded per subscription.
+
+Tested in the hub with the peer simulated. One test covers a session born after a held publish
+that then reconnects (`session_present = 1`), and one born after it that goes offline. Neither
+is handed the publish, and a stored session that existed before it still is. A second test
+covers a session born after a held forward that is offline when the scan lands. It is not handed
+the forward; the session the takeover materialised still is, and the origin is answered
+`Reached`. Not shown: the shard replay path, because no hub fixture runs a second shard. Removing
+its check fails no test.

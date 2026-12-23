@@ -151,10 +151,20 @@ impl Hub {
     /// member's turn. Remote members are excluded because their durability is decided on
     /// their own node, by its own plan pass.
     pub(super) fn shared_plan_owes_durable(&self, topic: &str, qos: QoS) -> bool {
+        // Nothing is owed an append at `QoS` 0.
+        if qos == QoS::AtMostOnce {
+            return false;
+        }
         // `plan_shared` is pure (issue #376): it reads the cursor without advancing
         // it, so this peek consumes no member's turn — same property `peek_shared`
         // gave the owned path, without materializing every candidate to check one.
-        self.plan_shared(topic).into_iter().any(|p| {
+        // The commit re-plans each group under pressure before it delivers, and so
+        // does the peek, which is pure too: without it, a turn the commit moves from a
+        // member owed nothing (a clean session that is behind, or whose lane is full)
+        // to one owed an append would be refused under the brownout only after the
+        // publish's retained change and live fan-out had run (0041-T22).
+        self.plan_shared(topic).into_iter().any(|mut p| {
+            self.replan_shared_under_pressure(topic, &mut p, qos, None, false);
             p.chosen.is_some_and(|c| {
                 c.node.is_none() && self.owes_durable(&c.client, min_qos(qos, c.qos))
             })

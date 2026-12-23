@@ -3,12 +3,14 @@ name = "mqttd-operator"
 description = "Kubernetes operator for mqttd clusters (ADR 0055): MqttdCluster CRD + reconciler"
 version.workspace = true
 edition.workspace = true
-# HIGHER than the workspace floor on purpose: kube 4.2 requires 1.89. The
-# BROKER's MSRV is a user-facing promise (people compile mqttd); the operator is
-# a separate deliverable shipped as an image, so it carries its own floor rather
-# than dragging the broker's up. `cargo +<workspace-msrv> check --workspace
-# --exclude mqttd-operator` keeps the broker's promise honest.
-rust-version = "1.89"
+# Its OWN floor, set by kube: kube 5.1 (and parking_lot 0.13, which it pulls in)
+# requires 1.95. The operator is a separate deliverable shipped as an image and
+# links neither wasmtime nor the rule engine, so it does not inherit the
+# workspace's 1.97; the nightly `msrv` job checks this crate on exactly this
+# version. A dependency bump that raises it turns that job red: update this
+# line, the job's matrix, CONTRIBUTING.md, GUIDE.md and the next release's
+# notes (docs/release-notes/) together.
+rust-version = "1.95"
 license.workspace = true
 
 [dependencies]

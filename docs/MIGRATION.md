@@ -184,7 +184,7 @@ write.
 
 The version ranges in that first column are what the *parsers* accept, not a range anything
 is pinned to. **Two of the three brokers have a vendor config file pinned as a fixture and
-running in CI (EMQX 6.2.2, HiveMQ CE 2026.5 + file-RBAC 4.6.16, each with a re-derivable
+running in CI (EMQX v5.8.9, HiveMQ CE 2026.5 + file-RBAC 4.6.16, each with a re-derivable
 SHA-256); Mosquitto has NONE** — its row says "Mosquitto 2.x" because that is the release its
 mappings were written against from `mosquitto.conf(5)`, and `test-from-mosquitto.sh` writes its
 inputs inline. The neighbouring versions were spot-checked by hand —
@@ -381,8 +381,8 @@ They answer one question: *does an actual shipped config convert?*
 
 | Fixture | Source, at a pinned tag | What it proves |
 |---|---|---|
-| `fixtures/emqx-6.2.2-vendor-verbatim.conf` | `emqx/emqx` @ `6.2.2` — ten `rel/config/examples/*.conf.example` files concatenated, unmodified | a stock EMQX file converts, passes `--check-config`, and takes the **refusing** branch of every security mapping: `verify_none` on all three TLS listeners does **not** become an mTLS mandate, `max_retained_messages = 0` is read as *unlimited* rather than a cap of zero, and all three TLS listeners are named |
-| `fixtures/emqx-acl-6.2.2.conf` | `emqx/emqx` @ `6.2.2`, `apps/emqx_auth/etc/acl.conf` | the shipped default ACL, whose four rules each land on a different gap: **six** `TODO(migrate)` lines and **one** emitted rule (the `$SYS` deny, kept, with a TODO saying what `$SYS` holds in mqttd) |
+| `fixtures/emqx-5.8.9-vendor-verbatim.conf` | `emqx/emqx` @ `v5.8.9` (Apache-2.0) — ten `rel/config/examples/*.conf.example` files concatenated, unmodified | a stock EMQX file converts, passes `--check-config`, and takes the **refusing** branch of every security mapping: `verify_none` on all three TLS listeners does **not** become an mTLS mandate, `max_retained_messages = 0` is read as *unlimited* rather than a cap of zero, and all three TLS listeners are named |
+| `fixtures/emqx-acl-5.8.9.conf` | `emqx/emqx` @ `v5.8.9`, `apps/emqx_auth/etc/acl.conf` | the shipped default ACL, whose first three rules each land on a different gap and whose fourth, `{allow, all}.`, is the first-match-wins catch-all: **six** `TODO(migrate)` lines and **one** emitted rule (the `$SYS` deny, kept, with a TODO saying what `$SYS` holds in mqttd) |
 | `fixtures/hivemq-2026.5-default-config.xml` | `hivemq/hivemq-community-edition` @ `2026.5`, `src/main/resources/config.xml` | the config.xml a stock CE install actually has — one plaintext listener and no auth at all. The conversion must say the deployment was **anonymous** and must warn that the plaintext listener carried over |
 | `fixtures/hivemq-2026.5-tls-client-auth.xml` | same repo/tag, `src/distribution/conf/examples/configuration/tls/config-sample-mqtt-tls-client-auth.xml` | the vendor's own mTLS example — the one shipped file that takes the **mapping** branch of `client-authentication-mode`, so `REQUIRED → client_ca` is tested on vendor bytes rather than only on ours |
 | `fixtures/hivemq-credentials-4.6.16.xml` | `hivemq/hivemq-file-rbac-extension` @ `4.6.16`, `README.adoc`'s example — plus two `<permission>` blocks marked `ADDED` inline | role flattening, and the `<qos>` / `<shared-subscription>` qualifier gaps (which the vendor's example does not contain, hence the two marked additions) |
@@ -395,9 +395,9 @@ value that differs from the vendor's, and why it differs**.
 
 | Fixture | Composed how | What it proves |
 |---|---|---|
-| `fixtures/emqx-6.2.2.conf` | nine of those same example files (no `listeners.wss`), with **nine values changed** (`verify` → `verify_peer`, `fail_if_no_peer_cert` → `true`, `peer_cert_as_username` → `cn`, `max_retained_messages` → `100000`, two `max_connections` → finite and **unequal** (1000000 and 500000), `enable_ocsp_stapling` → `true`, two cipher strings shortened) and six blocks the vendor ships no example for at all (`authentication`, `authorization`, `rule_engine`, `bridges.mqtt`, `exhook`, `dashboard`) | `mtls_identity_source`, `max_retained_messages`, smallest-wins `max_connections` (500000 wins, with a TODO naming both), the authn/authz chain, the bridge translation — **and the mixed-posture refusal**: its `ssl` listener requires client certificates while its `quic` listener does not, so `client_ca` comes out **commented** with a TODO. The *positive* `client_ca` mapping needs a single-TLS-listener input, and is proven on `emqx-hostile-strings.conf` (and, on vendor bytes, by `hivemq-2026.5-tls-client-auth.xml`) |
+| `fixtures/emqx-5.8.9.conf` | nine of those same example files (no `listeners.wss`), with **nine values changed** (`verify` → `verify_peer`, `fail_if_no_peer_cert` → `true`, `peer_cert_as_username` → `cn`, `max_retained_messages` → `100000`, two `max_connections` → finite and **unequal** (1000000 and 500000), `enable_ocsp_stapling` → `true`, two cipher strings shortened) and six blocks the vendor ships no example for at all (`authentication`, `authorization`, `rule_engine`, `bridges.mqtt`, `exhook`, `dashboard`) | `mtls_identity_source`, `max_retained_messages`, smallest-wins `max_connections` (500000 wins, with a TODO naming both), the authn/authz chain, the bridge translation — **and the mixed-posture refusal**: its `ssl` listener requires client certificates while its `quic` listener does not, so `client_ca` comes out **commented** with a TODO. The *positive* `client_ca` mapping needs a single-TLS-listener input, and is proven on `emqx-hostile-strings.conf` (and, on vendor bytes, by `hivemq-2026.5-tls-client-auth.xml`) |
 | `fixtures/emqx-acl-documented-examples.conf` | six rules: **three copied** from the vendor `acl.conf`'s own documentation examples (cited by line), **three written here** and marked as such inline | rules that genuinely translate, plus the `{qos,retain}` qualifier gap and the first-match-wins → deny-wins ordering warning |
-| `fixtures/emqx-rules.conf` | five rules **copied** from EMQX's `rule-configs.md` (emqx-docs @ `release-6.2`) in its `rule_engine { rules.<id> { sql, actions } }` shape, one `FOREACH` statement from `rule-sql-syntax.md`, and seven rules plus `ignore_sys_message` **written here** and marked as such inline | `--out-rules`: SQL and republish args carried verbatim (a templated `direct_dispatch` included); the bridge (sink) action dropped with a `TODO(migrate)` while its rule stays live; the data-bridge source, the jq function (off in mqttd unless switched on) and the alarm event each a commented-out rule with its `TODO(migrate)`; the rule that calls `kv_store_*` and the one that calls `proc_dict_*` each carried live with a `TODO(migrate)` naming the bounds; the rule on a message event (in EMQX's older spelling) carried live; the disabled rule kept disabled; the output passes `mqttd --check-rules` and runs under `--rule-test` (ADR 0083 T5) |
+| `fixtures/emqx-rules.conf` | thirteen rules and `ignore_sys_message`, **all written here** in the `rule_engine { rules.<id> { sql, actions } }` shape EMQX documents (`rule-configs.md` and `rule-sql-syntax.md`, emqx-docs); no rule is copied, because the documentation's text carries no licence. The header says which construct each rule exercises | `--out-rules`: SQL and republish args carried verbatim (a templated `direct_dispatch` included); the bridge (sink) action dropped with a `TODO(migrate)` while its rule stays live; the data-bridge source, the jq function (off in mqttd unless switched on) and the alarm event each a commented-out rule with its `TODO(migrate)`; the rule that calls `kv_store_*` and the one that calls `proc_dict_*` each carried live with a `TODO(migrate)` naming the bounds; the rule on a message event (in EMQX's older spelling) carried live; the disabled rule kept disabled; the output passes `mqttd --check-rules` and runs under `--rule-test` (ADR 0083 T5) |
 | `fixtures/hivemq-2026.5-config.xml` | a **merge** of five vendor files — four samples plus the default `config.xml` for `<anonymous-usage-statistics>` (a real `config.xml` holds one `<listeners>`, one `<mqtt>`, one `<restrictions>`, and the vendor ships those in separate samples) — plus `<security>` and `<persistence>` written from the shipped `config.xsd`'s element set and its documented defaults | the whole CE mapping surface in one document |
 
 **3. Adversarial and hostile-input fixtures written for this repository**, not vendor
@@ -417,17 +417,17 @@ reproduces its own result:
 - **The verbatim fixtures reproduce the vendor bytes exactly.** Each header gives a
   two-command check — one that strips the header off the fixture and hashes the rest, one
   that `curl`s the vendor path and hashes that — and both print the same SHA-256. For the
-  concatenated EMQX file that is `sha256:5f1542e1…` over 21196 bytes (plus a per-part hash
+  concatenated EMQX file that is `sha256:1d2336b6…` over 21062 bytes (plus a per-part hash
   and byte count for all ten parts); for the two HiveMQ files, `9a8a93f3…` and `72f561d6…`.
-- **The composed fixtures' deviation tables are complete.** For `emqx-6.2.2.conf` the
+- **The composed fixtures' deviation tables are complete.** For `emqx-5.8.9.conf` the
   vendor concatenation and the fixture were parsed with the converter's own HOCON reader
   and their leaf sets diffed: exactly the nine documented value changes, the one documented
-  listener rename, and 53 dropped keys — no undocumented difference. For
+  listener rename, and 52 dropped keys — no undocumented difference. For
   `hivemq-2026.5-config.xml` the same was done element by element against each cited vendor
   file: every "verbatim part" is equal path-for-path and value-for-value, with only comments
   dropped. For `emqx-acl-documented-examples.conf`, the three copied rules were located at
-  the vendor `acl.conf`'s lines 97, 129 and 135, and the fragment behind one composed rule at
-  line 123 — the header cites those line numbers so the split is checkable rule by rule.
+  the vendor `acl.conf`'s lines 83, 112 and 118, and the fragment behind one composed rule at
+  line 106 — the header cites those line numbers so the split is checkable rule by rule.
 - **The HiveMQ config fixtures validate against the vendor's own schema**
   (`src/main/resources/config.xsd` @ `2026.5`): `hivemq-2026.5-config.xml`,
   `hivemq-2026.5-default-config.xml`, `hivemq-2026.5-tls-client-auth.xml` and
@@ -436,12 +436,19 @@ reproduces its own result:
   containing `<enabled>`, so the flat form an earlier draft used could not occur in a real
   config. (`xmllint` is not in CI — the schema is not vendored — so this is a one-off check
   you can repeat with the two commands in the fixture headers.)
-- **One tag needs a caveat, because the name is not what you would guess.** `6.2.2` in
-  `emqx/emqx` is the tag whose GitHub release is titled *EMQX Enterprise 6.2.2* — since 6.x
-  the vendor releases both editions from that repository, and these `rel/config/examples`
-  files are not edition-specific. Concretely: `listeners.ssl.conf.example` is byte-identical
-  at the open-source-titled tag `v5.8.9`, while `mqtt.conf.example` is not — which is why the
-  5.x claim is bounded the way the next paragraph bounds it.
+- **Why EMQX is pinned at `v5.8.9` and not at a 6.x tag.** EMQX is under the Business
+  Source License 1.1 from 5.9.0, whose terms ask that the licence be displayed on every
+  copy; `v5.8.9` (commit `a8319fe2`) is the newest open-source tag, and its LICENSE makes
+  Apache-2.0 the default for every folder without its own BSL file (`rel/` and
+  `apps/emqx_auth/` have none). Until 2026-12-15 the fixtures were the same files at
+  `6.2.2`, which the mappings were built from. The move changed nothing the tests depend
+  on: nine of the ten example files are byte-identical at both tags; `mqtt.conf.example`
+  at `6.2.2` has one key more (`subscription_message_filter`, which no mapping reads);
+  `acl.conf` at `6.2.2` replaces the catch-all `{allow, all}.` with
+  `{allow, {security_profile, legacy}}.`, which `test-from-emqx.sh` now feeds the converter
+  as a one-line ACL written here. Converting the composed fixture and the
+  documented-examples ACL gives the same `mqttd.toml`, `acl.toml` and `bridge.toml` at both
+  tags.
 
 So: **no converter has ever been fed a config produced by a live EMQX or HiveMQ
 broker.** The verbatim fixtures are vendor *source*, fetched from the vendor's repository
@@ -451,10 +458,11 @@ this repository does not have.
 **On the version ranges in the table above**, which are a parser claim and nothing more.
 The fixtures are pinned at one tag for EMQX and one for HiveMQ — and **none at all for
 Mosquitto**, whose mappings rest on `mosquitto.conf(5)` @ `v2.0.22` alone — so the other
-versions rest on the parsers being tolerant rather than version-pinned. That much *was* spot-checked, on 2026-08-14 and
-outside the CI suite: the ten `rel/config/examples` files at EMQX's open-source-titled tag
-`v5.8.9`, concatenated, convert with **exit 0** and the result passes `mqttd --check-config`
-(117 `TODO(migrate)` lines); so do HiveMQ CE's `src/main/resources/config.xml` and
+versions rest on the parsers being tolerant rather than version-pinned. That much *was* checked: the ten
+`rel/config/examples` files at EMQX `6.2.2`, the tag the mappings were built from, were
+the CI fixture until 2026-12-15 (exit 0, `mqttd --check-config` passes, 118
+`TODO(migrate)` lines; at `v5.8.9` it is 117, the one fewer being the key 6.2.2 added);
+and, on 2026-08-14 and outside the CI suite, so do HiveMQ CE's `src/main/resources/config.xml` and
 `config-sample-mqtt.xml` at tags **2023.10** and **2024.9**. What that establishes is only
 that the readers cope with those versions' shipped shapes — it is **not** a fidelity claim
 about any mapping, and still not a live broker.
@@ -1062,7 +1070,8 @@ rather than asserted.
   vendor's repository, not configs dumped out of a running instance. Nothing on this page
   should be read as validation against a live EMQX or HiveMQ, because there was none.
 - **The version ranges are a parser claim, not a fidelity claim.** Only one tag per broker
-  is a fixture and in CI, and for Mosquitto not even that. EMQX `v5.8.9`'s and HiveMQ CE `2023.10`/`2024.9`'s shipped
+  is a fixture and in CI, and for Mosquitto not even that. EMQX `6.2.2`'s shipped examples were
+  the CI fixture until the pin moved to `v5.8.9` for its licence, and HiveMQ CE `2023.10`/`2024.9`'s shipped
   examples were converted by hand once (exit 0, `--check-config` passes — see
   [provenance](#honesty-about-provenance)); nothing checks that any *mapping* means the
   same thing in those versions, and nothing re-checks it on future commits.

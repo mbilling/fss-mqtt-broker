@@ -121,9 +121,9 @@ floor was rejected here from the start: a node absent longer than any fixed floo
 returns un-fenced and resurrects the deleted value. The delivered bound is
 **convergence-gated discharge**: the anti-entropy digest exchange already yields an
 observable "this pair has converged" instant per peer, and the durable raft membership
-ROSTER (voters and learners — a crashed member stays on it until decommissioned, a
-member the process cannot even name blocks outright) is exactly the set of nodes that
-may still return holding pre-clear state. Once every roster member's digest has matched
+ROSTER (voters and learners; a member the process cannot even name blocks outright) was
+taken to be exactly the set of nodes that may still return holding pre-clear state (it is
+not: see the correction below). Once every roster member's digest has matched
 after a clear was observed, and a full anti-entropy period has passed, the fence is
 redundant by construction: each node discharges its in-memory token independently off
 the same signals, and the topic's group owner also removes the keyspace record (a
@@ -132,6 +132,39 @@ record resurfacing from an old replica merely re-arms a redundant fence). The
 roster member or chronic divergence, both alert-worthy on their own. Re-attaching a
 DECOMMISSIONED node's old data dir is outside this contract (its departure was drained
 and content-verified; the wipe-and-rejoin posture applies).
+
+**Correction (2026-12-22): a cleared value can come back with a node that was away.** This
+section used to say that a crashed member stays on the roster until it is decommissioned.
+It does not. The lease leader's reconcile drops a member a few ticks after gossip buries
+it, and it did so in 1.3.0 too; only a group without a leader keeps it, so at the default
+voter count a two-node cluster that has lost one is not exposed. The sequence, in a
+durable cluster of three or more:
+
+1. A node holding a retained value goes down, or is cut off from the others, and the topic
+   is cleared while it is away.
+2. The node leaves the roster. The members that remain converge past the clear, and one
+   anti-entropy period (30 s) after it the tombstone is reaped, fence and record.
+3. The node returns with its data directory. It offers the value in its snapshot, and the
+   others accept it: with the fence and the record gone there is nothing to refuse it
+   with. New subscribers are sent the value that was cleared.
+
+What follows depends on how the node was away. One that restarted has forgotten the
+value's token, and clearing the topic again removes the value. One that was only cut off
+still offers the token. The reap has also reset the topic's offsets, so what is written
+after it gets a lower token than the old value's: at the heal the old value replaces a
+newer one that was committed meanwhile, and a second clear is committed, acknowledged and
+then ignored as stale, until enough writes have passed the old offset or the topic's group
+changes its lease epoch. The restart, the cut, the newer value and the ignored clear were
+each shown on one node's hub over an in-memory log, not on a cluster.
+
+Two more ways in, from reading the code and not tried. A returning node's replica log can
+still hold the value, and the catch-up sweep of the topic's owner would commit it again.
+And a node that restarts before the reap offers the value without a token, which a member
+that does not own the topic takes although it holds the fence; it serves the value until
+the next digest round, 30 s at most.
+
+Open. A fix has to keep something of a reaped topic that outranks an older token: its last
+offset, or a mark for the whole group.
 
 ### 5. Partition semantics: queue-until-heal (CP, bounded)
 
@@ -332,7 +365,11 @@ doing one thing at a time:
 **7. Agreement and upgrades.**
 
 - **The wire.** Point 3's frames are new, at the next peer protocol (15), and additive.
-  `PROTO_MIN` stays 6 (ADR 0038, ADR 0039).
+  `PROTO_MIN` stays 6 (ADR 0038, ADR 0039). *Note (2026-12-13): protocol 15 has since
+  been taken as a marker for a `$share` refusal code (issue #1219, ADR 0087 D7). These
+  frames, and the test below that reads a member's negotiated protocol, use 15 only if
+  no release has shipped at 15 when they are built. Otherwise they take the next number:
+  a release that speaks 15 without them must not read as able to decode them.*
 - **The mode in force** is computed by every node on every sweep, the way ADR 0073 §4
   computes the ownership domain. It is `eventual` only while every placement member has
   negotiated protocol 15 and is configured `eventual`; otherwise it is `strong`. `/statusz`

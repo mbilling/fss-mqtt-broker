@@ -189,3 +189,90 @@ pagination or stalled-store isolation: bounded replay can still require another
 reconnect; QoS 2 storage awaits remain on the hub loop (#575/#405). ADR 0076's
 amendments falsified default store sharding/linger; #403 is not a prerequisite
 for that isolation work.
+
+## QoS 1 redelivery marking — #1058 (2026-12-14)
+
+The Context above says a QoS 1 redelivery after a crash "carries `DUP`". The queue replay
+did not do that. `replay_entry` sent every queued entry through `send_to_client`, and
+`send_qos_publish` built it with `DUP = 0` under a fresh id. Only the in-memory resume of
+a client reconnect set `DUP`, and a restarted process, or a session's new owner, has no
+such memory. The out-of-process harness found it (`cluster_proc` seed 5, history-check
+check 5). In both of the issue's shapes the subscriber got a message again with `DUP = 0`:
+once after the owner was killed, once after a rehome.
+
+**Decision.** The hub keeps, for each session, the highest queue offset whose send
+history it cannot vouch for (`Inflight::unknown_through`). A `QoS` 1 entry at or below it
+goes out with `DUP`, under a fresh id as before. The bound works like this:
+
+- It starts at the top when the hub creates the record for a session it did not create:
+  one restored at startup, inherited, or resumed after a move.
+- It comes down to just below the first entry the hub appends for the session itself
+  (`note_own_append`, at the lane's `Stored` completion). From that entry on, the hub sent
+  the entry, parked it, or left it to its own replay, so it knows what happened to it.
+- It is `None` for a session the attach created, whose queue was empty.
+- It rises to cover a takeover re-delivery or re-route the hub appends (#784, an append
+  that skips a session already holding the publish). Such a copy is of a publish another
+  node may already have handed to the client before it died.
+- It goes back to the top at an attach under an epoch of the session's group lease other
+  than the one it was last vouched under. A lease's epoch is minted only when the group is
+  assigned, never on renewal. So a changed epoch means the group may have been elsewhere
+  in between, and that owner's sends are not in this memory. The durable driver pushes
+  the epochs with the owner map (`Placement::set_lease_epochs`).
+
+The history lives in memory only. It costs no write, and one placement read per attach.
+`QoS` 2 needs no change: an entry sent under a recorded id resumes from that record with
+`DUP`, and an entry with no record was never sent, because the record is cleared only
+after the durable prefix covers the entry (#577 above).
+
+**Rejected.** Two alternatives were weighed.
+
+- The issue's option 1, a lazy durable "sent watermark" written with the truncation
+  write. That write is driven by acknowledgements, so the watermark misses every send
+  after the last write that landed. In shape A of the issue, the lost write is that
+  acknowledgement's own truncation, so the watermark would have been lost with it.
+- Outbound-id records for `QoS` 1. They were rejected for the cost reason in §1, and that
+  reason still holds.
+
+**Consequences.** A message that was never sent can arrive with `DUP` after a restart or
+a move: one queued while the client was offline, before the restart, say. MQTT allows
+that: `DUP = 1` means "this might be a re-delivery" [MQTT-3.3.1-1]. On the node that
+queued it, with no restart and no ownership change in between, such a message still
+arrives with `DUP = 0`. So does every message the hub appends and sends itself. The id is
+still fresh, so [MQTT-4.4.0-1]'s "original packet identifier" is still not met for
+`QoS` 1 across a crash, as §1 decided.
+
+**Residuals.** Two remain.
+
+- A node that is not the session's owner can serve the session locally, if it cannot
+  relay the connection to the owner (ADR 0005). Meanwhile the owner stays alive and keeps
+  its memory. When the owner later replays entries that node sent, they go out with
+  `DUP = 0`, unless the ownership epoch changed in between.
+- Entries a restarted hub queues for an offline session before that session's first
+  reconnect are marked too. The hub keeps no record for a session until it attaches,
+  so it cannot vouch for them. This errs on the conservative side, and it is legal. So
+  does a takeover re-delivery's mark, which covers whatever the hub queued below it.
+- Found in review and not caused by this change: a write-elision fallback could land
+  while the session was re-attaching. Then the attach's replay sent a second copy of a
+  delivery the resume had just re-sent under its original id. Fixed under #1275 (ADR 0089
+  Amendment 5).
+
+**Evidence.**
+
+- `hub/tests/replay_dup.rs`, seven cases. A second hub over the same store stands in for
+  the restarted process or the new owner. Two cases cover a lease moving in the session's
+  own group and in another group, and one covers a takeover re-delivery.
+- `durable_node.rs`: `the_driver_pushes_each_groups_lease_epoch_with_its_owner`.
+- `tests/inflight_durability.rs` now asserts `DUP` on the redelivery after a `SIGKILL`
+  and restart, with write elision off and on.
+- Nine mutations are caught. The DUP flag removed at the send; own appends not lowering
+  the bound; the lease epoch never resetting it; every resume resetting it; a new record
+  vouching for everything; the attach not settling the history; a re-delivery vouched
+  for as a first delivery; the cluster-wide ownership epoch in place of the group's; the
+  driver pushing no epochs.
+- Two mutations survive because they are equivalent. `None` for a created session is
+  equivalent to the top lowered at its first own append, since its queue holds nothing
+  older. The `QoS` 1 test at the send is equivalent too, since `QoS` 0 and recorded
+  `QoS` 2 never reach that line.
+
+Not shown: the cross-node shape B under the harness (seed 5's steps belong to #1055),
+and a cluster run of any kind.

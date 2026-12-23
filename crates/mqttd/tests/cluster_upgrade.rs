@@ -20,8 +20,8 @@
 //! incompatible reshape of wire or schema FAILS this test, and post-freeze the
 //! repair is a migration or a new negotiated frame — never moving the baseline
 //! past the break. The baseline binary is built from a git worktree of that
-//! ref into a cached target dir, or supplied prebuilt via
-//! `MQTTD_BASELINE_BIN` (the nightly tier's path).
+//! ref into a cached target dir (the nightly tier's path: its checkout keeps
+//! the full history for this), or supplied prebuilt via `MQTTD_BASELINE_BIN`.
 //!
 //! `#[ignore]` in the per-PR profile: building a second binary costs minutes.
 //! The nightly tier (0044-P4) runs it with `--ignored`.
@@ -36,10 +36,10 @@ use proc_common::{
     build_topology, establish_subscribers, oracle_acked_facts, proc_over, wait_all_ready,
 };
 
-/// The pinned baseline: the **`v1.0.0` release commit** — the previous release,
+/// The pinned baseline: the **`v1.3.0` release commit** — the previous release,
 /// as ADR 0039's skew policy demands from 1.0 on (0058-T3/T5). The roll this
-/// test proves is exactly the one an operator performs: previous release ↔ the
-/// 1.0 line, both directions, under acked load. From here the ref advances only
+/// test proves is exactly the one an operator performs: previous release ↔ this
+/// tree, both directions, under acked load. From here the ref advances only
 /// with each release cut (RELEASING.md): the previous minor within a major, the
 /// previous major's gateway minor across a boundary — never bumped to absorb a
 /// reshape, because the reshape-in-place motion closed at the freeze.
@@ -56,9 +56,9 @@ use proc_common::{
 /// that `e39b6e13…` (the issue #92 SWIM generation reshape).
 const BASELINE_REF: &str = "5c16308a353b04c90a2bea4724c24d9b458ff02f";
 
-/// The baseline `mqttd` binary: `MQTTD_BASELINE_BIN` if set (nightly / CI
-/// supplies a prebuilt one), else built from [`BASELINE_REF`] via a git
-/// worktree into a per-ref cached target dir (so repeat runs pay nothing).
+/// The baseline `mqttd` binary: `MQTTD_BASELINE_BIN` if set (a prebuilt one;
+/// nothing in CI sets it), else built from [`BASELINE_REF`] via a git worktree
+/// into a per-ref cached target dir (so repeat runs pay nothing).
 ///
 /// Serialized: two tests in this binary need the baseline, and the test
 /// harness runs them on parallel threads — unguarded, both raced into

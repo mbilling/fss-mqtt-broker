@@ -26,6 +26,15 @@
  * intact. A program that does not get to a next step (inside one long regex match,
  * say — which EMQX cannot stop at all) is stopped by the host, and the instance with
  * it.
+ *
+ * Attribution. The libjq calls and the error texts in this file follow emqx/jq v0.4.1
+ * (https://github.com/emqx/jq, c_src/port_nif_common.c), licensed under the Apache
+ * License, Version 2.0, whose only copyright notice is "Copyright 2021, Shawn
+ * <506895667@qq.com>." This file is not a copy of it: it was written for this project
+ * (the ABI, the buffers, the program cache, the output limit and the cancel slot are
+ * its own) and changes what it follows to fit them. This project is also under the
+ * Apache License, Version 2.0 (LICENSE at the top of the repository); the release
+ * notices (see licenses/README.md) carry emqx/jq's licence and that copyright line.
  */
 #include <stdint.h>
 #include <stdio.h>

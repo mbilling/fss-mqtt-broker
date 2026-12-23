@@ -84,6 +84,13 @@ pub(super) struct PendingTable {
     /// Released by the last [`HubCommand::ShardDone`], or with the entry — beside the
     /// entries, not on them, so the one-loop entry keeps its size.
     credits: FastMap<u64, crate::ingress::IngressPermit>,
+    /// Issue #1028: the `$share` deliveries of each entry that are held because their
+    /// group was left with nobody when a node was resolved, in durable mode
+    /// ([`HeldShare`]). An entry with one here is not answered. Beside the entries,
+    /// as the credits are, and gone with the entry. Not charged against the byte
+    /// bound: each one replaces the outstanding obligation it was (not charged
+    /// either), and the entries it sits beside are bounded.
+    held_shares: FastMap<u64, Vec<HeldShare>>,
 }
 
 impl PendingTable {
@@ -170,7 +177,43 @@ impl PendingTable {
         let entry = self.entries.remove(&id)?;
         self.bytes -= entry.cost as usize;
         self.credits.remove(&id);
+        self.held_shares.remove(&id);
         Some(entry)
+    }
+
+    /// Hold `$share` delivery `held` of entry `id` (issue #1028); nothing for an
+    /// entry that is gone.
+    pub(super) fn hold_share(&mut self, id: u64, held: HeldShare) {
+        if self.entries.contains_key(&id) {
+            self.held_shares.entry(id).or_default().push(held);
+        }
+    }
+
+    /// Whether entry `id` has a `$share` delivery held (issue #1028). With none held
+    /// anywhere — the steady state — one `is_empty`.
+    pub(super) fn holds_share(&self, id: u64) -> bool {
+        !self.held_shares.is_empty() && self.held_shares.contains_key(&id)
+    }
+
+    /// The entries with a `$share` delivery held, oldest first, and how many each holds.
+    pub(super) fn held_shares(&self) -> Vec<(u64, usize)> {
+        let mut held: Vec<(u64, usize)> = self
+            .held_shares
+            .iter()
+            .map(|(id, h)| (*id, h.len()))
+            .collect();
+        held.sort_unstable();
+        held
+    }
+
+    /// Take the oldest `$share` delivery held for entry `id`, leaving the rest held.
+    pub(super) fn take_held_share(&mut self, id: u64) -> Option<HeldShare> {
+        let held = self.held_shares.get_mut(&id)?;
+        let first = (!held.is_empty()).then(|| held.remove(0));
+        if held.is_empty() {
+            self.held_shares.remove(&id);
+        }
+        first
     }
 
     /// ADR 0093 D3: hold `credit` for entry `id` while a hand-off is outstanding; an
@@ -220,6 +263,7 @@ impl PendingTable {
         let (id, entry) = self.entries.pop_first()?;
         self.bytes -= entry.cost as usize;
         self.credits.remove(&id);
+        self.held_shares.remove(&id);
         Some((id, entry))
     }
 }
@@ -245,6 +289,54 @@ pub(super) const HELD_FORWARD_MAX_TICKS: u16 = 30;
 /// its payload; past this a matched forward is answered `Failed` at once ("cannot
 /// say, retry") rather than held, so a burst during a takeover costs bounded memory.
 pub(super) const MAX_HELD_FORWARDS: usize = 4096;
+
+/// A `$share` delivery held because its group was left with nobody when the node its
+/// member was on was resolved — confirmed gone, or its hold run out — in durable
+/// mode (issue #1028). The members that went with the node may be persistent
+/// sessions whose new owner has not announced them yet: MQTT still owes them the
+/// message, and acknowledging it then was a loss counted as `no-shared-member`.
+/// Each sweep tick places it again as a first placement is
+/// ([`Hub::retry_held_shares`]); only when `ticks` run out with the group still
+/// empty is the publisher answered as before. Kept beside the pending entry
+/// ([`PendingTable`]), which is not answered while it holds one.
+#[derive(Debug)]
+pub(super) struct HeldShare {
+    /// The group the delivery belongs to.
+    pub(super) key: SharedKey,
+    /// The node that was resolved.
+    pub(super) gone_from: NodeId,
+    /// The member on it the delivery was owed to.
+    pub(super) member: ClientId,
+    /// The delivery `QoS` it was owed at.
+    pub(super) qos: QoS,
+    /// The members already tried, less those on the resolved node: what that node
+    /// announces after it was erased is a new announcement — its next life, or the
+    /// node back after its hold ran out — not a member already offered this.
+    pub(super) tried: Vec<(Option<NodeId>, ClientId)>,
+    /// Sweep ticks left before the publisher is answered.
+    pub(super) ticks: u8,
+}
+
+impl HeldShare {
+    /// The delivery of group `key` that was owed to `member` on `gone_from`, at `qos`,
+    /// with `tried` already offered it; not counting down yet.
+    pub(super) fn new(
+        key: SharedKey,
+        gone_from: NodeId,
+        member: ClientId,
+        qos: QoS,
+        tried: Vec<(Option<NodeId>, ClientId)>,
+    ) -> Self {
+        Self {
+            key,
+            gone_from,
+            member,
+            qos,
+            tried,
+            ticks: 0,
+        }
+    }
+}
 
 /// An acked forward whose answer waits for the scan of this node's open takeover
 /// (issue #1031): what it carried, who its fan-out reached, when it arrived, and
@@ -648,7 +740,22 @@ pub(super) enum Reselect {
     /// cannot be reached, where it is owed and held. A group with nobody left ends
     /// as a publish nobody subscribes to does: acknowledged.
     MemberGone,
+    /// The member's append lane is full (issue #1219): its node did nothing for the
+    /// delivery and said so. The member is still in its group and takes later
+    /// messages, so the delivery MOVES as for [`Elsewhere`](Self::Elsewhere) — only
+    /// to a member that can take it now — and is offered to at most
+    /// [`SHARED_LANE_FULL_TRIES`] members in all, counting every member it was
+    /// offered to before this refusal. With none, the publish fails closed and is
+    /// counted `append-backlog-full` on this node, once: the nodes that refused
+    /// counted nothing.
+    LaneFull,
 }
+
+/// The most members one publish is offered to once a full lane has refused it
+/// ([`Reselect::LaneFull`]). Each move is a round trip to a peer that carries the
+/// payload. Without a bound, a group whose every lane is full costs one per member
+/// for every publish, while the cluster is already behind.
+pub(super) const SHARED_LANE_FULL_TRIES: usize = 8;
 
 /// The two things a gated publish can owe a peer an answer for.
 #[derive(Debug, Clone)]
@@ -742,11 +849,13 @@ impl Hub {
             // session created since — a clean session, or a new persistent one —
             // did not exist when this was published and subscribed after it: it
             // is owed nothing, retained aside, and a copy here is a message from
-            // before its time (issue #1011).
+            // before its time (issue #1011). That holds after a new persistent
+            // session has reconnected or gone offline too (issue #1014).
             .filter(|c| {
                 self.online
                     .get(c)
                     .is_none_or(|o| o.resumed && o.attached_at > since)
+                    && !self.born_after(c, since)
             })
             .map(|c| {
                 let granted = self.granted_qos(&c, &topic);
@@ -986,6 +1095,7 @@ impl Hub {
                 self.online
                     .get(c)
                     .is_none_or(|o| o.resumed && o.attached_at > h.since)
+                    && !self.born_after(c, h.since)
             })
             .map(|c| {
                 let granted = self.granted_qos(&c, &h.topic);
@@ -2004,6 +2114,19 @@ impl Hub {
                     code: PublishRefusal::Brownout.wire_code(),
                 }
             }
+            // And one older than proto 15 does not know "the named member's append
+            // lane is full" (issue #1219). The arm that refuses reads the link's proto
+            // first, so this is an answer kept in the forward window and said again
+            // over a link that has since negotiated lower. It is said as what such a
+            // peer was always told for a full lane: `Failed`, which claims nothing.
+            // Not as the brownout's code: an older origin whose group has no other
+            // member would tell its publisher `0x97` for it.
+            ForwardVerdict::Refused { code }
+                if code == mqtt_cluster::peer::REFUSAL_SHARED_LANE_FULL
+                    && peer.proto < mqtt_cluster::peer::PROTO_SHARED_LANE_FULL =>
+            {
+                ForwardVerdict::Failed
+            }
             verdict => verdict,
         };
         let frame = if peer.proto >= PROTO_FORWARD_VERDICT {
@@ -2066,6 +2189,19 @@ impl Hub {
             {
                 debug!(publish = id, seq, from = %node.0, "shared member gone; placing again");
                 self.reselect_shared(id, obligation, Reselect::MemberGone);
+            }
+            // The named member's append lane is full (issue #1219): its node did
+            // nothing for the delivery, and it moves to another member. Like the
+            // code above it has no `PublishRefusal`, so it arrives in this arm.
+            DurableOutcome::Failed
+                if matches!(obligation.kind, ForwardKind::Shared { .. })
+                    && verdict
+                        == (ForwardVerdict::Refused {
+                            code: mqtt_cluster::peer::REFUSAL_SHARED_LANE_FULL,
+                        }) =>
+            {
+                debug!(publish = id, seq, from = %node.0, "shared member's append lane is full; moving the delivery");
+                self.reselect_shared(id, obligation, Reselect::LaneFull);
             }
             DurableOutcome::Failed => {
                 // Includes an unknown refusal code — a NEWER peer refusing for a
@@ -3199,6 +3335,58 @@ mod zone_fwd_proofs {
             sent[2],
             PeerMessage::PublishAck { seq: 5, ok: true }
         ));
+    }
+
+    /// Issue #1219: "the named member's append lane is full" goes on the wire only
+    /// to a peer that moves the delivery on it. The arm that refuses reads the
+    /// link's proto first; this is the answer kept in the forward window and said
+    /// again over a link that has since negotiated lower. A peer that speaks 14
+    /// (v1.3.0) hears `Failed`, as it always did for a full lane, and a proto-6
+    /// peer `PublishAck { ok: false }`. Never a code such a peer would withhold on
+    /// with a warning, and never the brownout's, which it would tell its publisher.
+    #[test]
+    fn a_lane_full_refusal_is_said_as_failed_on_a_link_that_does_not_know_it() {
+        use mqtt_cluster::peer::{PROTO_SHARED_LANE_FULL, REFUSAL_SHARED_LANE_FULL};
+        let lane_full = ForwardVerdict::Refused {
+            code: REFUSAL_SHARED_LANE_FULL,
+        };
+        let mut h = hub();
+        let mut links: Vec<_> = [
+            ("new", PROTO_SHARED_LANE_FULL),
+            ("v1-3-0", PROTO_SHARED_LANE_FULL - 1),
+            ("six", PROTO_FORWARD_VERDICT - 1),
+        ]
+        .into_iter()
+        .map(|(name, proto)| attach_peer_at(&mut h, name, proto, "t/x"))
+        .collect();
+        for link in &links {
+            h.answer_forward(&link.node, 5, lane_full);
+        }
+        let sent: Vec<_> = links
+            .iter_mut()
+            .map(|l| l.rx.try_recv().expect("an answer was sent"))
+            .collect();
+        assert!(
+            matches!(sent[0], PeerMessage::PublishVerdict { seq: 5, verdict } if verdict == lane_full),
+            "{:?}",
+            sent[0]
+        );
+        assert!(
+            matches!(
+                sent[1],
+                PeerMessage::PublishVerdict {
+                    seq: 5,
+                    verdict: ForwardVerdict::Failed
+                }
+            ),
+            "{:?}",
+            sent[1]
+        );
+        assert!(
+            matches!(sent[2], PeerMessage::PublishAck { seq: 5, ok: false }),
+            "{:?}",
+            sent[2]
+        );
     }
 
     /// #738: a publish whose forward target died waits out the re-route grace for
@@ -4394,7 +4582,15 @@ mod zone_fwd_proofs {
 
         let over = 64;
         let mut waiting = Vec::new();
-        for _ in 0..PENDING_PUBLISH_CAP + over {
+        for n in 0..PENDING_PUBLISH_CAP + over {
+            if n == PENDING_PUBLISH_CAP {
+                // Filling the table can take a loaded machine longer than the stall
+                // budget. Below the count nothing looks at an entry's age, so make
+                // them all young here, where it starts to matter.
+                for (_, p) in h.pending_publishes.iter_mut() {
+                    p.created_at = Instant::now();
+                }
+            }
             let (id, rx) = register(&mut h, "t/x");
             fan_out(&mut h, "t/x", QoS::AtLeastOnce, false, Some(id));
             h.pending_local_done(id);

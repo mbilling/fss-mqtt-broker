@@ -34,7 +34,8 @@ default, and ships every feature under Apache-2.0.
   Edition is single-node), EMQX licenses production clustering under BSL 1.1 since 5.9,
   and VerneMQ's official binaries need a paid licence for commercial production. In
   mqttd, clustering, durable replication, OIDC, the audit chain, the Kubernetes operator
-  and the FIPS variant are in the one Apache-2.0 build.
+  and the FIPS variant are in the one Apache-2.0 build; the code it compiles in from
+  others keeps its own licences ([License](#license)).
   [Licensing](docs/COMPARISON.md#licensing--distribution)
 - **Data safety by default.** Durable sessions keep 2 copies (configurable 2–7) without
   any extra configuration, and an acknowledged QoS 1 or 2 message survives the loss of a
@@ -77,12 +78,16 @@ fsync and a quorum copy on another node. It is the one we measure first.
 - **Grown under load.** The 5-, 8- and 12-node m6i.4xlarge clusters were built by joining
   nodes to a cluster carrying traffic (3 → 5, 5 → 8, 8 → 12) and measured after. The first
   two joins kept every session and every message. The 8 → 12 join lost 11 durable
-  sessions, a defect not yet fixed
-  ([#1218](https://github.com/mbilling/fss-mqtt-broker/issues/1218)). While its last
-  joiner formed, its brokers also refused deliveries, and the publishers sent those
-  messages again ([#1219](https://github.com/mbilling/fss-mqtt-broker/issues/1219)). That
-  is fixed in [#1220](https://github.com/mbilling/fss-mqtt-broker/pull/1220) but not yet
-  measured on the rig. No message went missing end to end.
+  sessions ([#1218](https://github.com/mbilling/fss-mqtt-broker/issues/1218)). A defect
+  that loses sessions this way was found in the code and fixed: a node joining a large
+  cluster could treat its own empty copy of some sessions' stored state as complete before
+  it had heard of every member. The run kept no broker logs, so whether that is what lost
+  these 11 is not shown, and the join has not been measured on the rig since. While
+  its last joiner formed, its brokers also refused deliveries, and the publishers sent
+  those messages again
+  ([#1219](https://github.com/mbilling/fss-mqtt-broker/issues/1219)). That is fixed in
+  [#1220](https://github.com/mbilling/fss-mqtt-broker/pull/1220) but not yet measured on
+  the rig. No message went missing end to end.
 
 ![Ack p99 on a log scale by msg/s per node for every step of the six plant-shape ladders: the 3-, 5- and 8-node m6i.4xlarge ladders and the 12- and 18-node c6in.4xlarge ladders lie on one curve, about 1 ms at low load and 0.4–0.7 s at 165k a node; the 12-node m6i.4xlarge ladder leaves it at 110k a node, its network cards throttled](docs/benchmarks/img/rig2/plant-latency.svg)
 
@@ -213,6 +218,7 @@ Next: the secured setup, TLS 1.3 + mTLS + ACL and CI-tested, in
 | | |
 |---|---|
 | Evidence | [EVIDENCE.md](docs/benchmarks/EVIDENCE.md) · [docs/benchmarks/](docs/benchmarks/) · [COMPARISON.md](docs/COMPARISON.md) |
+| Test evidence | [TEST-EVIDENCE.md](docs/TEST-EVIDENCE.md): 3,300+ tests in the inventory, 3,300+ of them reached by a `cargo test` line of an enabled workflow job; 10 fuzz targets; 29 enabled jobs in 7 workflows. Counted from the tree, not from a run. |
 | Hardening | [HARDENING.md](docs/HARDENING.md) · [THREAT-MODEL.md](docs/THREAT-MODEL.md) |
 | Observability | [shipped alerting](docs/OPERATIONS.md#shipped-alerting) · [`deploy/observability/`](deploy/observability/) |
 | Rule engine | [RULES.md](docs/RULES.md) · [RULES-COOKBOOK.md](docs/RULES-COOKBOOK.md) |
@@ -245,9 +251,19 @@ prose must not actively mislead.
 ```sh
 cargo build && cargo test && cargo clippy --all-targets && cargo deny check
 ./scripts/interop/run.sh     # foreign-client conformance
-mqttui --list                # There are 160 runnable scripts here: demos, smokes, migrations, benches
+mqttui --list                # There are 161 runnable scripts here: demos, smokes, migrations, benches
 ```
 
 ## License
 
 [Apache-2.0](LICENSE): every crate, binary and image. No paid tier, no feature gates.
+The third-party code compiled into them keeps its own licences; from 1.4.0 every release
+and image carries their texts and notices ([licenses/README.md](licenses/README.md)). For
+the FIPS variant, whose AWS-LC module is partly under the OpenSSL and SSLeay licences:
+
+> This product includes software developed by the OpenSSL Project for use in the OpenSSL
+> Toolkit. (http://www.openssl.org/)
+>
+> This product includes cryptographic software written by Eric Young (eay@cryptsoft.com).
+>
+> This product includes software written by Tim Hudson (tjh@cryptsoft.com).

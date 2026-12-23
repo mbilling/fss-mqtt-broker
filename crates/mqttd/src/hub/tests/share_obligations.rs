@@ -20,9 +20,10 @@
 
 use super::settle_gate::quiesce;
 use super::*;
+use crate::hub::forwarding::SHARED_LANE_FULL_TRIES;
 use crate::hub::forwarding::{ForwardKind, PendingPublish};
 use crate::hub::{DurableOutcome, PROTO_FORWARD_VERDICT, REROUTE_GRACE_TICKS};
-use mqtt_cluster::peer::{PROTO_MAX, REFUSAL_SHARED_MEMBER_GONE};
+use mqtt_cluster::peer::{PROTO_MAX, REFUSAL_SHARED_LANE_FULL, REFUSAL_SHARED_MEMBER_GONE};
 
 /// The protocol v1.1.0 speaks: the newest release that neither sends nor reads
 /// [`REFUSAL_SHARED_MEMBER_GONE`], and that answers `Stored` for a `$share`
@@ -495,6 +496,7 @@ async fn a_snapshot_from_a_replaced_link_does_not_open_the_new_one() {
         node: node.clone(),
         conn_id: Some(conn_id),
         filters: vec!["t/#".to_string()],
+        complete: true,
     };
     let membership = |conn_id| HubCommand::RemoteSharedInterest {
         node: node.clone(),
@@ -861,6 +863,192 @@ fn a_share_delivery_is_withheld_when_the_only_members_left_already_refused_it() 
     assert!(h.pending_publishes.is_empty() && h.forward_index.is_empty());
 }
 
+// ---- issue #1219: a member's node refuses for a full append lane -------------
+
+/// What a member's node answers when the member's append lane is full.
+const LANE_FULL: ForwardVerdict = ForwardVerdict::Refused {
+    code: REFUSAL_SHARED_LANE_FULL,
+};
+
+/// [`hub`], with its counters kept.
+fn counting_hub() -> (Hub, Arc<mqtt_observability::metrics::Metrics>) {
+    let mut h = hub();
+    let metrics = Arc::new(mqtt_observability::metrics::Metrics::new("so-origin"));
+    h.attach_metrics(metrics.clone());
+    (h, metrics)
+}
+
+/// The dealing node's half of issue #1219. A member's node did nothing for the
+/// delivery because the member's append lane is full, and said so: the delivery
+/// moves to another member, and that member's answer acknowledges the publisher.
+/// Until this, the member's node rejected the delivery, counted it lost and
+/// answered `Failed`, and the publisher's ack was withheld though the group had a
+/// member with room.
+///
+/// A code this build does not know still moves nothing: it is not read as "nothing
+/// was stored".
+#[test]
+fn a_share_delivery_refused_for_a_full_lane_is_moved_to_another_member() {
+    let (mut h, metrics) = counting_hub();
+    let mut p = peer(&mut h, "p", PROTO_MAX, &["c"]);
+    let mut q = peer(&mut h, "q", PROTO_MAX, &["d"]);
+    let (id, mut rx) = publish_shared(&mut h);
+    let first = sent(&mut p);
+    assert_eq!(first.len(), 1, "the rotation starts at p's member");
+
+    h.forward_answered(&p.node, first[0].0, LANE_FULL);
+    assert!(unanswered(&mut rx), "neither acknowledged nor failed");
+    let moved = sent(&mut q);
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].1.as_deref(), Some("d"), "moved to q's member");
+    assert_eq!(owed(&h, id).len(), 1, "and owed to it alone");
+
+    h.forward_answered(&q.node, moved[0].0, ForwardVerdict::Stored);
+    assert!(accepted(&mut rx), "acknowledged when a member took it");
+    assert_eq!(
+        dropped_for(&metrics, "append-backlog-full"),
+        0,
+        "nothing was lost, and nothing is counted lost"
+    );
+
+    let mut h = hub();
+    let mut p = peer(&mut h, "p", PROTO_MAX, &["c"]);
+    let mut q = peer(&mut h, "q", PROTO_MAX, &["d"]);
+    let (_, mut rx) = publish_shared(&mut h);
+    let first = sent(&mut p);
+    h.forward_answered(
+        &p.node,
+        first[0].0,
+        ForwardVerdict::Refused { code: 0xFFFF },
+    );
+    assert!(withheld(&mut rx), "an unknown code is still withheld on");
+    assert!(sent(&mut q).is_empty(), "and moves nothing");
+}
+
+/// When every member the delivery is offered to has a full lane, the publish fails
+/// closed as it always did: neither acknowledged nor refused, so the publisher
+/// sends it again. The nodes that refused counted nothing, since another member
+/// might have taken it; the node that dealt it counts the loss, once.
+#[test]
+fn a_share_delivery_every_member_refused_for_a_full_lane_fails_closed_and_is_counted_once() {
+    let (mut h, metrics) = counting_hub();
+    let mut p = peer(&mut h, "p", PROTO_MAX, &["c"]);
+    let mut q = peer(&mut h, "q", PROTO_MAX, &["d"]);
+    let (_, mut rx) = publish_shared(&mut h);
+    let first = sent(&mut p);
+    h.forward_answered(&p.node, first[0].0, LANE_FULL);
+    let moved = sent(&mut q);
+    assert_eq!(moved[0].1.as_deref(), Some("d"));
+    assert_eq!(
+        dropped_for(&metrics, "append-backlog-full"),
+        0,
+        "not counted while a member may still take it"
+    );
+
+    h.forward_answered(&q.node, moved[0].0, LANE_FULL);
+    assert!(withheld(&mut rx), "neither acknowledged nor refused");
+    assert!(h.pending_publishes.is_empty() && h.forward_index.is_empty());
+    assert!(
+        sent(&mut p).is_empty() && sent(&mut q).is_empty(),
+        "no member is offered it twice"
+    );
+    assert_eq!(
+        dropped_for(&metrics, "append-backlog-full"),
+        1,
+        "counted once, on the node that dealt it"
+    );
+}
+
+/// The delivery moves only to a member that can take it now. A member behind a
+/// lost link is where a publish is held when its member is GONE
+/// (`a_share_delivery_whose_member_is_gone_is_held_for_a_member_out_of_reach`);
+/// here the member that refused is still in its group and will take the
+/// publisher's retry, so nothing waits for a node that may not come back.
+#[test]
+fn a_share_delivery_refused_for_a_full_lane_is_not_held_for_a_member_out_of_reach() {
+    let (mut h, metrics) = counting_hub();
+    let mut p = peer(&mut h, "p", PROTO_MAX, &["c"]);
+    let away = peer(&mut h, "r", PROTO_MAX, &["d"]);
+    h.peer_disconnected(&away.node, 0);
+    let (id, mut rx) = publish_shared(&mut h);
+    let first = sent(&mut p);
+    assert_eq!(first.len(), 1, "placed with the member that can be reached");
+
+    h.forward_answered(&p.node, first[0].0, LANE_FULL);
+    assert!(withheld(&mut rx), "failed closed, not held");
+    assert!(
+        owed(&h, id).is_empty(),
+        "nothing is owed to the member away"
+    );
+    assert_eq!(dropped_for(&metrics, "append-backlog-full"), 1);
+}
+
+/// Each move is a round trip that carries the payload, so a publish is offered to
+/// a bounded number of members: in a large group whose lanes are all full, the
+/// cost of one publish does not grow with the group.
+#[test]
+fn a_share_delivery_is_offered_to_at_most_eight_members_when_lanes_refuse_it() {
+    assert_eq!(
+        SHARED_LANE_FULL_TRIES, 8,
+        "the bound this test is named for"
+    );
+    let (mut h, metrics) = counting_hub();
+    let names: Vec<String> = (0..SHARED_LANE_FULL_TRIES + 2)
+        .map(|i| format!("m{i:02}"))
+        .collect();
+    let group: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut p = peer(&mut h, "p", PROTO_MAX, &group);
+    let (_, mut rx) = publish_shared(&mut h);
+
+    let mut offered = Vec::new();
+    loop {
+        let frames = sent(&mut p);
+        if frames.is_empty() {
+            break;
+        }
+        for (seq, member) in frames {
+            offered.push(member.expect("a $share delivery names its member"));
+            h.forward_answered(&p.node, seq, LANE_FULL);
+        }
+    }
+    assert_eq!(
+        offered.len(),
+        SHARED_LANE_FULL_TRIES,
+        "offered to the bound and no further: {offered:?}"
+    );
+    let distinct: std::collections::BTreeSet<&String> = offered.iter().collect();
+    assert_eq!(distinct.len(), offered.len(), "each member at most once");
+    assert!(withheld(&mut rx), "then failed closed");
+    assert_eq!(dropped_for(&metrics, "append-backlog-full"), 1);
+}
+
+/// The code is an answer to a `$share` delivery and to nothing else. An ordinary
+/// forward answered with it is withheld, as for any answer this build cannot act
+/// on: its obligation names no member to move it from. And neither code that
+/// travels between nodes only has a refusal a publisher can be told: adding one
+/// would let "the lane is full" be said to a publisher, which ADR 0061 §4 rules out.
+#[test]
+fn a_lane_full_refusal_moves_only_a_share_delivery_and_is_never_said_to_a_publisher() {
+    let mut h = hub();
+    let mut p = link(&mut h, "p", PROTO_MAX);
+    announce(&mut h, &p, &["o/#"], &[]);
+    let (_, mut rx) = publish_ordinary(&mut h, "o/t", QoS::AtLeastOnce);
+    let first = sent(&mut p);
+    assert_eq!(first.len(), 1, "fixture: forwarded to the peer");
+    assert_eq!(first[0].1, None, "as an ordinary forward");
+
+    h.forward_answered(&p.node, first[0].0, LANE_FULL);
+    assert!(withheld(&mut rx), "withheld, and resolved");
+    assert!(h.pending_publishes.is_empty() && h.forward_index.is_empty());
+
+    for code in [REFUSAL_SHARED_MEMBER_GONE, REFUSAL_SHARED_LANE_FULL] {
+        assert!(
+            PublishRefusal::from_wire_code(code).is_none(),
+            "code {code} is between nodes only"
+        );
+    }
+}
+
 /// The origin's own check, which is what covers a peer that would answer `Stored`
 /// for anyone (v1.1.0): a `$share` delivery held for a member is not sent on a new
 /// link until the peer's membership snapshot has arrived on it, and if the
@@ -1189,4 +1377,228 @@ async fn a_drain_gated_share_delivery_behind_a_lost_link_does_not_hold_the_drain
         "nothing holds the drain barrier"
     );
     assert!(dropped_no_shared_member(&metrics), "{}", metrics.render());
+}
+
+// ---- issue #1028: a group left empty when a node is resolved, in durable mode ---
+
+/// A hub with a durable plane attached (its driver stopped): the mode in which a
+/// persistent member moves to a new owner when its node goes.
+async fn durable_hub() -> Hub {
+    let local = NodeId("so-origin".into());
+    let placement = Arc::new(std::sync::RwLock::new(
+        mqtt_cluster::placement::Placement::new(
+            local.clone(),
+            mqtt_cluster::placement::DEFAULT_REPLICAS,
+        ),
+    ));
+    let (_store, _retained, plane, driver) = mqtt_cluster::durable_node::build_durable_node(
+        local.clone(),
+        placement,
+        false,
+        5,
+        &std::collections::BTreeMap::new(),
+        None,
+        None,
+        false,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
+    )
+    .await;
+    driver.abort();
+    let mut hub = Hub::with_config(local, Arc::new(MemorySessionStore::new())).0;
+    hub.attach_durable_plane(plane);
+    hub
+}
+
+fn counted_no_shared_member(metrics: &mqtt_observability::metrics::Metrics) -> bool {
+    metrics
+        .render()
+        .contains("mqttd_publish_resolved_undeliverable_total{reason=\"no-shared-member\"}")
+}
+
+/// Issue #1028. Durable mode: the group's only member is a persistent session on b,
+/// and b is confirmed gone with the delivery in flight to it. The session moves to
+/// its new owner, which announces it when its takeover lands — c, or b's own next
+/// life. The delivery goes to it there, and the publisher is answered by that
+/// owner. Until this, the confirmation found the group empty, acknowledged the
+/// publisher at once and counted `no-shared-member`, and the member MQTT still owed
+/// the message to never got it.
+#[tokio::test]
+async fn durable_a_share_group_emptied_at_confirmation_is_delivered_where_its_member_moved() {
+    for new_owner in ["c", "b"] {
+        let case = format!("new owner {new_owner}");
+        let mut h = durable_hub().await;
+        let metrics = Arc::new(mqtt_observability::metrics::Metrics::new("so"));
+        h.attach_metrics(metrics.clone());
+        let mut b = peer(&mut h, "b", PROTO_MAX, &["m-b"]);
+        let c = peer(&mut h, "c", PROTO_MAX, &[]);
+        let (id, mut rx) = publish_shared(&mut h);
+        assert_eq!(sent(&mut b).len(), 1, "{case}: in flight to b's member");
+
+        h.peer_dead(&b.node);
+        h.peer_gone(&b.node);
+        tick(&mut h);
+        tick(&mut h);
+        assert!(
+            unanswered(&mut rx),
+            "{case}: the group emptied with b, and the publish waits for a new owner"
+        );
+        assert!(!counted_no_shared_member(&metrics), "{case}");
+        assert!(owed(&h, id).is_empty(), "{case}: owed to nobody while held");
+
+        // The moved session, announced by its new owner.
+        let mut owner = if new_owner == "c" {
+            h.peer_announced_shared(&c.node, members(&["m-b"]));
+            c
+        } else {
+            let next_life = link(&mut h, "b", PROTO_MAX);
+            announce(&mut h, &next_life, &[], &["m-b"]);
+            next_life
+        };
+        tick(&mut h);
+        let placed = sent(&mut owner);
+        assert_eq!(placed.len(), 1, "{case}: placed with the moved member");
+        assert_eq!(placed[0].1.as_deref(), Some("m-b"), "{case}");
+        assert!(
+            unanswered(&mut rx),
+            "{case}: its owner answers, not the hold"
+        );
+        h.forward_answered(&owner.node, placed[0].0, ForwardVerdict::Stored);
+        assert!(accepted(&mut rx), "{case}");
+        assert!(
+            !counted_no_shared_member(&metrics),
+            "{case}: delivered, so not counted"
+        );
+    }
+}
+
+/// Issue #1028, the other way the hold ends in durable mode: b is never confirmed
+/// gone, and its eight-tick countdown runs out with nobody announcing the group. The
+/// delivery is held from there for the member's new owner as well.
+#[tokio::test]
+async fn durable_a_share_group_emptied_when_its_nodes_hold_ran_out_waits_for_the_new_owner() {
+    let mut h = durable_hub().await;
+    let mut b = peer(&mut h, "b", PROTO_MAX, &["m-b"]);
+    let mut c = peer(&mut h, "c", PROTO_MAX, &[]);
+    let (id, mut rx) = publish_shared(&mut h);
+    assert_eq!(sent(&mut b).len(), 1, "in flight to b's member");
+
+    h.peer_dead(&b.node);
+    for _ in 0..REROUTE_GRACE_TICKS {
+        tick(&mut h);
+    }
+    assert!(
+        !h.remote_shared.contains_key(&b.node),
+        "fixture: b's hold ran out, and b was erased"
+    );
+    assert!(unanswered(&mut rx), "held for a new owner");
+
+    h.peer_announced_shared(&c.node, members(&["m-b"]));
+    tick(&mut h);
+    let placed = sent(&mut c);
+    assert_eq!(
+        placed,
+        vec![(owed(&h, id)[0].0, Some("m-b".to_string()))],
+        "placed with the member c announced"
+    );
+    h.forward_answered(&c.node, placed[0].0, ForwardVerdict::Stored);
+    assert!(accepted(&mut rx));
+}
+
+/// Issue #1028: nobody announces the group in the countdown. The publisher is then
+/// answered as before — acknowledged, the publish counted `no-shared-member` — and
+/// not one tick earlier.
+#[tokio::test]
+async fn durable_a_share_group_still_empty_when_the_countdown_ends_is_acknowledged_and_counted() {
+    let mut h = durable_hub().await;
+    let metrics = Arc::new(mqtt_observability::metrics::Metrics::new("so"));
+    h.attach_metrics(metrics.clone());
+    let mut b = peer(&mut h, "b", PROTO_MAX, &["m-b"]);
+    let _c = peer(&mut h, "c", PROTO_MAX, &[]);
+    let (_id, mut rx) = publish_shared(&mut h);
+    assert_eq!(sent(&mut b).len(), 1, "in flight to b's member");
+
+    h.peer_dead(&b.node);
+    h.peer_gone(&b.node);
+    let mut ticks = 0;
+    let answer = loop {
+        match rx.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => {}
+            answer => break answer,
+        }
+        assert!(
+            !counted_no_shared_member(&metrics),
+            "not counted while held"
+        );
+        assert!(ticks < REROUTE_GRACE_TICKS * 4, "never answered");
+        tick(&mut h);
+        ticks += 1;
+    };
+    assert_eq!(
+        ticks, REROUTE_GRACE_TICKS,
+        "answered when the countdown ends"
+    );
+    assert!(matches!(answer, Ok(PublishOutcome::Accepted)), "{answer:?}");
+    assert!(counted_no_shared_member(&metrics), "{}", metrics.render());
+    assert!(h.pending_publishes.is_empty() && h.forward_index.is_empty());
+}
+
+/// Issue #1028: while its `$share` delivery is held, a publish is not answered by its
+/// other obligations — here an ordinary forward to c, answered `Stored`.
+#[tokio::test]
+async fn durable_a_held_share_delivery_keeps_the_publish_unanswered_when_its_other_forwards_land() {
+    let mut h = durable_hub().await;
+    let mut b = peer(&mut h, "b", PROTO_MAX, &["m-b"]);
+    let mut c = link(&mut h, "c", PROTO_MAX);
+    announce(&mut h, &c, &[FILTER], &[]);
+    let (id, mut rx) = register(&mut h, TOPIC, QoS::AtLeastOnce);
+    let (durable, placed) = h.deliver_shared(
+        TOPIC,
+        &Bytes::from_static(b"x"),
+        QoS::AtLeastOnce,
+        None,
+        &AppProperties::default(),
+        Some(id),
+        false,
+    );
+    assert!(matches!(durable, DurableOutcome::Ok) && placed, "fixture");
+    h.forward_to_peers(
+        TOPIC,
+        &Bytes::from_static(b"x"),
+        QoS::AtLeastOnce,
+        false,
+        None,
+        &AppProperties::default(),
+        Some(id),
+    );
+    h.pending_local_done(id);
+    assert_eq!(
+        sent(&mut b).len(),
+        1,
+        "fixture: the $share delivery went to b"
+    );
+    let ordinary = sent(&mut c);
+    assert_eq!(ordinary.len(), 1, "fixture: the ordinary forward went to c");
+
+    h.peer_dead(&b.node);
+    h.peer_gone(&b.node);
+    h.forward_answered(&c.node, ordinary[0].0, ForwardVerdict::Stored);
+    assert!(
+        unanswered(&mut rx),
+        "c stored its copy, and the $share delivery is still held"
+    );
+    let mut ticks = 0;
+    let answer = loop {
+        match rx.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => {}
+            answer => break answer,
+        }
+        assert!(ticks < REROUTE_GRACE_TICKS * 4, "never answered");
+        tick(&mut h);
+        ticks += 1;
+    };
+    assert!(
+        matches!(answer, Ok(PublishOutcome::Accepted)),
+        "acknowledged when the countdown ends: {answer:?}"
+    );
 }

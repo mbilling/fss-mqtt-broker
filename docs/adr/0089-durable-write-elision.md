@@ -190,6 +190,10 @@ durable confirmation:
   first slow message. Duplicates after a crash in the window reach the subscriber as new
   messages (`DUP` 0), the same shape as #1058. The obligation ledger gains a second way to be
   discharged, which every path that settles a publish must respect.
+  Since #1058 (2026-12-14), a re-send of a delivery whose write landed carries `DUP` after
+  the crash. The duplicate this bullet means is a different one. The publisher retries a
+  publish that was never acknowledged, and that retry is a new publish: the broker cannot
+  tell it from the first one.
 - **Benchmarks:** the durable rig workload has consumers that keep up, the best case for
   this change. A headline figure with elision on must sit beside the offline and lagging
   shapes of criterion 2.
@@ -401,9 +405,46 @@ like any other. The number of reservations is the same, one per block; they are 
 earlier. A takeover skips at most two blocks of ids instead of one, which the 65,535-id
 space absorbs as it absorbed one.
 
+## Amendment 5 — a fallback write that lands during a reattach is not replayed (2026-12-14)
+
+**The problem** (issue #1275). A held delivery's in-flight entry has no log offset until its
+fallback write's completion links one (`link_elided_offset`). A detach writes the held
+delivery. If the subscriber reconnected while that write was in the session's lane, three
+things happened in order:
+
+1. the write landed;
+2. the attach resumed the entry with `DUP` under its original id;
+3. the attach read its first replay page from the store, inline, before the hub had handled
+   the write's completion.
+
+The page held an entry the attach could not match to the in-flight one, whose offset was
+still unset, so it went out again under a fresh id with `DUP` 0. The session then held two
+in-flight entries for one offset.
+
+**The decision.** An attach that finds the session's lane with work outstanding does not read
+its first page inline. It starts the replay cursor without a page and reads the first page on
+the lane, like every later page. The lane drains its writes' completions before a page read,
+so the fallback write's completion is handled first; `link_elided_offset` gives the entry its
+offset and adds it to the cursor's resumed offsets, which the page then skips. An attach with
+an idle lane, or with a lane whose worker has gone, reads inline, as before.
+
+**What it changes.** Only a reconnect that races writes in its own lane. Its replay starts
+when those writes are done, and live `QoS` 0 meanwhile is written behind the replay, as during
+any resume replay (0041-T18). The fix sketched in the issue, matching queued entries to
+unlinked in-flight ones by topic and payload, was not taken: it pairs wrongly when two held
+deliveries carry the same message, and then releases an offset that is still in flight.
+
+**Evidence.** `hub/tests/elision_reattach.rs`: the write lands and its completion is held in
+the store while the subscriber reconnects. One copy comes back, under the original id with
+`DUP`; before, a second followed under a new id with `DUP` 0. It fails if the first page is
+always read inline, and if a linked offset does not reach the cursor.
+
 ## Open questions
 
 - Whether a publish whose subscriber is on another node (a relocated session's frontend)
   is eligible, given the extra hop in the acknowledgement path. (The T5 sweep forced the
   extra hop and held 98% at 50 ms; the relocated-frontend case is still untested.)
 - Whether a resend after a crash in the window can carry `DUP` to the subscriber (#1058).
+  Answered for a delivery whose write landed: since #1058 its re-send after the crash
+  carries `DUP`. One whose write never landed was never acknowledged, so its publisher's
+  retry is a new publish and goes out with `DUP` 0.

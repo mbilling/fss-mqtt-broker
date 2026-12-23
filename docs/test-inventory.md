@@ -317,10 +317,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 439 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 464 test(s)
 
+- `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
+- `cluster_identity::tests::a_suffix_goes_on_a_minted_id_only`
 - `cluster_identity::tests::two_foundings_yield_distinct_ids`
 - `cluster_log::replica_log::tests::a_failed_compaction_append_is_retried_not_a_permanent_pin`
 - `cluster_log::replica_log::tests::a_foreign_format_or_shard_count_fails_closed`
@@ -420,15 +422,29 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `decommission::tests::a_solo_drain_completes_immediately`
 - `decommission::tests::a_successor_with_divergent_content_is_not_sufficient`
 - `decommission::tests::the_drain_hands_off_and_verifies_a_held_key`
+- `durable_node::tests::a_catch_up_stamp_waits_for_a_view_of_every_committed_member`
 - `durable_node::tests::a_catch_up_stamp_waits_for_every_member_not_only_the_set`
+- `durable_node::tests::a_committed_member_this_process_never_observed_is_counted_not_named`
+- `durable_node::tests::a_first_stamp_finds_the_history_once_the_buried_member_answers`
+- `durable_node::tests::a_first_stamp_waits_for_every_committed_member_not_only_the_live_ones`
 - `durable_node::tests::a_founded_factor_is_adopted_and_outlives_a_different_setting`
+- `durable_node::tests::a_held_sweep_goes_on_past_its_budget_and_says_so_once`
+- `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`
+- `durable_node::tests::a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going`
+- `durable_node::tests::a_newcomer_with_a_partial_view_refuses_a_resume_it_cannot_vouch_for`
 - `durable_node::tests::a_persistent_durable_node_restarts_from_its_data_dir`
+- `durable_node::tests::a_slow_sweep_is_brought_forward_by_a_link_or_a_changed_basis`
 - `durable_node::tests::a_stamp_is_cleared_on_leaving_the_set_and_never_revived_by_reentry`
+- `durable_node::tests::a_view_that_is_not_whole_holds_full_catch_ups_and_nothing_else`
 - `durable_node::tests::admit_desired_admits_local_and_reachable_members_only`
 - `durable_node::tests::admit_desired_drops_a_member_evicted_from_placement`
 - `durable_node::tests::admit_desired_keeps_a_current_voter_through_a_link_blip`
+- `durable_node::tests::an_armed_sweep_repeats_until_clean_or_out_of_budget`
 - `durable_node::tests::current_and_pure_shrink_still_apply_while_the_node_stays_in_the_set`
+- `durable_node::tests::linked_members_that_do_not_answer_are_what_the_sweep_waits_for`
 - `durable_node::tests::single_node_durable_store_bootstraps_and_serves`
+- `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
+- `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_plane::tests::a_learner_is_ready_under_the_scale_out_capability`
 - `durable_plane::tests::deliver_to_unregistered_peer_is_unreachable`
 - `durable_plane::tests::lease_group_ready_tracks_leadership_and_voter_membership`
@@ -524,6 +540,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::a_frozen_frame_with_a_lying_inner_length_is_rejected`
 - `peer::tests::an_origin_without_a_username_or_an_address_round_trips`
 - `peer::tests::an_oversized_frame_is_rejected_at_encode`
+- `peer::tests::incomplete_interest_is_appended_at_index_35_under_proto_16`
 - `peer::tests::paged_replica_read_frames_roundtrip_at_appended_indices`
 - `peer::tests::partial_frame_returns_none`
 - `peer::tests::proto_negotiation_picks_the_newest_common_version_or_rejects`
@@ -531,6 +548,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::queued_sampling_stamps_the_first_then_about_one_in_16_without_a_stride`
 - `peer::tests::roundtrips_all_variants`
 - `peer::tests::the_frozen_frames_encode_byte_for_byte_stably`
+- `peer::tests::the_lane_full_refusal_is_announced_at_proto_15_with_no_new_frame`
 - `peer::tests::the_message_event_frames_are_appended_and_announced_at_proto_13`
 - `peer::tests::the_reached_verdict_is_appended_and_announced_at_proto_11`
 - `peer::tests::the_rule_state_frames_are_appended_and_announced_at_proto_14`
@@ -547,6 +565,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::a_memo_hit_does_not_recompute_the_hrw_pass`
 - `placement::tests::a_narrower_replica_set_is_a_prefix_of_a_wider_one`
 - `placement::tests::a_new_replication_factor_reshapes_sets_and_keeps_owners`
+- `placement::tests::a_view_covers_the_roster_only_when_it_names_every_member_and_this_node`
 - `placement::tests::alive_and_suspect_are_eligible_dead_is_removed`
 - `placement::tests::alone_this_node_owns_everything`
 - `placement::tests::an_empty_durable_roster_is_not_a_membership_witness`
@@ -629,6 +648,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim::tests::a_fully_removed_member_is_readmitted_on_direct_contact_and_a_refutation_sticks`
 - `swim::tests::a_gracefully_left_node_is_readmitted_when_it_restarts`
 - `swim::tests::a_greeting_carries_only_our_own_claim_and_leaves_the_gossip_queue_alone`
+- `swim::tests::a_join_from_a_member_already_known_is_answered_with_one_datagram`
+- `swim::tests::a_join_reply_is_bounded_however_large_the_view`
+- `swim::tests::a_join_reply_names_every_member_of_a_view_within_its_bound`
 - `swim::tests::a_leave_an_unknown_member_and_the_1_2_rule_adopt_a_dead_at_once`
 - `swim::tests::a_leaving_node_does_not_refute_its_own_dead`
 - `swim::tests::a_member_pruned_without_a_greeting_is_confirmed_gone_at_the_prune`
@@ -646,6 +668,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim::tests::a_pruned_member_whose_greeting_goes_unanswered_is_confirmed_gone`
 - `swim::tests::a_receiver_learns_a_peers_gossiped_failure_domain`
 - `swim::tests::a_reflected_datagram_from_ourselves_is_ignored`
+- `swim::tests::a_relay_does_not_vouch_for_an_earlier_life_or_another_node`
 - `swim::tests::a_relay_poisoned_record_heals_on_first_direct_contact`
 - `swim::tests::a_relayed_dead_about_a_member_that_answers_is_not_adopted`
 - `swim::tests::a_relayed_dead_about_a_silent_member_is_adopted_when_its_probe_runs_out`
@@ -666,6 +689,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim::tests::a_tombstone_is_pruned_after_its_ttl_and_the_id_can_rejoin`
 - `swim::tests::address_change_at_higher_incarnation_is_adopted`
 - `swim::tests::an_ack_from_an_earlier_life_does_not_answer_the_last_probe`
+- `swim::tests::an_ordinary_probe_answered_by_an_earlier_life_is_not_answered`
 - `swim::tests::an_unacquainted_seed_is_re_greeted_until_it_answers`
 - `swim::tests::an_unlabelled_relay_does_not_erase_a_known_domain`
 - `swim::tests::an_unroutable_self_claim_cannot_overwrite_a_source_learned_address`
@@ -701,6 +725,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim::tests::the_probe_period_runs_from_when_a_round_was_due_not_from_a_late_tick`
 - `swim::tests::the_suspicion_window_grows_with_log_n_only_when_asked`
 - `swim::tests::with_the_v1_1_rule_a_rescued_probe_resets_the_regreet_count`
+- `swim::tests::without_the_whole_view_rule_a_join_draws_one_reply`
 - `swim_auth::first_contact_tests::a_rotated_signer_primes_every_destination_again`
 - `swim_auth::first_contact_tests::a_sequence_selects_the_sequenced_form_and_priming_applies_to_it_too`
 - `swim_auth::first_contact_tests::an_unprimed_destination_is_shown_the_certificate_once_more`
@@ -759,8 +784,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim_driver::tests::an_attested_domain_overrides_and_fills_the_self_claims`
 - `swim_driver::tests::an_unsigned_message_passes_through_unchanged`
 
-## `crates/mqtt-cluster/tests/durable_sim.rs` — 4 test(s)
+## `crates/mqtt-cluster/tests/durable_sim.rs` — 5 test(s)
 
+- `every_seed_of_a_sweep_draws_its_own_schedule`
 - `fencing_and_acked_durability_hold_across_seeded_takeover_schedules`
 - `lease_minting_is_monotonic_and_replay_is_deterministic`
 - `placement_agrees_across_observation_orders_and_disrupts_minimally`
@@ -806,13 +832,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `with_ticks_on_no_grid_a_cut_of_three_seconds_less_twice_the_latency_ends_in_no_dead`
 - `without_the_last_probe_a_short_cut_ends_in_a_false_dead`
 
-## `crates/mqtt-cluster/tests/swim_sim.rs` — 6 test(s)
+## `crates/mqtt-cluster/tests/swim_sim.rs` — 7 test(s)
 
 - `a_cluster_converges_under_a_lossy_reordering_network`
 - `a_gracefully_stopped_node_rejoins_after_a_restart_and_stays`
 - `a_healed_partition_reconverges`
 - `a_restarted_node_rejoins_and_stays_alive`
 - `a_stopped_node_is_detected_as_dead_by_every_survivor`
+- `every_seed_of_a_sweep_draws_its_own_schedule`
 - `the_simulation_is_reproducible_for_a_fixed_seed`
 
 ## `crates/mqtt-codec/src/lib.rs` — 62 test(s)
@@ -940,7 +967,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::the_whole_env_surface_overlays_without_collision`
 - `tests::warn_mode_boots_a_newer_config_and_reports_the_ignored_keys`
 
-## `crates/mqtt-core/src/lib.rs` — 66 test(s)
+## `crates/mqtt-core/src/lib.rs` — 69 test(s)
 
 - `filter_index::tests::a_copy_matches_as_the_original_and_changes_on_its_own`
 - `filter_index::tests::a_deep_filter_is_copied_without_recursion`
@@ -994,6 +1021,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::covers_plus_covers_single_levels_only`
 - `tests::covers_system_topics_excluded_from_leading_wildcards`
 - `tests::empty_levels_are_distinct_levels`
+- `tests::every_fast_map_and_set_gets_its_own_hash_keys`
 - `tests::every_valid_topic_name_is_also_a_valid_filter`
 - `tests::exact_match`
 - `tests::filter_relations_are_sound_and_complete_in_the_safe_direction`
@@ -1006,6 +1034,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::overlap_system_topics_excluded_from_leading_wildcards`
 - `tests::single_level_wildcard`
 - `tests::system_topics_excluded_from_leading_wildcards`
+- `tests::the_hash_key_probe_helper_do_not_run_directly`
+- `tests::the_hash_keys_are_drawn_when_the_process_starts`
 - `tests::the_reserved_tree_is_exactly_sys_and_below`
 - `tests::topic_name_validity_rejects_wildcards_and_emptiness`
 
@@ -1422,7 +1452,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `value::tests::json_strings_escape_as_jiffy_escapes_them`
 - `value::tests::numbers_compare_across_int_and_float`
 
-## `crates/mqtt-storage/src/lib.rs` — 95 test(s)
+## `crates/mqtt-storage/src/lib.rs` — 96 test(s)
 
 - `app_props::tests::converts_to_and_from_core_properties_losslessly`
 - `app_props::tests::encode_decode_roundtrips_and_fails_closed`
@@ -1509,6 +1539,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::enqueue_assigns_monotonic_offsets_and_replays`
 - `tests::indexed_matching_agrees_with_the_linear_reference`
 - `tests::pending_pages_through_the_log_in_offset_order`
+- `tests::pending_starts_after_the_gap_eviction_and_ack_leave`
 - `tests::qos2_dedup_and_packet_id_allocation`
 - `tests::reject_newest_keeps_oldest_and_drops_new`
 - `tests::remove_clears_session`
@@ -1567,7 +1598,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/bin/render_sample.rs` — 0 test(s)
 
 
-## `crates/mqttd-operator/src/lib.rs` — 37 test(s)
+## `crates/mqttd-operator/src/lib.rs` — 38 test(s)
 
 - `controller::tests::an_unknown_kind_has_no_gvk`
 - `controller::tests::every_rendered_kind_has_a_gvk`
@@ -1575,6 +1606,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `crd::tests::remediation_defaults_are_alert_only`
 - `crd::tests::the_chart_crd_is_the_same_bytes_as_the_generated_schema`
 - `crd::tests::the_committed_crd_matches_the_generated_schema`
+- `crd::tests::the_crd_declares_only_formats_the_api_server_knows`
 - `leader::tests::lease_timestamps_carry_microsecond_precision`
 - `observe::tests::a_healthy_cluster_is_ready_and_quiet`
 - `observe::tests::a_pod_without_an_identity_yet_does_not_split_the_verdict`
@@ -1610,7 +1642,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 957 test(s)
+## `crates/mqttd/src/lib.rs` — 1086 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -1677,13 +1709,21 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `atomic_file::tests::a_new_file_is_private_and_a_lost_group_loses_its_bits` — only when `cfg(unix)`
 - `atomic_file::tests::a_planted_file_at_a_guessable_name_is_never_written_through` — only when `cfg(unix)`
 - `atomic_file::tests::the_mode_is_kept_and_a_new_file_gets_the_one_asked_for` — only when `cfg(unix)`
+- `backpressure::tests::a_backlog_of_only_unlogged_entries_admits_one_logged_entry_past_the_bound`
+- `backpressure::tests::an_empty_backlog_admits_an_entry_with_an_offset_whatever_its_size`
 - `backpressure::tests::an_entry_larger_than_the_whole_byte_cap_is_kept_so_delivery_progresses`
+- `backpressure::tests::an_entry_the_log_holds_is_never_evicted`
+- `backpressure::tests::an_entry_without_an_offset_makes_room_only_from_entries_without_one`
+- `backpressure::tests::at_bound_means_the_smallest_next_entry_would_pass_a_bound`
+- `backpressure::tests::logged_count_stays_exact_across_every_mutator`
 - `backpressure::tests::message_bytes_counts_topic_payload_and_forwarded_properties`
 - `backpressure::tests::packet_bytes_matches_message_bytes_for_a_publish`
 - `backpressure::tests::the_byte_bound_evicts_before_the_count_bound`
 - `backpressure::tests::the_byte_counter_equals_a_recomputed_sum_after_every_mutation`
 - `backpressure::tests::the_count_bound_still_bites_when_it_is_the_tighter_one`
 - `backpressure::tests::the_default_limits_are_todays_hard_coded_bound`
+- `backpressure::tests::with_nothing_to_read_back_from_the_queue_still_drops_its_oldest`
+- `backup::tests::a_backups_cluster_ids_decide_the_restored_clusters_default_limits`
 - `backup::tests::a_duplicate_client_resolves_to_the_highest_token_whatever_the_file_order`
 - `backup::tests::a_newer_format_version_is_refused_naming_both_versions_and_the_writer_build`
 - `backup::tests::a_partial_restore_needs_the_explicit_opt_in_and_names_what_it_forfeits`
@@ -1824,6 +1864,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `health::tests::statusz_names_where_the_hub_loop_runs`
 - `health::tests::statusz_reports_identity_members_brownout_and_proto`
 - `health::tests::statusz_reports_the_derived_write_floor_and_its_source`
+- `health::tests::statusz_reports_the_limits_defaults_column_and_its_source`
 - `health::tests::statusz_reports_the_running_rules`
 - `health::tests::statusz_reports_the_store_self_measurement`
 - `health::tests::statusz_reports_write_elision_when_it_is_on`
@@ -1859,6 +1900,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::forwarding::pending_bounds::the_sweep_retransmits_only_overdue_forwards`
 - `hub::forwarding::zone_fwd_proofs::a_forward_unanswered_when_its_target_is_declared_dead_stays_owed_until_the_peer_answers`
 - `hub::forwarding::zone_fwd_proofs::a_hold_at_the_pending_table_bound_evicts_the_oldest_and_withholds_its_ack`
+- `hub::forwarding::zone_fwd_proofs::a_lane_full_refusal_is_said_as_failed_on_a_link_that_does_not_know_it`
 - `hub::forwarding::zone_fwd_proofs::a_link_to_a_peer_confirmed_gone_that_stays_up_is_dropped_after_the_countdown`
 - `hub::forwarding::zone_fwd_proofs::a_link_under_a_dead_verdict_takes_its_interest_with_it_until_the_verdict_is_withdrawn`
 - `hub::forwarding::zone_fwd_proofs::a_peer_confirmed_gone_while_linked_is_resolved_when_that_link_ends`
@@ -1965,6 +2007,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::a_forward_for_a_just_released_moved_session_is_not_answered_stored`
 - `hub::tests::a_forward_is_answered_only_when_its_hold_is_discharged`
 - `hub::tests::a_forward_that_matched_a_subscriber_is_answered_reached`
+- `hub::tests::a_forward_toward_a_misrouted_session_is_failed_but_still_reaches_this_nodes_other_targets`
 - `hub::tests::a_forwarded_publish_is_counted_received_and_then_accounted_nowhere`
 - `hub::tests::a_full_append_lane_withholds_the_publisher_and_reorders_nothing`
 - `hub::tests::a_group_with_no_committed_lease_is_never_rehomed`
@@ -2000,7 +2043,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::a_proto_6_peer_is_answered_with_the_boolean_and_a_proto_7_peer_with_the_verdict`
 - `hub::tests::a_pubcomp_for_a_staged_unsent_id_is_ignored`
 - `hub::tests::a_publish_already_stored_is_withheld_not_refused_when_a_later_pass_is_refused`
+- `hub::tests::a_publish_nobody_retries_still_goes_out_live_toward_a_misrouted_session`
 - `hub::tests::a_publish_owing_no_durability_is_still_acked_under_brownout`
+- `hub::tests::a_publish_toward_a_session_this_node_cannot_enqueue_for_reaches_nobody_until_it_can`
 - `hub::tests::a_qos0_delivery_during_a_replay_arrives_behind_the_queue`
 - `hub::tests::a_qos0_passthrough_completion_does_not_overtake_a_staged_record`
 - `hub::tests::a_qos0_send_behind_a_busy_lane_does_not_overtake_the_pending_qos1_delivery`
@@ -2017,6 +2062,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::a_rehomed_finite_expiry_session_reports_its_unpersisted_deadline`
 - `hub::tests::a_rehomed_session_is_not_closed_again_within_the_cooldown`
 - `hub::tests::a_relaxed_publish_acks_while_its_append_is_still_parked`
+- `hub::tests::a_relaxed_publish_toward_a_misrouted_session_is_not_predicted`
 - `hub::tests::a_remote_retained_commit_is_committed_by_the_owner`
 - `hub::tests::a_remote_retained_update_applies_monotonically_per_topic`
 - `hub::tests::a_reopened_cache_holding_a_value_the_cluster_cleared_drops_it`
@@ -2033,6 +2079,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::a_retained_replay_carries_the_remaining_expiry_interval`
 - `hub::tests::a_retained_sys_value_is_never_replayed`
 - `hub::tests::a_session_record_without_an_interval_keeps_todays_behaviour`
+- `hub::tests::a_session_that_arrives_misrouted_is_withheld_before_delivery`
 - `hub::tests::a_session_that_becomes_misplaced_by_attaching_is_rehomed`
 - `hub::tests::a_session_that_keeps_missing_the_window_is_written_directly`
 - `hub::tests::a_session_that_never_detached_expires_from_its_recorded_interval`
@@ -2103,9 +2150,11 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::cluster_shards::a_lost_link_is_lost_on_every_shard_and_what_was_owed_goes_out_on_the_next`
 - `hub::tests::cluster_shards::a_member_gone_on_another_shard_is_dealt_again_there`
 - `hub::tests::cluster_shards::a_peers_forward_is_answered_once_the_other_shard_has_stored_it`
+- `hub::tests::cluster_shards::a_peers_incomplete_snapshot_reaches_every_shard`
 - `hub::tests::cluster_shards::a_publish_on_another_shard_is_forwarded_and_its_answer_finds_that_shard`
 - `hub::tests::cluster_shards::a_publish_owed_to_a_peer_declared_dead_then_gone_is_held_then_resolved_on_its_shard`
 - `hub::tests::cluster_shards::a_value_retained_through_one_shard_is_replayed_on_the_other`
+- `hub::tests::cluster_shards::shard_0_advertises_complete_only_over_partitions_that_say_so`
 - `hub::tests::cluster_shards::shard_0_commits_every_retained_mutation_one_at_a_time`
 - `hub::tests::cluster_shards::the_nodes_interest_is_gossiped_from_shard_0_with_every_shards_filters`
 - `hub::tests::cluster_shards::the_sessions_gauge_counts_every_shard`
@@ -2120,9 +2169,15 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::elision_costs_nothing_when_the_subscriber_is_offline`
 - `hub::tests::elision_is_faster_than_writing_first_when_the_subscriber_keeps_up`
 - `hub::tests::elision_late_ack::late_pubacks_into_a_shared_group_lose_nothing_a_publisher_was_acked_for`
+- `hub::tests::elision_reattach::a_fallback_write_landing_during_a_reattach_is_not_replayed_as_a_new_message`
 - `hub::tests::evicting_a_v311_client_closes_without_a_disconnect_packet`
 - `hub::tests::eviction_disconnects_the_target_and_leaves_others_undisturbed`
 - `hub::tests::expired_queued_message_is_dropped_at_replay`
+- `hub::tests::expiry_reattach::a_detach_during_an_attach_in_flight_arms_the_clock_until_the_attach_lands`
+- `hub::tests::expiry_reattach::a_detach_that_lands_during_the_next_attach_does_not_expire_the_resumed_session`
+- `hub::tests::expiry_reattach::a_refused_connect_does_not_cancel_the_sessions_expiry`
+- `hub::tests::expiry_reattach::a_taken_over_connections_disconnect_cannot_revise_the_session`
+- `hub::tests::expiry_reattach::the_sweep_never_expires_a_connected_session`
 - `hub::tests::fan_out_waits_for_the_slowest_session_and_backs_off_with_it`
 - `hub::tests::flow_control_backlog_is_bounded_drop_oldest`
 - `hub::tests::flush_waits_for_every_publish_sent_before_it`
@@ -2203,12 +2258,37 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::queued_message_survives_while_its_interval_remains`
 - `hub::tests::quota_backlog_spills_to_store_on_persistent_detach`
 - `hub::tests::rap_does_not_invent_a_retain_flag_for_a_plain_publish`
+- `hub::tests::read_back::a_clean_start_takeover_ends_the_read_back_cursor`
+- `hub::tests::read_back::a_connection_lost_while_reading_back_loses_nothing`
+- `hub::tests::read_back::a_persistent_subscriber_past_its_backlog_bound_reads_back_from_its_log`
+- `hub::tests::read_back::a_read_back_caps_truncation_below_the_entry_left_in_the_log`
+- `hub::tests::read_back::a_read_back_page_is_sized_to_the_window`
+- `hub::tests::read_back::a_replay_page_wider_than_the_backlog_bound_loses_nothing`
+- `hub::tests::read_back::a_resume_replay_cut_by_the_bound_sheds_live_qos0`
+- `hub::tests::read_back::a_smaller_entry_after_a_refused_one_waits_behind_it`
+- `hub::tests::read_back::a_store_rejected_delivery_is_not_sent_ahead_of_the_unread_log`
+- `hub::tests::read_back::a_takeover_without_detach_does_not_send_the_old_backlog_twice`
+- `hub::tests::read_back::an_orphaned_qos2_identity_does_not_stall_a_cut_replay`
+- `hub::tests::read_back::an_unanswerable_refusal_is_not_sent_ahead_of_the_unread_log`
+- `hub::tests::read_back::an_unanswerable_refusal_queued_before_a_read_back_starts_is_not_sent_ahead_of_it`
+- `hub::tests::read_back::live_traffic_after_a_read_back_starts_waits_behind_it`
+- `hub::tests::read_back::past_the_queue_cap_the_log_drops_its_oldest_and_the_read_back_reads_past_the_gap`
+- `hub::tests::read_back::qos0_during_a_read_back_is_not_written_and_never_evicts_queued_qos1`
+- `hub::tests::read_back::the_byte_bound_on_a_durable_session_reads_back_instead_of_shedding`
+- `hub::tests::read_back::with_read_back_off_a_persistent_session_still_drops_its_oldest`
 - `hub::tests::receive_maximum_holds_excess_until_acked`
 - `hub::tests::received_retained_snapshot_replays_on_subscribe`
 - `hub::tests::recovery_wait_does_not_block_the_hub_loop`
 - `hub::tests::remote_group_index::remote_group_index_keeps_hot_and_cold_candidate_order_and_qos`
 - `hub::tests::remote_group_index::remote_group_index_rebuilds_on_replacement_disconnect_and_death`
 - `hub::tests::remote_group_index::remote_group_index_skips_only_the_exact_local_group_and_filter`
+- `hub::tests::replay_dup::a_lease_moving_in_another_group_leaves_an_offline_entry_a_first_attempt`
+- `hub::tests::replay_dup::a_queued_entry_a_hub_with_no_memory_of_it_replays_carries_dup`
+- `hub::tests::replay_dup::a_resume_after_the_sessions_group_was_assigned_again_marks_what_the_hub_cannot_vouch_for`
+- `hub::tests::replay_dup::a_takeover_re_delivery_the_hub_appends_carries_dup`
+- `hub::tests::replay_dup::after_that_replay_the_hubs_own_live_delivery_is_a_first_attempt`
+- `hub::tests::replay_dup::an_entry_a_new_hub_left_in_its_backlog_still_carries_dup_after_a_detach`
+- `hub::tests::replay_dup::an_entry_the_same_hub_queued_offline_replays_as_a_first_attempt`
 - `hub::tests::replayed_message_forwards_remaining_expiry_interval`
 - `hub::tests::retain_as_published_preserves_the_retain_flag_only_for_rap_subscribers`
 - `hub::tests::retain_handling_controls_the_replay_at_subscribe`
@@ -2236,7 +2316,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::settle_gate::a_forward_matched_during_an_open_takeover_waits_for_the_scan_and_covers_the_moved_session`
 - `hub::tests::settle_gate::a_held_ack_retires_on_the_sweep_when_the_window_closes_without_a_scan`
 - `hub::tests::settle_gate::a_held_publish_is_re_delivered_to_a_materialised_session_once_not_per_pass`
+- `hub::tests::settle_gate::a_legacy_snapshot_still_settles_the_mesh`
 - `hub::tests::settle_gate::a_new_persistent_session_created_after_a_held_publish_is_not_handed_it`
+- `hub::tests::settle_gate::a_persistent_session_born_after_a_held_forward_is_not_handed_it_when_the_scan_lands`
+- `hub::tests::settle_gate::a_persistent_session_born_after_a_held_publish_is_not_handed_it_once_it_reconnects_or_leaves`
 - `hub::tests::settle_gate::a_proto_11_peer_gets_the_untagged_forward_and_an_untagged_replay_still_delivers`
 - `hub::tests::settle_gate::a_rerouted_forward_skips_a_session_that_already_holds_the_publish`
 - `hub::tests::settle_gate::a_scan_in_flight_before_the_hold_does_not_release_it`
@@ -2250,6 +2333,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::settle_gate::an_early_acked_publish_still_replays_to_a_session_the_scan_materialises`
 - `hub::tests::settle_gate::an_entry_whose_ack_is_still_held_is_never_retired`
 - `hub::tests::settle_gate::an_incomplete_scan_is_retried_on_a_node_with_no_durable_plane`
+- `hub::tests::settle_gate::an_incomplete_snapshot_routes_live_interest_but_holds_a_zero_match_ack`
 - `hub::tests::settle_gate::an_unsettled_view_releases_the_ack_of_a_publish_that_reached_a_subscriber`
 - `hub::tests::settle_gate::leaving_the_settle_window_answers_a_restore_shaped_entry`
 - `hub::tests::settle_gate::no_periodic_inherited_scan_runs_without_a_durable_plane`
@@ -2273,15 +2357,20 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::sharded::the_session_quota_counts_every_shard`
 - `hub::tests::share_obligations::a_drain_gated_share_delivery_behind_a_lost_link_does_not_hold_the_drain`
 - `hub::tests::share_obligations::a_drain_gated_share_delivery_with_nobody_to_hand_it_to_is_dropped_and_counted`
+- `hub::tests::share_obligations::a_lane_full_refusal_moves_only_a_share_delivery_and_is_never_said_to_a_publisher`
 - `hub::tests::share_obligations::a_node_whose_view_is_unsettled_does_not_call_a_share_member_gone`
 - `hub::tests::share_obligations::a_peer_silent_for_a_sweep_interval_is_sent_its_ordinary_forwards_oldest_first`
 - `hub::tests::share_obligations::a_publish_made_before_the_peer_announces_on_a_new_link_goes_out_behind_what_was_held`
+- `hub::tests::share_obligations::a_share_delivery_every_member_refused_for_a_full_lane_fails_closed_and_is_counted_once`
 - `hub::tests::share_obligations::a_share_delivery_follows_a_consumer_that_reconnected_through_another_node`
 - `hub::tests::share_obligations::a_share_delivery_held_for_a_member_that_left_during_the_outage_is_placed_again`
+- `hub::tests::share_obligations::a_share_delivery_is_offered_to_at_most_eight_members_when_lanes_refuse_it`
 - `hub::tests::share_obligations::a_share_delivery_is_withheld_when_the_only_members_left_already_refused_it`
 - `hub::tests::share_obligations::a_share_delivery_made_before_the_peers_membership_arrives_goes_out_behind_what_was_held`
 - `hub::tests::share_obligations::a_share_delivery_moves_to_a_member_on_a_kept_node_when_its_own_nodes_hold_runs_out`
 - `hub::tests::share_obligations::a_share_delivery_refused_because_its_member_is_gone_is_placed_with_another_member`
+- `hub::tests::share_obligations::a_share_delivery_refused_for_a_full_lane_is_moved_to_another_member`
+- `hub::tests::share_obligations::a_share_delivery_refused_for_a_full_lane_is_not_held_for_a_member_out_of_reach`
 - `hub::tests::share_obligations::a_share_delivery_the_peer_was_sent_is_left_for_it_to_answer_when_it_can`
 - `hub::tests::share_obligations::a_share_delivery_whose_group_has_nobody_left_is_acknowledged`
 - `hub::tests::share_obligations::a_share_delivery_whose_member_is_gone_is_held_for_a_member_out_of_reach`
@@ -2289,7 +2378,29 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::share_obligations::a_shared_delivery_for_a_member_that_is_not_here_is_refused_not_answered_stored`
 - `hub::tests::share_obligations::a_shared_delivery_for_a_member_whose_connection_has_ended_is_refused`
 - `hub::tests::share_obligations::a_snapshot_from_a_replaced_link_does_not_open_the_new_one`
+- `hub::tests::share_obligations::durable_a_held_share_delivery_keeps_the_publish_unanswered_when_its_other_forwards_land`
+- `hub::tests::share_obligations::durable_a_share_group_emptied_at_confirmation_is_delivered_where_its_member_moved`
+- `hub::tests::share_obligations::durable_a_share_group_emptied_when_its_nodes_hold_ran_out_waits_for_the_new_owner`
+- `hub::tests::share_obligations::durable_a_share_group_still_empty_when_the_countdown_ends_is_acknowledged_and_counted`
 - `hub::tests::share_obligations::what_is_first_owed_at_the_heal_goes_out_in_publish_order_too`
+- `hub::tests::shared_behind::a_behind_member_keeps_its_turns_when_the_other_member_is_offline`
+- `hub::tests::shared_behind::a_behind_member_that_would_shed_a_qos0_delivery_passes_it_to_another_node`
+- `hub::tests::shared_behind::a_behind_members_turn_skips_every_member_that_is_behind`
+- `hub::tests::shared_behind::a_clean_member_at_its_backlog_bound_is_behind_and_the_rotation_goes_on`
+- `hub::tests::shared_behind::a_delivery_a_peer_refused_moves_to_a_member_that_keeps_up_not_one_behind`
+- `hub::tests::shared_behind::a_member_holding_a_thousand_unacknowledged_messages_passes_its_turns`
+- `hub::tests::shared_behind::a_member_reading_back_is_behind_though_its_backlog_has_room_for_a_small_message`
+- `hub::tests::shared_behind::a_member_reading_back_its_log_passes_its_turns_to_one_that_can_send_now`
+- `hub::tests::shared_behind::a_member_whose_backlog_fills_passes_its_turns_before_it_reads_back`
+- `hub::tests::shared_behind::a_member_with_a_small_window_is_behind_once_its_backlog_makes_up_the_thousand`
+- `hub::tests::shared_behind::a_refused_delivery_stays_with_a_behind_member_rather_than_queue_at_an_offline_one`
+- `hub::tests::shared_behind::members_that_keep_up_share_the_turns_of_members_behind_evenly`
+- `hub::tests::shared_behind::under_brownout_a_turn_passed_to_a_member_owed_an_append_is_refused_before_any_delivery`
+- `hub::tests::shared_behind::under_prefer_local_a_behind_member_keeps_its_turns_rather_than_send_them_to_a_peer`
+- `hub::tests::shared_behind::under_prefer_local_a_refused_delivery_goes_to_a_behind_member_here_not_another_node`
+- `hub::tests::shared_behind::when_every_member_is_behind_the_rotation_goes_on_and_loses_nothing`
+- `hub::tests::shared_behind::with_a_fractional_bias_a_behind_member_passes_exactly_the_other_nodes_share`
+- `hub::tests::shared_behind::without_prefer_local_a_behind_members_turns_go_to_a_member_on_another_node`
 - `hub::tests::shared_capacity::controls::qos0_shared_capacity_includes_application_properties`
 - `hub::tests::shared_capacity::controls::qos0_shared_does_not_escape_into_another_group_or_a_down_link`
 - `hub::tests::shared_capacity::controls::qos0_shared_rechecks_capacity_between_matching_groups`
@@ -2298,10 +2409,41 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::shared_capacity::qos0_shared_pressure_can_escape_locality_and_rotates_remote_members`
 - `hub::tests::shared_capacity::qos0_shared_uses_spare_local_capacity_at_both_outbound_bounds`
 - `hub::tests::shared_delivery_prefers_online_over_offline_member`
+- `hub::tests::shared_failing::a_clean_session_keeps_its_turns_though_its_ids_lane_is_marked`
+- `hub::tests::shared_failing::a_delivery_a_peer_dealt_to_a_failing_member_is_appended_and_answered_failed`
+- `hub::tests::shared_failing::a_delivery_refused_for_a_full_lane_goes_to_a_failing_member_when_nobody_else_can_take_it`
+- `hub::tests::shared_failing::a_delivery_refused_for_a_full_lane_passes_over_a_failing_member_for_a_sound_one`
+- `hub::tests::shared_failing::a_failed_qos2_id_record_marks_a_share_member_as_failing`
+- `hub::tests::shared_failing::a_failing_mark_ends_on_a_lane_that_other_work_keeps_busy`
+- `hub::tests::shared_failing::a_failing_members_turn_goes_to_a_member_that_is_behind_rather_than_fail_the_publish`
+- `hub::tests::shared_failing::a_failing_share_member_takes_its_turns_again_when_the_hold_ends`
+- `hub::tests::shared_failing::a_full_lane_passes_its_turn_to_a_failing_member_and_the_store_answers`
+- `hub::tests::shared_failing::a_group_with_nobody_online_is_still_dealt_to_a_member_whose_appends_fail`
+- `hub::tests::shared_failing::a_marked_member_granted_qos0_keeps_its_turns_for_a_qos1_publish`
+- `hub::tests::shared_failing::a_qos0_message_behind_a_failed_append_leaves_the_mark_in_place`
+- `hub::tests::shared_failing::a_qos0_publish_is_still_dealt_to_a_member_whose_appends_are_failing`
+- `hub::tests::shared_failing::a_queue_cap_rejection_ends_a_members_failing_mark`
+- `hub::tests::shared_failing::a_replay_already_held_by_the_session_leaves_the_mark_in_place`
+- `hub::tests::shared_failing::a_share_delivery_a_peer_refused_reaches_a_marked_member_whose_store_has_recovered`
+- `hub::tests::shared_failing::a_share_group_whose_every_member_is_failing_still_sends_each_publish_to_the_store`
+- `hub::tests::shared_failing::a_share_member_whose_append_failed_passes_its_turns_to_one_whose_appends_land`
+- `hub::tests::shared_failing::a_stored_append_ends_a_members_failing_mark_without_waiting_for_the_hold`
+- `hub::tests::shared_failing::past_the_hold_a_member_whose_appends_still_fail_is_dealt_one_probe_a_hold`
+- `hub::tests::shared_failing::past_the_hold_a_member_whose_writes_stall_is_dealt_one_probe_at_a_time`
+- `hub::tests::shared_failing::re_selection_does_not_pass_a_marked_member_over_for_one_whose_node_has_no_link`
+- `hub::tests::shared_failing::re_selection_does_not_pass_a_marked_online_member_over_for_an_offline_one`
+- `hub::tests::shared_failing::re_selection_keeps_a_marked_member_that_owes_no_append_among_its_candidates`
+- `hub::tests::shared_failing::under_brownout_a_marked_member_granted_qos0_is_still_dealt_its_turn`
+- `hub::tests::shared_failing::until_the_store_first_answers_every_turn_of_a_stalled_failing_member_fails`
+- `hub::tests::shared_lanes::a_burst_a_peer_deals_to_a_stalled_member_is_taken_by_the_groups_other_member`
+- `hub::tests::shared_lanes::a_member_that_is_gone_is_called_gone_though_its_lane_is_still_full`
+- `hub::tests::shared_lanes::a_peer_refusing_for_a_full_lane_moves_the_delivery_to_the_member_here_with_room`
 - `hub::tests::shared_lanes::a_qos0_share_delivery_passes_over_a_member_whose_append_lane_is_full`
+- `hub::tests::shared_lanes::a_share_delivery_a_peer_dealt_to_a_member_whose_lane_is_full_is_refused_and_not_counted`
 - `hub::tests::shared_lanes::a_share_delivery_a_peer_refused_is_not_moved_onto_a_member_whose_lane_is_full`
 - `hub::tests::shared_lanes::a_share_group_whose_every_member_lane_is_full_still_fails_the_publish_closed`
 - `hub::tests::shared_lanes::a_share_member_whose_append_lane_is_full_passes_its_turn_to_one_with_room`
+- `hub::tests::shared_lanes::over_a_link_below_proto_15_a_full_lane_still_fails_the_publish_closed`
 - `hub::tests::shared_message_queues_for_offline_persistent_member`
 - `hub::tests::shared_selection_order_is_stable_across_two_peers`
 - `hub::tests::shared_selection_round_robins_local_and_remote_member`
@@ -2343,11 +2485,15 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::two_publishes_to_one_offline_subscriber_append_in_arrival_order`
 - `hub::tests::unreadable_session::a_failed_enumeration_is_never_quarantined`
 - `hub::tests::unreadable_session::a_held_ack_is_released_once_the_stuck_session_reads_again`
+- `hub::tests::unreadable_session::a_later_incomplete_scan_turns_the_snapshot_incomplete_again`
 - `hub::tests::unreadable_session::a_publish_to_a_known_subscription_of_a_quarantined_session_is_not_acked`
 - `hub::tests::unreadable_session::a_quarantine_is_lifted_once_the_session_reads_again`
 - `hub::tests::unreadable_session::a_stuck_session_does_not_hold_the_ack_of_a_publish_no_session_matches`
 - `hub::tests::unreadable_session::a_stuck_session_does_not_hold_the_ack_of_a_publish_that_reached_a_live_subscriber`
 - `hub::tests::unreadable_session::a_truncated_unread_list_never_counts_as_complete`
+- `hub::tests::unreadable_session::quarantine_turns_the_snapshot_complete_before_the_valve`
+- `hub::tests::unreadable_session::the_backstop_snapshot_of_an_incomplete_scan_is_incomplete_only_on_a_proto_16_link`
+- `hub::tests::unreadable_session::the_valve_ends_an_incomplete_snapshot_quarantine_cannot_decide`
 - `hub::tests::while_draining_a_rule_derived_forward_holds_the_barrier_until_the_peer_answers`
 - `hub::tests::without_no_local_a_publisher_receives_its_own_delivery`
 - `hub::yield_rule::a_deep_queue_yields_less_often_and_zero_turns_the_rule_off`
@@ -2356,6 +2502,18 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `ingress::tests::credit_is_returned_when_the_permit_drops_and_the_cap_bounds_one_connection`
 - `ingress::tests::peer_credit_draws_on_the_pool_alone_and_counts_what_it_sheds`
 - `ingress::tests::the_pool_follows_the_config_then_the_watermark_then_the_default`
+- `limit_defaults::tests::a_cluster_id_records_1_4_only_by_a_version_suffix_of_1_4_or_later`
+- `limit_defaults::tests::a_founder_records_1_4_only_for_an_empty_data_directory_or_when_told`
+- `limit_defaults::tests::a_pending_node_takes_the_column_of_the_id_it_adopts_once`
+- `limit_defaults::tests::a_zero_watermark_is_refused_where_it_would_run`
+- `limit_defaults::tests::backlog_overflow_defaults_per_store_arm_and_an_explicit_value_wins`
+- `limit_defaults::tests::every_column_resolves_to_todays_limits_in_every_mode`
+- `limit_defaults::tests::install_state_counts_store_files_and_the_node_stamp_only`
+- `limit_defaults::tests::only_a_setting_that_differs_from_the_id_disagrees`
+- `limit_defaults::tests::queue_limits_read_overflow_policy_from_config`
+- `limit_defaults::tests::store_mode_follows_the_start_hub_arm`
+- `limit_defaults::tests::subscriber_limits_from_config_maps_every_knob`
+- `limit_defaults::tests::the_setting_wins_then_the_cluster_id_else_pending`
 - `log_filter::tests::a_newer_override_is_not_ended_by_the_older_timer`
 - `log_filter::tests::an_override_applies_then_expires_back_to_the_base`
 - `log_filter::tests::audit_directives_are_recognized`
@@ -2379,9 +2537,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::a_missed_try_is_retried_in_the_end_window`
 - `peer::tests::a_mover_plans_from_the_link_and_from_its_own_renewals`
 - `peer::tests::a_peer_held_dead_is_redialed_with_a_growing_delay_until_the_verdict_is_withdrawn`
+- `peer::tests::a_peer_socket_carries_the_keepalive_and_user_timeout_it_is_given`
 - `peer::tests::a_peer_that_accepts_and_never_speaks_does_not_wedge_the_dialer`
 - `peer::tests::a_renewal_is_acted_on_within_half_the_room_left_capped`
 - `peer::tests::an_alive_that_arrives_during_an_attempt_after_confirmation_is_not_lost`
+- `peer::tests::an_incomplete_interest_frame_reaches_the_hub_marked_incomplete`
+- `peer::tests::both_ends_of_a_peer_link_probe_it_when_it_falls_quiet` — only when `cfg(target_os = "linux")`
 - `peer::tests::control_frames_jump_the_bulk_queue`
 - `peer::tests::peer_qos0_is_shed_when_the_pool_is_full_and_nothing_else_is`
 - `peer::tests::rule_state_is_applied_by_the_link_and_enters_no_hub_lane`
@@ -2570,7 +2731,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tls_expiry::tests::the_log_warns_past_the_threshold_and_errors_at_expiry_at_a_bounded_rate`
 - `tls_expiry::tests::what_is_loaded_follows_the_listeners_and_the_admin_paths_follow_the_live_config`
 
-## `crates/mqttd/src/main.rs` — 26 test(s)
+## `crates/mqttd/src/main.rs` — 25 test(s)
 
 - `runtime_workers_tests::a_sysfs_cpu_list_names_its_cpus`
 - `runtime_workers_tests::an_explicit_count_wins_as_given`
@@ -2587,10 +2748,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `tests::every_flag_the_code_compares_is_in_the_known_set`
 - `tests::fd_exhaustion_pauses_so_the_listener_can_recover_instead_of_spinning`
 - `tests::positive_cap_rejects_zero_and_converts`
-- `tests::queue_limits_read_overflow_policy_from_config`
 - `tests::requires_restart_masks_the_live_swappable_fields`
 - `tests::runtime_precheck_rejects_what_startup_would_reject`
-- `tests::subscriber_limits_from_config_maps_every_knob`
+- `tests::subscriber_bounds_pass_the_reload_gate_and_require_a_restart`
 - `tests::the_config_and_the_authenticator_agree_on_identity_source_spellings`
 - `tests::the_peer_bus_tls_material_is_file_watched`
 - `tests::the_rules_file_is_file_watched`
@@ -2685,13 +2845,21 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `mtls_identity_is_accepted_even_without_anonymous`
 - `password_credentials_are_rejected_with_bad_credentials`
 
+## `crates/mqttd/tests/backlog_overflow_proc.rs` — 4 test(s)
+
+- `a_data_directory_drops_its_oldest_when_configured`
+- `a_data_directory_reads_back_by_default`
+- `the_in_memory_store_drops_its_oldest_by_default`
+- `the_in_memory_store_reads_back_when_configured`
+
 ## `crates/mqttd/tests/backup_bench.rs` — 1 test(s)
 
 - `export_and_restore_wall_clock_at_stated_fixtures` — `#[ignore]`d
 
-## `crates/mqttd/tests/backup_restore.rs` — 8 test(s)
+## `crates/mqttd/tests/backup_restore.rs` — 9 test(s)
 
 - `a_live_cluster_export_restores_sessions_retained_and_acked_facts`
+- `a_restore_founds_the_backed_up_clusters_default_limits_and_refuses_a_stale_id`
 - `a_restore_whose_format_stamp_does_not_match_refuses_and_the_node_does_not_start`
 - `a_restored_node_restarts_with_its_own_unchanged_environment`
 - `cleanup::partially_constructed_cluster_is_reaped_when_setup_panics`
@@ -2764,11 +2932,13 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `retained_message_replicates_across_nodes`
 - `shared_subscription_delivers_once_cluster_wide`
 
-## `crates/mqttd/tests/cluster_proc.rs` — 8 test(s)
+## `crates/mqttd/tests/cluster_proc.rs` — 10 test(s)
 
 - `a_disk_bound_crash_mid_write_loses_no_acked_fact`
 - `a_durable_publish_feeds_every_stage_histogram`
 - `a_kill_of_the_owner_with_deliveries_held_loses_no_acked_message`
+- `every_seed_of_a_sweep_draws_its_own_schedule`
+- `joiners_apply_the_default_limits_their_founders_id_records`
 - `peer_link_work_counters_are_exported_per_link`
 - `rapid_kill_restart_flapping_loses_no_acked_fact`
 - `spawned_node_ports_come_from_outside_the_ephemeral_range`
@@ -2779,17 +2949,19 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 
 - `a_soak_under_sustained_load_shows_no_drift` — `#[ignore]`d
 
-## `crates/mqttd/tests/cluster_stress.rs` — 16 test(s)
+## `crates/mqttd/tests/cluster_stress.rs` — 18 test(s)
 
 - `a_browned_out_session_owner_refuses_the_publisher_rather_than_owing_a_lost_message`
 - `a_cross_node_shared_subscriber_is_never_bypassed_by_an_ack`
 - `a_decommissioned_nodes_departure_loses_nothing`
 - `a_fleet_scale_grow_and_shrink_soak_loses_no_acked_fact`
 - `a_full_cluster_stop_start_recovers_every_acked_fact`
+- `a_join_while_a_share_members_appends_are_stalled_sheds_no_delivery`
 - `a_takeover_with_a_live_subscriber_still_delivers_to_the_moved_session`
 - `a_v5_publisher_on_a_healthy_node_is_told_0x97_when_the_session_owning_peer_refuses`
 - `another_tests_cluster_greeting_a_recycled_seed_address_is_not_admitted`
 - `cost_reduction_five_to_three_via_two_decommissions`
+- `every_seed_of_a_sweep_draws_its_own_schedule`
 - `growing_one_node_to_three_back_fills_and_survives_the_founder`
 - `growing_three_to_five_zone_spread_survives_losing_two_originals`
 - `growth_migrates_moved_sessions_eagerly_and_acks_stay_honest`
@@ -2914,6 +3086,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `pinging_client_stays_connected_past_keepalive`
 - `session_takeover_publishes_will`
 - `zero_keepalive_is_never_idle_disconnected`
+
+## `crates/mqttd/tests/limit_defaults_proc.rs` — 5 test(s)
+
+- `a_stamped_data_directory_without_an_id_mints_a_1_3_id`
+- `an_empty_data_directory_founds_a_1_4_cluster_and_keeps_it_across_a_restart`
+- `an_upgraded_data_directory_keeps_the_1_3_defaults_and_its_id`
+- `the_setting_overrides_an_existing_id_without_rewriting_it`
+- `without_a_data_directory_the_setting_decides_and_the_id_follows_it`
 
 ## `crates/mqttd/tests/loadgen.rs` — 11 test(s)
 

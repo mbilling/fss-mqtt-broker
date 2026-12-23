@@ -101,6 +101,24 @@ the pre-drop gauge. `refuse_pending` additionally may not *speak* a refusal whil
 racing a peer refusal against its own in-flight append loses the actionable `0x97`;
 a false refusal would be a defect, a withhold is not).
 
+**Amended (2026-12-13, issue #1219).** "Not `Refused`" is about what a publisher is told,
+and stands. A `$share` delivery a peer dealt names one member, so on the member's node
+no sibling append can have stored it. Over a link at peer protocol 15 that node refuses
+such a delivery to the *peer*, before submit (code 4, ADR 0087 D7), and counts nothing;
+the peer places it with another member (ADR 0015). The publisher still hears an
+acknowledgement or nothing. The count is made where the delivery was dealt, once, when
+no member took it.
+
+**Amended (2026-12-13, issue #1219): a lane remembers a failed write.** The lane holds
+one more on-loop fact: how many sweeps are left of the mark a failed append or record
+started (30, of which the first six are a hold; cleared by a write the store accepts,
+stored or rejected by the queue cap, and left by a read or a passthrough). Only the
+`$share` deal reads it, with `outstanding`, to choose among a group's members before
+anything is enqueued (ADR 0015). The worker still retries nothing and decides nothing,
+`LaneOutcome` is unchanged, and admission at submit is unchanged: a delivery with
+nowhere else to go is submitted and the store answers. An idle lane is reaped once its
+mark has run out: up to 30 sweeps after a failure, 29 later than before.
+
 ### 5. Order guards beyond the lane
 
 Any append-free send to a client whose lane has jobs in flight is routed through the
