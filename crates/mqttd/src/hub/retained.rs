@@ -141,6 +141,20 @@ pub(super) fn chunk_retained(
     chunks
 }
 
+/// `topic`'s committed record, or `None` if it has none or cannot be read here.
+async fn read_authority(
+    durable: &dyn mqtt_storage::retained_log::DurableRetained,
+    topic: &str,
+) -> Option<mqtt_storage::retained_log::RetainedEntry> {
+    match durable.get(topic).await {
+        Ok(entry) => entry,
+        Err(e) => {
+            debug!(topic = %topic, error = %e, "durable retained authority lookup failed");
+            None
+        }
+    }
+}
+
 impl Hub {
     /// Whether storing a retained value for `topic` would GROW the retained set
     /// beyond the quota (ADR 0041 T4). Overwrites (topic already retained) never
@@ -333,6 +347,9 @@ impl Hub {
         // its committed token, re-adopting it locally first: the record may also be
         // NEWER than the reopened cache (a crash between the commit and the owner's
         // own cache apply), and re-adopting keeps cache, fence and export agreeing.
+        let mut log = self
+            .read_unheld_from_authority(retained.iter().map(|m| m.topic.as_str()))
+            .await;
         let mut entries: Vec<RetainedWireEntry> = Vec::new();
         for m in retained {
             let held = self.retained_tokens.get(&m.topic).copied();
@@ -346,21 +363,11 @@ impl Hub {
                     offset,
                     expires_at: m.expires_at,
                 },
-                None => match self.durable_retained_authority(&m.topic).await {
+                None => match log.remove(&m.topic).flatten() {
                     Some(authority) => {
                         // The same idempotent apply as a fan-out: store first,
                         // token after (an empty payload is the committed clear).
-                        let payload = Bytes::from(authority.payload.clone());
-                        let app = AppProperties::from(authority.props.clone());
-                        self.apply_retained_update(
-                            &m.topic,
-                            &payload,
-                            authority.qos,
-                            &app,
-                            authority.token(),
-                            authority.expires_at,
-                        )
-                        .await;
+                        self.adopt_retained_record(&m.topic, &authority).await;
                         RetainedWireEntry {
                             props: authority.props,
                             topic: m.topic,
@@ -458,6 +465,9 @@ impl Hub {
             Err(_) => return,
         };
         let durable = self.durable_retained.is_some();
+        let log = self
+            .read_unheld_from_authority(messages.iter().map(|e| e.topic.as_str()))
+            .await;
         let (mut filled, mut diverged, mut applied_diverged, mut kept) = (0u64, 0u64, 0u64, 0u64);
         for entry in messages {
             let RetainedWireEntry {
@@ -490,7 +500,13 @@ impl Hub {
             if durable {
                 let token = (epoch, offset);
                 if !self
-                    .snapshot_entry_applies(&topic, token, held_value.is_some(), payload.is_empty())
+                    .snapshot_entry_applies(
+                        &topic,
+                        token,
+                        held_value.is_some(),
+                        payload.is_empty(),
+                        log.get(&topic).and_then(Option::as_ref),
+                    )
                     .await
                 {
                     if value_differs {
@@ -525,7 +541,7 @@ impl Hub {
             let topic_key = message.topic.clone();
             self.retained_may_expire |= message.expires_at.is_some();
             let tombstone = message.payload.is_empty();
-            if self.retained.set(&message).await.is_ok() {
+            if self.cache_retained(&message).await.is_ok() {
                 if let Some(token) = pending_token {
                     self.hold_retained_token(topic_key, token, tombstone);
                 }
@@ -604,37 +620,31 @@ impl Hub {
     ///   another node): a committed token beats nothing. Treating unreadable as
     ///   repairable keeps the topic healable — the same principle as not recording a
     ///   token on a failed write.
-    pub(super) async fn snapshot_entry_applies(
+    ///
+    /// `authority` is the topic's committed record, read by the caller for the whole
+    /// snapshot at once; `None` covers "no record" and "not readable here" alike.
+    async fn snapshot_entry_applies(
         &mut self,
         topic: &str,
         token: (u64, u64),
         value_held: bool,
         payload_is_empty: bool,
+        authority: Option<&mqtt_storage::retained_log::RetainedEntry>,
     ) -> bool {
         if token == (0, 0) {
             return !value_held
                 && !payload_is_empty
                 && !self.retained_tokens.contains_key(topic)
-                && self.durable_retained_authority(topic).await.is_none();
+                && authority.is_none();
         }
         if let Some(applied) = self.retained_tokens.get(topic).copied() {
             return token > applied;
         }
-        let Some(authority) = self.durable_retained_authority(topic).await else {
+        let Some(authority) = authority else {
             return true;
         };
         if token < authority.token() {
-            let repair = Bytes::from(authority.payload.clone());
-            let app = AppProperties::from(authority.props.clone());
-            self.apply_retained_update(
-                topic,
-                &repair,
-                authority.qos,
-                &app,
-                authority.token(),
-                authority.expires_at,
-            )
-            .await;
+            self.adopt_retained_record(topic, authority).await;
             return false;
         }
         true
@@ -1158,13 +1168,49 @@ impl Hub {
         &self,
         topic: &str,
     ) -> Option<mqtt_storage::retained_log::RetainedEntry> {
-        match self.durable_retained.as_ref()?.get(topic).await {
-            Ok(entry) => entry,
-            Err(e) => {
-                debug!(topic = %topic, error = %e, "durable retained authority lookup failed");
-                None
-            }
+        read_authority(&**self.durable_retained.as_ref()?, topic).await
+    }
+
+    /// [`durable_retained_authority`](Self::durable_retained_authority) for each of
+    /// `topics` this process holds no token of; the others need no asking. Read together:
+    /// the first read of a key after a restart is a round over its replicas, and the hub
+    /// loop waits for the whole of this. A topic that cannot be read is in the answer as
+    /// `None` and is not tried again by the caller, which would wait for it alone.
+    async fn read_unheld_from_authority(
+        &self,
+        topics: impl Iterator<Item = &str>,
+    ) -> HashMap<String, Option<mqtt_storage::retained_log::RetainedEntry>> {
+        use futures_util::StreamExt as _;
+        let Some(durable) = self.durable_retained.as_ref() else {
+            return HashMap::new();
+        };
+        let unheld: HashSet<&str> = topics
+            .filter(|t| !self.retained_tokens.contains_key(*t))
+            .collect();
+        // A loop and owned arguments: with a borrowing closure the compiler cannot tell
+        // that the hub's future is `Send`.
+        let mut reads = Vec::with_capacity(unheld.len());
+        for topic in unheld {
+            let (durable, topic) = (durable.clone(), topic.to_string());
+            reads.push(async move {
+                let entry = read_authority(&*durable, &topic).await;
+                (topic, entry)
+            });
         }
+        futures_util::stream::iter(reads)
+            .buffer_unordered(RETAINED_READS_AT_ONCE)
+            .collect()
+            .await
+    }
+
+    /// Write `message` to this node's cache. The clear of a topic the cache does not hold
+    /// is already done: writing it would cost a flush for each of them, and after a
+    /// restart every clear in the log comes through here again.
+    async fn cache_retained(&self, message: &Message) -> Result<(), StorageError> {
+        if message.payload.is_empty() && !self.retained.contains(&message.topic).await? {
+            return Ok(());
+        }
+        self.retained.set(message).await
     }
 
     /// Re-adopt every committed retained record this node can read but no longer
@@ -1185,8 +1231,8 @@ impl Hub {
     /// stranded). `NotOwner`/read failures skip — that topic's owner exports it —
     /// and are retried on the next call. Called on the anti-entropy cadence and
     /// before building a snapshot, so the cost (one key enumeration + one authority
-    /// read per still-unknown topic) is off every hot path and quickly reaches a
-    /// fixed point: a topic with an in-memory token is never re-read.
+    /// read per still-unknown topic, many at once) is off every hot path and quickly
+    /// reaches a fixed point: a topic with an in-memory token is never re-read.
     pub(super) async fn warm_retained_tokens_from_authority(&mut self) {
         let Some(durable) = self.durable_retained.clone() else {
             return;
@@ -1198,24 +1244,14 @@ impl Hub {
                 return;
             }
         };
-        for topic in topics {
-            if self.retained_tokens.contains_key(&topic) {
-                continue; // already known to this process — warm is a fixed point
-            }
-            let Some(entry) = self.durable_retained_authority(&topic).await else {
+        let log = self
+            .read_unheld_from_authority(topics.iter().map(String::as_str))
+            .await;
+        for (topic, entry) in log {
+            let Some(entry) = entry else {
                 continue; // not readable here (NotOwner / transient): the owner exports it
             };
-            let payload = Bytes::from(entry.payload.clone());
-            let app = AppProperties::from(entry.props.clone());
-            self.apply_retained_update(
-                &topic,
-                &payload,
-                entry.qos,
-                &app,
-                entry.token(),
-                entry.expires_at,
-            )
-            .await;
+            self.adopt_retained_record(&topic, &entry).await;
         }
     }
 
@@ -1557,6 +1593,37 @@ impl Hub {
             app: app.clone(),
             expires_at,
         };
+        self.store_committed_retained(message, token, deliver_windowed)
+            .await;
+    }
+
+    /// Apply a record this node has just read from the log, for a topic it holds no token
+    /// of. What an update has to be held against is what the log says, and this is it:
+    /// asking again, one topic at a time, would undo that they were read together.
+    async fn adopt_retained_record(
+        &mut self,
+        topic: &str,
+        record: &mqtt_storage::retained_log::RetainedEntry,
+    ) {
+        let message = Message {
+            topic: topic.to_string(),
+            payload: Bytes::from(record.payload.clone()),
+            qos: QoS::from_u8(record.qos).unwrap_or(QoS::AtMostOnce),
+            retain: true,
+            app: AppProperties::from(record.props.clone()),
+            expires_at: record.expires_at,
+        };
+        self.store_committed_retained(message, record.token(), true)
+            .await;
+    }
+
+    /// Store a committed value or clear that is known not to be stale.
+    async fn store_committed_retained(
+        &mut self,
+        message: Message,
+        token: (u64, u64),
+        deliver_windowed: bool,
+    ) {
         // STORE FIRST, then record the token — and never the other way round (issue #87).
         //
         // The token is the fence that makes this idempotent: anything at or below it is
@@ -1569,16 +1636,16 @@ impl Hub {
         // and no divergence signal, because a node with no value has nothing to compare.
         self.retained_may_expire |= message.expires_at.is_some();
         let tombstone = message.payload.is_empty();
-        if let Err(e) = self.retained.set(&message).await {
+        if let Err(e) = self.cache_retained(&message).await {
             // No token recorded: the next commit for this topic, and the next digest
             // repair, both still apply.
-            warn!(topic = %topic, error = %e, "failed to apply committed retained update");
+            warn!(topic = %message.topic, error = %e, "failed to apply committed retained update");
             if let Some(m) = &self.metrics {
                 m.retained_apply_failed();
             }
             return;
         }
-        self.hold_retained_token(topic.to_string(), token, tombstone);
+        self.hold_retained_token(message.topic.clone(), token, tombstone);
 
         // #87 item 3, delivered WINDOW-SCOPED (#219). Live delivery to an established
         // subscriber is the interest-forward path's job (`forward_to_peers` →
@@ -1588,7 +1655,13 @@ impl Hub {
         // fresh that its interest had not reached the publish's landing node: for
         // exactly those (open windows, ledger-deduped), this apply IS the vehicle.
         if deliver_windowed {
-            self.deliver_to_windowed_subscribers(topic, payload, qos, app, expires_at);
+            self.deliver_to_windowed_subscribers(
+                &message.topic,
+                &message.payload,
+                message.qos as u8,
+                &message.app,
+                message.expires_at,
+            );
         }
     }
 

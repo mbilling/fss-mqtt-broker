@@ -187,6 +187,10 @@ const RETAINED_REAP_BATCH: usize = 256;
 /// How many of a reap job's removals are in flight at once.
 const RETAINED_REAPS_AT_ONCE: usize = 16;
 
+/// How many topics are read from the durable retained log at once, where the hub needs
+/// the log's word on every topic it holds no token of.
+const RETAINED_READS_AT_ONCE: usize = 32;
+
 /// A clear this node holds the token of, waiting to be discharged (issue #229).
 #[derive(Debug, Clone, Copy)]
 struct HeldClear {
@@ -11369,6 +11373,7 @@ mod tests {
     mod replay_dup;
     mod retained_reap;
     mod retained_return;
+    mod retained_warm;
     mod scaling_locality;
     mod scaling_mesh;
     pub(super) mod settle_gate;
