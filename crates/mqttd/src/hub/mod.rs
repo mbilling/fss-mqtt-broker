@@ -199,6 +199,9 @@ struct HeldClear {
     /// Its place among the clears held and the digest matches seen
     /// ([`Hub::next_retained_event`]).
     event: u64,
+    /// How often its removal has failed. Those that did go last, so that one which cannot
+    /// be removed does not keep back the ones that can.
+    failed: u32,
 }
 
 /// For how many sweep ticks after boot the purge of retained `$SYS/` leftovers (ADR 0084)
@@ -2149,8 +2152,8 @@ pub enum HubCommand {
     RetainedReapDone {
         /// The clears whose records are gone, with the tokens they were held at.
         reaped: Vec<(String, (u64, u64))>,
-        /// Whether a removal failed; that clear stays, and so do those after it.
-        failed: bool,
+        /// The clears whose removal failed. They stay, and so do those not tried after.
+        failed: Vec<(String, (u64, u64))>,
     },
     /// ADR 0093 Amendment 5: a retained mutation another shard's publish made, for
     /// shard 0, which commits every retained mutation of the node — one in flight per
@@ -3170,6 +3173,11 @@ pub struct Hub {
     /// entry); the reap discharges it once every roster member's digest has matched
     /// since.
     retained_clears: HashMap<String, HeldClear>,
+    /// Topics whose value or clear came from a peer's snapshot while the durable log could
+    /// not be read here. The token is held, so that it fences what is older; but the log
+    /// may have a newer record that nobody else remembers, so the warm asks for these
+    /// again ([`warm_retained_tokens_from_authority`](Self::warm_retained_tokens_from_authority)).
+    retained_unconfirmed: HashSet<String>,
     /// Clears whose records this owner is about to remove, with the tokens they are
     /// held at; the next free commit slot takes them.
     retained_reap_due: Vec<(String, (u64, u64))>,
@@ -3937,6 +3945,7 @@ impl Hub {
                 retained_clears: HashMap::default(),
                 retained_reap_due: Vec::new(),
                 retained_reap_backoff: 0,
+                retained_unconfirmed: HashSet::default(),
                 retained_may_expire: false,
                 reserved_purge_ticks: RESERVED_PURGE_TICKS,
                 retained_queue: VecDeque::new(),
@@ -19253,6 +19262,7 @@ mod tests {
             &self,
             topic: &str,
             _token: (u64, u64),
+            _for_good: bool,
         ) -> Result<(), mqtt_storage::StorageError> {
             self.committed
                 .lock()

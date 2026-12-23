@@ -9,9 +9,9 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 
 | | |
 |---|---|
-| Tests in the inventory | **3,412**: 2,646 unit, 766 integration in 85 suites |
-| of those, first run by `ci.yml`, in a job that runs only if `needs.changes.outputs.code == 'true'` | 3,338 |
-| of those, first run by `nightly.yml` | 5 |
+| Tests in the inventory | **3,423**: 2,655 unit, 768 integration in 86 suites |
+| of those, first run by `ci.yml`, in a job that runs only if `needs.changes.outputs.code == 'true'` | 3,347 |
+| of those, first run by `nightly.yml` | 7 |
 | of those, run by no workflow | **69** |
 | Feature-gated test functions outside the inventory | 17, each reached by a `cargo test` line of an enabled job |
 | Fuzz targets | 10, all in the fuzz matrix of an enabled job |
@@ -19,11 +19,11 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 | Scripts named as tests | 32: 24 run by a step of an enabled job, 3 only named in a script that such a step runs, 5 neither |
 | Failure reason codes the source scan counts | 15: 11 mentioned in a test file, 4 declared exempt |
 | Workflows and jobs | 7 and 31: 29 enabled, 2 that never run |
-| Named command steps | 125 in enabled jobs, 12 in jobs that never run |
+| Named command steps | 126 in enabled jobs, 12 in jobs that never run |
 
 ## Tests
 
-[test-inventory.md](test-inventory.md) names every test function in every test binary of a default-feature build: **3,412** in 108 binaries. 2,646 are unit tests, built from a crate's `src/`; 766 are integration tests in 85 suites, each a binary built from a file under a crate's `tests/`.
+[test-inventory.md](test-inventory.md) names every test function in every test binary of a default-feature build: **3,423** in 109 binaries. 2,655 are unit tests, built from a crate's `src/`; 768 are integration tests in 86 suites, each a binary built from a file under a crate's `tests/`.
 
 The inventory's own header says it is "compared in CI by `scripts/check-test-hygiene.py --check-inventory`". The jobs with a step that runs that command: for the root workspace, `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'`; for `tools/mqttui`, **no workflow**: only `ci.yml` job `mqttui (separate workspace)`, disabled.
 
@@ -32,7 +32,7 @@ The inventory's own header says it is "compared in CI by `scripts/check-test-hyg
 | `history-check` | 13 | 0 | 0 | 13 | 0 | 0 |
 | `mqtt-auth` | 149 | 0 | 0 | 149 | 0 | 0 |
 | `mqtt-bridge` | 81 | 2 | 26 | 107 | 0 | 0 |
-| `mqtt-cluster` | 476 | 4 | 46 | 522 | 4 | 1 |
+| `mqtt-cluster` | 480 | 4 | 46 | 526 | 4 | 1 |
 | `mqtt-codec` | 62 | 1 | 1 | 63 | 0 | 0 |
 | `mqtt-config` | 53 | 0 | 0 | 53 | 0 | 0 |
 | `mqtt-core` | 69 | 0 | 0 | 69 | 0 | 0 |
@@ -42,10 +42,10 @@ The inventory's own header says it is "compared in CI by `scripts/check-test-hyg
 | `mqtt-rules` | 285 | 0 | 0 | 285 | 0 | 0 |
 | `mqtt-storage` | 97 | 0 | 0 | 97 | 0 | 0 |
 | `mqtt-wasm-sandbox` | 38 | 0 | 0 | 38 | 0 | 0 |
-| `mqttd` | 1,123 | 76 | 690 | 1,813 | 18 | 26 |
+| `mqttd` | 1,128 | 77 | 692 | 1,820 | 20 | 26 |
 | `mqttd-operator` | 38 | 0 | 0 | 38 | 0 | 0 |
 | `tools/mqttui` | 49 | 2 | 3 | 52 | 0 | 0 |
-| **All** | **2,646** | **85** | **766** | **3,412** | **22** | **27** |
+| **All** | **2,655** | **86** | **768** | **3,423** | **24** | **27** |
 
 5 binaries in the inventory hold no test: `crates/history-check/src/main.rs`, `crates/mqtt-bridge/src/main.rs`, `crates/mqttd-operator/src/bin/gen_crd.rs`, `crates/mqttd-operator/src/bin/render_sample.rs`, `crates/mqttd-operator/src/main.rs`.
 
@@ -59,8 +59,8 @@ This script stops on a cargo line it cannot read; on a shell script that starts 
 
 | Tests | Count | Run by |
 |---|---:|---|
-| The root workspace, every test that is not `#[ignore]`d | 3,338 | `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'` |
-| The root workspace, `#[ignore]`d: `cluster_upgrade.rs` (2) | 2 | `nightly.yml` job `two-binary rolling upgrade` |
+| The root workspace, every test that is not `#[ignore]`d | 3,347 | `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'` |
+| The root workspace, `#[ignore]`d: `cluster_upgrade.rs` (3), `retained_return_proc.rs` (1) | 4 | `nightly.yml` job `two-binary rolling upgrade` |
 | The root workspace, `#[ignore]`d: `swim_formation_proc.rs` (2) | 2 | `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody` |
 | The root workspace, `#[ignore]`d: `cluster_soak.rs` (1) | 1 | `nightly.yml` job `one-hour soak (drift watermarks)` |
 | The root workspace, `#[ignore]`d: `crates/mqtt-cluster/src/lib.rs` (1), `swim_formation_sim.rs` (3), `crates/mqttd/src/lib.rs` (1), `backup_bench.rs` (1), `durable_bench.rs` (5), `false_dead_delivery.rs` (2), `replication_pause.rs` (4) | 17 | **no workflow** |
@@ -68,13 +68,13 @@ This script stops on a cargo line it cannot read; on a shell script that starts 
 | `crates/mqtt-net/src/tls.rs`, outside the inventory: built only with feature `fips` (`cfg(all(test, feature = "fips"))`) | 3 | `ci.yml` job `fips variant (compile + posture tests)`, only if `needs.changes.outputs.code == 'true'` |
 | `crates/mqtt-wasm-sandbox/tests/jq_module.rs`, outside the inventory: built only with feature `jq-module` (`required-features = ["jq-module"]`) | 14 | `ci.yml` job `wasm sandbox (jq module from pinned sources, EMQX oracle, limits)`, only if `needs.changes.outputs.sandbox == 'true'` |
 
-The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,429 test functions: 3,412 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
+The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,440 test functions: 3,423 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
 
 A test is listed once, under the workflow that reaches it first: a pull-request workflow before a scheduled one. These jobs also have `cargo test` lines. They run tests already counted above, again, under their own settings: `nightly.yml` job `out-of-process seed sweep`; `nightly.yml` job `in-process stress sweep`; `nightly.yml` job `cluster fault suites with two hub shards per node`; `nightly.yml` job `protocol suites against the fips binary` (with feature `fips`); `stress-repeat.yml` job `repeat` (only the tests a name filter picks, inside a shell `for` loop and `if`).
 
 ### Integration suites
 
-The 85 integration suites by name; a suite is the file `tests/<suite>.rs` of its crate. The counts are the inventory's, and the scan of the source finds the same test functions in each suite. A job is named by its workflow file and its id. "First" is as in the table above: the earliest-starting workflow with a `cargo test` line that reaches the tests.
+The 86 integration suites by name; a suite is the file `tests/<suite>.rs` of its crate. The counts are the inventory's, and the scan of the source finds the same test functions in each suite. A job is named by its workflow file and its id. "First" is as in the table above: the earliest-starting workflow with a `cargo test` line that reaches the tests.
 
 | Crate | Suite | Tests not `#[ignore]`d | First run by | `#[ignore]`d tests | Those are first run by |
 |---|---|---:|---|---:|---|
@@ -101,7 +101,7 @@ The 85 integration suites by name; a suite is the file `tests/<suite>.rs` of its
 | `mqttd` | `cluster_proc` | 10 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `cluster_soak` | 0 |  | 1 | `nightly.yml` `soak` |
 | `mqttd` | `cluster_stress` | 18 | `ci.yml` `test` | 0 |  |
-| `mqttd` | `cluster_upgrade` | 0 |  | 2 | `nightly.yml` `upgrade` |
+| `mqttd` | `cluster_upgrade` | 0 |  | 3 | `nightly.yml` `upgrade` |
 | `mqttd` | `compose_env` | 2 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `config_watch` | 2 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `decommission` | 3 | `ci.yml` `test` | 0 |  |
@@ -139,6 +139,7 @@ The 85 integration suites by name; a suite is the file `tests/<suite>.rs` of its
 | `mqttd` | `resource_limits` | 1 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `resume_expiry_zero_proc` | 1 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `retained` | 6 | `ci.yml` `test` | 0 |  |
+| `mqttd` | `retained_return_proc` | 0 |  | 1 | `nightly.yml` `upgrade` |
 | `mqttd` | `roll_cost` | 1 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `rules` | 26 | `ci.yml` `test` | 0 |  |
 | `mqttd` | `rules_binary` | 71 | `ci.yml` `test` | 0 |  |
@@ -168,13 +169,15 @@ The jobs named in this table: `ci.yml` `test` is `ci.yml` job `build, test, lint
 
 ### Ignored tests
 
-22 tests are `#[ignore]`d, so `cargo test` skips them unless a job passes `--ignored` or `--include-ignored`. Each has an entry, with its reason, in `IGNORE_ALLOWLIST` in `scripts/check-test-hygiene.py`; the reasons below are quoted from there.
+24 tests are `#[ignore]`d, so `cargo test` skips them unless a job passes `--ignored` or `--include-ignored`. Each has an entry, with its reason, in `IGNORE_ALLOWLIST` in `scripts/check-test-hygiene.py`; the reasons below are quoted from there.
 
 | Binary | Test | Run by | Why it is ignored |
 |---|---|---|---|
 | `crates/mqttd/tests/cluster_soak.rs` | `a_soak_under_sustained_load_shows_no_drift` | `nightly.yml` job `one-hour soak (drift watermarks)` | an hour of sustained load by design (MQTTD_SOAK_SECS=3600) |
 | `crates/mqttd/tests/cluster_upgrade.rs` | `a_rolled_back_binary_reads_a_newer_config_under_warn` | `nightly.yml` job `two-binary rolling upgrade` | builds the previous-release binary from BASELINE_REF (minutes) — the 0039-T3 config-skew half, riding the same nightly --ignored invocation as the roll |
 | `crates/mqttd/tests/cluster_upgrade.rs` | `a_rolling_upgrade_and_rollback_lose_no_acked_fact` | `nightly.yml` job `two-binary rolling upgrade` | builds a second broker binary (minutes), which the per-PR profile cannot afford |
+| `crates/mqttd/tests/cluster_upgrade.rs` | `cleared_topics_can_be_retained_again_at_every_stage_of_a_roll` | `nightly.yml` job `two-binary rolling upgrade` | builds the previous-release binary and waits out four retained digest rounds (minutes); it rides the same nightly --ignored invocation as the roll |
+| `crates/mqttd/tests/retained_return_proc.rs` | `a_value_retained_after_the_clear_outlives_the_return_of_an_absent_node` | `nightly.yml` job `two-binary rolling upgrade` | waits, at the shipped timings, for a killed node to leave the lease group and for several retained digest rounds: about seven minutes |
 | `crates/mqttd/tests/swim_formation_proc.rs` | `a_broker_stopped_for_two_seconds_is_declared_dead_by_no_one` | `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody` | twelve spawned brokers, one stopped (SIGSTOP) for two seconds eight times, asserting that no broker declares it DEAD (issue #975): a verdict is a matter of deadlines, so on a loaded per-PR runner a failure would say more about the runner than about the detector, and the run takes a minute and a half. The bound itself is asserted in virtual time by `a_member_cut_off_for_up_to_three_seconds_is_not_declared_dead`, which every tier runs |
 | `crates/mqttd/tests/swim_formation_proc.rs` | `a_prober_stopped_with_its_last_probe_out_does_not_declare_the_suspect_dead` | `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody` | two spawned brokers; the one whose last direct probe of the other is out is stopped (SIGSTOP) for six ack timeouts while the other answers, four times, asserting that it declares nobody DEAD on waking (issue #1002). The test has to stop the prober inside the probe's 250 ms, so on a loaded per-PR runner most episodes would be set aside and the run would prove nothing. The order the driver takes its socket and its tick in is decided exactly, on a paused clock, by `a_prober_stalled_past_the_ack_timeout_reads_the_ack_before_it_gives_up` and `an_ack_already_in_the_socket_beats_the_tick_that_would_give_up_on_it`, which every tier runs |
 | `crates/mqtt-cluster/src/lib.rs` | `cluster_log::replica_log::tests::replay_time_at_open_per_gb` | **no workflow** | measurement for ADR 0078 criterion 5: writes a GB to disk and times the reopen; --release only, on the disk being measured |
@@ -292,7 +295,7 @@ The script's failure line for a counted code with neither is "FAIL: the broker c
 
 ## Workflows, jobs and steps
 
-7 workflows hold 31 jobs: 29 enabled and 2 that never run (an `if:` that is false, or needing a job that never runs). 6 enabled jobs have an `if:` condition, printed with the job. The enabled jobs have 125 named steps that run a command, 8 of them inside the local actions they use; the jobs that never run have 12 more. Runners (`runs-on`) of the enabled jobs: `ubuntu-24.04` (28 jobs); `ubuntu-24.04` or `ubuntu-24.04-arm`, by matrix leg (1 job).
+7 workflows hold 31 jobs: 29 enabled and 2 that never run (an `if:` that is false, or needing a job that never runs). 6 enabled jobs have an `if:` condition, printed with the job. The enabled jobs have 126 named steps that run a command, 8 of them inside the local actions they use; the jobs that never run have 12 more. Runners (`runs-on`) of the enabled jobs: `ubuntu-24.04` (28 jobs); `ubuntu-24.04` or `ubuntu-24.04-arm`, by matrix leg (1 job).
 
 Step names are quoted from the workflow and action files. A name is as good as the command under it: the file is the place to check one. Steps that only set something up are listed too, because nothing in a workflow file marks which is which. "Cites" lists the `ADR NNNN` and `#NNN` references in a job's text and in the comment above it.
 
@@ -300,7 +303,7 @@ Step names are quoted from the workflow and action files. A name is as good as t
 |---|---|---:|---:|
 | `ci.yml` (CI) | every pull request; every push to `main` | 9 (1 never run) | 81 (and 8 in jobs that never run) |
 | `codeql.yml` (CodeQL) | every pull request into `main`; every push to `main`; a weekly schedule (Tuesday 05:41 UTC) | 1 | 0 |
-| `nightly.yml` (nightly) | a daily schedule (03:17 UTC); a manual run | 15 | 23 |
+| `nightly.yml` (nightly) | a daily schedule (03:17 UTC); a manual run | 15 | 24 |
 | `scorecard.yml` (OpenSSF Scorecard) | every push to `main`; a weekly schedule (Monday 04:26 UTC); a manual run | 1 | 0 |
 | `release.yml` (Release) | every pushed tag matching `v*.*.*` | 3 | 20 |
 | `examples-bundle.yml` (Examples bundle) | every push to `main` | 1 (1 never run) | 0 (and 4 in jobs that never run) |
@@ -492,9 +495,10 @@ And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swati
 
 And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`.
 
-**Job `upgrade`: two-binary rolling upgrade.** Runs on `ubuntu-24.04`. Cites [ADR 0044](adr/0044-release-readiness-assurance.md).
+**Job `upgrade`: two-binary rolling upgrade.** Runs on `ubuntu-24.04`. Cites [ADR 0037](adr/0037-durable-retained-messages.md), [ADR 0044](adr/0044-release-readiness-assurance.md).
 
 - rolling upgrade + rollback (ADR 0044 P3)
+- an absent node returns after a retained clear
 
 And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`.
 

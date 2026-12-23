@@ -143,19 +143,34 @@ impl<L: ReplicatedLog<Key = String>> ReplicatedRetained<L> {
     /// write (`NotOwner` off the owner), and like any write not to be overlapped with
     /// another one for the same topic.
     ///
-    /// The clear goes through [`ReplicatedLog::retire`], so the topic's tokens keep
-    /// rising after it: a node that missed the clear holds a token below that of
-    /// whatever is retained next. A value committed since the clear, or a later clear,
-    /// is not what was converged past; it stays, and that is no error.
+    /// With `for_good` the clear goes through [`ReplicatedLog::retire`], so the topic's
+    /// tokens keep rising after it: a node that missed the clear holds a token below that
+    /// of whatever is retained next. Without, its record is just removed and the topic
+    /// starts over, as in every release before 1.4.0, which is what a cluster with a
+    /// member of such a release has to do.
+    ///
+    /// A value committed since the clear, or a later clear, is not what was converged
+    /// past; it stays, and that is no error.
     ///
     /// # Errors
-    /// Storage/routing errors as for any durable write, and when a member that still
-    /// counts did not confirm that it holds nothing from before the clear. The clear is
-    /// then still in the log.
-    pub async fn reap(&self, topic: &str, token: (u64, Offset)) -> Result<(), StorageError> {
+    /// Storage/routing errors as for any durable write, and with `for_good` also when a
+    /// member that still counts did not confirm that it holds nothing from before the
+    /// clear. The clear is then still in the log.
+    pub async fn reap(
+        &self,
+        topic: &str,
+        token: (u64, Offset),
+        for_good: bool,
+    ) -> Result<(), StorageError> {
         let clear = self.get(topic).await?;
-        if clear.is_some_and(|e| e.tombstone && e.token() == token) {
-            self.log.retire(&retained_key(topic), token.1).await?;
+        if !clear.is_some_and(|e| e.tombstone && e.token() == token) {
+            return Ok(());
+        }
+        let key = retained_key(topic);
+        if for_good {
+            self.log.retire(&key, token.1).await?;
+        } else {
+            self.log.remove(&key).await?;
         }
         Ok(())
     }
@@ -229,7 +244,12 @@ pub trait DurableRetained: Send + Sync + std::fmt::Debug {
     ///
     /// # Errors
     /// As [`ReplicatedRetained::reap`].
-    async fn reap(&self, topic: &str, token: (u64, Offset)) -> Result<(), StorageError>;
+    async fn reap(
+        &self,
+        topic: &str,
+        token: (u64, Offset),
+        for_good: bool,
+    ) -> Result<(), StorageError>;
 }
 
 #[async_trait]
@@ -257,8 +277,13 @@ impl<L: ReplicatedLog<Key = String>> DurableRetained for ReplicatedRetained<L> {
         Self::topics(self).await
     }
 
-    async fn reap(&self, topic: &str, token: (u64, Offset)) -> Result<(), StorageError> {
-        Self::reap(self, topic, token).await
+    async fn reap(
+        &self,
+        topic: &str,
+        token: (u64, Offset),
+        for_good: bool,
+    ) -> Result<(), StorageError> {
+        Self::reap(self, topic, token, for_good).await
     }
 }
 
@@ -505,19 +530,19 @@ mod tests {
             let none = AppProps::default();
             r.set("t", b"v1", 0, &none, None).await.unwrap();
             let clear = r.clear("t").await.unwrap();
-            r.reap("t", (0, 1)).await.unwrap();
+            r.reap("t", (0, 1), true).await.unwrap();
             assert_eq!(r.get("t").await.unwrap().unwrap().token(), clear);
-            r.reap("t", clear).await.unwrap();
+            r.reap("t", clear, true).await.unwrap();
             assert_eq!(r.get("t").await.unwrap(), None);
             assert!(r.topics().await.unwrap().is_empty());
-            r.reap("t", clear).await.unwrap(); // again is no error
+            r.reap("t", clear, true).await.unwrap(); // again is no error
         }
         let none = AppProps::default();
         let r = ReplicatedRetained::new(std::sync::Arc::new(InMemoryReplicatedLog::new()));
         check(&r).await;
         let value = r.set("t", b"v2", 0, &none, None).await.unwrap();
         assert_eq!(value, (0, 3));
-        r.reap("t", value).await.unwrap();
+        r.reap("t", value, true).await.unwrap();
         assert_eq!(r.get("t").await.unwrap().unwrap().payload, b"v2");
 
         let dir = tempfile::tempdir().unwrap();

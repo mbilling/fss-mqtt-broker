@@ -66,9 +66,14 @@ impl DurableRetained for OwnedElsewhere {
         self.log.topics().await
     }
 
-    async fn reap(&self, topic: &str, token: (u64, u64)) -> Result<(), StorageError> {
+    async fn reap(
+        &self,
+        topic: &str,
+        token: (u64, u64),
+        for_good: bool,
+    ) -> Result<(), StorageError> {
         self.check()?;
-        self.log.reap(topic, token).await
+        self.log.reap(topic, token, for_good).await
     }
 }
 
@@ -157,6 +162,32 @@ async fn a_held_clear_refuses_an_untokened_value() {
         Some((Vec::new(), (3, 7))),
         "the clear is still held, under its own token"
     );
+}
+
+/// A value taken from a peer while the topic's log could not be read is held against the
+/// log once it can be, also when it came with a token. The warm used to skip it for that
+/// token, and when every node that knew the clear had restarted, nobody asked the log.
+#[tokio::test]
+async fn a_tokened_value_yields_to_the_clear_in_the_log_once_it_is_readable() {
+    let durable = OwnedElsewhere::new();
+    let old = durable
+        .log
+        .set("back/t", b"old", 0, &AppProps::default(), None)
+        .await
+        .unwrap();
+    let clear = durable.log.clear("back/t").await.unwrap();
+    let tx = start_over(durable.clone());
+
+    returning_node_offers(&tx, "back/t", b"old", old);
+    assert_eq!(
+        exported(&tx, "back/t").await,
+        Some((b"old".to_vec(), old)),
+        "nothing readable here says the topic was cleared"
+    );
+
+    durable.readable.store(true, Ordering::SeqCst);
+    assert_eq!(exported(&tx, "back/t").await, Some((Vec::new(), clear)));
+    assert_eq!(retained_replay(&tx, "after", "back/t").await, None);
 }
 
 /// An untokened value taken while the topic's log could not be read is settled by the

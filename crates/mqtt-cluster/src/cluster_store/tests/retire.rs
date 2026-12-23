@@ -9,6 +9,7 @@ use mqtt_storage::retained_log::RetainedEntry;
 use mqtt_storage::StorageError;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Notify;
 
 type Token = (u64, u64);
 
@@ -95,6 +96,33 @@ impl Cluster {
         spawn_follower(self.transport.clone(), self.f2.clone(), frames);
     }
 
+    /// [`join`](Self::join) `f2` on a link that holds back every truncation until
+    /// `release` is notified, and notifies `held` when it does.
+    fn join_f2_holding_truncations(&self, held: &Arc<Notify>, release: &Arc<Notify>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        self.transport.register(nid("f2"), tx);
+        let (on, frames) = mpsc::unbounded_channel();
+        let (held, release) = (held.clone(), release.clone());
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if matches!(
+                    &frame,
+                    PeerMessage::Replicate {
+                        op: ReplOp::Truncate { .. },
+                        ..
+                    }
+                ) {
+                    held.notify_one();
+                    release.notified().await;
+                }
+                if on.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        spawn_follower(self.transport.clone(), self.f2.clone(), frames);
+    }
+
     fn cut(&self, name: &str) {
         self.transport.fail_node(&nid(name));
     }
@@ -134,7 +162,13 @@ impl Cluster {
     }
 
     async fn reap(&self, token: Token) -> Result<(), StorageError> {
-        self.retained.reap(&self.topic, token).await
+        self.retained.reap(&self.topic, token, true).await
+    }
+
+    /// Raise the floor of the topic's group.
+    async fn raise(&self, least: u64) {
+        let group = group_of(&self.topic);
+        self.log.raise_floor(group, least).await.unwrap();
     }
 
     async fn held(&self) -> Option<RetainedEntry> {
@@ -181,6 +215,112 @@ async fn a_topic_retained_again_after_its_reap_gets_a_higher_token() {
     assert_eq!(c.held().await, None);
     let again = c.set(b"once more").await.unwrap();
     assert!(again > clear, "{again:?} must beat the clear at {clear:?}");
+}
+
+/// A first write that failed can leave the start of the offsets on the owner's copy alone,
+/// and a recovery takes it from there. It has to reach a quorum before the next try is
+/// written above it: copies with the value and no start read as copies with a hole, and
+/// with the owner gone nobody could tell that nothing is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_only_the_owner_has_is_not_taken_as_given() {
+    let c = Cluster::start();
+    c.set(b"v").await.unwrap();
+    let clear = c.clear().await;
+    c.reap(clear).await.unwrap();
+    c.cut("f1");
+    c.cut("f2");
+    assert!(c.set(b"alone").await.is_err());
+    c.join("f1");
+    c.join("f2");
+    c.regrant();
+    // The append alone, without the truncation that follows a retained value and which
+    // may be lost.
+    let record = c.log.append(&c.key(), b"record".to_vec()).await;
+    assert!(record.is_ok());
+    let whole = [&c.f1, &c.f2]
+        .iter()
+        .filter(|copy| copy.lock().unwrap().complete(&c.key()))
+        .count();
+    assert!(
+        whole >= 1,
+        "a quorum of copies is whole, the owner's included"
+    );
+}
+
+/// The group's log is replaced when its replica set changes, and a first write waits for
+/// other nodes before it is given an offset. The offset has to come from the log in use:
+/// from the replaced one, the next write was given the same offset, hence the same token,
+/// and every node took it for a duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_set_that_changes_during_a_first_write_does_not_repeat_a_token() {
+    let c = Arc::new(Cluster::start());
+    let turn = c.log.floor_turn(group_of(&c.topic)).lock().await;
+    let first = tokio::spawn({
+        let c = c.clone();
+        async move { c.set(b"v1").await }
+    });
+    // SETTLE(first-write-at-the-turn): the write has to be past its first look at the log
+    // and waiting for the turn held here. Being early only makes the test pass trivially.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    c.gossip("f2", MemberState::Dead, &[&c.owner, &c.f1]);
+    assert!(c.held().await.is_none(), "read through the new log");
+    drop(turn);
+    let first = first.await.unwrap().unwrap();
+    let second = c.set(b"v2").await.unwrap();
+    assert!(second > first, "{second:?} after {first:?}");
+    assert_eq!(c.held().await.unwrap().payload, b"v2");
+}
+
+/// The same while a clear is let go of: the record leaves the log in use, not only the
+/// one it was found in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_set_that_changes_while_a_clear_goes_does_not_keep_the_clear() {
+    let c = Arc::new(Cluster::start());
+    c.set(b"v").await.unwrap();
+    let clear = c.clear().await;
+    let turn = c.log.floor_turn(group_of(&c.topic)).lock().await;
+    let reap = tokio::spawn({
+        let c = c.clone();
+        async move { c.reap(clear).await }
+    });
+    // SETTLE(reap-at-the-turn): the reap has to be past its first look at the log and
+    // waiting for the turn held here. Being early only makes the test pass trivially.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    c.gossip("f2", MemberState::Dead, &[&c.owner, &c.f1]);
+    c.roster(&["owner", "f1"]);
+    assert!(c.held().await.is_some_and(|e| e.tombstone));
+    drop(turn);
+    reap.await.unwrap().unwrap();
+    assert_eq!(c.held().await, None);
+    assert!(c.set(b"v2").await.unwrap() > clear);
+}
+
+/// And while the members confirm: the log that is in use by then has the clear as well,
+/// so the removal is given up and the clear stays for the next try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_set_that_changes_while_the_members_confirm_keeps_the_clear() {
+    let c = Arc::new(Cluster::start());
+    // The floor is up already, so that the first truncation is the one for the members.
+    let sibling = c.sibling(0);
+    c.set_on(&sibling, b"v").await.unwrap();
+    let other = c.retained.clear(&sibling).await.unwrap();
+    c.retained.reap(&sibling, other, true).await.unwrap();
+    c.set(b"v").await.unwrap();
+    let clear = c.clear().await;
+    c.raise(clear.1 + 1).await;
+
+    let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    c.join_f2_holding_truncations(&held, &release);
+    let reap = tokio::spawn({
+        let c = c.clone();
+        async move { c.reap(clear).await }
+    });
+    held.notified().await;
+    c.gossip("f2", MemberState::Dead, &[&c.owner, &c.f1]);
+    assert!(c.held().await.is_some_and(|e| e.tombstone));
+    release.notify_one();
+    assert!(reap.await.unwrap().is_err());
+    assert_eq!(c.held().await.map(|e| e.token().1), Some(clear.1));
 }
 
 /// A member that comes back with its copy from before the clear does not cost the topic
@@ -404,7 +544,7 @@ async fn the_floor_is_written_once_for_many_topics() {
             clears.push((topic, clear));
         }
         for (topic, clear) in clears {
-            c.retained.reap(&topic, clear).await.unwrap();
+            c.retained.reap(&topic, clear, true).await.unwrap();
         }
         assert_eq!(
             c.log.live_range(&floor).await.unwrap(),

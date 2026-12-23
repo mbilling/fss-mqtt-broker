@@ -279,7 +279,15 @@ const FLOOR_STEP: Offset = 1024;
 ///
 /// `f/` and the smallest decimal number that hashes into the group, so that it is a key
 /// like any other of the group: recovered, handed over and replicated with the rest.
-/// Part of the stored format. A release that does not know it carries it along.
+/// Part of the stored format.
+///
+/// 1.3.0 carries the key along and does not heed it. As the owner of a topic that starts
+/// above a floor it can lose the topic's value: it lets go of a clear with one message
+/// that a member can miss, starts the topic at offset 1 again, and a recovery that reads
+/// the member's old copy drops what lies below the mark there. It has that problem
+/// without floors too, until the topic has been written as often as before; with one,
+/// that is a thousand times or more. So no floor is raised while a member is known to be
+/// older ([`peer::PROTO_RETAINED_FLOORS`](crate::peer::PROTO_RETAINED_FLOORS)).
 fn floor_key(group: GroupId) -> &'static str {
     static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let keys = KEYS.get_or_init(|| {
@@ -389,9 +397,17 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         let group = group_of_key(key);
         let _turn = self.floor_turn(group).lock().await;
         let floor = self.floor(group).await?;
-        log.start_above(key, floor).await?;
-        // The offset is given out when this returns; only the wait is left.
-        Ok(log.submit_tiered(key, record, tier).await)
+        // Each of these waits for other nodes, and the group's log is replaced when its
+        // replica set or lease changes. The offset has to come from the one in use, or
+        // the next write would be given the same one.
+        loop {
+            let log = self.log_for_key(key, true).await?;
+            log.start_above(key, floor).await?;
+            if Arc::ptr_eq(&log, &self.log_for_key(key, true).await?) {
+                // The offset is given out when this returns; only the wait is left.
+                return Ok(log.submit_tiered(key, record, tier).await);
+            }
+        }
     }
 
     /// Refuse `key`'s recovery for `why` (issue #1049): `NoQuorum`, as always, and a
@@ -1091,12 +1107,8 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
     }
 
     async fn retire(&self, key: &String, last: Offset) -> Result<bool, ReplError> {
-        let log = self.log_for_key(key, false).await?;
-        if log
-            .live_range(key)
-            .await?
-            .is_none_or(|(_, high)| high != last)
-        {
+        let live = self.live_range(key).await?;
+        if live.is_none_or(|(_, high)| high != last) {
             return Ok(false);
         }
         // Everyone the lease group counts: a crashed member leaves it only a while after
@@ -1120,7 +1132,16 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
         // can have left its record there, on a member that missed what followed.
         self.raise_floor(group_of_key(key), last.saturating_add(1))
             .await?;
-        log.retire_on(&members, key, last).await
+        let log = self.log_for_key(key, false).await?;
+        log.drop_before(&members, key, last).await?;
+        // A member that came or went meanwhile replaced the group's log, and the new one
+        // has the record too. The caller tries again.
+        if !Arc::ptr_eq(&log, &self.log_for_key(key, false).await?) {
+            return Err(ReplError::Backend(
+                "the group's replica set or lease changed meanwhile".into(),
+            ));
+        }
+        Ok(log.forget_on(&members, key, last).await)
     }
 
     async fn keys(&self) -> Result<Vec<String>, ReplError> {

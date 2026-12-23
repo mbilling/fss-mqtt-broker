@@ -126,8 +126,8 @@ taken to be exactly the set of nodes that may still return holding pre-clear sta
 not: see the correction below). Once every roster member's digest has matched
 after a clear was observed, and a full anti-entropy period has passed, the fence is
 redundant by construction: each node discharges its in-memory token independently off
-the same signals, and the topic's group owner also removes the keyspace record (a
-record resurfacing from an old replica merely re-arms a redundant fence). The
+the same signals, and the topic's group owner also removes the keyspace record (how, is
+below: "Letting go of a clear"). The
 `retained_tombstones` gauge counts fences still held — sustained growth means an absent
 roster member or chronic divergence, both alert-worthy on their own. Re-attaching a
 DECOMMISSIONED node's old data dir is outside this contract (its departure was drained
@@ -148,23 +148,45 @@ durable cluster of three or more:
    others accept it: with the fence and the record gone there is nothing to refuse it
    with. New subscribers are sent the value that was cleared.
 
-What follows depends on how the node was away. One that restarted has forgotten the
-value's token, and clearing the topic again removes the value. One that was only cut off
-still offers the token. The reap has also reset the topic's offsets, so what is written
-after it gets a lower token than the old value's: at the heal the old value replaces a
-newer one that was committed meanwhile, and a second clear is committed, acknowledged and
-then ignored as stale, until enough writes have passed the old offset or the topic's group
-changes its lease epoch. The restart, the cut, the newer value and the ignored clear were
-each shown on one node's hub over an in-memory log, not on a cluster.
+Clearing the topic again, once the node is back, removes the value everywhere.
 
-Two more ways in, from reading the code and not tried. A returning node's replica log can
-still hold the value, and the catch-up sweep of the topic's owner would commit it again.
-And a node that restarts before the reap offers the value without a token, which a member
-that does not own the topic takes although it holds the fence; it serves the value until
-the next digest round, 30 s at most.
+Shown on 2026-12-23 on three spawned 1.3.0 brokers: one was killed, twelve topics were
+cleared, and after its return all twelve old values were retained again on every node.
+Unchanged by what follows, and open: a fix has to keep something of the clear itself.
 
-Open. A fix has to keep something of a reaped topic that outranks an older token: its last
-offset, or a mark for the whole group.
+**Letting go of a clear (2026-12-23).** The reap also reset the topic's offsets. What was
+retained next got a token below the old value's within the same lease epoch, and in the log
+the damage was worse than in the caches: a recovery drops everything at or below the highest
+truncation mark of any copy it reads, so the copy of a returning node dropped the newer
+value and put its own in its place. On the same three brokers, with the topics retained
+anew before the node returned, seven of the twelve had their old value back once every
+node had restarted, although the newer one had been acknowledged. The rules now:
+
+- **A clear is retired, not removed.** The owner commits a *floor* for the topic's group,
+  above the clear's offset. Then every member on the durable roster, in the topic's replica
+  set or not, confirms that it dropped what came before the clear. If one does not, the
+  clear stays and the next try is a period later. Only then does the record go.
+- **A topic without a record starts above its group's floor**, on a write quorum before its
+  first value. So a topic's tokens rise for as long as the cluster lives, also over a clear.
+- **The floor is a key of the group,** `f/` and the smallest decimal number that hashes into
+  the group; its record is the floor, 8 bytes big-endian. It is raised in steps of 1024. It
+  is never used to discard a record: a live topic may well have a lower offset.
+- **The removal takes the retained commit slot**, off the hub loop. Beside a commit for the
+  same topic it could delete the value just committed.
+- **A match is ordered against the clear by this node's own sequence**, not by its clock,
+  and a digest that differs takes an earlier match back.
+- **The log has the last word.** A value taken from a peer while the topic's log could not
+  be read is held against the log as soon as it can be. A held clear refuses a value that
+  comes without a token.
+
+*Mixed clusters.* 1.3.0 replicates the `f/` keys like any other and does not heed them. As
+the owner of a topic that starts above a floor it can lose an acknowledged value: it removes
+a clear's record with one message that is not confirmed, starts the topic at offset 1, and
+the mark of a member that missed the message then drops what is retained there. That hazard
+is 1.3.0's own, but it ends once the topic has been written as often as before, and after a
+floor that is a thousand writes. So while a member speaks a peer protocol below 16
+(`PROTO_RETAINED_FLOORS`), a clear's record is removed as 1.3.0 removes it and no floor is
+raised. A cluster that goes back to 1.3.0 after a floor was raised keeps the hazard.
 
 ### 5. Partition semantics: queue-until-heal (CP, bounded)
 

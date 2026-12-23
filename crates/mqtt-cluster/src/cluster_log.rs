@@ -2329,26 +2329,24 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         sends
     }
 
-    /// Start `key`'s offsets above `floor`, unless it has a record or got past `floor`
-    /// already. A write quorum has the start on disk first, as a truncation up to
-    /// `floor`: a copy that begins above offset 1 without one reads as a copy with a
-    /// hole ([`ReplicaState::complete`]).
+    /// Start `key`'s offsets above `floor`, unless it has a record. A write quorum has the
+    /// start on disk first, as a truncation up to it: a copy that begins above offset 1
+    /// without one reads as a copy with a hole ([`ReplicaState::complete`]). That goes for
+    /// a start this log took over from a recovery as well, which may have found it on one
+    /// copy only.
     ///
     /// Nothing may append to `key` until this returns: the truncation would drop it.
     ///
     /// # Errors
     /// [`ReplError::NoQuorum`]; the key's offsets have not moved then.
     pub async fn start_above(&self, key: &str, floor: Offset) -> Result<(), ReplError> {
-        {
-            let state = self.state.lock().await;
-            let committed = match state.get(key) {
-                Some(ks) if !ks.entries.is_empty() || ks.pending > 0 => return Ok(()),
-                Some(ks) => ks.committed,
-                None => 0,
-            };
-            if committed >= floor {
-                return Ok(());
-            }
+        let floor = match self.state.lock().await.get(key) {
+            Some(ks) if !ks.entries.is_empty() || ks.pending > 0 => return Ok(()),
+            Some(ks) => floor.max(ks.committed),
+            None => floor,
+        };
+        if floor == 0 {
+            return Ok(());
         }
         let op = ReplOp::Truncate {
             key: key.to_string(),
@@ -2375,28 +2373,33 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         Ok(())
     }
 
-    /// Let go of `key`, whose one live record is at `last`, on this node and every one
-    /// of `members`. First each of them confirms, durably, that it dropped everything
-    /// before `last`; only then does the record itself go, without waiting to hear that
-    /// it did. So what a member that misses the second step keeps is the record at
-    /// `last` or a truncation mark, never something older.
+    /// This node, the followers and `members`, each once.
+    fn everyone(&self, members: &BTreeSet<NodeId>) -> Vec<NodeId> {
+        let mut nodes: BTreeSet<&NodeId> = members.iter().chain(&self.followers).collect();
+        nodes.insert(&self.local);
+        nodes.into_iter().cloned().collect()
+    }
+
+    /// The first half of letting go of `key`, whose one live record is at `last`: this
+    /// node and every one of `members` confirms, durably, that it dropped everything
+    /// before `last`. So what a member that then misses the second half,
+    /// [`forget_on`](Self::forget_on), keeps is the record at `last` or a truncation
+    /// mark, never something older. (Except a copy that already missed the removal of a
+    /// 1.3.0 owner, after which the offsets started over: what that one keeps is older
+    /// and has a higher offset, and only the second half clears it away.)
     ///
     /// `members` are asked whether they are in the replica set or not. One outside it
     /// can hold a copy from when it was, and come back into the set with it.
     ///
-    /// Answers `false`, with the record still there, when it is no longer the last one.
-    ///
     /// # Errors
-    /// [`ReplError::Backend`] naming the members that did not confirm; the record stays.
-    pub async fn retire_on(
+    /// [`ReplError::Backend`] naming the members that did not confirm.
+    pub async fn drop_before(
         &self,
         members: &BTreeSet<NodeId>,
         key: &str,
         last: Offset,
-    ) -> Result<bool, ReplError> {
-        let mut nodes: BTreeSet<&NodeId> = members.iter().chain(&self.followers).collect();
-        nodes.insert(&self.local);
-        let nodes: Vec<NodeId> = nodes.into_iter().cloned().collect();
+    ) -> Result<(), ReplError> {
+        let nodes = self.everyone(members);
         let mut sends = self.send_to(
             &nodes,
             &ReplOp::Truncate {
@@ -2417,24 +2420,32 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 silent.join(", ")
             )));
         }
+        Ok(())
+    }
+
+    /// The second half of letting go of `key`: the record at `last` goes, on this node and
+    /// `members`. Whether it did is not waited for, only that each has answered or not.
+    ///
+    /// Answers `false`, with the record still there, when it is no longer the last one.
+    pub async fn forget_on(&self, members: &BTreeSet<NodeId>, key: &str, last: Offset) -> bool {
         {
             let mut state = self.state.lock().await;
             if state
                 .get(key)
                 .is_none_or(|ks| ks.committed != last || ks.pending > 0)
             {
-                return Ok(false);
+                return false;
             }
             state.remove(key);
         }
         let mut sends = self.send_to(
-            &nodes,
+            &self.everyone(members),
             &ReplOp::Remove {
                 key: key.to_string(),
             },
         );
         while sends.join_next().await.is_some() {}
-        Ok(true)
+        true
     }
 
     /// Re-commit a recovered log to a **write quorum** at this owner's epoch

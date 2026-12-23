@@ -85,8 +85,13 @@ impl DurableRetained for Remote {
         self.log.topics().await
     }
 
-    async fn reap(&self, topic: &str, token: (u64, u64)) -> Result<(), StorageError> {
-        self.log.reap(topic, token).await
+    async fn reap(
+        &self,
+        topic: &str,
+        token: (u64, u64),
+        for_good: bool,
+    ) -> Result<(), StorageError> {
+        self.log.reap(topic, token, for_good).await
     }
 }
 
@@ -156,7 +161,11 @@ async fn a_snapshot_is_held_against_the_log_for_many_topics_at_once() {
         .into_iter()
         .map(|m| m.topic)
         .collect();
-    assert_eq!(held, [UNREADABLE], "what cannot be read stays repairable");
+    assert_eq!(
+        held,
+        [UNREADABLE],
+        "what the log cannot be asked about is kept"
+    );
 }
 
 /// A clear in the log of a topic the cache does not hold is learnt without a write to the

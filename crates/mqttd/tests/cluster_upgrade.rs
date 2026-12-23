@@ -33,7 +33,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use proc_common::{
-    build_topology, establish_subscribers, oracle_acked_facts, proc_over, wait_all_ready,
+    build_topology, establish_subscribers, oracle_acked_facts, proc_over, retain_acked,
+    retained_other_than, wait_all_ready,
 };
 
 /// The pinned baseline: the **`v1.3.0` release commit** — the previous release,
@@ -224,6 +225,99 @@ async fn a_rolling_upgrade_and_rollback_lose_no_acked_fact() {
         count("publish #"),
         count("ACKED (obligation)"),
     );
+    for node in &mut proc.nodes {
+        node.kill().await;
+    }
+}
+
+/// Clear every topic, wait until each node has let go of the clears, and retain `value`
+/// on them again: where a topic's offsets went on from is what the two releases differ in.
+async fn clear_let_go_and_retain(proc: &mut proc_common::Proc, topics: &[String], value: &str) {
+    proc.quiesce().await;
+    let (from, via) = (proc.nodes[0].client_addr, proc.nodes[2].client_addr);
+    for topic in topics {
+        retain_acked(from, topic, b"").await;
+    }
+    // A clear is held for one digest round of 30 s at the least; four rounds and the
+    // removal itself are ample.
+    let deadline = std::time::Instant::now() + Duration::from_mins(3);
+    loop {
+        let mut held = Vec::new();
+        for node in &proc.nodes {
+            held.push(node.metric("mqttd_retained_tombstones").await);
+        }
+        if held.iter().all(|n| *n == Some(0)) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            proc.fail(&format!("{value}: clears still held: {held:?}"));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    for topic in topics {
+        retain_acked(via, topic, value.as_bytes()).await;
+    }
+    serves(proc, topics, value).await;
+    proc.note(format!("{value}: cleared, let go of and retained again"));
+}
+
+/// Every node gives a new subscriber `value` on every topic, within two digest rounds.
+async fn serves(proc: &mut proc_common::Proc, topics: &[String], value: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_mins(1);
+    loop {
+        let other = retained_other_than(&proc.nodes, topics, Some(value.as_bytes())).await;
+        if other.is_empty() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            proc.fail(&format!("not {value}: {}", other.join("; ")));
+        }
+    }
+}
+
+/// Cleared topics across the roll, both ways. This tree remembers per group how far the
+/// offsets of the topics it let go of had got (the `f/` keys of ADR 0037 §4); 1.3.0 does
+/// not know those keys and starts such a topic at offset 1. Wherever a topic's owner is in
+/// a mixed cluster, a value retained after the clear reaches every node, and each release
+/// opens and serves what the other has written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "builds a second binary (minutes); run explicitly or in the nightly tier (0044-P4)"]
+async fn cleared_topics_can_be_retained_again_at_every_stage_of_a_roll() {
+    let seed = 3737;
+    let baseline = baseline_binary();
+    let head = PathBuf::from(env!("CARGO_BIN_EXE_mqttd"));
+    // Enough of them that each node owns some.
+    let topics: Vec<String> = (0..12).map(|n| format!("rolled/{n}")).collect();
+
+    let disk = tempfile::tempdir().expect("tempdir");
+    let mut nodes = build_topology(seed, disk.path()).await;
+    for n in &mut nodes {
+        n.binary.clone_from(&baseline);
+        n.spawn();
+    }
+    wait_all_ready(&mut nodes, seed).await;
+    let mut proc = proc_over(seed, nodes);
+    establish_subscribers(&mut proc, 1).await;
+
+    for topic in &topics {
+        retain_acked(proc.nodes[0].client_addr, topic, b"first").await;
+    }
+    clear_let_go_and_retain(&mut proc, &topics, "all on the baseline").await;
+    roll(&mut proc, 0, &head, "HEAD").await;
+    clear_let_go_and_retain(&mut proc, &topics, "one on HEAD").await;
+    roll(&mut proc, 1, &head, "HEAD").await;
+    clear_let_go_and_retain(&mut proc, &topics, "two on HEAD").await;
+    roll(&mut proc, 2, &head, "HEAD").await;
+    proc.quiesce().await;
+    serves(&mut proc, &topics, "two on HEAD").await;
+
+    roll(&mut proc, 0, &baseline, "baseline").await;
+    clear_let_go_and_retain(&mut proc, &topics, "one back on the baseline").await;
+    roll(&mut proc, 1, &baseline, "baseline").await;
+    roll(&mut proc, 2, &baseline, "baseline").await;
+    proc.quiesce().await;
+    serves(&mut proc, &topics, "one back on the baseline").await;
+    clear_let_go_and_retain(&mut proc, &topics, "all back on the baseline").await;
     for node in &mut proc.nodes {
         node.kill().await;
     }

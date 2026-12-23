@@ -20,7 +20,12 @@ struct Keyspace {
     overlaps: AtomicUsize,
     reaps_fail: AtomicBool,
     reaps: AtomicUsize,
+    /// How many of the reaps were for good.
+    for_good: AtomicUsize,
 }
+
+/// A clear of a topic that starts with this can never be removed.
+const STUCK: &str = "stuck/";
 
 #[async_trait::async_trait]
 impl DurableRetained for Keyspace {
@@ -51,13 +56,21 @@ impl DurableRetained for Keyspace {
         self.log.topics().await
     }
 
-    async fn reap(&self, topic: &str, token: (u64, u64)) -> Result<(), StorageError> {
+    async fn reap(
+        &self,
+        topic: &str,
+        token: (u64, u64),
+        for_good: bool,
+    ) -> Result<(), StorageError> {
         self.reaps.fetch_add(1, Ordering::SeqCst);
-        if self.reaps_fail.load(Ordering::SeqCst) {
+        self.for_good
+            .fetch_add(usize::from(for_good), Ordering::SeqCst);
+        if self.reaps_fail.load(Ordering::SeqCst) || topic.starts_with(STUCK) {
+            let _ = self.answers.clone().wait_for(|open| *open).await;
             return Err(StorageError::NoQuorum);
         }
         self.reaps_out.fetch_add(1, Ordering::SeqCst);
-        let result = self.log.reap(topic, token).await;
+        let result = self.log.reap(topic, token, for_good).await;
         let _ = self.answers.clone().wait_for(|open| *open).await;
         self.reaps_out.fetch_sub(1, Ordering::SeqCst);
         result
@@ -89,6 +102,7 @@ impl Node {
             overlaps: AtomicUsize::new(0),
             reaps_fail: AtomicBool::new(false),
             reaps: AtomicUsize::new(0),
+            for_good: AtomicUsize::new(0),
         });
         let (mut hub, tx) = Hub::with_config_and_placement(
             local,
@@ -134,6 +148,19 @@ impl Node {
                 count,
                 hash,
                 value_hash,
+            })
+            .unwrap();
+    }
+
+    /// Peer `n` says how many topics it holds: none, as this node after a clear, or one
+    /// that this node does not know.
+    fn n_holds(&self, topics: u64) {
+        self.tx
+            .send(HubCommand::RemoteRetainedDigest {
+                node: NodeId("n".into()),
+                count: topics,
+                hash: topics,
+                value_hash: topics,
             })
             .unwrap();
     }
@@ -304,6 +331,88 @@ async fn a_removal_that_fails_keeps_the_clear_and_backs_off() {
     node.keyspace.reaps_fail.store(false, Ordering::SeqCst);
     node.pass(every + 1).await;
     assert!(node.record("reap/t").await.is_none());
+}
+
+/// A removal that takes longer than a tick before it fails, as one does that waits for a
+/// silent member, is not tried again at once: the ticks that passed had found the same
+/// clear due, and that went into the slot ahead of the commits that waited for it.
+#[tokio::test(start_paused = true)]
+async fn a_removal_that_fails_slowly_backs_off_too() {
+    let node = Node::start(&["hub-test"]);
+    node.keyspace.reaps_fail.store(true, Ordering::SeqCst);
+    node.retain("reap/t", b"v");
+    node.retain("reap/t", b"");
+    node.pass(1).await;
+    node.answers.send(false).unwrap();
+    node.pass(super::super::RETAINED_ANTIENTROPY_EVERY + 5)
+        .await;
+    assert_eq!(node.keyspace.reaps.load(Ordering::SeqCst), 1);
+
+    node.answers.send(true).unwrap();
+    node.pass(5).await;
+    assert_eq!(
+        node.keyspace.reaps.load(Ordering::SeqCst),
+        1,
+        "one try a period, however long it took"
+    );
+}
+
+/// Clears that cannot be removed do not keep back the ones that can. A job stops at the
+/// first failure, and the next used to begin at the same clears again.
+#[tokio::test(start_paused = true)]
+async fn clears_that_cannot_be_removed_do_not_hold_up_the_others() {
+    let node = Node::start(&["hub-test"]);
+    let stuck = super::super::RETAINED_REAPS_AT_ONCE + 4;
+    let mut topics: Vec<String> = (0..stuck).map(|n| format!("{STUCK}{n:02}")).collect();
+    topics.extend((0..40).map(|n| format!("reap/{n}")));
+    for topic in &topics {
+        node.retain(topic, b"v");
+        node.retain(topic, b"");
+    }
+    node.pass(super::super::RETAINED_ANTIENTROPY_EVERY * 6)
+        .await;
+    let mut left = node.keyspace.log.topics().await.unwrap();
+    left.sort();
+    assert_eq!(left, topics[..stuck]);
+}
+
+/// A match stands until the peer's digest says otherwise. One it sent before a value and
+/// a clear can arrive after them and match, when the peer still holds the value.
+#[tokio::test(start_paused = true)]
+async fn a_digest_that_differs_takes_back_an_earlier_match() {
+    let node = Node::start(&["hub-test", "n"]);
+    let _peer = connect_peer(&node.tx, "n", 1);
+    node.retain("reap/t", b"v");
+    node.retain("reap/t", b"");
+    node.pass(1).await;
+    node.n_holds(0);
+    node.n_holds(1);
+    let every = super::super::RETAINED_ANTIENTROPY_EVERY;
+    node.pass(every + 5).await;
+    assert!(node.record("reap/t").await.is_some_and(|e| e.tombstone));
+
+    node.n_holds(0);
+    node.pass(every).await;
+    assert_eq!(node.record("reap/t").await, None);
+}
+
+/// While a member runs a release from before the floors, a clear's record is removed as
+/// that release removes it.
+#[tokio::test(start_paused = true)]
+async fn a_clear_goes_for_good_only_where_every_member_knows_the_floors() {
+    let every = super::super::RETAINED_ANTIENTROPY_EVERY;
+    let floors = mqtt_cluster::peer::PROTO_RETAINED_FLOORS;
+    for (proto, for_good) in [(floors, 1), (floors - 1, 0)] {
+        let node = Node::start(&["hub-test", "n"]);
+        let _peer = connect_peer_at_proto(&node.tx, "n", 1, proto);
+        node.retain("reap/t", b"v");
+        node.retain("reap/t", b"");
+        node.pass(1).await;
+        node.n_holds(0);
+        node.pass(every + 5).await;
+        assert_eq!(node.record("reap/t").await, None, "proto {proto}");
+        assert_eq!(node.keyspace.for_good.load(Ordering::SeqCst), for_good);
+    }
 }
 
 /// Retained commits that never pause do not keep a due clear waiting for the slot.

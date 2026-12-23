@@ -40,6 +40,8 @@ caller changes this file and the gate fails until it is regenerated and re-read.
 | `crates/mqtt-cluster/src/cluster_log.rs` | `deliver` | `local-tier-slow-followers` | 400ms | helper, 17 call site(s) |
 | `crates/mqtt-cluster/src/cluster_log.rs` | `pipelined_appends_overlap_and_commit_in_offset_order` | `pipelined-commit-holdback` | 100ms | in the test itself |
 | `crates/mqtt-cluster/src/cluster_log.rs` | `overlap_starts_the_fan_out_before_the_local_write_is_durable` | `serial-fan-out` | 100ms | in the test itself |
+| `crates/mqtt-cluster/src/cluster_store/tests/retire.rs` | `a_replica_set_that_changes_during_a_first_write_does_not_repeat_a_token` | `first-write-at-the-turn` | 100ms | in the test itself |
+| `crates/mqtt-cluster/src/cluster_store/tests/retire.rs` | `a_replica_set_that_changes_while_a_clear_goes_does_not_keep_the_clear` | `reap-at-the-turn` | 100ms | in the test itself |
 | `crates/mqtt-cluster/src/durable_node.rs` | `a_founded_factor_is_adopted_and_outlives_a_different_setting` | `founded-factor-holds` | 100ms | in the test itself |
 | `crates/mqttd/src/admission.rs` | `the_penalty_decays_back_to_admission` | `admission-penalty-decay` | 120ms | in the test itself |
 | `crates/mqttd/src/http_auth.rs` | `the_cache_expires_and_is_bounded` | `http-auth-cache-ttl` | 80ms | in the test itself |
@@ -55,7 +57,7 @@ caller changes this file and the gate fails until it is regenerated and re-read.
 | `crates/mqttd/src/hub/tests/elision_behind.rs` | `a_write_in_flight_on_t` | `elision-behind-record` | 30ms | helper, 3 call site(s) |
 | `crates/mqttd/src/hub/tests/elision_late_ack.rs` | `pub_ack_after` | `elision-late-puback` | ? | helper, 1 call site(s) |
 | `crates/mqttd/src/hub/tests/elision_late_ack.rs` | `late_pubacks_into_a_shared_group_lose_nothing_a_publisher_was_acked_for` | `elision-late-ack-pacing` | 1ms | in the test itself |
-| `crates/mqttd/src/hub/tests/retained_reap.rs` | `pass` | `retained-reap-ticks` | SESSION_SWEEP_INTERVAL | helper, 32 call site(s) |
+| `crates/mqttd/src/hub/tests/retained_reap.rs` | `pass` | `retained-reap-ticks` | SESSION_SWEEP_INTERVAL | helper, 41 call site(s) |
 | `crates/mqttd/src/hub/tests/retained_warm.rs` | `get` | `retained-log-read` | READ | helper, 295 call site(s) |
 | `crates/mqttd/src/peer.rs` | `wait_ns` | `peer-write-wait-hold` | ? | helper, 2 call site(s) |
 | `crates/mqttd/src/reload.rs` | `committed_config_never_returns_a_rejected_candidate` | `committed-config-reader-blocks` | 50ms | in the test itself |
@@ -84,6 +86,8 @@ caller changes this file and the gate fails until it is regenerated and re-read.
 | `crates/mqttd/tests/replication_pause.rs` | `measure` | `pause-warm` | WARM | helper, 5 call site(s) |
 | `crates/mqttd/tests/replication_pause.rs` | `measure` | `pause-suspend` | SUSPEND | helper, 5 call site(s) |
 | `crates/mqttd/tests/replication_pause.rs` | `measure` | `pause-after-crash` | OBSERVE | helper, 5 call site(s) |
+| `crates/mqttd/tests/retained_return_proc.rs` | `settles_on` | `retained-return-second-round` | ROUND | helper, 4 call site(s) |
+| `crates/mqttd/tests/retained_return_proc.rs` | `clear_while_one_is_away` | `retained-return-away` | ROUND | helper, 1 call site(s) |
 | `crates/mqttd/tests/swim_formation_proc.rs` | `a_broker_stopped_for_two_seconds_is_declared_dead_by_no_one` | `swim-stop-two-seconds` | STOP | in the test itself |
 | `crates/mqttd/tests/swim_formation_proc.rs` | `stop_the_prober_on_its_last_probe` | `swim-prober-stop` | PROBER_STOP | helper, 1 call site(s) |
 | `crates/mqttd/tests/v5_protocol.rs` | `v5_a_will_is_cancelled_by_a_reconnect_inside_the_delay` | `v5-will-delay-cancel-inside-window` | 400ms | in the test itself |

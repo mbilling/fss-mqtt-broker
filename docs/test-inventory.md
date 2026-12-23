@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 476 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 480 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -421,7 +421,11 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::retire::a_lost_removal_leaves_no_older_value_behind`
 - `cluster_store::tests::retire::a_member_outside_the_replica_set_lets_go_too`
 - `cluster_store::tests::retire::a_member_that_does_not_answer_keeps_the_record`
+- `cluster_store::tests::retire::a_replica_set_that_changes_during_a_first_write_does_not_repeat_a_token`
+- `cluster_store::tests::retire::a_replica_set_that_changes_while_a_clear_goes_does_not_keep_the_clear`
+- `cluster_store::tests::retire::a_replica_set_that_changes_while_the_members_confirm_keeps_the_clear`
 - `cluster_store::tests::retire::a_returning_old_copy_does_not_erase_the_value_retained_since`
+- `cluster_store::tests::retire::a_start_that_only_the_owner_has_is_not_taken_as_given`
 - `cluster_store::tests::retire::a_topic_retained_again_after_its_reap_gets_a_higher_token`
 - `cluster_store::tests::retire::an_unnameable_member_keeps_the_record`
 - `cluster_store::tests::retire::every_floor_key_is_in_its_own_group`
@@ -1655,7 +1659,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1098 test(s)
+## `crates/mqttd/src/lib.rs` — 1103 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2306,14 +2310,19 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::retain_as_published_preserves_the_retain_flag_only_for_rap_subscribers`
 - `hub::tests::retain_handling_controls_the_replay_at_subscribe`
 - `hub::tests::retained_digest_is_offered_and_a_request_pulls_the_snapshot`
+- `hub::tests::retained_reap::a_clear_goes_for_good_only_where_every_member_knows_the_floors`
+- `hub::tests::retained_reap::a_digest_that_differs_takes_back_an_earlier_match`
 - `hub::tests::retained_reap::a_due_clear_does_not_delete_a_value_the_cache_could_not_take`
 - `hub::tests::retained_reap::a_due_clear_does_not_delete_a_value_whose_commit_is_not_answered_yet`
 - `hub::tests::retained_reap::a_due_clear_gets_the_slot_between_back_to_back_commits`
 - `hub::tests::retained_reap::a_match_from_before_the_clear_does_not_discharge_it`
 - `hub::tests::retained_reap::a_removal_that_fails_keeps_the_clear_and_backs_off`
+- `hub::tests::retained_reap::a_removal_that_fails_slowly_backs_off_too`
 - `hub::tests::retained_reap::a_value_that_arrives_during_a_removal_keeps_its_token`
+- `hub::tests::retained_reap::clears_that_cannot_be_removed_do_not_hold_up_the_others`
 - `hub::tests::retained_reap::no_commit_starts_while_a_removal_is_out`
 - `hub::tests::retained_return::a_held_clear_refuses_an_untokened_value`
+- `hub::tests::retained_return::a_tokened_value_yields_to_the_clear_in_the_log_once_it_is_readable`
 - `hub::tests::retained_return::an_untokened_value_yields_to_the_clear_in_the_log_once_it_is_readable`
 - `hub::tests::retained_snapshot_does_not_overwrite_existing`
 - `hub::tests::retained_sys_leftovers_are_purged_at_boot`
@@ -2995,10 +3004,11 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `seeded_fault_schedules_hold_the_catalog_post_quiesce`
 - `the_replication_factor_changes_live_both_ways_without_losing_an_acked_message`
 
-## `crates/mqttd/tests/cluster_upgrade.rs` — 2 test(s)
+## `crates/mqttd/tests/cluster_upgrade.rs` — 3 test(s)
 
 - `a_rolled_back_binary_reads_a_newer_config_under_warn` — `#[ignore]`d
 - `a_rolling_upgrade_and_rollback_lose_no_acked_fact` — `#[ignore]`d
+- `cleared_topics_can_be_retained_again_at_every_stage_of_a_roll` — `#[ignore]`d
 
 ## `crates/mqttd/tests/compose_env.rs` — 2 test(s)
 
@@ -3300,6 +3310,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `resubscribing_delivers_retained_message_again`
 - `wildcard_subscription_receives_all_matching_retained_messages`
 - `zero_length_retained_publish_clears_retained_message`
+
+## `crates/mqttd/tests/retained_return_proc.rs` — 1 test(s)
+
+- `a_value_retained_after_the_clear_outlives_the_return_of_an_absent_node` — `#[ignore]`d
 
 ## `crates/mqttd/tests/roll_cost.rs` — 1 test(s)
 

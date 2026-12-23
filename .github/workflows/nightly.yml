@@ -123,6 +123,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: rolling upgrade + rollback (ADR 0044 P3)
         run: cargo test -p mqttd --test cluster_upgrade -- --ignored --nocapture
+      # A node killed before a retained topic is cleared, back after the clear was let go
+      # of (ADR 0037 §4). It runs at the shipped timings, hence nightly.
+      - name: an absent node returns after a retained clear
+        run: cargo test -p mqttd --test retained_return_proc -- --ignored --nocapture
 
   swim-stop:
     name: a stopped broker is not declared dead, and a stopped prober declares nobody

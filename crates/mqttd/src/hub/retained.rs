@@ -141,16 +141,37 @@ pub(super) fn chunk_retained(
     chunks
 }
 
-/// `topic`'s committed record, or `None` if it has none or cannot be read here.
+/// What the durable log says about a topic.
+enum OnLog {
+    /// Its committed record, a value or a clear.
+    Record(mqtt_storage::retained_log::RetainedEntry),
+    /// It has none.
+    Nothing,
+    /// It cannot be read here: another node owns the topic, or there is no quorum.
+    Unreadable,
+}
+
+impl OnLog {
+    /// The record, if one was read.
+    fn record(&self) -> Option<&mqtt_storage::retained_log::RetainedEntry> {
+        match self {
+            Self::Record(record) => Some(record),
+            Self::Nothing | Self::Unreadable => None,
+        }
+    }
+}
+
+/// Ask the durable log about `topic`.
 async fn read_authority(
     durable: &dyn mqtt_storage::retained_log::DurableRetained,
     topic: &str,
-) -> Option<mqtt_storage::retained_log::RetainedEntry> {
+) -> OnLog {
     match durable.get(topic).await {
-        Ok(entry) => entry,
+        Ok(Some(record)) => OnLog::Record(record),
+        Ok(None) => OnLog::Nothing,
         Err(e) => {
             debug!(topic = %topic, error = %e, "durable retained authority lookup failed");
-            None
+            OnLog::Unreadable
         }
     }
 }
@@ -306,6 +327,9 @@ impl Hub {
             debug!(node = %node.0, topics = count, "retained sets already match; skipping back-fill");
             return;
         }
+        // An earlier match no longer says what the peer holds. It may have been one it
+        // sent before a value and a clear that this node had applied when it arrived.
+        self.retained_digest_matched.remove(node);
         let _ = peer.tx.send(PeerMessage::RetainedRequest);
     }
 
@@ -363,8 +387,8 @@ impl Hub {
                     offset,
                     expires_at: m.expires_at,
                 },
-                None => match log.remove(&m.topic).flatten() {
-                    Some(authority) => {
+                None => match log.remove(&m.topic) {
+                    Some(OnLog::Record(authority)) => {
                         // The same idempotent apply as a fan-out: store first,
                         // token after (an empty payload is the committed clear).
                         self.adopt_retained_record(&m.topic, &authority).await;
@@ -380,7 +404,7 @@ impl Hub {
                     }
                     // Never durably committed, or the authority is not readable
                     // from this node: the uncommitted-value contract, as before.
-                    None => RetainedWireEntry {
+                    _ => RetainedWireEntry {
                         props: AppProps::from(&m.app),
                         topic: m.topic,
                         payload: m.payload.to_vec(),
@@ -505,7 +529,7 @@ impl Hub {
                         token,
                         held_value.is_some(),
                         payload.is_empty(),
-                        log.get(&topic).and_then(Option::as_ref),
+                        log.get(&topic).and_then(OnLog::record),
                     )
                     .await
                 {
@@ -543,7 +567,11 @@ impl Hub {
             let tombstone = message.payload.is_empty();
             if self.cache_retained(&message).await.is_ok() {
                 if let Some(token) = pending_token {
-                    self.hold_retained_token(topic_key, token, tombstone);
+                    let unread = matches!(log.get(&topic_key), Some(OnLog::Unreadable));
+                    self.hold_retained_token(topic_key.clone(), token, tombstone);
+                    if unread {
+                        self.retained_unconfirmed.insert(topic_key);
+                    }
                 }
                 filled += 1;
                 if value_differs {
@@ -1152,40 +1180,35 @@ impl Hub {
         if let Some(held) = self.retained_tokens.get(topic) {
             return token <= *held;
         }
-        match self.durable_retained_authority(topic).await {
-            Some(entry) => token < entry.token(),
-            None => false,
-        }
+        let Some(durable) = self.durable_retained.as_ref() else {
+            return false;
+        };
+        // A read failure must not invent a fence: it keeps the topic repairable, the same
+        // principle as not recording a token on a failed write.
+        read_authority(&**durable, topic)
+            .await
+            .record()
+            .is_some_and(|record| token < record.token())
     }
 
-    /// The durable authority's committed record for `topic`, when it is readable from
-    /// this node. The keyspace routes per key to the topic's group owner, so a
-    /// non-owner — like a routing/quorum error, or durable off — gets `None` and the
-    /// caller falls back to what it holds. A read failure must not invent a fence:
-    /// answering `None` keeps the topic repairable, the same principle as not
-    /// recording a token on a failed write.
-    pub(super) async fn durable_retained_authority(
-        &self,
-        topic: &str,
-    ) -> Option<mqtt_storage::retained_log::RetainedEntry> {
-        read_authority(&**self.durable_retained.as_ref()?, topic).await
-    }
-
-    /// [`durable_retained_authority`](Self::durable_retained_authority) for each of
-    /// `topics` this process holds no token of; the others need no asking. Read together:
-    /// the first read of a key after a restart is a round over its replicas, and the hub
-    /// loop waits for the whole of this. A topic that cannot be read is in the answer as
-    /// `None` and is not tried again by the caller, which would wait for it alone.
+    /// Ask the durable log about each of `topics` this process holds no token of, or one
+    /// the log has not confirmed; the others need no asking. The keyspace routes each key
+    /// to its group's owner, so elsewhere a topic is [`OnLog::Unreadable`].
+    ///
+    /// Read together: the first read of a key after a restart is a round over its replicas,
+    /// and the hub loop waits for the whole of this.
     async fn read_unheld_from_authority(
         &self,
         topics: impl Iterator<Item = &str>,
-    ) -> HashMap<String, Option<mqtt_storage::retained_log::RetainedEntry>> {
+    ) -> HashMap<String, OnLog> {
         use futures_util::StreamExt as _;
         let Some(durable) = self.durable_retained.as_ref() else {
             return HashMap::new();
         };
         let unheld: HashSet<&str> = topics
-            .filter(|t| !self.retained_tokens.contains_key(*t))
+            .filter(|t| {
+                !self.retained_tokens.contains_key(*t) || self.retained_unconfirmed.contains(*t)
+            })
             .collect();
         // A loop and owned arguments: with a borrowing closure the compiler cannot tell
         // that the hub's future is `Send`.
@@ -1247,11 +1270,22 @@ impl Hub {
         let log = self
             .read_unheld_from_authority(topics.iter().map(String::as_str))
             .await;
-        for (topic, entry) in log {
-            let Some(entry) = entry else {
-                continue; // not readable here (NotOwner / transient): the owner exports it
-            };
-            self.adopt_retained_record(&topic, &entry).await;
+        for (topic, answer) in log {
+            match answer {
+                OnLog::Record(record)
+                    if self
+                        .retained_tokens
+                        .get(&topic)
+                        .is_none_or(|held| record.token() > *held) =>
+                {
+                    self.adopt_retained_record(&topic, &record).await;
+                }
+                OnLog::Record(_) | OnLog::Nothing => {
+                    self.retained_unconfirmed.remove(&topic);
+                }
+                // NotOwner or transient: the owner exports it, or the next call reads it.
+                OnLog::Unreadable => {}
+            }
         }
     }
 
@@ -1391,10 +1425,12 @@ impl Hub {
     /// value taking the topic back ends it.
     fn hold_retained_token(&mut self, topic: String, token: (u64, u64), clear: bool) {
         self.retained_tokens.insert(topic.clone(), token);
+        self.retained_unconfirmed.remove(&topic);
         if clear {
             let held = HeldClear {
                 since: self.clock.now_epoch_secs(),
                 event: self.next_retained_event(),
+                failed: 0,
             };
             self.retained_clears.insert(topic, held);
         } else {
@@ -1419,8 +1455,10 @@ impl Hub {
     /// Each node discharges independently off the same signals. A topic this node does
     /// not own is let go here; an owned one goes through
     /// [`start_retained_reap`](Self::start_retained_reap), because its record goes too.
-    /// Runs per tick, pay-for-use (no tombstones = no work); one full anti-entropy
-    /// period must also have passed, which paces the work and decides nothing.
+    /// Runs per tick, pay-for-use (no tombstones = no work). One full anti-entropy period
+    /// must also have passed: a match is ordered by when this node handled the digest,
+    /// which the peer may have sent before the clear, and within a period its next digest
+    /// shows whether it still matches.
     pub(super) fn reap_discharged_tombstones(&mut self) {
         if self.durable_retained.is_none() {
             return;
@@ -1428,7 +1466,7 @@ impl Hub {
         self.retained_reap_backoff = self.retained_reap_backoff.saturating_sub(1);
         let now = self.clock.now_epoch_secs();
         let period = u64::from(RETAINED_ANTIENTROPY_EVERY);
-        let (owned, others) = {
+        let (mut owned, others) = {
             let Some(placement) = self.placement.as_ref() else {
                 return;
             };
@@ -1454,23 +1492,43 @@ impl Hub {
             self.retained_clears
                 .iter()
                 .filter(|(_, c)| c.event < matched && now.saturating_sub(c.since) >= period)
-                .filter_map(|(t, _)| Some((t.clone(), *self.retained_tokens.get(t)?)))
-                .partition::<Vec<_>, _>(|(t, _)| placement.owner(t) == self.node_id)
+                .filter_map(|(t, c)| Some((t.clone(), *self.retained_tokens.get(t)?, *c)))
+                .partition::<Vec<_>, _>(|(t, ..)| placement.owner(t) == self.node_id)
         };
-        for (topic, _) in others {
+        for (topic, ..) in others {
             self.forget_clear(&topic);
         }
         if self.retained_reap_backoff == 0 && self.retained_reap_due.is_empty() {
-            self.retained_reap_due = owned;
-            self.retained_reap_due.truncate(RETAINED_REAP_BATCH);
+            owned.sort_unstable_by_key(|(_, _, clear)| (clear.failed, clear.event));
+            owned.truncate(RETAINED_REAP_BATCH);
+            self.retained_reap_due = owned.into_iter().map(|(t, token, _)| (t, token)).collect();
             self.kick_retained_queue();
         }
+    }
+
+    /// Whether the cluster can let go of a clear for good
+    /// ([`ReplicatedRetained::reap`](mqtt_storage::retained_log::ReplicatedRetained::reap)):
+    /// not while a member is known to run a release from before the floors. `None` while
+    /// it is not known of everyone on the durable roster.
+    fn retained_floors_known(&self) -> Option<bool> {
+        let placement = self.placement.as_ref()?;
+        let placement = placement
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (roster, _) = placement.durable_roster()?;
+        let mut known = true;
+        for member in roster.iter().filter(|n| **n != self.node_id) {
+            let proto = *self.known_peer_protos.get(member)?;
+            known &= proto >= mqtt_cluster::peer::PROTO_RETAINED_FLOORS;
+        }
+        Some(known)
     }
 
     /// Stop holding `topic`'s clear: its token and its place in the discharge wait.
     fn forget_clear(&mut self, topic: &str) {
         self.retained_tokens.remove(topic);
         self.retained_clears.remove(topic);
+        self.retained_unconfirmed.remove(topic);
         info!(
             topic = %topic,
             "retained tombstone DISCHARGED: every durable-roster member converged \
@@ -1484,7 +1542,9 @@ impl Hub {
     /// [`HubCommand::RetainedReapDone`]; the clears stay held until then.
     fn start_retained_reap(&mut self) -> bool {
         let due = std::mem::take(&mut self.retained_reap_due);
-        let Some(durable) = self.durable_retained.clone() else {
+        let (Some(durable), Some(for_good)) =
+            (self.durable_retained.clone(), self.retained_floors_known())
+        else {
             return false;
         };
         // A commit may have taken a topic back since the tick found it due.
@@ -1502,11 +1562,11 @@ impl Hub {
         let self_tx = self.self_tx.clone();
         self.spawner().spawn(async move {
             let mut reaped = Vec::with_capacity(due.len());
-            let mut failed = false;
+            let mut failed = Vec::new();
             for some in due.chunks(RETAINED_REAPS_AT_ONCE) {
                 let results = futures_util::future::join_all(
                     some.iter()
-                        .map(|(topic, token)| durable.reap(topic, *token)),
+                        .map(|(topic, token)| durable.reap(topic, *token, for_good)),
                 )
                 .await;
                 for (clear, result) in some.iter().zip(results) {
@@ -1514,13 +1574,13 @@ impl Hub {
                         Ok(()) => reaped.push(clear.clone()),
                         Err(e) => {
                             debug!(topic = %clear.0, error = %e, "tombstone reap deferred");
-                            failed = true;
+                            failed.push(clear.clone());
                         }
                     }
                 }
                 // What stopped one stops the rest: a member that does not answer costs
                 // each of them its timeout, with every commit waiting for the slot.
-                if failed {
+                if !failed.is_empty() {
                     break;
                 }
             }
@@ -1532,15 +1592,28 @@ impl Hub {
     /// A [reap job](Self::start_retained_reap) ended: let go of the clears whose
     /// records are gone, unless a newer commit took the topic meanwhile, and give the
     /// slot back.
-    pub(super) fn retained_reap_done(&mut self, reaped: Vec<(String, (u64, u64))>, failed: bool) {
+    pub(super) fn retained_reap_done(
+        &mut self,
+        reaped: Vec<(String, (u64, u64))>,
+        failed: Vec<(String, (u64, u64))>,
+    ) {
         self.retained_commit_inflight = false;
         for (topic, token) in reaped {
             if self.retained_tokens.get(&topic) == Some(&token) {
                 self.forget_clear(&topic);
             }
         }
-        if failed {
+        if !failed.is_empty() {
             self.retained_reap_backoff = RETAINED_ANTIENTROPY_EVERY;
+            // Ticks that passed while the job was out have found the same clears due.
+            self.retained_reap_due.clear();
+        }
+        for (topic, token) in failed {
+            if self.retained_tokens.get(&topic) == Some(&token) {
+                if let Some(clear) = self.retained_clears.get_mut(&topic) {
+                    clear.failed = clear.failed.saturating_add(1);
+                }
+            }
         }
         self.kick_retained_queue();
     }

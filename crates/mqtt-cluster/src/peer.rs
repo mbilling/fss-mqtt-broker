@@ -203,6 +203,11 @@ pub const REFUSAL_SHARED_LANE_FULL: u16 = 4;
 /// reads as complete.
 pub const PROTO_INCOMPLETE_INTEREST: u32 = 16;
 
+/// The peer-bus proto from which a node knows the floors of the retained keyspace (the
+/// `f/` keys of ADR 0037 §4). It names no frame. A node below it starts a topic it let go
+/// of at offset 1, under the marks that a floor leaves on the topic's copies.
+pub const PROTO_RETAINED_FLOORS: u32 = 16;
+
 /// The peer-bus proto at which a link carries rule state:
 /// [`StateKeys`](PeerMessage::StateKeys), [`StateDigest`](PeerMessage::StateDigest),
 /// [`StateWant`](PeerMessage::StateWant) and

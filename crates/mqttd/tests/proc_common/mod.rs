@@ -1248,6 +1248,54 @@ pub async fn retained_seen(addr: SocketAddr, client_id: &str, topic: &str) -> Op
     }
 }
 
+/// Retain `payload` on `topic` through `addr`, and wait for the ack that says it is
+/// durable. An empty one clears the topic. Tried again for up to a minute, as a client
+/// would while the cluster is changing under it.
+pub async fn retain_acked(addr: SocketAddr, topic: &str, payload: &[u8]) {
+    let within = Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while Instant::now() < deadline {
+        let id = format!("retainer-{topic}");
+        let Some((mut client, _)) =
+            common::Client::connect_v311_within(addr, &id, true, within).await
+        else {
+            // SETTLE(retain-acked-retry): a refused connection answers at once; this only
+            // keeps the bounded retry above from spinning.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        client
+            .publish_full(topic, payload, QoS::AtLeastOnce, true, Some(9))
+            .await;
+        while let common::Recv::Packet(packet) = client.recv_bounded(within).await {
+            if matches!(packet, Packet::PubAck(a) if a.pkid == 9) {
+                return;
+            }
+        }
+    }
+    panic!("{topic} was not retained through {addr} within a minute");
+}
+
+/// Where a new subscriber is not given `expected`: `topic on node: what it got`.
+pub async fn retained_other_than(
+    nodes: &[ProcNode],
+    topics: &[String],
+    expected: Option<&[u8]>,
+) -> Vec<String> {
+    let mut other = Vec::new();
+    for node in nodes {
+        for (n, topic) in topics.iter().enumerate() {
+            let id = format!("look-{}-{n}", node.id);
+            let seen = retained_seen(node.client_addr, &id, topic).await;
+            if seen.as_deref() != expected {
+                let seen = seen.map(|p| String::from_utf8_lossy(&p).into_owned());
+                other.push(format!("{topic} on {}: {seen:?}", node.id));
+            }
+        }
+    }
+    other
+}
+
 /// Convergence budget for an ordinary formation: nodes form in seconds; a
 /// minute covers loaded CI runners many times over.
 #[must_use]
