@@ -423,6 +423,7 @@ async fn start_stress_node_full(
         None,
         common::replica_store(), // MQTTD_REPLICA_STORE (ADR 0078)
         Some(founding),          // MQTTD_REPLICAS (ADR 0080) unless pinned
+        false,                   // ADR 0094 D5: off until its gate
     )
     .await;
     // The hub's session-store seam, wrapped for write-error injection (T4):

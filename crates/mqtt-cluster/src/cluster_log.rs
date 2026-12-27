@@ -1247,29 +1247,38 @@ impl ReplicaState {
         true
     }
 
-    /// Whether the store holds a fence for every placement group (ADR 0094 D5). One
-    /// that does has been through [`fill_fences`](Self::fill_fences) and has lost
-    /// nothing since. One that does not is new, or has lost its rows and with them what
-    /// it had promised to refuse; it only ever gets a row for a group it took a write
-    /// for, so a store nobody filled lacks some.
+    /// The fence row that [`fill_fences`](Self::fill_fences) leaves beside the groups'
+    /// own: a row for a group number no group has, which nothing else writes. A store
+    /// that holds it was filled and has lost nothing since. Counting the groups' rows
+    /// would not say that: the fence raise of a replication-factor change writes one
+    /// for every group too, also in a release that knows nothing of the fill.
+    const FILLED: GroupId = crate::placement::NUM_GROUPS;
+
+    /// Whether the store was [filled](Self::fill_fences) and has kept its rows since
+    /// (ADR 0094 D5). One that was not is new, or was never opened with that rule on,
+    /// or has lost its rows, and with them what it had promised to refuse.
     #[must_use]
-    pub fn holds_every_fence(&self) -> bool {
-        (0..crate::placement::NUM_GROUPS).all(|g| self.fences.contains_key(&g))
+    pub fn filled(&self) -> bool {
+        self.fences.contains_key(&Self::FILLED)
     }
 
     /// Give every group that has no fence one, durably, at `epoch_of` the group: the
     /// epoch its lease stands at by this node's applied lease state, once that state is
-    /// current (ADR 0094 D5). A fence that exists is left alone. The rows are of the
-    /// kind an accepted write leaves, so a release that knows nothing of this reads
-    /// them. Returns whether they were stored.
+    /// current (ADR 0094 D5); and leave the mark that says so ([`filled`](Self::filled)).
+    /// A fence that exists is left alone. The rows are of the kind an accepted write
+    /// leaves, so a release that knows nothing of this reads them. Returns whether they
+    /// were stored.
     ///
     /// On a state the shard writers share it has to run [`alone`](Self::alone), as
     /// [`raise_fences`](Self::raise_fences) does.
     pub fn fill_fences(&mut self, epoch_of: impl Fn(GroupId) -> Epoch) -> bool {
-        let missing: Fences = (0..crate::placement::NUM_GROUPS)
+        let mut missing: Fences = (0..crate::placement::NUM_GROUPS)
             .filter(|g| !self.fences.contains_key(g))
             .map(|g| (g, epoch_of(g)))
             .collect();
+        if !self.filled() {
+            missing.insert(Self::FILLED, 0);
+        }
         if missing.is_empty() {
             return true;
         }
@@ -2871,10 +2880,10 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         // From the top down, on the owner's own copy and on each follower (ADR 0094 D8).
         // Whenever the re-commit stops, what it re-tagged on a copy is then the top of
         // that copy, with no new tag below an old one, and the next owner's merge reads
-        // tags that rise along the offsets. (A follower that loses the first frames of
-        // the burst and takes later ones, over a link that came back in between, is the
-        // exception; this owner sees it in the answers and the re-commit fails and is
-        // tried again, unless it dies first.) Going from the lowest offset up left
+        // tags that rise along the offsets. (A follower that takes the top entry, loses
+        // the next frames and takes later ones, over a link that came back in between,
+        // is the exception; this owner sees it in the answers, and tries the re-commit
+        // again if it has no quorum without that follower.) Going from the lowest offset up left
         // new tags below old ones, and the merge took the old ones, acknowledged
         // entries, for a deposed owner's tail and cut them. Each entry goes out at the
         // tag `retag` chose: under a NEW epoch that is n rising seqs (ADR 0042 T7),
@@ -2898,9 +2907,14 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 break;
             }
         }
-        // One task for each follower. It starts the deliveries in that order, and a
-        // delivery puts its frame on the link when it starts, so the follower is sent
-        // them, and applies them, top down as well. The answers are awaited together.
+        // One task for each follower. It sends the top entry by itself and waits for the
+        // answer. A follower that does not take it is sent nothing below it: one that
+        // refuses now and takes writes a moment later, as a store whose barrier lifts
+        // does (ADR 0094 D5), would otherwise hold the lower entries at the new tags
+        // under the top at its old one. Then it starts the other deliveries in order,
+        // and a delivery puts its frame on the link when it starts, so the follower is
+        // sent them, and applies them, top down as well. Those answers are awaited
+        // together.
         let mut inflight = tokio::task::JoinSet::new();
         for (f, follower) in self.followers.iter().enumerate() {
             let transport = self.transport.clone();
@@ -2908,8 +2922,17 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             let epoch = self.lease.epoch;
             let ops: Vec<ReplOp> = entries.iter().rev().map(recommit_op).collect();
             inflight.spawn(async move {
+                let mut accepted = Vec::with_capacity(ops.len());
+                let mut ops = ops.iter();
+                if let Some(top) = ops.next() {
+                    accepted.push(transport.deliver(&follower, epoch, top).await);
+                }
+                if accepted.first() != Some(&true) {
+                    accepted.resize(accepted.len() + ops.len(), false);
+                    return (f, accepted);
+                }
                 let mut sent = Vec::with_capacity(ops.len());
-                for op in &ops {
+                for op in ops {
                     let mut delivery = transport.deliver(&follower, epoch, op);
                     let started = std::future::poll_fn(|cx| {
                         std::task::Poll::Ready(delivery.as_mut().poll(cx))
@@ -2917,7 +2940,6 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                     .await;
                     sent.push((delivery, started));
                 }
-                let mut accepted = Vec::with_capacity(sent.len());
                 for (delivery, started) in sent {
                     accepted.push(match started {
                         std::task::Poll::Ready(accepted) => accepted,
@@ -5290,9 +5312,10 @@ mod tests {
         recommit.abort();
     }
 
-    /// A store has a fence for every group only once it was filled, and keeps them over
-    /// a reopen: that is how a store that lost its rows is told from one that did not
-    /// (ADR 0094 D5). A fence it already had is left alone. Both backends.
+    /// A store counts as filled only once it was filled, keeps that and a fence for
+    /// every group over a reopen, and is not made so by anything else: that is how a
+    /// store that lost its rows is told from one that did not (ADR 0094 D5). A fence it
+    /// already had is left alone. Both backends.
     #[test]
     fn a_filled_store_holds_a_fence_for_every_group_and_keeps_them() {
         use crate::placement::NUM_GROUPS;
@@ -5302,7 +5325,7 @@ mod tests {
             let held = group_of_key(&key);
             {
                 let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
-                assert!(!r.holds_every_fence(), "a new store holds none");
+                assert!(!r.filled(), "a new store");
                 let op = ReplOp::Append {
                     key: key.clone(),
                     offset: 1,
@@ -5310,16 +5333,33 @@ mod tests {
                     record: b"m".to_vec(),
                 };
                 assert!(r.apply(9, &op));
-                assert!(!r.holds_every_fence(), "a write leaves one row, not all");
-                assert!(r.fill_fences(|group| group + 3));
-                assert!(r.holds_every_fence());
+                assert!(!r.filled(), "a write");
+                // Some at 0: a group without a lease is filled so, and the row counts.
+                assert!(r.fill_fences(|group| if group % 2 == 0 { 0 } else { group + 3 }));
+                assert!(r.filled());
             }
             let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
-            assert!(r.holds_every_fence(), "{backend:?}: lost over a reopen");
+            assert!(r.filled(), "{backend:?}: lost over a reopen");
             for group in 0..NUM_GROUPS {
-                let expected = if group == held { 9 } else { group + 3 };
+                let expected = match group {
+                    g if g == held => 9,
+                    g if g % 2 == 0 => 0,
+                    g => g + 3,
+                };
                 assert_eq!(r.fences.get(&group), Some(&expected), "{backend:?}");
             }
+
+            // A factor change's fence raise gives every group a fence too. It is not
+            // a fill, now or after a reopen.
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.raise_fences(5));
+                assert!((0..NUM_GROUPS).all(|g| r.fences.get(&g) == Some(&5)));
+                assert!(!r.filled(), "{backend:?}: a fence raise counted as a fill");
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert!(!r.filled(), "{backend:?}: a fence raise counted as a fill");
         }
     }
 
@@ -5510,6 +5550,73 @@ mod tests {
             1
         );
         lives.removal.await.unwrap().unwrap();
+    }
+
+    /// A transport that refuses the first delivery to `refuser`, without passing it on,
+    /// and makes every other: a copy that takes no write now and does a moment later.
+    #[derive(Clone)]
+    struct RefusesFirst {
+        to: Arc<SimCluster>,
+        refuser: NodeId,
+        refused: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for RefusesFirst {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            if *replica == self.refuser && !self.refused.swap(true, SeqCst) {
+                return false;
+            }
+            self.to.deliver(replica, epoch, op).await
+        }
+    }
+
+    /// A follower that does not take the top entry of a re-commit is sent nothing below
+    /// it. A store whose barrier lifts (ADR 0094 D5) refuses and then takes: sent the
+    /// whole burst, it kept the top at its old tag and took the entries below at the
+    /// new ones, which is the copy a later merge cuts acknowledged entries from.
+    #[tokio::test]
+    async fn a_follower_that_refuses_the_top_of_a_recommit_is_sent_nothing_below_it() {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b.clone(), c.clone()];
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        let local = Arc::new(Mutex::new(ReplicaState::new()));
+        let key = "q/x".to_string();
+        for (offset, record) in [(1, b"one".as_slice()), (2, b"two"), (3, b"three")] {
+            let op = ReplOp::Append {
+                key: key.clone(),
+                offset,
+                seq: offset,
+                record: record.to_vec(),
+            };
+            assert!(local.lock().unwrap().apply(1, &op));
+            assert!(sim.plant(&b, 1, &op) && sim.plant(&c, 1, &op));
+        }
+        let recovered = super::merge_replica_logs_tagged(&[sim.read(&b, &key), sim.read(&c, &key)]);
+        let transport = RefusesFirst {
+            to: sim.clone(),
+            refuser: c.clone(),
+            refused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 2,
+        };
+        let log = ClusterLog::new(a, lease, &set, transport).with_local_store(local);
+        // The owner's copy and one follower make the quorum.
+        log.recommit_tagged(&key, &recovered).await.unwrap();
+
+        let tags = |node: &NodeId| -> Vec<(Epoch, u64)> {
+            let read = sim.read(node, &key);
+            read.entries.iter().map(|e| (e.epoch, e.seq)).collect()
+        };
+        assert_eq!(tags(&b), [(2, 1), (2, 2), (2, 3)]);
+        assert_eq!(
+            tags(&c),
+            [(1, 1), (1, 2), (1, 3)],
+            "new tags went in below the top it kept"
+        );
     }
 
     /// A transport that makes `left` deliveries and then none: every later one hangs,

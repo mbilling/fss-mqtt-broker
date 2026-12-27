@@ -76,7 +76,7 @@ pub struct WriterStats {
 ///   its floor is no measure either.
 ///
 /// A refusal reaches the sender as the same `false` a fence or a failed write gives, so
-/// each is counted here and logged, at most one line in ten seconds.
+/// each is counted here and logged, one line for each ten seconds that have one.
 pub struct Admission {
     floor: std::sync::OnceLock<Box<dyn Fn(GroupId) -> Epoch + Send + Sync>>,
     barred: std::sync::atomic::AtomicBool,
@@ -168,7 +168,10 @@ impl Admission {
 
     fn log(&self, group: GroupId, epoch: Epoch, floor: Option<Epoch>) {
         let slot = self.since.elapsed().as_secs() / 10 + 1;
-        if self.logged.swap(slot, std::sync::atomic::Ordering::Relaxed) == slot {
+        let last = self
+            .logged
+            .fetch_max(slot, std::sync::atomic::Ordering::Relaxed);
+        if last >= slot {
             return;
         }
         let (below_floor, while_barred) = self.refused();
@@ -207,10 +210,19 @@ impl Admission {
 /// itself the value comes from its own first commit of the term, which a quorum
 /// accepted after the start: a single node lifts by itself.
 ///
-/// What this does not give: the leader that reports may have lost its quorum. It goes
-/// on reporting its old commit, and a store that reaches only that leader opens on what
-/// that leader knew. A read confirmed by a quorum needs a request to the leader that the
-/// mesh does not carry.
+/// If the node follows another leader by the time it has applied that far, the commit
+/// was a deposed leader's, heard first, and the wait starts over.
+///
+/// What this does not give:
+/// - The leader that reports may have lost its quorum. It goes on reporting its old
+///   commit, and a store that has heard only that leader by the time it has applied the
+///   commit opens on what that leader knew.
+///   A read confirmed by a quorum needs a request to the leader that the mesh does not
+///   carry.
+/// - A lease leader of a release before 1.4.0 runs an older openraft, which lets a
+///   restarted leader go on under its old vote and report the commit it had applied,
+///   below what it had committed. The rules come on only where every member runs this
+///   release (ADR 0094 D7).
 async fn lift_when_current(
     raft: LeaseRaft,
     lease: crate::lease_store::LeaseStore,
@@ -219,28 +231,36 @@ async fn lift_when_current(
 ) {
     let mut metrics = raft.metrics();
     let heard = loop {
-        let point = {
-            let m = metrics.borrow_watched();
-            m.cluster_committed.filter(|commit| {
-                m.vote.is_committed() && commit.committed_leader_id() == m.vote.leader_id()
-            })
+        // A commit this process heard, made under the leader it follows.
+        let heard = loop {
+            let point = {
+                let m = metrics.borrow_watched();
+                m.cluster_committed.filter(|commit| {
+                    m.vote.is_committed() && commit.committed_leader_id() == m.vote.leader_id()
+                })
+            };
+            if let Some(point) = point {
+                break point;
+            }
+            if metrics.changed().await.is_err() {
+                return;
+            }
         };
-        if let Some(point) = point {
-            break point;
+        // Applied up to it.
+        loop {
+            let applied = metrics.borrow_watched().last_applied;
+            if applied.is_some_and(|applied| applied.index >= heard.index) {
+                break;
+            }
+            if metrics.changed().await.is_err() {
+                return;
+            }
         }
-        if metrics.changed().await.is_err() {
-            return;
+        // Still under that leader: else it was one this node has since left.
+        if metrics.borrow_watched().vote.leader_id() == heard.committed_leader_id() {
+            break heard;
         }
     };
-    loop {
-        let applied = metrics.borrow_watched().last_applied;
-        if applied.is_some_and(|applied| applied.index >= heard.index) {
-            break;
-        }
-        if metrics.changed().await.is_err() {
-            return;
-        }
-    }
     loop {
         let (replicas, lease) = (replicas.clone(), lease.clone());
         let filled = tokio::task::spawn_blocking(move || {
@@ -402,10 +422,14 @@ impl DurablePlane {
     }
 
     /// Turn ADR 0094 D5 on for this node's copies ([`Admission`]): the floor from the
-    /// lease store, and the barrier if the replica store came up without a fence for
-    /// every group. A barred store is opened by a task of the plane's once this node's
-    /// lease state is current. Needs [`with_lease_store`](Self::with_lease_store), and
-    /// does nothing without it. To be called before the node is linked to a peer.
+    /// lease store, and the barrier unless the replica store was
+    /// [filled](ReplicaState::filled) before and has kept its rows. A barred store is
+    /// opened by a task of the plane's once this node's lease state is current. Needs
+    /// [`with_lease_store`](Self::with_lease_store), and does nothing without it.
+    ///
+    /// To be called before the node's driver runs and before the node is linked to a
+    /// peer, as `build_durable_node_with` does: a write that arrives before it is taken
+    /// as before, and so is a fence raise.
     ///
     /// # Panics
     /// Outside a tokio runtime, if the store is barred.
@@ -420,13 +444,18 @@ impl DurablePlane {
             .replicas
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .holds_every_fence();
+            .filled();
         let floors = lease.clone();
         self.admission.arm(
             move |group| floors.current_lease(group).map_or(0, |l| l.epoch),
             barred,
         );
         if barred {
+            tracing::info!(
+                "this node's replica store came up without a fence for every group; its \
+                 copies take no write, and the node is not ready, until its lease state is \
+                 current"
+            );
             let lift = tokio::spawn(lift_when_current(
                 self.raft.clone(),
                 lease,
@@ -1561,7 +1590,7 @@ mod tests {
         found(&p1).await;
         let epoch = mint(&p1).await;
         until("node-2 never opened", || !p2.admission().barred()).await;
-        assert!(p2.replicas.lock().unwrap().holds_every_fence());
+        assert!(p2.replicas.lock().unwrap().filled());
         let leases = p2.lease_store.clone().unwrap();
         until("node-2 never applied the lease", || {
             leases.current_lease(3).is_some()
@@ -1608,6 +1637,58 @@ mod tests {
             "lifted on what the lease store held from before the start"
         );
         again.raft().shutdown().await.unwrap();
+    }
+
+    /// A follower that restarts over its lease store, with its replica store lost, and
+    /// reaches its leader: it opens, and the fences it gets stand at the epochs of its
+    /// leases. Those rows are what is left of the rule where the floor is not asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restarted_follower_opens_with_its_fences_at_the_leases_epochs() {
+        let leases = LeaseStore::new();
+        let p1 = node("node-1").await;
+        let p2 = node_over("node-2", leases.clone()).await;
+        link(&p1, &p2);
+        found(&p1).await;
+        let mut epoch = 0;
+        for _ in 0..5 {
+            epoch = mint(&p1).await;
+        }
+        until("node-2 never applied the lease", || {
+            leases.current_lease(3).is_some_and(|l| l.epoch == epoch)
+        })
+        .await;
+        p2.raft().shutdown().await.unwrap();
+
+        let again = node_over("node-2", leases).await;
+        again.guard_replica_writes();
+        assert!(again.admission().barred());
+        link(&p1, &again);
+        until("node-2 never opened again", || !again.admission().barred()).await;
+        let fence = |group| {
+            let key = crate::cluster_log::op_key(&append_in(group)).to_string();
+            again.replicas.lock().unwrap().fence_for_key(&key)
+        };
+        assert_eq!(fence(3), epoch, "the group's lease stands there");
+        assert_eq!(fence(4), 0, "a group without a lease");
+
+        p1.raft().shutdown().await.unwrap();
+        again.raft().shutdown().await.unwrap();
+    }
+
+    /// A fence for every group does not open a store. The fence raise of a factor
+    /// change writes one for every group, also on a release without these rules and
+    /// before they are turned on; a store that lost its rows and then got those is
+    /// still one that was never filled.
+    #[tokio::test]
+    async fn a_fence_raise_does_not_open_a_store_that_came_up_without_its_fences() {
+        let plane = node_over("node-2", LeaseStore::new()).await;
+        assert!(ReplicaState::raise_fences_on(&plane.replicas, 5));
+        plane.guard_replica_writes();
+        assert!(
+            plane.admission().barred(),
+            "a fence raise opened a store that came up without its fences"
+        );
+        plane.raft().shutdown().await.unwrap();
     }
 
     /// A node behind its barrier is not ready: its own writes are refused like any

@@ -153,6 +153,7 @@ async fn start_durable_node_capped(
         None,                     // in-memory store: no shard layout to choose (ADR 0076 T2)
         common::replica_store(),  // MQTTD_REPLICA_STORE (ADR 0078)
         Some(common::founding()), // MQTTD_REPLICAS (ADR 0080)
+        false,                    // ADR 0094 D5: off until its gate
     )
     .await;
     let plane_observer = plane.clone();

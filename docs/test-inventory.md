@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 504 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 508 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -348,6 +348,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_failed_pipelined_append_fails_the_staged_tail_and_leaves_no_hole`
 - `cluster_log::tests::a_fence_raised_while_a_batch_is_written_does_not_fall`
 - `cluster_log::tests::a_filled_store_holds_a_fence_for_every_group_and_keeps_them`
+- `cluster_log::tests::a_follower_that_refuses_the_top_of_a_recommit_is_sent_nothing_below_it`
 - `cluster_log::tests::a_foreign_replica_schema_version_fails_closed`
 - `cluster_log::tests::a_groups_fence_does_not_reject_another_groups_older_epoch`
 - `cluster_log::tests::a_joint_append_needs_a_quorum_of_the_new_set_too`
@@ -459,6 +460,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_catch_up_stamp_waits_for_a_view_of_every_committed_member`
 - `durable_node::tests::a_catch_up_stamp_waits_for_every_member_not_only_the_set`
 - `durable_node::tests::a_committed_member_this_process_never_observed_is_counted_not_named`
+- `durable_node::tests::a_factor_changes_fence_raise_waits_for_the_barrier`
 - `durable_node::tests::a_first_stamp_finds_the_history_once_the_buried_member_answers`
 - `durable_node::tests::a_first_stamp_waits_for_every_committed_member_not_only_the_live_ones`
 - `durable_node::tests::a_founded_factor_is_adopted_and_outlives_a_different_setting`
@@ -481,8 +483,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_plane::tests::a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group`
+- `durable_plane::tests::a_fence_raise_does_not_open_a_store_that_came_up_without_its_fences`
 - `durable_plane::tests::a_learner_is_ready_under_the_scale_out_capability`
 - `durable_plane::tests::a_node_behind_its_barrier_is_not_ready`
+- `durable_plane::tests::a_restarted_follower_opens_with_its_fences_at_the_leases_epochs`
 - `durable_plane::tests::a_restarted_node_that_hears_no_leader_stays_barred`
 - `durable_plane::tests::a_store_without_its_fences_takes_nothing_until_its_lease_state_is_current`
 - `durable_plane::tests::admission_is_off_until_armed_then_bars_and_then_floors`

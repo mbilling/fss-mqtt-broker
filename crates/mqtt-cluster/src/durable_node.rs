@@ -173,6 +173,7 @@ pub async fn build_durable_node_on(
         store_shards,
         replica_store,
         None,
+        false,
     )
     .await
 }
@@ -181,6 +182,10 @@ pub async fn build_durable_node_on(
 /// factor (ADR 0080 §2): with `founding`, the lease leader of a cluster that has
 /// never assigned a lease commits the configured factor first. `None` founds
 /// nothing, so the cluster runs at the legacy 3.
+///
+/// `guard_copies` turns on what ADR 0094 D5 asks of this node's copies
+/// ([`DurablePlane::guard_replica_writes`]). The broker passes `false` until that
+/// record's gate is built.
 ///
 /// # Panics
 /// As [`build_durable_node_on`].
@@ -198,6 +203,7 @@ pub async fn build_durable_node_with(
     store_shards: Option<usize>,
     replica_store: crate::cluster_log::StoreBackend,
     founding: Option<crate::lease_assign::Founding>,
+    guard_copies: bool,
 ) -> (
     Arc<dyn SessionStore>,
     Arc<dyn DurableRetained>,
@@ -253,6 +259,11 @@ pub async fn build_durable_node_with(
     )
     .with_ownership_domain_all(ownership_domain_all.clone())
     .with_lease_store(lease_store.clone());
+    // ADR 0094 D5, with `guard_copies`: here, before the driver exists and before the
+    // node has a link. The driver's fence raise must find the barrier already up.
+    if guard_copies {
+        plane.guard_replica_writes();
+    }
 
     // --- durable store over the shared transport ---
     let lease_source = LocalLeaseSource::new(lease_store.clone(), local);
@@ -321,7 +332,7 @@ pub async fn build_durable_node_with(
             replicas,
             source: group_log,
         },
-        ChangeDriver::new(plane.replica_change(), verifier),
+        ChangeDriver::new(plane.replica_change(), verifier, plane.admission().clone()),
     ));
 
     (store, retained, plane, driver)
@@ -708,6 +719,10 @@ struct SweepBasis {
     /// what ends either wait can be the lease log alone: an admission, or the
     /// leader dropping a member gossip buried long ago.
     roster: (BTreeSet<NodeId>, usize),
+    /// Whether this node's copies take no write yet (ADR 0094 D5). A sweep's heal
+    /// requests come to nothing while they do not, and use up its budget; the lift
+    /// arms it afresh.
+    barred: bool,
 }
 
 /// When the catch-up sweep runs (ADR 0043 P1): armed on boot and whenever its
@@ -1093,9 +1108,16 @@ async fn run_driver(
             )
             .unwrap_or(u8::MAX),
             roster,
+            barred: change.admission.barred(),
         };
         let linked = catch_up.transport.connected().into_iter().collect();
-        if sweep_schedule.due(basis, linked) {
+        let due = sweep_schedule.due(basis, linked);
+        if due && change.admission.barred() {
+            // Behind the barrier every re-commit a sweep asks for is refused (ADR 0094
+            // D5). It asks for none and counts as one that waits; the lift arms the
+            // sweep afresh.
+            let _ = sweep_schedule.swept(1, true);
+        } else if due {
             // Inline on the driver: one RPC timeout at most for key discovery, against
             // *registered* (live-link) peers only. A linked member that never answers
             // makes each sweep take that long, and what else is on this loop, a lease
@@ -1169,6 +1191,10 @@ struct ChangeDriver {
     seen: Option<(ReplicaChange, tokio::time::Instant)>,
     /// The `since` this node's replica fences were last raised above.
     fenced: Option<u64>,
+    /// What this node's copies ask before a write (ADR 0094 D5). While its barrier is
+    /// up the fences are not raised: the fill at the lift gives a fence only to a group
+    /// that has none, and should find none.
+    admission: Arc<crate::durable_plane::Admission>,
     /// The leader's verification round in flight.
     round: Option<tokio::task::JoinHandle<RoundOutcome>>,
     ticks_to_round: u32,
@@ -1180,10 +1206,15 @@ struct ChangeDriver {
 }
 
 impl ChangeDriver {
-    fn new(control: Arc<ReplicaChangeControl>, verifier: Arc<ChangeVerifier>) -> Self {
+    fn new(
+        control: Arc<ReplicaChangeControl>,
+        verifier: Arc<ChangeVerifier>,
+        admission: Arc<crate::durable_plane::Admission>,
+    ) -> Self {
         Self {
             control,
             verifier,
+            admission,
             seen: None,
             fenced: None,
             round: None,
@@ -1211,7 +1242,16 @@ impl ChangeDriver {
         // Fence every pre-change log out of this node's copies (see
         // `ReplicaState::raise_fences`): an owner that has not applied the change
         // yet cannot commit on the old quorum through this node.
-        if let Some(c) = record.change.filter(|c| self.fenced != Some(c.since)) {
+        //
+        // Not while the store is behind its barrier (ADR 0094 D5). It takes nothing
+        // then, so nothing has to be fenced out; and the fill at the lift gives a fence
+        // only to a group that has none, at its lease's epoch, which is above this
+        // floor. The tick after the lift raises.
+        let barred = self.admission.barred();
+        if let Some(c) = record
+            .change
+            .filter(|c| !barred && self.fenced != Some(c.since))
+        {
             let replicas = catch_up.replicas.clone();
             let raised = tokio::task::spawn_blocking(move || {
                 ReplicaState::raise_fences_on(&replicas, c.since + 1)
@@ -1726,7 +1766,7 @@ mod tests {
         let domains = BTreeMap::new();
         let build = || {
             let placement = Arc::new(RwLock::new(Placement::new(node.clone(), DEFAULT_REPLICAS)));
-            build_durable_node(
+            build_durable_node_with(
                 node.clone(),
                 placement,
                 true,
@@ -1737,11 +1777,13 @@ mod tests {
                 false,
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 Some(4),
+                crate::cluster_log::StoreBackend::Redb,
+                None,
+                true,
             )
         };
 
         let (store, retained, plane, driver) = build().await;
-        plane.guard_replica_writes();
         assert!(plane.admission().barred(), "a new store starts barred");
         wait_writable(&store, &client, &msg).await;
         assert!(!plane.admission().barred());
@@ -1751,7 +1793,6 @@ mod tests {
         drop((store, retained, plane));
 
         let (store, _retained, plane, driver) = build().await;
-        plane.guard_replica_writes();
         assert!(
             !plane.admission().barred(),
             "a store that holds its fences was barred"
@@ -1760,6 +1801,70 @@ mod tests {
         driver.abort();
         let _ = driver.await;
         plane.raft().shutdown().await.unwrap();
+    }
+
+    /// The fence raise for an open factor change waits for the barrier (ADR 0094 D5).
+    /// Behind it nothing has to be fenced out, and the fill at the lift gives a fence
+    /// only to a group that has none: raised first, every group would keep the raise's
+    /// floor instead of its lease's epoch. The tick after the lift raises.
+    #[tokio::test]
+    async fn a_factor_changes_fence_raise_waits_for_the_barrier() {
+        use super::{
+            lease_config, raft_id, CatchUp, ChangeDriver, ChangeVerifier, LeaseRaft,
+            MeshRaftNetwork, Mutex, PeerReplicaTransport, Raft, ReplicaChangeControl, ReplicaState,
+            ReplicationRecord,
+        };
+        let node = NodeId("n".into());
+        let leases = crate::lease_store::LeaseStore::new();
+        let raft: LeaseRaft = Raft::new(
+            raft_id(&node),
+            lease_config(),
+            MeshRaftNetwork::new(),
+            leases.clone(),
+            leases,
+        )
+        .await
+        .unwrap();
+        let placement = Arc::new(RwLock::new(Placement::new(node.clone(), DEFAULT_REPLICAS)));
+        let transport = Arc::new(PeerReplicaTransport::new());
+        let replicas = Arc::new(Mutex::new(ReplicaState::new()));
+        let catch_up = CatchUp {
+            node: node.clone(),
+            transport: transport.clone(),
+            replicas: replicas.clone(),
+            source: Arc::new(NoSource),
+        };
+        let verifier = Arc::new(ChangeVerifier {
+            node,
+            placement: placement.clone(),
+            transport,
+            replicas: replicas.clone(),
+            source: Arc::new(NoSource),
+        });
+        let admission = Arc::new(crate::durable_plane::Admission::default());
+        admission.arm(|_| 0, true);
+        let control = Arc::new(ReplicaChangeControl::new());
+        let mut driver = ChangeDriver::new(control, verifier, admission.clone());
+        let open = ReplicationRecord {
+            replicas: Some(3),
+            change: Some(crate::lease_raft::ReplicaChange {
+                from: 3,
+                to: 2,
+                since: 8,
+            }),
+        };
+        let fence = || replicas.lock().unwrap().fence_for_key("q/any");
+
+        driver
+            .tick(&raft, &placement, &catch_up, open, false, false)
+            .await;
+        assert_eq!(fence(), 0, "the fences were raised behind the barrier");
+        admission.lift();
+        driver
+            .tick(&raft, &placement, &catch_up, open, false, false)
+            .await;
+        assert_eq!(fence(), 9, "the raise never came after the lift");
+        raft.shutdown().await.unwrap();
     }
 
     /// Build one persistent solo node over `dir` that would found a cluster at
@@ -1790,6 +1895,7 @@ mod tests {
             None,
             crate::cluster_log::StoreBackend::Redb,
             Some(crate::lease_assign::Founding::new(replicas, capable)),
+            false,
         )
         .await;
         (store, placement, plane, driver)
@@ -2517,6 +2623,7 @@ mod tests {
             members: members.iter().copied().collect(),
             replicas,
             roster: (ids(named).into_iter().collect(), unnamed),
+            barred: false,
         }
     }
 
@@ -2560,6 +2667,18 @@ mod tests {
             ),
             (
                 "the lease leader dropped a member",
+                basis(&[1, 2, 3], 3, &["a", "c"], 0),
+            ),
+            (
+                "the store came up behind its barrier",
+                super::SweepBasis {
+                    barred: true,
+                    ..basis(&[1, 2, 3], 3, &["a", "c"], 0)
+                },
+            ),
+            (
+                // What the sweeps asked for while it was up came to nothing.
+                "the barrier lifted",
                 basis(&[1, 2, 3], 3, &["a", "c"], 0),
             ),
         ];

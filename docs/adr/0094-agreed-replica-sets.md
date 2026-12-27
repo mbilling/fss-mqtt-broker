@@ -172,14 +172,20 @@ As built on 2026-12-27 (the last two; off until the gate of D7 turns them on):
   propose the same assignment. So the floor is the start of the present tenure or later.
   It refuses a deposed owner, and a rightful one only until that owner has applied the
   re-mint of its own lease.
-- **The barrier fills the fences when it lifts.** A store only ever got a fence for a
-  group it took a write for, so nearly every healthy store lacks some. When the barrier
-  lifts, every group without a fence gets one, at its lease's epoch. From then on only a
-  store that lost its rows starts barred. A store written by an older release starts
-  barred once.
+- **The barrier fills the fences when it lifts, and leaves a mark.** A store only ever
+  got a fence for a group it took a write for, so nearly every healthy store lacks some,
+  and counting them says little: the fence raise of a replication-factor change writes
+  one for every group. So when the barrier lifts, every group without a fence gets one,
+  at its lease's epoch, and the store gets one row more, a fence for a group number no
+  group has. A store with that row was filled and has kept its rows; any other starts
+  barred. That is a store that lost its rows, and once, a store that has not been opened
+  with these rules on. An older release reads the row and makes nothing of it. The fence
+  raise of a factor change waits for the lift, so that the fill finds no fence below a
+  lease's epoch.
 - **The point is a commit this process heard**, made under the lease leader it follows.
-  A single node hears its own first commit. It is not a point a quorum confirmed when
-  the node asked; see what this record does not fix.
+  A single node hears its own first commit. If the node follows another leader by the
+  time it has applied that far, it starts over. It is not a point a quorum confirmed
+  when the node asked; see what this record does not fix.
 - **The node's own writes are held too**, and a node behind its barrier reports not
   ready.
 
@@ -219,8 +225,9 @@ changes a format.
    entries lowest first. A copy left with a new tag below old ones reads to the next
    merge as a stale tail, and the merge cuts it. The fix: re-commit from the top down, on
    the owner's copy and on each follower, so that no copy ever holds a new tag below an
-   old one. The merge rule stays as it was, and a node of an older release that merges
-   reads such a copy correctly too.
+   old one. A follower is sent the top entry by itself first, and nothing below it unless
+   it took that one. The merge rule stays as it was, and a node of an older release that
+   merges reads such a copy correctly too.
 3. **A replaced log still answers.** A caller that holds a group's old log after it was
    rebuilt can be acknowledged at an offset the new log then writes again, and so can an
    append that was under way on it. The fix: the old log gives out no offset; before the
@@ -300,9 +307,13 @@ command.
   inside that one write, and then the loss of the single holder, leave every copy with
   the hole, and the key is refused until that holder returns. Nothing acknowledged is
   lost. On a follower the same hole can stay if one of its writes fails and the next
-  ones do not. A follower can also lose the first frames of a re-commit and take later
-  ones, over a link that came back in between; it then holds new tags below old ones,
-  the shape the fix avoids, until the owner, which sees it in the answers, tries again.
+  ones do not. A follower can also take the top entry of a re-commit, lose the next
+  frames and take later ones, over a link that came back in between; it then holds new
+  tags below old ones, the shape the fix avoids, until the owner tries again. One frame
+  for a whole re-commit, applied whole or not at all, would end that; it is a change to
+  the wire.
+- A takeover's re-commit, and a catch-up, cost one more round trip to each follower:
+  the top entry goes out by itself and is answered before the rest.
 - It is the largest change to the durable plane since ADR 0080, in its most delicate
   code: the lease state machine, the store's routing and recovery, the re-commit and the
   merge, and the leader's assigner. It needs a multi-node test harness over the real
@@ -318,10 +329,15 @@ command.
 - A key that is removed and created again: a removal is best effort and a truncation
   mark carries no epoch.
 - A data directory restored from an old backup.
-- A store that lost its fences and reaches only a lease leader that has lost its
-  quorum. That leader goes on reporting its old commit, and the store opens on it.
-  Asking the leader for a point that a quorum confirms needs a request the mesh does
-  not carry; the protocol version of D7 can carry one.
+- A store that lost its fences and has heard only a lease leader that has lost its
+  quorum, by the time it has applied that leader's commit. That leader goes on reporting
+  its old commit, and the store opens on it. Asking the leader for a point that a quorum
+  confirms needs a request the mesh does not carry; the protocol version of D7 can carry
+  one.
+- A lease leader of a release before 1.4.0. Its older openraft lets a restarted leader
+  go on under its old vote and report the commit it had applied, which can be below what
+  it had committed. The rules of D5 may come on only where every member runs 1.4.0, which
+  the gate of D7 requires anyway.
 - A founder that lost its data directory. It founds a lease group of its own and lifts
   its barrier on its own word. The readiness quarantine for a refounded node is the
   defence there.

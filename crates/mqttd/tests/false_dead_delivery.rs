@@ -291,6 +291,7 @@ async fn start_node(id: &str, seeds: Vec<String>, mode: Mode) -> Node {
                 None,
                 common::replica_store(),
                 Some(common::founding()),
+                false,
             )
             .await;
             (store, Some(plane), Some(durable_retained))

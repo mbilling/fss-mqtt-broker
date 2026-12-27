@@ -227,7 +227,11 @@ impl ReplSim {
         for replica in 0..self.replicas.len() {
             if self.rng.chance(1, 3) {
                 self.views[replica].store(epoch, Ordering::SeqCst);
-                self.guards[replica].lift();
+                if self.guards[replica].barred() {
+                    // As the lift does: a fence for every group, at its lease's epoch.
+                    assert!(self.replicas[replica].fill_fences(|_| epoch));
+                    self.guards[replica].lift();
+                }
             }
         }
     }
@@ -592,8 +596,10 @@ fn run_schedule_with_a_lost_store(seed: u64, keys: &[&str]) {
 /// A replica that lost its store goes below nothing it had acknowledged (ADR 0094
 /// D5). It comes back with no fence, and a deposed owner's op that reaches it then is
 /// one it had refused before. It takes nothing until its lease view is current, and
-/// from then on nothing below that view. Without either rule seeds of this test
-/// report `epoch-fencing`.
+/// then has a fence for every group at that view. Without the barrier seeds of this
+/// test report `epoch-fencing`. The floor it cannot show: once the fences are filled
+/// they refuse what this catalog counts, an accept below what the replica itself had
+/// acknowledged.
 #[test]
 fn a_replica_that_lost_its_store_goes_below_nothing_it_acknowledged() {
     for seed in seeds() {
