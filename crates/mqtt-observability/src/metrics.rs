@@ -1419,7 +1419,8 @@ impl Metrics {
             "retained_tombstones",
             "Cleared retained topics this node remembers, so that a node that was away \
              cannot bring the old value back (issue #229); the newest 4096 are kept, so \
-             up to that is normal, and sustained growth beyond means a member that is \
+             up to that is normal, and up to about twice that where retained messages \
+             change all the time; sustained growth beyond means a member that is \
              connected but not in the lease group, does not converge or does not confirm \
              the removal, or retained traffic so steady that no two nodes ever hold the \
              same set when they compare",

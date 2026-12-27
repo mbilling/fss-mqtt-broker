@@ -121,21 +121,32 @@ async fn only_the_oldest_clears_beyond_the_number_kept_go() {
 
 /// Two retained sets that change all the time are seldom the same at the moment they are
 /// compared. Up to twice the number kept, a clear waits until every member's latest digest
-/// matches. Beyond that one match since the clear is enough, as in 1.3.0: the clears
-/// would otherwise grow for as long as the traffic lasts.
+/// matches. Beyond that one match is enough, whatever the next digest says: the clears
+/// would otherwise grow for as long as the traffic lasts. The match has to come a full
+/// period after the clear, though. One seen sooner may have been on its way when the topic
+/// was cleared, sent by a member that had neither the value nor the clear yet.
 #[tokio::test(start_paused = true)]
 async fn clears_far_beyond_the_number_kept_go_on_one_match() {
     let node = Node::keeping(&["hub-test", "n"], 2);
     let _link = connect_peer(&node.tx, "n", 1);
-    node.clear_all(&["k/0", "k/1", "k/2", "k/3", "k/4", "k/5"]);
-    node.pass(2).await;
     let all = ["k/0", "k/1", "k/2", "k/3", "k/4", "k/5"];
-    assert_eq!(node.cleared().await, all);
+    node.clear_all(&all);
+    node.pass(2).await;
 
-    // The member agreed once, and its next digest differs.
+    // The member matches at once, and its next digest differs.
     node.n_holds(0);
     node.n_holds(1);
     node.pass(LONG).await;
+    assert_eq!(
+        node.cleared().await,
+        all,
+        "a match this soon after the clears does not count"
+    );
+
+    // It matches again, a period and more after the clears, and differs again.
+    node.n_holds(0);
+    node.n_holds(1);
+    node.pass(5).await;
     assert_eq!(
         node.cleared().await,
         ["k/2", "k/3", "k/4", "k/5"],
@@ -143,7 +154,7 @@ async fn clears_far_beyond_the_number_kept_go_on_one_match() {
     );
 
     node.n_holds(0);
-    node.pass(LONG).await;
+    node.pass(5).await;
     assert_eq!(node.cleared().await, ["k/4", "k/5"]);
 }
 

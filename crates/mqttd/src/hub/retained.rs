@@ -335,7 +335,9 @@ impl Hub {
             // gates on (issue #229).
             let at = self.next_retained_event();
             self.retained_digest_matched.insert(node.clone(), at);
-            self.retained_digest_matched_once.insert(node.clone(), at);
+            let seen = self.clock.now_epoch_secs();
+            self.retained_digest_matched_once
+                .insert(node.clone(), (at, seen));
             debug!(node = %node.0, topics = count, "retained sets already match; skipping back-fill");
             return;
         }
@@ -1560,8 +1562,12 @@ impl Hub {
     /// differs takes an earlier match back: the member may have sent that one before it
     /// had the value at all. But two retained sets that change all the time are seldom
     /// the same at the moment they are compared, and every member's would have to be at
-    /// once. So the clears beyond twice the number go on one match since the clear, as in
-    /// 1.3.0, whatever the digests after it said.
+    /// once. So the clears beyond twice the number go on one match, whatever the digests
+    /// after it said, if it was seen a full period after the clear: a digest that was on
+    /// its way when the topic was cleared does not count. That brings back, for the
+    /// oldest clears only, what the stricter rule closes: a member that matched because
+    /// it held neither value nor clear, and is given the value later by a node that was
+    /// away.
     ///
     /// Each node discharges independently off the same signals. A topic this node does
     /// not own is let go here; an owned one goes through
@@ -1610,32 +1616,40 @@ impl Hub {
             let mut by_roster = self.peers.keys().all(|n| roster.contains(n));
             placement.for_each_member(|n| by_roster &= roster.contains(n));
             by_roster |= held > self.retained_clears_kept.saturating_mul(2);
-            // The event every roster member has matched after, or `None` while one has
-            // not: with its latest digest, and with any.
-            let all = |matches: &FastMap<NodeId, u64>| {
-                roster
-                    .iter()
-                    .filter(|n| **n != self.node_id)
-                    .map(|n| matches.get(n).copied())
-                    .try_fold(u64::MAX, |least, m| m.map(|m| least.min(m)))
-            };
-            let matched = all(&self.retained_digest_matched);
-            let matched_once = all(&self.retained_digest_matched_once);
+            // The event every roster member's latest digest matched after, or `None`
+            // while one's does not.
+            let others = || roster.iter().filter(|n| **n != self.node_id);
+            let matched = others()
+                .map(|n| self.retained_digest_matched.get(n).copied())
+                .try_fold(u64::MAX, |least, m| m.map(|m| least.min(m)));
+            // The same for any match since, with the second the earliest was seen in.
+            let matched_once = others()
+                .map(|n| self.retained_digest_matched_once.get(n).copied())
+                .try_fold((u64::MAX, u64::MAX), |(event, seen), m| {
+                    m.map(|(e, s)| (event.min(e), seen.min(s)))
+                });
             if matched.is_none() && matched_once.is_none() {
                 return;
             }
-            // The newest clear of those that go on one match.
+            // The newest clear of those that go on one match. Looked for only when there
+            // is one to go by: it costs a pass over every clear held.
             let far = self.retained_clears_kept.saturating_mul(2);
-            let nearest_far = (self.retained_clears_kept > 0 && held > far).then(|| {
+            let has_far = matched_once.is_some() && self.retained_clears_kept > 0 && held > far;
+            let nearest_far = has_far.then(|| {
                 let mut ages: Vec<_> = self.retained_clears.values().map(HeldClear::age).collect();
                 *ages.select_nth_unstable(held - far - 1).1
             });
-            let agreed_after = |clear: &HeldClear| {
-                if nearest_far.is_some_and(|far| clear.age() <= far) {
-                    matched_once
-                } else {
-                    matched
+            let agreed = |clear: &HeldClear| {
+                if matched.is_some_and(|m| clear.event < m) {
+                    return true;
                 }
+                // A digest that matched within a period of the clear may have been sent
+                // before the member had the value or the clear, and nothing takes this
+                // match back.
+                nearest_far.is_some_and(|far| clear.age() <= far)
+                    && matched_once.is_some_and(|(event, seen)| {
+                        clear.event < event && clear.since.saturating_add(period) <= seen
+                    })
             };
             let oldest_kept = (beyond > 0).then(|| {
                 let lasting = self.retained_clears.values().filter(|c| !c.passing);
@@ -1645,7 +1659,7 @@ impl Hub {
             self.retained_clears
                 .iter()
                 .filter(|(_, c)| c.passing || oldest_kept.is_some_and(|kept| c.age() < kept))
-                .filter(|(_, c)| agreed_after(c).is_some_and(|m| c.event < m))
+                .filter(|(_, c)| agreed(c))
                 .filter(|(_, c)| now.saturating_sub(c.since) >= period)
                 .filter(|(t, _)| by_roster || self.lets_go_of_all_clears(&placement.owner(t)))
                 .filter_map(|(t, c)| Some((t.clone(), *self.retained_tokens.get(t)?, *c)))

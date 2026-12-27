@@ -173,9 +173,12 @@ cleared meanwhile, not of time.
   takes that back: the member may have sent the matching one before it had the value at
   all. But two retained sets that change all the time are seldom the same at the moment
   they are compared, and every member's would have to be at once. So beyond twice the
-  number a clear goes on one match since the clear, as in 1.3.0. A cluster whose retained
-  traffic never lets two nodes hold the same set at all lets go of nothing beyond the
-  number kept, in 1.3.0 too; the gauge then grows with every cleared topic.
+  number a clear goes on one match, whatever the member's later digests say, if the match
+  was seen a full period after the clear. That is a trade: for those oldest clears a
+  member can have matched because it held neither the value nor the clear, and be given
+  the value later by a node that was away. A cluster whose retained traffic never lets
+  two nodes hold the same set at all lets go of nothing beyond the number kept, in 1.3.0
+  too; the gauge then grows with every cleared topic.
 - **What a node hears of late counts as old.** Two nodes never hold quite the same clears, and
   at each digest that differs they tell each other theirs. Counted as new, those would push
   out the clears a node saw committed, a few at a time and without a single topic being

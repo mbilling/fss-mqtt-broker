@@ -3220,10 +3220,10 @@ pub struct Hub {
     /// the observable "this pair has converged" point the tombstone reap gates on. A
     /// digest that differs takes the entry away again.
     retained_digest_matched: FastMap<NodeId, u64>,
-    /// The same, but kept when a later digest differs: all that 1.3.0 asks for, and what
-    /// the clears far beyond the number kept go by. Two retained sets that change all
-    /// the time are seldom the same at the moment they are compared.
-    retained_digest_matched_once: FastMap<NodeId, u64>,
+    /// The same, but kept when a later digest differs, and with the second it was seen
+    /// in: what the clears far beyond the number kept go by. Two retained sets that
+    /// change all the time are seldom the same at the moment they are compared.
+    retained_digest_matched_once: FastMap<NodeId, (u64, u64)>,
     /// Per tombstoned topic, when this node came to hold the clear (issue #229).
     /// Present exactly while the fence is a tombstone (a re-set value discharges the
     /// entry). Of those beyond [`retained_clears_kept`](Self::retained_clears_kept) the
