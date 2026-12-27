@@ -1940,6 +1940,14 @@ pub struct ClusterLog<T: ReplicaTransport> {
     /// Start the follower fan-out before the owner's own write is durable
     /// (experimental; [`overlap_replication`] is the process default).
     overlap: bool,
+    /// Set once the group has a newer log ([`close`](Self::close)): this one then
+    /// gives out no offset and reports no commit.
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    /// The highest seq this log has given out or taken over, for any key.
+    seq_high: Arc<std::sync::atomic::AtomicU64>,
+    /// Every seq this log gives out is above this: what the log it replaced had
+    /// reached ([`with_seq_base`](Self::with_seq_base)).
+    seq_base: u64,
 }
 
 // Manual Debug so the transport `T` need not be `Debug` (the trait requires
@@ -1985,6 +1993,9 @@ impl<T: ReplicaTransport> ClusterLog<T> {
             local_store: None,
             writer: None,
             overlap: overlap_replication(),
+            closed: Arc::default(),
+            seq_high: Arc::default(),
+            seq_base: 0,
         };
         log.set_quorum(replica_set, Quorum::majority(replica_set.len()));
         log
@@ -2170,6 +2181,9 @@ impl<T: ReplicaTransport> ClusterLog<T> {
             local_store: None,
             writer: None,
             overlap: overlap_replication(),
+            closed: Arc::default(),
+            seq_high: Arc::default(),
+            seq_base: 0,
         };
         log.set_quorum(replica_set, Quorum::majority(replica_set.len()));
         log
@@ -2191,6 +2205,32 @@ impl<T: ReplicaTransport> ClusterLog<T> {
     #[must_use]
     pub fn epoch(&self) -> Epoch {
         self.lease.epoch
+    }
+
+    /// The group has a newer log, built over another replica set or lease. This one
+    /// gives out no offset from now on and reports no commit: the new log recovers
+    /// each key from the copies, without whatever this one still has under way, and
+    /// gives the next offsets out itself. Answers the highest seq this log reached,
+    /// for the new one to start above ([`with_seq_base`](Self::with_seq_base)).
+    pub fn close(&self) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.closed.store(true, SeqCst);
+        self.seq_high.load(SeqCst).max(self.seq_base)
+    }
+
+    /// Give out seqs above `base` only: what the log this one replaces had reached
+    /// ([`close`](Self::close)). A write of that log can still be on its way to a copy;
+    /// under an equal tag it would replace what this log wrote at the same offset.
+    #[must_use]
+    pub fn with_seq_base(mut self, base: u64) -> Self {
+        self.seq_base = base;
+        self
+    }
+
+    /// `seq` was given out or taken over.
+    fn note_seq(&self, seq: u64) {
+        self.seq_high
+            .fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Seed `key`'s committed state from `entries` recovered from a quorum of
@@ -2236,6 +2276,7 @@ impl<T: ReplicaTransport> ClusterLog<T> {
         // tags; a replica-set rebuild recovers at the SAME epoch, and counting from `n`
         // stamped the next appends below the tags already on disk.
         ks.seq = ks.seq.max(seq_floor);
+        self.note_seq(ks.seq);
         // Recovered entries all sit above `floor` (the merge dropped anything at
         // or below it), so both watermarks are at least `floor`.
         ks.committed = ks.committed.max(floor);
@@ -2566,6 +2607,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 }
                 ks.seq = ks.seq.max(e.seq);
             }
+            self.note_seq(ks.seq);
         }
         result.map(|()| entries)
     }
@@ -2800,34 +2842,24 @@ pub fn merge_replica_logs_tagged(reads: &[ReplicaRead]) -> Vec<EpochEntry> {
     out
 }
 
-#[async_trait]
-impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
-    type Key = String;
-
-    async fn append(&self, key: &String, record: Vec<u8>) -> Result<Offset, ReplError> {
-        self.append_tiered(key, record, DurabilityTier::Quorum)
-            .await
-    }
-
-    async fn append_tiered(
-        &self,
-        key: &String,
-        record: Vec<u8>,
-        tier: DurabilityTier,
-    ) -> Result<Offset, ReplError> {
-        self.submit_tiered(key, record, tier).await.await
-    }
-
+impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
     // One straight-line pipeline stage (submit → wait → in-order commit);
     // splitting it would scatter the ordering invariants it exists to keep
     // adjacent (ADR 0075).
+    //
+    /// [`ReplicatedLog::submit_tiered`], unless this log was [closed](Self::close):
+    /// then nothing is staged or sent, and the record comes back for the group's
+    /// newer log.
+    ///
+    /// # Errors
+    /// The record, when the log is closed.
     #[allow(clippy::too_many_lines)]
-    async fn submit_tiered(
+    pub async fn submit_open(
         &self,
-        key: &String,
+        key: &str,
         record: Vec<u8>,
         tier: DurabilityTier,
-    ) -> PendingAppend {
+    ) -> Result<PendingAppend, Vec<u8>> {
         // ADR 0072: `Local` returns once the owner's OWN durable copy has the
         // op (required acks = 1, and the local ack only counts when durable —
         // ADR 0042 T8 — so this is single-copy durability, not zero-copy);
@@ -2843,7 +2875,14 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
         // so a session's whole window can be in flight at once.
         let (offset, op, local) = {
             let mut state = self.state.lock().await;
-            let ks = state.entry(key.clone()).or_default();
+            let ks = state.entry(key.to_owned()).or_default();
+            // The seq is noted before the log is found open: a close that reads the
+            // high-water after this has it, and one that came before is seen here.
+            let seq = ks.seq.max(self.seq_base) + 1;
+            self.note_seq(seq);
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(record);
+            }
             if ks.assigned < ks.committed {
                 ks.assigned = ks.committed;
             }
@@ -2854,10 +2893,10 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
             // Every attempt gets a fresh seq (ADR 0042 T7) — a retry that
             // reuses this offset after a failure supersedes the failed attempt
             // everywhere.
-            ks.seq += 1;
+            ks.seq = seq;
             ks.tags.insert(offset, ks.seq);
             let op = ReplOp::Append {
-                key: key.clone(),
+                key: key.to_owned(),
                 offset,
                 seq: ks.seq,
                 record,
@@ -2880,8 +2919,9 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
         let epoch = self.lease.epoch;
         let quorum = self.quorum.clone();
         let overlap = self.overlap;
-        let key = key.clone();
-        PendingAppend::new(async move {
+        let closed = Arc::clone(&self.closed);
+        let key = key.to_owned();
+        Ok(PendingAppend::new(async move {
             // Fan out to every follower **concurrently** and count acks until
             // the requirement is met — the leader's own copy is one ack,
             // counted only once it is DURABLY applied (ADR 0042 T8). A slow or
@@ -2995,8 +3035,9 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
                         notify.notify_waiters();
                         return Err(ReplError::NoQuorum);
                     }
-                    if !met {
-                        // Not durable: fail this offset and everything staged
+                    if !met || closed.load(std::sync::atomic::Ordering::SeqCst) {
+                        // Not durable, or the group has a newer log that recovered
+                        // without this append: fail this offset and everything staged
                         // above it. Do not advance the watermark; the retries
                         // reuse these offsets at a higher seq (ADR 0042 T7),
                         // superseding any replica that stored a failed attempt.
@@ -3030,7 +3071,40 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
                 }
                 notified.await;
             }
-        })
+        }))
+    }
+}
+
+#[async_trait]
+impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
+    type Key = String;
+
+    async fn append(&self, key: &String, record: Vec<u8>) -> Result<Offset, ReplError> {
+        self.append_tiered(key, record, DurabilityTier::Quorum)
+            .await
+    }
+
+    async fn append_tiered(
+        &self,
+        key: &String,
+        record: Vec<u8>,
+        tier: DurabilityTier,
+    ) -> Result<Offset, ReplError> {
+        self.submit_tiered(key, record, tier).await.await
+    }
+
+    async fn submit_tiered(
+        &self,
+        key: &String,
+        record: Vec<u8>,
+        tier: DurabilityTier,
+    ) -> PendingAppend {
+        match self.submit_open(key, record, tier).await {
+            Ok(pending) => pending,
+            // The group has a newer log. Whoever routes by group asks for it and
+            // submits there; a caller that holds this one is refused.
+            Err(_) => PendingAppend::ready(Err(ReplError::NoQuorum)),
+        }
     }
 
     async fn read(

@@ -377,11 +377,12 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     }
 
     /// Hand `record` to `key`'s log. Every append comes through here: a retained topic
-    /// without a record starts above its group's floor.
+    /// without a record starts above its group's floor, and a log that was replaced
+    /// between being looked up and taking the record hands it back for the new one.
     async fn submit(
         &self,
         key: &String,
-        record: Vec<u8>,
+        mut record: Vec<u8>,
         tier: DurabilityTier,
     ) -> Result<PendingAppend, ReplError> {
         // `gate_write_floor = true`: the min-replicas write floor (issues #167, #239) is
@@ -390,9 +391,15 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         // a separate pre-check here was a race. It gates EVERY tier: `Local` weakens what
         // the ack waits for, not which replica sets may accept writes (ADR 0072; the
         // write floor is an operator safety rail, not a latency knob).
-        let log = self.log_for_key(key, true).await?;
-        if !key.starts_with(RETAINED_PREFIX) || log.live_range(key).await?.is_some() {
-            return Ok(log.submit_tiered(key, record, tier).await);
+        loop {
+            let log = self.log_for_key(key, true).await?;
+            if key.starts_with(RETAINED_PREFIX) && log.live_range(key).await?.is_none() {
+                break;
+            }
+            match log.submit_open(key, record, tier).await {
+                Ok(pending) => return Ok(pending),
+                Err(back) => record = back,
+            }
         }
         let group = group_of_key(key);
         let _turn = self.floor_turn(group).lock().await;
@@ -403,9 +410,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         loop {
             let log = self.log_for_key(key, true).await?;
             log.start_above(key, floor).await?;
-            if Arc::ptr_eq(&log, &self.log_for_key(key, true).await?) {
-                // The offset is given out when this returns; only the wait is left.
-                return Ok(log.submit_tiered(key, record, tier).await);
+            // The offset is given out when this returns; only the wait is left.
+            match log.submit_open(key, record, tier).await {
+                Ok(pending) => return Ok(pending),
+                Err(back) => record = back,
             }
         }
     }
@@ -666,6 +674,12 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         }) {
             return entry.clone();
         }
+        // The log this one replaces gives out no offset and reports no commit from
+        // here on (ADR 0094 D8). The new one recovers each key from the copies, without
+        // whatever the old one still has under way, and its tags start above the old
+        // one's: a write of the old log that is still on its way to a copy would
+        // otherwise replace, under an equal tag, what the new one wrote at that offset.
+        let seq_base = cache.get(&group).map_or(0, |replaced| replaced.log.close());
         let lease = OwnershipLease {
             holder: self.local.clone(),
             epoch,
@@ -675,7 +689,8 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             lease,
             replica_set,
             self.transport.clone(),
-        );
+        )
+        .with_seq_base(seq_base);
         if let Some(prefix) = joint_prefix {
             log = log.with_joint_prefix(replica_set, prefix);
         }
@@ -1172,6 +1187,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
 #[cfg(test)]
 mod tests {
     mod partition;
+    mod rebuild;
     mod restart;
     mod retire;
 
