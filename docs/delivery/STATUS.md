@@ -101,7 +101,7 @@
 | [0091](../adr/0091-capacity-model.md) | Every bound is a function of a few measured numbers | Accepted | [1/7 done](0091-capacity-model.md) | 6 open |
 | [0092](../adr/0092-hub-task-ceiling.md) | The hub task bounds a node: a pinned thread, less work per message, consumer PUBACKs off the loop | Accepted | [5/6 done](0092-hub-task-ceiling.md) | 1 open |
 | [0093](../adr/0093-data-shards-and-a-control-task.md) | K data shards per node and one control task: the hub's split | Accepted | [0/13 done](0093-data-shards-and-a-control-task.md) | 13 open |
-| [0094](../adr/0094-agreed-replica-sets.md) | Agreed replica sets: the lease group names a group's copies, and a new owner reads the old ones first | Proposed | [1/11 done](0094-agreed-replica-sets.md) | 10 open |
+| [0094](../adr/0094-agreed-replica-sets.md) | Agreed replica sets: the lease group names a group's copies, and a new owner reads the old ones first | Proposed | [2/11 done](0094-agreed-replica-sets.md) | 9 open |
 
 ## Open and deferred work
 
@@ -316,7 +316,6 @@
 
 **0094 — Agreed replica sets: the lease group names a group's copies, and a new owner reads the old ones first**
 
-- `0094-T2` ⬜ planned ([#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030)): "D8.1: a fence never falls: the batched apply takes the maximum, fence rows are written only when higher, and the factor change's raise goes through the shard writers" — "Size S. No format change. The failing test first: raise a group's fence between the phases of a batch in flight and show an older epoch accepted afterwards."
 - `0094-T3` ⬜ planned ([#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030)): "D8.2: a takeover that dies half way costs nothing acknowledged: the re-commit sends a key's top entry first, and the merge keeps everything up to the last entry whose tag is at least every tag below it" — "Size S to M. No format change. It changes the merge rule ADR 0042 T7 was built around, so two failing tests first: a takeover that dies after part of the owner's own re-tag, and one that dies after part of the fan-out; the next takeover must keep the acknowledged tail. Each recovered key then costs two quorum rounds instead of one."
 - `0094-T4` ⬜ planned ([#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030)): "D8.3: a replaced group log is closed: it refuses a submit and reports no commit" — "Size S. No format change. The failing test first: a caller that holds the old log across a rebuild is acknowledged at an offset the new log writes again."
 - `0094-T5` ⬜ planned ([#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030)): "D5: a replica refuses a write below the start of the group's tenure in its own applied lease state, and a store without a fence for every group accepts nothing until its lease state has caught up to a point heard from the leader after it started" — "Size M. No format change, but it sits on every replica write: a fault here refuses a rightful holder. To check before building: how a follower reads the leader's commit index from openraft 0.10."

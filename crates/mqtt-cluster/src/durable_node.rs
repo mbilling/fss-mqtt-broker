@@ -1214,10 +1214,7 @@ impl ChangeDriver {
         if let Some(c) = record.change.filter(|c| self.fenced != Some(c.since)) {
             let replicas = catch_up.replicas.clone();
             let raised = tokio::task::spawn_blocking(move || {
-                replicas
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .raise_fences(c.since + 1)
+                ReplicaState::raise_fences_on(&replicas, c.since + 1)
             })
             .await
             .unwrap_or(false);

@@ -426,6 +426,20 @@ pub struct ReplicaState {
     /// partition the store with no row belonging to two of them. That is what
     /// makes the split pure-performance: per-shard FIFO is per-group FIFO.
     dbs: Vec<Shard>,
+    /// Held shared by a batch from its decision to its apply
+    /// ([`apply_batch_sharded`](Self::apply_batch_sharded) lets go of the state lock in
+    /// between), and alone by whatever raises fences from outside the shard writers
+    /// ([`raise_fences_on`](Self::raise_fences_on)): a raise waits for the batches
+    /// under way, and none is decided while it runs.
+    gate: Arc<std::sync::RwLock<()>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by the next [`ReplicaState::apply_batch_sharded`] on this thread, after
+    /// it has decided and before it writes: where a test puts what happens meanwhile.
+    static AFTER_DECIDE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Which shard owns `group` (ADR 0076 T2).
@@ -499,6 +513,7 @@ impl ReplicaState {
         let db = Self::open_one(path.as_ref(), None)?;
         let mut state = Self {
             dbs: vec![Shard::Redb(Arc::new(db))],
+            gate: Arc::default(),
             ..Self::default()
         };
         state.load_all()?;
@@ -577,6 +592,7 @@ impl ReplicaState {
         }
         let mut state = Self {
             dbs,
+            gate: Arc::default(),
             ..Self::default()
         };
         state.load_all()?;
@@ -675,6 +691,7 @@ impl ReplicaState {
                         .into_iter()
                         .map(|l| Shard::Log(Arc::new(std::sync::Mutex::new(l))))
                         .collect(),
+                    gate: Arc::default(),
                 })
             }
         }
@@ -805,6 +822,21 @@ impl ReplicaState {
             truncated,
             caught_up,
         })
+    }
+
+    /// Take `advanced` as the fences, and `stored` as what the disk now holds, wherever
+    /// they are higher. A fence never falls.
+    fn raise(&mut self, advanced: &Fences, stored: Option<&Fences>) {
+        let lift = |fences: &mut Fences, to: &Fences| {
+            for (group, epoch) in to {
+                let fence = fences.entry(*group).or_insert(*epoch);
+                *fence = (*fence).max(*epoch);
+            }
+        };
+        if let Some(stored) = stored {
+            lift(&mut self.persisted_fences, stored);
+        }
+        lift(&mut self.fences, advanced);
     }
 
     /// The subset of `advanced` that moves a fence past what is on disk — the
@@ -1214,6 +1246,23 @@ impl ReplicaState {
         true
     }
 
+    /// [`raise_fences`](Self::raise_fences) on a state the shard writers share. It waits
+    /// for the batches under way and holds back the next: a batch decides, lets go of
+    /// the state while it writes, and applies afterwards, and a raise in between was put
+    /// back to the batch's epoch when the batch applied.
+    pub fn raise_fences_on(state: &std::sync::Mutex<Self>, floor: Epoch) -> bool {
+        let lock = || {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let gate = lock().gate.clone();
+        let _alone = gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        lock().raise_fences(floor)
+    }
+
     /// Delete this node's copy of `key` (ADR 0080 §4 collection): a `Remove`
     /// applied at the group's own fence, so it persists like any op and leaves
     /// the fence where it was: a later owner's writes are judged exactly as
@@ -1309,7 +1358,9 @@ impl ReplicaState {
     ///
     /// **Why this is safe.** Every op in `batch` belongs to `shard` (the sender
     /// routes by group), and a shard's groups have exactly ONE writer. Nothing
-    /// else mutates a fence, log or watermark of those groups, so no decision
+    /// else mutates a log or watermark of those groups, and what raises fences
+    /// from outside the writers waits at the state's gate
+    /// ([`raise_fences_on`](Self::raise_fences_on)), so no decision
     /// made in phase 1 can be invalidated before phase 3 — the property the
     /// single-writer design already relied on, now stated per shard. Readers
     /// between the phases see pre-apply state, exactly as they do today between
@@ -1328,6 +1379,10 @@ impl ReplicaState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
+        let gate = lock().gate.clone();
+        let _batch = gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // ── phase 1: decide (locked) ────────────────────────────────────────
         let (accepted, superseded, advanced, plan, db) = {
             let this = lock();
@@ -1363,8 +1418,14 @@ impl ReplicaState {
             let db = this.dbs.get(shard).cloned();
             (accepted, superseded, advanced, plan, db)
         };
+        #[cfg(test)]
+        AFTER_DECIDE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         if plan.ops.is_empty() {
-            lock().fences.extend(advanced);
+            lock().raise(&advanced, None);
             return accepted;
         }
         // ── phase 2: commit (UNLOCKED — this is the win) ────────────────────
@@ -1379,11 +1440,7 @@ impl ReplicaState {
         }
         // ── phase 3: apply (locked) ─────────────────────────────────────────
         let mut this = lock();
-        if db.is_some() {
-            this.persisted_fences
-                .extend(plan.advanced.iter().map(|(g, e)| (*g, *e)));
-        }
-        this.fences.extend(advanced);
+        this.raise(&advanced, db.is_some().then_some(&plan.advanced));
         for (i, ((epoch, op), ok)) in batch.iter().zip(&accepted).enumerate() {
             if *ok && !superseded[i] {
                 this.apply_in_memory(*epoch, op);
@@ -3919,6 +3976,82 @@ mod tests {
         let (page, more) = r.epoch_entries_page("q/p", 5, 25);
         assert!(page.is_empty() && !more);
         assert_eq!(r.epoch_entries_page("q/none", 0, 25), (Vec::new(), false));
+    }
+
+    /// A fence does not fall. A batch decides with the state locked, writes with it
+    /// released and applies with it locked again. A factor change that raised the fences
+    /// in between had its raise put back to the batch's epoch when the batch applied, in
+    /// memory and on disk, and the node then took writes from before the change again.
+    #[test]
+    fn a_fence_raised_while_a_batch_is_written_does_not_fall() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replicas.redb");
+        let ap = |offset| ReplOp::Append {
+            key: "q/a".to_string(),
+            offset,
+            seq: offset,
+            record: b"v".to_vec(),
+        };
+        {
+            let state = Arc::new(Mutex::new(ReplicaState::open(&path).unwrap()));
+            let (start, started) = std::sync::mpsc::channel::<()>();
+            let (raised, done) = std::sync::mpsc::channel::<()>();
+            let change = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    started.recv().unwrap();
+                    let stored = ReplicaState::raise_fences_on(&state, 9);
+                    let _ = raised.send(());
+                    stored
+                })
+            };
+            super::AFTER_DECIDE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    start.send(()).unwrap();
+                    // SETTLE(fence-raise-waits): the raise has to wait for this batch,
+                    // and a raise that is waiting shows nothing to poll. It used to go
+                    // ahead here and answer at once, which ends the wait early; with the
+                    // fix the wait runs out and the batch goes on.
+                    let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+                }));
+            });
+            let accepted = ReplicaState::apply_batch_sharded(&state, 0, &[(5, ap(1))]);
+            assert_eq!(accepted, [true], "the batch was decided before the raise");
+            let stored = change.join().unwrap();
+            assert!(stored, "the raise was stored");
+
+            let mut r = state.lock().unwrap();
+            assert_eq!(r.fence_for_key("q/a"), 9, "the raise stands");
+            assert!(
+                !r.apply(5, &ap(2)),
+                "a write from before the change is refused"
+            );
+        }
+        let mut r = ReplicaState::open(&path).unwrap();
+        assert!(!r.apply(5, &ap(2)), "and the raise is what the disk holds");
+    }
+
+    /// Whatever a batch brings back from its decision, a fence only rises, and so does
+    /// what the state takes the disk to hold.
+    #[test]
+    fn a_batch_cannot_lower_a_fence() {
+        let mut r = ReplicaState::new();
+        let op = ReplOp::Append {
+            key: "q/a".to_string(),
+            offset: 1,
+            seq: 1,
+            record: b"v".to_vec(),
+        };
+        assert!(r.apply(9, &op));
+        let group = group_of_key("q/a");
+        let older = super::Fences::from([(group, 5)]);
+        r.raise(&older, Some(&older));
+        assert_eq!(r.fence_for_key("q/a"), 9);
+        let between = super::Fences::from([(group, 7)]);
+        assert!(
+            r.unpersisted(&between).is_empty(),
+            "the disk is still taken to hold 9"
+        );
     }
 
     /// ADR 0080 §4: once a node has applied a factor change, an op at or below the
