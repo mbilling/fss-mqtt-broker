@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 480 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 483 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -412,6 +412,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::foreign_group_is_not_owned`
 - `cluster_store::tests::growing_a_one_node_group_back_fills_the_joiners`
 - `cluster_store::tests::local_lease_source_reads_an_assigned_lease`
+- `cluster_store::tests::partition::a_side_without_a_copy_does_not_start_the_log_over` — `#[ignore]`d
+- `cluster_store::tests::partition::an_append_acknowledged_on_the_cut_off_side_survives_the_heal` — `#[ignore]`d
+- `cluster_store::tests::partition::two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three` — `#[ignore]`d
 - `cluster_store::tests::recovery_below_quorum_fails_closed_with_noquorum`
 - `cluster_store::tests::recovery_of_a_truncated_key_continues_offsets_above_the_watermark`
 - `cluster_store::tests::recovery_refuses_a_quorum_of_hollow_replicas`

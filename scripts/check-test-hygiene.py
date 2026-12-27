@@ -2429,6 +2429,26 @@ IGNORE_ALLOWLIST: dict[str, tuple[str, str | None]] = {
         "is acknowledged and the member's subscriber never receives the publish",
         None,
     ),
+    # Three faces of one known defect, asserted as the behaviour its fix must have, so they
+    # fail on main by design. No tier runs them until the fix lands; the fix removes the
+    # `#[ignore]`s and these entries together.
+    "crates/mqtt-cluster/src/lib.rs::cluster_store::tests::partition::two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three": (
+        "known defect #1030: a lease holder cut off with one more replica of a group goes on "
+        "acknowledging appends while the other side takes the group over at a higher epoch "
+        "from the copy it has, so both sides acknowledge the same offset of one log",
+        None,
+    ),
+    "crates/mqtt-cluster/src/lib.rs::cluster_store::tests::partition::a_side_without_a_copy_does_not_start_the_log_over": (
+        "known defect #1030: once the lease group has dropped the members it holds dead, a "
+        "side that has no copy of a group recovers it as empty and acknowledges appends at "
+        "offsets that were acknowledged before the cut",
+        None,
+    ),
+    "crates/mqtt-cluster/src/lib.rs::cluster_store::tests::partition::an_append_acknowledged_on_the_cut_off_side_survives_the_heal": (
+        "known defect #1030: after the heal the new owner's merge cuts the entry the cut-off "
+        "holder acknowledged, as a tail from a lower epoch",
+        None,
+    ),
     "crates/mqtt-cluster/tests/swim_formation_sim.rs::formation_report": (
         "measurement, not a pass/fail: it prints what a signed-gossip formation does at seven "
         "sizes on v1.1.0's rules, with each cause removed in turn, on this tree and in mixed "

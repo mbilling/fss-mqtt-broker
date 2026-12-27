@@ -1171,6 +1171,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
 
 #[cfg(test)]
 mod tests {
+    mod partition;
     mod restart;
     mod retire;
 
