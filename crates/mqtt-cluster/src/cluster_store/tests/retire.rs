@@ -180,6 +180,39 @@ impl Cluster {
     }
 
     /// Another topic of the same group.
+    /// Every follower holds what the owner holds of the topic. An append is done once a
+    /// quorum has it, and these followers answer so fast that the delivery to the third
+    /// copy can be dropped before it is sent. A test that needs a follower to hold the
+    /// topic's record says so here.
+    fn level(&self) {
+        let key = self.key();
+        let (entries, watermark) = {
+            let owner = self.owner.lock().unwrap();
+            (owner.epoch_entries(&key), owner.watermark(&key))
+        };
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        for follower in [&self.f1, &self.f2] {
+            let mut copy = follower.lock().unwrap();
+            let held: BTreeSet<u64> = copy.epoch_entries(&key).iter().map(|e| e.offset).collect();
+            for e in entries.iter().filter(|e| !held.contains(&e.offset)) {
+                let op = ReplOp::Append {
+                    key: key.clone(),
+                    offset: e.offset,
+                    seq: e.seq,
+                    record: e.record.clone(),
+                };
+                assert!(copy.apply(e.epoch, &op));
+            }
+            if copy.watermark(&key) < watermark {
+                let op = ReplOp::Truncate {
+                    key: key.clone(),
+                    up_to: watermark,
+                };
+                assert!(copy.apply(epoch, &op));
+            }
+        }
+    }
+
     fn sibling(&self, n: usize) -> String {
         let group = group_of(&self.topic);
         (0..100_000)
@@ -332,6 +365,7 @@ async fn a_returning_old_copy_does_not_erase_the_value_retained_since() {
     for n in 0..5 {
         c.set(format!("old{n}").as_bytes()).await.unwrap();
     }
+    c.level();
     assert!(!c.f2.lock().unwrap().entries(&c.key()).is_empty());
     c.cut("f2");
     c.gossip("f2", MemberState::Dead, &[&c.owner, &c.f1]);
@@ -382,6 +416,7 @@ async fn a_lost_removal_leaves_no_older_value_behind() {
     let c = Cluster::start();
     c.set(b"v1").await.unwrap();
     c.set(b"old").await.unwrap();
+    c.level();
     c.cut("f2"); // before the clear, so f2 still holds the value
     let clear = c.clear().await;
     c.join_f2_losing_removals();
@@ -402,6 +437,7 @@ async fn a_member_outside_the_replica_set_lets_go_too() {
     let c = Cluster::start();
     c.set(b"v1").await.unwrap();
     c.set(b"old").await.unwrap();
+    c.level();
     assert!(!c.f2.lock().unwrap().entries(&c.key()).is_empty());
     // f2 leaves the placement (and so the set), not the lease group.
     c.gossip("f2", MemberState::Dead, &[&c.owner, &c.f1]);
@@ -456,6 +492,7 @@ async fn a_leftover_of_the_clear_does_not_hide_a_later_value() {
             c.set(format!("old{n}").as_bytes()).await.unwrap();
         }
         let clear = c.clear().await;
+        c.level();
         let leftover = c.f2.lock().unwrap().epoch_entries(&c.key());
         c.reap(clear).await.unwrap();
         {
@@ -552,8 +589,25 @@ async fn the_floor_is_written_once_for_many_topics() {
             "one write of the floor for the 40 of them"
         );
     }
-    let keys = c.f1.lock().unwrap().keys();
-    assert_eq!(keys, vec![floor], "and it is all that is left of them");
+    // The owner's copy has every write. A follower can have missed the floor's, which is
+    // done once a quorum has it, but one of the two has it, and neither holds a topic.
+    let keys = |copy: &Arc<Mutex<ReplicaState>>| copy.lock().unwrap().keys();
+    assert_eq!(
+        keys(&c.owner),
+        std::slice::from_ref(&floor),
+        "and it is all that is left of them"
+    );
+    let followers = [keys(&c.f1), keys(&c.f2)];
+    assert!(
+        followers
+            .iter()
+            .all(|held| held.iter().all(|k| *k == floor)),
+        "a follower still holds a topic: {followers:?}"
+    );
+    assert!(
+        followers.iter().any(|held| !held.is_empty()),
+        "a quorum holds the floor, so one follower does"
+    );
 }
 
 /// A write that cannot learn the floor is refused, not given an offset the topic may

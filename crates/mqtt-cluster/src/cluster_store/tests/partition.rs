@@ -170,6 +170,31 @@ impl Cluster {
     async fn append(&self, on: &Member, record: &[u8]) -> Result<u64, ReplError> {
         on.log.append(&self.key, record.to_vec()).await
     }
+
+    /// Every replica of the group holds what `holder` holds of the key. An append is done
+    /// once a quorum has it, and these followers answer so fast that the delivery to the
+    /// last copy can be dropped before it is sent; the layouts here need the copy on the
+    /// other side of the cut to hold what was written before it.
+    fn level(&self, holder: &Member) {
+        let entries = holder.copy.lock().unwrap().epoch_entries(&self.key);
+        for id in self.replicas().iter().filter(|id| **id != holder.id) {
+            let mut copy = self.member(id).copy.lock().unwrap();
+            let held: BTreeSet<u64> = copy
+                .epoch_entries(&self.key)
+                .iter()
+                .map(|e| e.offset)
+                .collect();
+            for e in entries.iter().filter(|e| !held.contains(&e.offset)) {
+                let op = ReplOp::Append {
+                    key: self.key.clone(),
+                    offset: e.offset,
+                    seq: e.seq,
+                    record: e.record.clone(),
+                };
+                assert!(copy.apply(e.epoch, &op));
+            }
+        }
+    }
 }
 
 /// The two sides after a cut: the holder's, and the one that takes the group over.
@@ -213,6 +238,7 @@ async fn two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three() {
     let holder = cluster.member(&sides.holder[0]);
     *holder.lease.lock().unwrap() = Some(1);
     assert!(matches!(cluster.append(holder, b"before").await, Ok(1)));
+    cluster.level(holder);
 
     cluster.cut(&sides.holder);
     let cut_off = cluster.append(holder, b"cut-off side").await;
@@ -246,6 +272,7 @@ async fn a_side_without_a_copy_does_not_start_the_log_over() {
     let holder = cluster.member(&sides.holder[0]);
     *holder.lease.lock().unwrap() = Some(1);
     assert!(matches!(cluster.append(holder, b"before").await, Ok(1)));
+    cluster.level(holder);
 
     cluster.cut(&sides.holder);
     cluster.bury_the_rest(&sides.other, &sides.other);
@@ -270,6 +297,7 @@ async fn an_append_acknowledged_on_the_cut_off_side_survives_the_heal() {
     let holder = cluster.member(&sides.holder[0]);
     *holder.lease.lock().unwrap() = Some(1);
     assert!(matches!(cluster.append(holder, b"before").await, Ok(1)));
+    cluster.level(holder);
 
     cluster.cut(&sides.holder);
     let cut_off = cluster.append(holder, b"cut-off side").await;
