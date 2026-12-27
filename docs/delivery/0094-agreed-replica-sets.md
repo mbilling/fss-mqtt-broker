@@ -80,9 +80,10 @@ T5 to T11 are the fix, in dependency order. T7 is where the three partition test
 at the store, with the test handing out what the lease group would commit. Nothing
 changes in production before T11, which arms a cluster.
 
-The record is Proposed. Its four open decisions (which release, on by default or not,
-what a group without copies does, and the holder's own disk in every acknowledgement)
-are the maintainer's, and T5 onward waits for them.
+The record is Proposed. Of its four decisions the first is taken: everything here is
+released in 1.4.0, T2 to T4 first. The other three (on by default or not, what a group
+without copies does, and the holder's own disk in every acknowledgement) are open, and
+T5 onward waits for them.
 
 ## Status
 
@@ -123,3 +124,5 @@ is checked by hand until T7 removes the ignores.
 - **2026-12-27** — The defect shown as three known-defect tests; ADR 0094 written as
   Proposed from three independent designs and their reviews; the tasks listed under
   #1030.
+- **2026-12-27** — O1 decided by the maintainer: every fix is released in 1.4.0, the
+  three small ones (T2 to T4) first.

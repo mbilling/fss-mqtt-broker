@@ -21,7 +21,7 @@
 > breaks it, and this record is the one that held, with the repairs the attacks found.
 > **Nothing of the design is built or run.** Every statement about the design below is
 > an argument from reading the code, not a measurement. Four decisions are the
-> maintainer's and are open: see "Open decisions".
+> maintainer's. The first was taken on 2026-12-27; three are open: see "Open decisions".
 
 ## Context
 
@@ -278,10 +278,10 @@ command.
 
 ## Open decisions
 
-**O1 — Which release carries it.** It changes the lease log's format, so it cannot be a
-patch release (ADR 0058). Either 1.4.0 ships with D8's three fixes and the known limit,
-and this record lands in the next minor; or 1.4.0 waits for all of it. Recommended: the
-first.
+**O1 — Which release carries it. Decided 2026-12-27: 1.4.0.** It changes the lease
+log's format, so it cannot be a patch release (ADR 0058). The choice was between 1.4.0
+shipping with D8's three fixes and the known limit, and 1.4.0 waiting for all of it. The
+maintainer decided that every fix is released in 1.4.0, D8's three first.
 
 **O2 — On by default, or opt-in at first.** Opt-in in its first minor keeps "rolling
 back needs nothing" true unless an operator chose otherwise, and by the time it is the
