@@ -815,6 +815,73 @@ mod tests {
         ]
     }
 
+    // The bytes mqttd 1.3 wrote for the lease table itself (the `sm` value, which is
+    // also a snapshot's body) at four stages, and for the four lease requests that
+    // `V13_ENTRIES` does not cover. From the 1.3.0 release's own code (commit 5c16308a),
+    // run on these values.
+    const V13_STATE_BARE: &str = "03030202090101c801070303";
+    const V13_STATE_FACTOR: &str = "03030202090101c801070303010200";
+    const V13_STATE_CHANGE: &str = "03030204090105c801070606010201020303";
+    const V13_STATE_COMMITTED: &str = "03030204090105c801070606010300";
+    const V13_REQUEST_ENTRIES: [&str; 4] = [
+        "03010b0101020302c80107",
+        "03010c010202",
+        "03010d01030203",
+        "03010e010403",
+    ];
+
+    /// The lease table and every lease request keep the bytes mqttd 1.3 wrote, in both
+    /// directions (ADR 0058). The table is what a node stores on every apply and ships
+    /// in a snapshot; the other tests of it compare the encoder with itself, so a field
+    /// added to the table or to a lease would pass them and change what a node of
+    /// either release reads. ADR 0094 adds to the lease state; whatever is not armed
+    /// has to leave these bytes as they are.
+    #[test]
+    fn the_lease_table_and_every_request_keep_the_1_3_bytes() {
+        use crate::lease_raft::{decode_state, encode_state, LeaseMap};
+        let many = || LeaseRequest::AssignMany {
+            assignments: vec![(3, 2), (200, 7)],
+        };
+        let requests = [
+            many(),
+            LeaseRequest::SetReplicas { r: 2 },
+            LeaseRequest::BeginReplicaChange { from: 2, to: 3 },
+            LeaseRequest::CommitReplicaChange { to: 3 },
+        ];
+
+        let mut table = LeaseMap::new();
+        table.apply(&LeaseRequest::Assign { group: 9, node: 1 });
+        table.apply(&many());
+        let stages = [
+            V13_STATE_BARE,
+            V13_STATE_FACTOR,
+            V13_STATE_CHANGE,
+            V13_STATE_COMMITTED,
+        ];
+        for (stage, golden) in stages.into_iter().enumerate() {
+            if stage > 0 {
+                table.apply(&requests[stage]);
+            }
+            assert_eq!(hex(&encode_state(&table).unwrap()), golden, "stage {stage}");
+            let read = decode_state(&unhex(golden)).unwrap();
+            assert_eq!(hex(&encode_state(&read).unwrap()), golden, "stage {stage}");
+            assert_eq!(read.replication(), table.replication(), "stage {stage}");
+            for group in [3, 9, 200] {
+                assert_eq!(read.get(group), table.get(group), "stage {stage}");
+            }
+            assert_eq!(read.high_epoch(), table.high_epoch(), "stage {stage}");
+        }
+
+        for ((request, golden), index) in requests.into_iter().zip(V13_REQUEST_ENTRIES).zip(11..) {
+            let entry = Entry {
+                log_id: log_id(3, 1, index),
+                payload: EntryPayload::Normal(request),
+            };
+            assert_eq!(hex(&postcard::to_allocvec(&entry).unwrap()), golden);
+            assert_eq!(de::<Entry>(&unhex(golden)).unwrap(), entry);
+        }
+    }
+
     /// Every value lease.redb holds reads back from the bytes mqttd 1.3 wrote, and is
     /// written as the same bytes (ADR 0058: one store, opened by either version during
     /// a rolling upgrade or a rollback).

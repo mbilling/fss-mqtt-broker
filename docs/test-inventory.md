@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 510 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 511 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -576,6 +576,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_store::tests::lease_redb_values_keep_the_1_3_bytes`
 - `lease_store::tests::passes_openraft_conformance_suite_in_memory`
 - `lease_store::tests::passes_openraft_conformance_suite_persistent`
+- `lease_store::tests::the_lease_table_and_every_request_keep_the_1_3_bytes`
 - `lease_store::tests::the_migration_registry_covers_the_contract_range`
 - `lease_store::tests::the_replication_factor_survives_reopen_and_snapshot_install`
 - `lease_store::tests::vote_and_lease_survive_reopen`
