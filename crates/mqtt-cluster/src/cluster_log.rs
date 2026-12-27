@@ -2338,7 +2338,9 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
     /// Nothing may append to `key` until this returns: the truncation would drop it.
     ///
     /// # Errors
-    /// [`ReplError::NoQuorum`]; the key's offsets have not moved then.
+    /// [`ReplError::NoQuorum`]. This log's own view of the key has not moved then. The
+    /// copies that took the truncation keep it, which does no harm: the next try
+    /// truncates up to the same floor or a higher one.
     pub async fn start_above(&self, key: &str, floor: Offset) -> Result<(), ReplError> {
         let floor = match self.state.lock().await.get(key) {
             Some(ks) if !ks.entries.is_empty() || ks.pending > 0 => return Ok(()),

@@ -1468,7 +1468,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `value::tests::json_strings_escape_as_jiffy_escapes_them`
 - `value::tests::numbers_compare_across_int_and_float`
 
-## `crates/mqtt-storage/src/lib.rs` — 97 test(s)
+## `crates/mqtt-storage/src/lib.rs` — 98 test(s)
 
 - `app_props::tests::converts_to_and_from_core_properties_losslessly`
 - `app_props::tests::encode_decode_roundtrips_and_fails_closed`
@@ -1531,6 +1531,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `repl::tests::truncate_is_idempotent_and_ignores_stale_offsets`
 - `repl::tests::truncate_removes_up_to_inclusive`
 - `retained_log::tests::a_clear_is_a_versioned_tombstone_not_an_absence`
+- `retained_log::tests::a_clear_the_log_left_in_place_is_not_reported_as_gone`
 - `retained_log::tests::a_reaped_clear_is_gone_and_the_tokens_go_on`
 - `retained_log::tests::a_restart_recovers_the_value_token_and_offset_high_water`
 - `retained_log::tests::a_second_set_compacts_the_key_to_the_last_value`
@@ -1659,7 +1660,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1122 test(s)
+## `crates/mqttd/src/lib.rs` — 1123 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2324,6 +2325,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::retained_kept::a_node_that_returns_upgraded_does_not_cost_the_clears`
 - `hub::tests::retained_kept::an_older_member_counts_while_gossip_knows_it`
 - `hub::tests::retained_kept::an_older_owners_clears_go_when_the_roster_has_agreed`
+- `hub::tests::retained_kept::clears_far_beyond_the_number_kept_go_on_one_match`
 - `hub::tests::retained_kept::no_clear_is_kept_while_a_member_is_known_to_run_an_older_release`
 - `hub::tests::retained_kept::only_the_oldest_clears_beyond_the_number_kept_go`
 - `hub::tests::retained_reap::a_clear_goes_for_good_only_where_every_member_knows_the_floors`

@@ -1421,7 +1421,8 @@ impl Metrics {
              cannot bring the old value back (issue #229); the newest 4096 are kept, so \
              up to that is normal, and sustained growth beyond means a member that is \
              connected but not in the lease group, does not converge or does not confirm \
-             the removal",
+             the removal, or retained traffic so steady that no two nodes ever hold the \
+             same set when they compare",
         );
         let misplaced_sessions = register_gauge(
             &mut registry,

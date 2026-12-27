@@ -155,7 +155,8 @@ impl<L: ReplicatedLog<Key = String>> ReplicatedRetained<L> {
     /// # Errors
     /// Storage/routing errors as for any durable write, and with `for_good` also when a
     /// member that still counts did not confirm that it holds nothing from before the
-    /// clear. The clear is then still in the log.
+    /// clear, or when the log was writing the topic and left the clear in place. The
+    /// clear is then still in the log.
     pub async fn reap(
         &self,
         topic: &str,
@@ -167,10 +168,18 @@ impl<L: ReplicatedLog<Key = String>> ReplicatedRetained<L> {
             return Ok(());
         }
         let key = retained_key(topic);
-        if for_good {
-            self.log.retire(&key, token.1).await?;
-        } else {
+        if !for_good {
             self.log.remove(&key).await?;
+        } else if !self.log.retire(&key, token.1).await? {
+            // The log did not find the clear to be its last record: a write for the
+            // topic was under way. If the clear is still what the topic holds, it has
+            // not gone.
+            let still = self.get(topic).await?;
+            if still.is_some_and(|e| e.tombstone && e.token() == token) {
+                return Err(StorageError::Unavailable(format!(
+                    "the clear of {topic} could not be let go of while the topic was written"
+                )));
+            }
         }
         Ok(())
     }
@@ -378,10 +387,70 @@ fn decode_retained(record: &[u8], offset: Offset) -> Option<RetainedEntry> {
 mod tests {
     use super::{decode_retained, encode_retained, AppProps, ReplicatedRetained};
     use crate::persistent_log::PersistentLog;
-    use crate::repl::{InMemoryReplicatedLog, ReplicatedLog};
+    use crate::repl::{InMemoryReplicatedLog, LogEntry, ReplError, ReplicatedLog};
 
     fn store() -> ReplicatedRetained<InMemoryReplicatedLog> {
         ReplicatedRetained::new(InMemoryReplicatedLog::new())
+    }
+
+    /// A log that finds a write under way whenever it is asked to retire a record.
+    #[derive(Debug)]
+    struct Writing(InMemoryReplicatedLog);
+
+    #[async_trait::async_trait]
+    impl ReplicatedLog for Writing {
+        type Key = String;
+
+        async fn append(&self, key: &String, record: Vec<u8>) -> Result<u64, ReplError> {
+            self.0.append(key, record).await
+        }
+
+        async fn read(
+            &self,
+            key: &String,
+            after: u64,
+            limit: usize,
+        ) -> Result<Vec<LogEntry>, ReplError> {
+            self.0.read(key, after, limit).await
+        }
+
+        async fn truncate(&self, key: &String, up_to: u64) -> Result<(), ReplError> {
+            self.0.truncate(key, up_to).await
+        }
+
+        async fn remove(&self, key: &String) -> Result<(), ReplError> {
+            self.0.remove(key).await
+        }
+
+        async fn retire(&self, _key: &String, _last: u64) -> Result<bool, ReplError> {
+            Ok(false)
+        }
+    }
+
+    /// A clear that the log left in place has not been let go of: the caller is told,
+    /// and goes on holding it. It used to be told that the clear had gone.
+    #[tokio::test]
+    async fn a_clear_the_log_left_in_place_is_not_reported_as_gone() {
+        let store = ReplicatedRetained::new(Writing(InMemoryReplicatedLog::new()));
+        store
+            .set("t", b"v", 0, &AppProps::default(), None)
+            .await
+            .unwrap();
+        let clear = store.clear("t").await.unwrap();
+
+        assert!(store.reap("t", clear, true).await.is_err());
+        assert!(store.get("t").await.unwrap().is_some_and(|e| e.tombstone));
+
+        // A value retained since is not the clear that was asked about: no error.
+        let value = store
+            .set("t", b"next", 0, &AppProps::default(), None)
+            .await
+            .unwrap();
+        assert!(store.reap("t", clear, true).await.is_ok());
+        assert_eq!(
+            store.get("t").await.unwrap().map(|e| e.token()),
+            Some(value)
+        );
     }
 
     #[test]

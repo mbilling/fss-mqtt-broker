@@ -119,6 +119,34 @@ async fn only_the_oldest_clears_beyond_the_number_kept_go() {
     assert_eq!(node.tells().await, ["k/0", "k/3", "k/4", "k/5"]);
 }
 
+/// Two retained sets that change all the time are seldom the same at the moment they are
+/// compared. Up to twice the number kept, a clear waits until every member's latest digest
+/// matches. Beyond that one match since the clear is enough, as in 1.3.0: the clears
+/// would otherwise grow for as long as the traffic lasts.
+#[tokio::test(start_paused = true)]
+async fn clears_far_beyond_the_number_kept_go_on_one_match() {
+    let node = Node::keeping(&["hub-test", "n"], 2);
+    let _link = connect_peer(&node.tx, "n", 1);
+    node.clear_all(&["k/0", "k/1", "k/2", "k/3", "k/4", "k/5"]);
+    node.pass(2).await;
+    let all = ["k/0", "k/1", "k/2", "k/3", "k/4", "k/5"];
+    assert_eq!(node.cleared().await, all);
+
+    // The member agreed once, and its next digest differs.
+    node.n_holds(0);
+    node.n_holds(1);
+    node.pass(LONG).await;
+    assert_eq!(
+        node.cleared().await,
+        ["k/2", "k/3", "k/4", "k/5"],
+        "those beyond twice the number went on the one match; the others wait"
+    );
+
+    node.n_holds(0);
+    node.pass(LONG).await;
+    assert_eq!(node.cleared().await, ["k/4", "k/5"]);
+}
+
 /// A member on 1.3.0 lets go of every clear and then starts the topic at offset 1: a node
 /// that kept the clear would refuse the new value. So while one is known to be there, no
 /// clear is kept. One that has not said what it runs is not taken for such a member.
