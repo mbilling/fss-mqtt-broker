@@ -177,9 +177,9 @@ cleared meanwhile, not of time.
   saw the match a full period after it came to hold the clear. The period is counted from
   when the digest arrived, not from when the member sent it. That is a trade: for those
   oldest clears a member can have matched because it held neither the value nor the
-  clear, and be given the value later by a node that was away. A cluster whose retained traffic never lets
-  two nodes hold the same set at all lets go of nothing beyond the number kept, in 1.3.0
-  too; the gauge then grows with every cleared topic.
+  clear, and be given the value later by a node that was away. A cluster whose retained
+  traffic never lets two nodes hold the same set at all lets go of nothing beyond the
+  number kept, in 1.3.0 too; the gauge then grows with every cleared topic.
 - **What a node hears of late counts as old.** Two nodes never hold quite the same clears, and
   at each digest that differs they tell each other theirs. Counted as new, those would push
   out the clears a node saw committed, a few at a time and without a single topic being
