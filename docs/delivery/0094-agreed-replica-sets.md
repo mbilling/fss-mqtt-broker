@@ -108,8 +108,8 @@ are the maintainer's, and T5 onward waits for them.
 the cut-off holder, which has its write quorum, is acknowledged, and the other side is
 refused with `NoQuorum`.
 
-- factor 3: "both sides acknowledged an append to one log: the cut-off holder at Ok(2),
-  the node that took over at Ok(2)";
+- factor 3: "the side that took over answered Ok(2) where it has to refuse with NoQuorum;
+  the cut-off holder was acknowledged at Ok(2)";
 - factor 2: "the side that holds no copy of the log answered Ok(1); offset 1 was
   acknowledged before the cut, and the group has to wait for a copy";
 - after the heal: the log holds `[(1, "before")]` where `[(1, "before"), (2, "cut-off

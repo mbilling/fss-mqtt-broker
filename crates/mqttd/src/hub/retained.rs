@@ -1563,8 +1563,9 @@ impl Hub {
     /// had the value at all. But two retained sets that change all the time are seldom
     /// the same at the moment they are compared, and every member's would have to be at
     /// once. So the clears beyond twice the number go on one match, whatever the digests
-    /// after it said, if it was seen a full period after the clear: a digest that was on
-    /// its way when the topic was cleared does not count. That brings back, for the
+    /// after it said, if this node saw it a full period after it came to hold the clear:
+    /// a digest that was on its way when the topic was cleared does not count, unless it
+    /// was held up for that long. That brings back, for the
     /// oldest clears only, what the stricter rule closes: a member that matched because
     /// it held neither value nor clear, and is given the value later by a node that was
     /// away.
@@ -1631,8 +1632,9 @@ impl Hub {
             if matched.is_none() && matched_once.is_none() {
                 return;
             }
-            // The newest clear of those that go on one match. Looked for only when there
-            // is one to go by: it costs a pass over every clear held.
+            // The newest clear of those that go on one match. One more pass over the
+            // clears held, in a tick that passes over them anyway; once every member has
+            // matched at all, it runs whenever more than twice the number are held.
             let far = self.retained_clears_kept.saturating_mul(2);
             let has_far = matched_once.is_some() && self.retained_clears_kept > 0 && held > far;
             let nearest_far = has_far.then(|| {

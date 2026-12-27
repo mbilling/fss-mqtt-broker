@@ -122,9 +122,10 @@ async fn only_the_oldest_clears_beyond_the_number_kept_go() {
 /// Two retained sets that change all the time are seldom the same at the moment they are
 /// compared. Up to twice the number kept, a clear waits until every member's latest digest
 /// matches. Beyond that one match is enough, whatever the next digest says: the clears
-/// would otherwise grow for as long as the traffic lasts. The match has to come a full
-/// period after the clear, though. One seen sooner may have been on its way when the topic
-/// was cleared, sent by a member that had neither the value nor the clear yet.
+/// would otherwise grow for as long as the traffic lasts. This node has to see the match a
+/// full period after it came to hold the clear, though. One seen sooner may have been on
+/// its way when the topic was cleared, sent by a member that had neither the value nor the
+/// clear yet.
 #[tokio::test(start_paused = true)]
 async fn clears_far_beyond_the_number_kept_go_on_one_match() {
     let node = Node::keeping(&["hub-test", "n"], 2);

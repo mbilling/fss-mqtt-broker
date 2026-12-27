@@ -230,8 +230,8 @@ async fn two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three() {
     );
     assert!(
         matches!(taken_over, Err(ReplError::NoQuorum)),
-        "both sides acknowledged an append to one log: the cut-off holder at {cut_off:?}, \
-         the node that took over at {taken_over:?}"
+        "the side that took over answered {taken_over:?} where it has to refuse with \
+         NoQuorum; the cut-off holder was acknowledged at {cut_off:?}"
     );
 }
 
