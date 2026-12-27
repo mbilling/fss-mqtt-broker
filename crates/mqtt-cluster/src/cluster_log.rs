@@ -2379,9 +2379,14 @@ impl<T: ReplicaTransport> ClusterLog<T> {
     /// it must — so the re-delivered copy is exactly as ordered as the one it
     /// replaces, never dips, and never outranks a later in-flight append the way
     /// re-tagging ABOVE the counter would.
+    ///
+    /// The count starts above the seqs of the log this one replaced
+    /// ([`with_seq_base`](Self::with_seq_base)), not at 1: that log may have been
+    /// re-committing the same key at this epoch, numbering from 1 as well, and a
+    /// delivery of its still on the way would land under an equal tag.
     #[must_use]
     pub fn retag(&self, entries: &[EpochEntry]) -> Vec<EpochEntry> {
-        let mut prev = 0u64;
+        let mut prev = self.seq_base;
         entries
             .iter()
             .map(|e| {
@@ -2664,6 +2669,11 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         entries: &[EpochEntry],
     ) -> Result<Vec<EpochEntry>, ReplError> {
         let entries = self.retag(entries);
+        // Noted before anything is sent: a log that replaces this one meanwhile has to
+        // start above these seqs too.
+        if let Some(top) = entries.last() {
+            self.note_seq(top.seq);
+        }
         let result = self.recommit_retagged(key, &entries).await;
         if let Some(ks) = self.state.lock().await.get_mut(key) {
             for e in &entries {
@@ -5085,6 +5095,49 @@ mod tests {
         let merged = merge_replica_logs(&[own, sim.read(&b, &key)]);
         let records: Vec<_> = merged.iter().map(|e| e.record.as_slice()).collect();
         assert_eq!(records, [b"one".as_slice(), b"two", b"three"]);
+    }
+
+    /// A log that replaces another gives out seqs above every seq the other gave out,
+    /// also those of a re-commit the other was still sending when it was replaced, and
+    /// re-tags from there itself. Both number a key's entries in offset order at the
+    /// same epoch; counted from 1 on both, a delivery of the old log's that is still on
+    /// its way would land under an equal tag on what the new one wrote.
+    #[tokio::test]
+    async fn a_log_that_replaces_another_retags_above_its_recommit() {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b.clone(), c.clone()];
+        let sim = SimCluster::new(&[b, c]);
+        let entry = |offset: u64| super::EpochEntry {
+            epoch: 1,
+            seq: offset,
+            offset,
+            record: vec![0],
+        };
+        let recovered = vec![entry(1), entry(2), entry(3)];
+        let lease = || OwnershipLease {
+            holder: a.clone(),
+            epoch: 2,
+        };
+        // The old log's re-commit is on its way: no delivery has been answered.
+        let transport = StopsAfter {
+            to: sim.clone(),
+            left: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stopped: Arc::new(tokio::sync::Notify::new()),
+        };
+        let stopped = transport.stopped.clone();
+        let old = Arc::new(ClusterLog::new(a.clone(), lease(), &set, transport));
+        let recommit = {
+            let (old, recovered) = (old.clone(), recovered.clone());
+            tokio::spawn(async move { old.recommit_tagged("q/x", &recovered).await })
+        };
+        stopped.notified().await;
+
+        let base = old.close();
+        assert_eq!(base, 3, "the seqs the old log is sending count");
+        let new = ClusterLog::new(a.clone(), lease(), &set, sim).with_seq_base(base);
+        let seqs: Vec<u64> = new.retag(&recovered).iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [4, 5, 6]);
+        recommit.abort();
     }
 
     /// A transport that makes `left` deliveries and then none: every later one hangs,
