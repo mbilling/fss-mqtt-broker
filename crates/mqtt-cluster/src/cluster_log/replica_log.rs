@@ -524,7 +524,8 @@ impl LogShard {
 
     /// Append `recs` as one batch — one write, one flush — rolling first, with
     /// a restated head, when the batch would overflow the active segment; then
-    /// track what was written.
+    /// track what was written. The batch follows the head in one segment even
+    /// when it is larger than that segment.
     ///
     /// # Errors
     /// An I/O failure: the batch is then NOT durable and must not be acked.
@@ -537,8 +538,13 @@ impl LogShard {
             let head = self.head();
             let head: Vec<(u8, &[u8])> = head.iter().map(|(k, p)| (*k, p.as_slice())).collect();
             self.log.roll(&head).map_err(|e| lg(&e))?;
+            // Into the segment that head began, however large the batch: left to roll
+            // again it would land in a segment with no head, and the one that held only
+            // the head would be dropped as dead.
+            self.log.append_here(&batch).map_err(|e| lg(&e))?;
+        } else {
+            self.log.append(&batch).map_err(|e| lg(&e))?;
         }
-        self.log.append(&batch).map_err(|e| lg(&e))?;
         let seg = self.log.segments().last().map_or(1, |s| s.first);
         for (kind, payload) in recs {
             // The records were just encoded by this build; decoding is the same
@@ -1411,6 +1417,57 @@ mod tests {
             ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg).unwrap();
         assert_eq!(reopened.entries("q/slow").len(), 400);
         assert_eq!(snap(&reopened), reference(ops));
+    }
+
+    /// A batch larger than a whole segment goes into the segment the roll began, right
+    /// after its head. It used to roll a second time, into a segment with no head; the
+    /// one that held only the head was then dropped as dead, and until the next roll
+    /// the log held no format stamp, no fence, no caught-up stamp and no low-water. A
+    /// restart in between could not open the store.
+    #[test]
+    fn a_batch_larger_than_a_segment_keeps_the_head_it_rolled_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = 16 << 10;
+        let group = crate::placement::group_of_key("q/meta");
+        let ops = |s: &std::sync::Mutex<ReplicaState>| {
+            // What a head restates, written once: a fence, a low-water, a stamp. All
+            // that the first segment holds is dead after it.
+            assert!(ReplicaState::apply_batch_sharded(
+                s,
+                0,
+                &[
+                    (9, ap("q/meta", 1, 1, b"m")),
+                    (9, ap("q/meta", 2, 2, b"m")),
+                    (9, tr("q/meta", 2))
+                ]
+            )
+            .iter()
+            .all(|ok| *ok));
+            s.lock()
+                .unwrap()
+                .mark_groups_current(&[(group, vec![crate::NodeId("n1".into())])]);
+            // One batch of three records, each half a segment.
+            let big = vec![0x33; 8 << 10];
+            let batch: Vec<(Epoch, ReplOp)> =
+                (1..=3).map(|o| (9, ap("q/big", o, o, &big))).collect();
+            assert!(ReplicaState::apply_batch_sharded(s, 0, &batch)
+                .iter()
+                .all(|ok| *ok));
+        };
+        let state = std::sync::Mutex::new(
+            ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg).unwrap(),
+        );
+        ops(&state);
+        let (_, _, _, first) = log_stats(&state);
+        drop(state);
+        let reopened = ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg)
+            .expect("the store opens again");
+        assert_eq!(snap(&reopened), reference(ops));
+        assert_eq!(reopened.fence_for_key("q/meta"), 9);
+        assert_eq!(reopened.watermark("q/meta"), 2);
+        assert!(reopened.caught_up_set(group).is_some());
+        // Only meaningful if the segment they were written in is gone.
+        assert!(first > 1, "the first segment was dropped");
     }
 
     /// Metadata written once, early — a fence, a caught-up stamp, a low-water —

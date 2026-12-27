@@ -486,6 +486,29 @@ impl SegmentLog {
         if records.is_empty() {
             return Ok(self.next_lsn - 1);
         }
+        Self::check(records)?;
+        if self.would_roll(Self::encoded_len(records)) {
+            self.roll(&[])?;
+        }
+        self.write_batch(records)
+    }
+
+    /// [`append`](Self::append) into the active segment, whatever room it has: for the
+    /// batch a caller's own [`roll`](Self::roll) was made for. A segment that begins
+    /// with head records is not empty, so a batch larger than the rest of it would
+    /// roll once more, into a segment without that head.
+    ///
+    /// # Errors
+    /// As [`append`](Self::append).
+    pub fn append_here(&mut self, records: &[(u8, &[u8])]) -> Result<Lsn, LogError> {
+        if records.is_empty() {
+            return Ok(self.next_lsn - 1);
+        }
+        Self::check(records)?;
+        self.write_batch(records)
+    }
+
+    fn check(records: &[(u8, &[u8])]) -> Result<(), LogError> {
         for (kind, payload) in records {
             if *kind == 0 {
                 return Err(LogError::ReservedKind);
@@ -494,10 +517,7 @@ impl SegmentLog {
                 return Err(LogError::TooLarge(payload.len()));
             }
         }
-        if self.would_roll(Self::encoded_len(records)) {
-            self.roll(&[])?;
-        }
-        self.write_batch(records)
+        Ok(())
     }
 
     fn write_batch(&mut self, records: &[(u8, &[u8])]) -> Result<Lsn, LogError> {

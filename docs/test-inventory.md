@@ -317,13 +317,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 509 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 510 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
 - `cluster_identity::tests::a_suffix_goes_on_a_minted_id_only`
 - `cluster_identity::tests::two_foundings_yield_distinct_ids`
+- `cluster_log::replica_log::tests::a_batch_larger_than_a_segment_keeps_the_head_it_rolled_with`
 - `cluster_log::replica_log::tests::a_failed_compaction_append_is_retried_not_a_permanent_pin`
 - `cluster_log::replica_log::tests::a_foreign_format_or_shard_count_fails_closed`
 - `cluster_log::replica_log::tests::a_log_whose_consumers_keep_up_stays_bounded`
