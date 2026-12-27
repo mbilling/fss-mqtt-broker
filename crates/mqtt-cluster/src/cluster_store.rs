@@ -1156,12 +1156,13 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
     async fn remove(&self, key: &String) -> Result<(), ReplError> {
         // A log that was replaced while its removal went out removed the key from
         // copies that the new log may have read first, and then written back. The
-        // removal is made again on the group's present log; it can be made twice.
+        // removal is made again on the group's present log, whatever the replaced one
+        // answered; it can be made twice.
         loop {
             let log = self.log_for_key(key, false).await?;
-            log.remove(key).await?;
+            let removed = log.remove(key).await;
             if !log.is_closed() {
-                return Ok(());
+                return removed;
             }
         }
     }

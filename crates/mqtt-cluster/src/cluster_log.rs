@@ -1726,6 +1726,88 @@ impl ReplicaState {
     }
 }
 
+impl KeyState {
+    /// One pipelined append resolved (ADR 0075): when the key's pipeline
+    /// drains, retries resume from the watermark — a failed tail's offsets are
+    /// reused at a higher seq, exactly as the serial scheme reused
+    /// `committed + 1`.
+    fn resolved(&mut self) {
+        self.pending = self.pending.saturating_sub(1);
+        if self.pending == 0 {
+            self.assigned = self.committed;
+            self.abort_floor = None;
+        }
+    }
+
+    /// The append staged at `offset` failed: it and everything staged above it are
+    /// taken back, and it counts as resolved. The watermark does not move; the retries
+    /// reuse these offsets at a higher seq (ADR 0042 T7), superseding any replica that
+    /// stored a failed attempt.
+    fn fail_from(&mut self, offset: Offset) {
+        self.abort_floor = Some(self.abort_floor.map_or(offset, |f| f.min(offset)));
+        let doomed: Vec<Offset> = self
+            .entries
+            .range((Excluded(self.committed), Included(self.assigned)))
+            .map(|(o, _)| *o)
+            .filter(|o| *o >= offset)
+            .collect();
+        for o in doomed {
+            self.entries.remove(&o);
+            self.tags.remove(&o);
+        }
+        self.resolved();
+    }
+}
+
+/// An append that was submitted and whose wait has not resolved. If the wait is
+/// dropped instead, by a caller that gave up or a task that was aborted, the append
+/// fails as one without a quorum does. Left staged it would be counted as under way
+/// for good: every later append to the key would wait behind its offset, and a log
+/// that was replaced would be kept for it ([`ClusterLog::busy`]).
+struct Unresolved {
+    state: Arc<tokio::sync::Mutex<BTreeMap<String, KeyState>>>,
+    notify: Arc<tokio::sync::Notify>,
+    key: String,
+    offset: Offset,
+    armed: bool,
+}
+
+impl Unresolved {
+    /// The wait ran to its end and did its own bookkeeping.
+    fn resolved(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Unresolved {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (key, offset) = (std::mem::take(&mut self.key), self.offset);
+        let fail = move |state: &mut BTreeMap<String, KeyState>| {
+            if let Some(ks) = state.get_mut(&key) {
+                ks.fail_from(offset);
+            }
+        };
+        if let Ok(mut state) = self.state.try_lock() {
+            fail(&mut state);
+            drop(state);
+            self.notify.notify_waiters();
+            return;
+        }
+        // The state is in use this instant. Without a runtime the process is going
+        // down, and there is nobody left to wait behind the offset.
+        let (state, notify) = (Arc::clone(&self.state), Arc::clone(&self.notify));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                fail(&mut *state.lock().await);
+                notify.notify_waiters();
+            });
+        }
+    }
+}
+
 /// Sends replication ops from the lease-holder to its followers.
 ///
 /// The seam between the sans-I/O quorum logic and the wire. A `deliver` returns
@@ -1735,6 +1817,11 @@ impl ReplicaState {
 #[async_trait]
 pub trait ReplicaTransport: Send + Sync {
     /// Deliver `op` to `replica` at `epoch`; return whether it accepted.
+    ///
+    /// A delivery puts its frame on the link when it is first polled, before it waits
+    /// for anything, and its time limit runs from then. A takeover's re-commit starts a
+    /// follower's deliveries in the order they have to arrive and awaits them
+    /// afterwards; it counts on both.
     async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool;
 
     /// Read `replica`'s stored log for `key` (with its truncation low-water), for a new
@@ -2109,11 +2196,7 @@ impl<T: ReplicaTransport> ClusterLog<T> {
     /// reused at a higher seq, exactly as the serial scheme reused
     /// `committed + 1`.
     fn pipeline_resolved(ks: &mut KeyState) {
-        ks.pending = ks.pending.saturating_sub(1);
-        if ks.pending == 0 {
-            ks.assigned = ks.committed;
-            ks.abort_floor = None;
-        }
+        ks.resolved();
     }
 
     /// The submit half of [`local_ack`](Self::local_ack) (ADR 0075): hands the
@@ -2174,8 +2257,9 @@ impl<T: ReplicaTransport> ClusterLog<T> {
                 lowest = Some(lowest.map_or(entry.offset, |l| l.min(entry.offset)));
                 ks.committed = ks.committed.max(entry.offset);
                 ks.entries.insert(entry.offset, entry.record);
-                // The re-commit convention (ADR 0042 T7): recovered entries were
-                // re-delivered with seqs 1..=n, so appends continue above them.
+                // The re-commit convention (ADR 0042 T7) of a log that replaced none:
+                // recovered entries were re-delivered with seqs 1..=n, so appends
+                // continue above them.
                 ks.seq += 1;
                 ks.tags.insert(entry.offset, ks.seq);
             }
@@ -2741,8 +2825,9 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         // tried again, unless it dies first.) Going from the lowest offset up left
         // new tags below old ones, and the merge took the old ones, acknowledged
         // entries, for a deposed owner's tail and cut them. Each entry goes out at the
-        // tag `retag` chose: under a NEW epoch that is seqs 1..=n (ADR 0042 T7),
-        // superseding every older copy; under the SAME epoch it is the tag the entry
+        // tag `retag` chose: under a NEW epoch that is n rising seqs (ADR 0042 T7),
+        // from 1 or from above the seqs of a log this one replaced, superseding every
+        // older copy; under the SAME epoch it is the tag the entry
         // already carries, so the delivery is a pure re-apply (#634).
         let recommit_op = |entry: &EpochEntry| ReplOp::Append {
             key: key.to_string(),
@@ -3003,7 +3088,14 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         let quorum = self.quorum.clone();
         let overlap = self.overlap;
         let key = key.to_owned();
-        Ok(PendingAppend::new(async move {
+        let unresolved = Unresolved {
+            state: Arc::clone(&self.state),
+            notify: Arc::clone(&self.commit_notify),
+            key: key.clone(),
+            offset,
+            armed: true,
+        };
+        let wait = async move {
             // Fan out to every follower **concurrently** and count acks until
             // the requirement is met — the leader's own copy is one ack,
             // counted only once it is DURABLY applied (ADR 0042 T8). A slow or
@@ -3123,18 +3215,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                         // everything staged above it. Do not advance the watermark; the retries
                         // reuse these offsets at a higher seq (ADR 0042 T7),
                         // superseding any replica that stored a failed attempt.
-                        ks.abort_floor = Some(ks.abort_floor.map_or(offset, |f| f.min(offset)));
-                        let doomed: Vec<Offset> = ks
-                            .entries
-                            .range((Excluded(ks.committed), Included(ks.assigned)))
-                            .map(|(o, _)| *o)
-                            .filter(|o| *o >= offset)
-                            .collect();
-                        for o in doomed {
-                            ks.entries.remove(&o);
-                            ks.tags.remove(&o);
-                        }
-                        Self::pipeline_resolved(ks);
+                        ks.fail_from(offset);
                         notify.notify_waiters();
                         return Err(ReplError::NoQuorum);
                     }
@@ -3153,6 +3234,11 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 }
                 notified.await;
             }
+        };
+        Ok(PendingAppend::new(async move {
+            let result = wait.await;
+            unresolved.resolved();
+            result
         }))
     }
 }
@@ -5138,6 +5224,46 @@ mod tests {
         let seqs: Vec<u64> = new.retag(&recovered).iter().map(|e| e.seq).collect();
         assert_eq!(seqs, [4, 5, 6]);
         recommit.abort();
+    }
+
+    /// An append whose wait is dropped, by a task that was aborted here, is no longer
+    /// under way: the log is not busy with it, and the next append to the key takes its
+    /// offset instead of waiting behind it for good.
+    #[tokio::test]
+    async fn an_append_whose_wait_is_dropped_is_no_longer_under_way() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b, c];
+        let sim = SimCluster::new(&[n("b"), n("c")]);
+        let transport = StopsAfter {
+            to: sim,
+            left: Arc::new(AtomicUsize::new(0)),
+            stopped: Arc::new(tokio::sync::Notify::new()),
+        };
+        let (left, stopped) = (transport.left.clone(), transport.stopped.clone());
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let key = "q/x".to_string();
+
+        // Its deliveries are out and never answered; whoever waited for it gives up.
+        let wait = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, b"given up".to_vec()).await })
+        };
+        stopped.notified().await;
+        assert!(log.busy());
+        wait.abort();
+        assert!(wait.await.is_err_and(|e| e.is_cancelled()));
+        assert!(!log.busy(), "a dropped wait still counts as under way");
+
+        left.store(usize::MAX, Ordering::SeqCst);
+        assert_eq!(log.append(&key, b"next".to_vec()).await.unwrap(), 1);
+        let read = log.read(&key, 0, 10).await.unwrap();
+        let records: Vec<_> = read.iter().map(|e| e.record.as_slice()).collect();
+        assert_eq!(records, [b"next".as_slice()]);
     }
 
     /// A transport that makes `left` deliveries and then none: every later one hangs,
