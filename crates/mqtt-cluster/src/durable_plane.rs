@@ -64,12 +64,16 @@ pub struct WriterStats {
 /// [`arm`](Self::arm) is called, and nothing in the broker calls it yet: the rules come
 /// on with the rest of ADR 0094.
 ///
-/// - **The floor.** A write below the epoch the group's lease stands at, by this node's
-///   own applied lease state, is refused. The lease state holds one epoch for a group,
-///   the one its lease was last minted at. That is the start of the present tenure or
-///   later, so the floor refuses a deposed owner, and a rightful one only until it has
-///   applied a re-mint of its own lease; a write is always sent at the epoch its owner
-///   read from its own lease state.
+/// - **The floor.** A write below the epoch the group's present tenure began at, by this
+///   node's own applied lease state, is refused
+///   ([`LeaseMap::tenure_start`](crate::lease_raft::LeaseMap::tenure_start)). A lease
+///   state that holds agreed sets knows that epoch: the floor refuses a deposed owner
+///   and never the present one, whose lease may have been minted again for a change of
+///   its set. A lease state without them holds one epoch for a group, the one its
+///   lease was last minted at, and the floor is that: the start of the tenure or
+///   later. It then refuses a rightful owner too, until that owner has applied a
+///   re-mint of its own lease; a write is always sent at the epoch its owner read from
+///   its own lease state.
 /// - **The barrier.** A store that came up without a fence for every group takes nothing
 ///   until it is [lifted](Self::lift). Such a store is new or has lost its rows. With
 ///   them it lost what it had promised to refuse, and until its lease state is current
@@ -446,10 +450,8 @@ impl DurablePlane {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .filled();
         let floors = lease.clone();
-        self.admission.arm(
-            move |group| floors.current_lease(group).map_or(0, |l| l.epoch),
-            barred,
-        );
+        self.admission
+            .arm(move |group| floors.tenure_start(group), barred);
         if barred {
             tracing::info!(
                 "this node's replica store came up without a fence for every group; its \
@@ -1565,6 +1567,89 @@ mod tests {
         assert!(p1.transport().deliver(&to, 5, &op).await);
         // A group without a lease has no floor.
         assert!(p1.transport().deliver(&to, 1, &append_in(4)).await);
+
+        p1.raft().shutdown().await.unwrap();
+        p2.raft().shutdown().await.unwrap();
+    }
+
+    /// ADR 0094 D5 over D1: once the lease state holds agreed sets, the floor is the
+    /// epoch the holder's tenure began at. The holder's lease is minted again when it
+    /// is armed and at every change of its own set, and a copy that has applied that
+    /// still takes the write the holder sent at the epoch before. A write from before
+    /// the tenure, and after a change of holder a write of the old holder's, is
+    /// refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_takes_a_write_from_the_start_of_the_tenure_and_none_below_it() {
+        use crate::lease_raft::SetChange;
+        let p1 = node("node-1").await;
+        let p2 = guarded_node("node-2").await;
+        link(&p1, &p2);
+        found(&p1).await;
+        until("node-2 never opened", || !p2.admission().barred()).await;
+        let (one, two) = (raft_id(&n("node-1")), raft_id(&n("node-2")));
+        let leases = p2.lease_store.clone().unwrap();
+        let applied = |epoch: u64| {
+            let leases = leases.clone();
+            move || leases.current_lease(3).is_some_and(|l| l.epoch == epoch)
+        };
+        let propose = |request: LeaseRequest| async {
+            let done = crate::lease_group::propose(p1.raft(), request).await;
+            done.unwrap().data.unwrap().epoch
+        };
+        let place = |expect: u64, set: Vec<u64>| LeaseRequest::Place {
+            names: Vec::new(),
+            changes: vec![SetChange {
+                group: 3,
+                expect,
+                set,
+            }],
+        };
+        let to = n("node-2");
+        let op = append_in(3);
+        let fence = || {
+            let copies = p2.replicas.lock().unwrap();
+            copies.fence_for_key(crate::cluster_log::op_key(&op))
+        };
+
+        // node-1 holds group 3 from epoch 2. Arming mints its lease again, at 3, and
+        // the tenure stays where it began.
+        assert_eq!((mint(&p1).await, mint(&p1).await), (1, 2));
+        let arm = LeaseRequest::Arm {
+            at: 2,
+            names: vec![(one, "node-1".to_owned()), (two, "node-2".to_owned())],
+            sets: vec![(3, vec![one, two])],
+        };
+        assert_eq!(propose(arm).await, 3);
+        until("node-2 never applied the arming", applied(3)).await;
+        assert_eq!(leases.tenure_start(3), 2);
+        assert!(
+            !p1.transport().deliver(&to, 1, &op).await,
+            "a write from before the tenure was taken"
+        );
+        assert_eq!((p2.admission().refused(), fence()), ((1, 0), 0));
+        assert!(
+            p1.transport().deliver(&to, 2, &op).await,
+            "the holder's write from before the arming was refused"
+        );
+
+        // A change of its own set: the lease is at 4, the floor where it was.
+        assert_eq!(propose(place(3, vec![one])).await, 4);
+        until("node-2 never applied the set change", applied(4)).await;
+        assert!(
+            p1.transport().deliver(&to, 3, &op).await,
+            "the holder's write from before its own set change was refused"
+        );
+        assert_eq!(p2.admission().refused(), (1, 0));
+
+        // Another holder: a new tenure, and the old holder's epoch is below it.
+        assert_eq!(propose(place(4, vec![two, one])).await, 5);
+        until("node-2 never applied the change of holder", applied(5)).await;
+        assert_eq!(leases.tenure_start(3), 5);
+        assert!(
+            !p1.transport().deliver(&to, 4, &op).await,
+            "a deposed holder's write was taken"
+        );
+        assert_eq!((p2.admission().refused(), fence()), ((2, 0), 3));
 
         p1.raft().shutdown().await.unwrap();
         p2.raft().shutdown().await.unwrap();

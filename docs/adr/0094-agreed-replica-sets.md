@@ -92,14 +92,55 @@ carries it over.
 The lease state machine holds, per placement group, next to the holder and the epoch:
 
 - **the set** that epoch counts its acknowledgements over, holder first;
-- **the chain**: the earlier (epoch, holder, set) entries whose acknowledged appends are
-  not yet shown to be carried forward;
+- **the chain**: the earlier (epoch, set) entries, holder first, whose acknowledged
+  appends are not yet shown to be carried forward;
 - the epoch the present holder's tenure began at.
 
 It also holds the nodes' names, because the lease group's membership stores ids only and
 the id-to-name table is process memory today.
 
 A set never changes within an epoch.
+
+As built on 2026-12-27 (dormant: nothing proposes these requests before the gate of D7):
+
+- **Armed or not.** The state holds all of this only while it is armed. Not armed, it is
+  byte for byte what 1.3.0 wrote. Armed, its bytes begin with a marker no lease table
+  can begin with: a release without this record fails on the first thing it reads, and
+  never takes an armed state for a smaller one.
+- **Four requests**: arm, change sets, seal, disarm. Each says what it was decided
+  against. An arming and a disarming name the epoch counter, a set change names the
+  group's epoch. Epochs are never minted twice, so a request that arrives late, or
+  twice, or from a leader that looked at an older state, changes nothing.
+- **What arming does to a running group.** One entry carries a set for every leased
+  group. Every lease is minted again under its holder, and the lease it replaces goes
+  onto the group's chain with the set the entry gives. That entry is the one that is
+  not agreed. Its epoch ran by today's rules, under which the holder forms its set by
+  itself and its own copy is one vote among the others; the set is the lease leader's
+  reading of it. The state marks the entry: its epoch is at or below the arming point.
+  D4 says how it is read.
+- **The tenure.** Arming starts none: the start is the epoch the lease had. So it is
+  exact only for a tenure that began while armed. A change of the holder's own set
+  keeps it, another holder starts one, and a node that gets a group back starts a new
+  one.
+- **A set never changes within an epoch, within one armed period.** A disarming mints
+  nothing, so an epoch that had an agreed set goes on without one.
+- **A chain is bounded**: 16 entries from changes that keep the holder, 32 in all. A
+  full chain holds the group (D6). The higher limit for a change of holder is the way
+  out for a group whose members were replaced faster than its holder could carry:
+  another holder can still be given it.
+- **Names.** The state names the nodes its sets and chains mention, and no other. A
+  name comes in the entry with the set that first uses the node and goes with the seal
+  that removes the last mention. One name to a node and one node to a name: a node that
+  returns under another certificate name is another node, and a node whose id collides
+  with a named one cannot enter a set.
+- **The replication factor.** The requests of ADR 0080 do nothing to an armed state:
+  its joint phase counts over sets that nobody agreed on. An armed cluster cannot
+  change its factor until the factor change on agreed sets exists, which has to come
+  before anything arms. A cluster armed with no lease founds its factor before its
+  first set.
+- **The limits are part of the format**: 256 groups, 7 members, the two chain limits,
+  1024 names of at most 255 bytes. Two builds that differ in one would apply the same
+  log differently, so changing one goes through the gate.
 
 ### D2 — When an append is acknowledged
 
@@ -127,7 +168,8 @@ it: D4 enforces the read rule whatever the leader proposed.
 
 - The leader proposes a change only when the members it sees alive can read every set in
   the chain (D4). Otherwise it holds the group: the lease stays where it is.
-- Holder dead: the highest-ranked live member of the set takes over.
+- Holder dead: the first live member of the set, in the order the set is stored in,
+  takes over.
 - A member dead, a spare alive: the same holder, a new set, a new epoch.
 - Rebalancing, a factor change and a decommission move a group only when its chain is
   empty and every member of its set is alive.
@@ -141,16 +183,25 @@ Before a holder at epoch `e` serves anything in a group:
    its fence to `e`. A member answers after the fence is on disk, through the same writer
    its replicated writes go through, so every write queued before the fence is in what it
    then reads, and every write after it is refused.
-2. **Who must answer.** For every entry of the chain: its holder, or every other member
-   of its set. With D2 rule 3 those are exactly the sets without which that epoch could
-   not have acknowledged anything. Only a copy that vouches counts: one that was filled
-   by a completed hand-over and has not lost its store since.
+2. **Who must answer.** For every agreed entry of the chain: its holder, or every other
+   member of its set; for a set of one, its holder. With D2 rule 3 an epoch could not
+   have acknowledged anything without one of those answering; for three members they
+   are exactly the sets of which that is true, for five or seven "every other member"
+   is more than is needed. Only a copy that vouches counts: one that was filled by a
+   completed hand-over and has not lost its store since.
+
+   The entry that arming put on the chain is not an agreed one (D1). Its holder alone
+   does not vouch for it, because its copy was only counted. It is read by a rule no
+   weaker than today's, a quorum of vouching copies of its set, and no copy of the
+   group is deleted before it is sealed.
 3. **If they do not answer, the group is refused.** Never an empty log.
 4. **Per key, on first touch:** read the key from the fenced members, merge, re-commit
    at `e` to the holder's copy and a majority of the new set, then serve.
 5. **Carry and seal.** In the background the holder takes over every key the fenced
-   members listed. When all are carried, the lease leader commits a seal and the chain
-   empties.
+   members listed. When all are carried, the lease leader commits a seal. A seal names
+   the group and the epoch whose holder carried, and removes the chain's entries below
+   that epoch and no other. If a set change committed in between, the entry it put on
+   the chain stays: the chain is empty afterwards only when none did.
 
 A takeover that dies half way acknowledged nothing at its epoch for a key it had not
 finished. Its entry stays in the chain, and the next holder reads it too.
@@ -166,10 +217,13 @@ finished. Its entry stays in the chain, and the next holder reads it too.
 
 As built on 2026-12-27 (the last two; off until the gate of D7 turns them on):
 
-- **The floor is the epoch the group's lease was last minted at.** That is all the
-  lease state holds for a group until D1 adds the start of the tenure, and a lease is
-  minted again for its own holder by a factor change and, rarely, when two leaders
-  propose the same assignment. So the floor is the start of the present tenure or later.
+- **The floor is the start of the tenure where the lease state knows it, and else the
+  epoch the group's lease was last minted at.** An armed lease state holds the start
+  (D1): the floor then refuses a deposed owner and never the present one, whose lease
+  is minted again at every change of its own set. A lease state that is not armed holds
+  one epoch for a group, and a lease is minted again for its own holder by a factor
+  change and, rarely, when two leaders propose the same assignment. So there the floor
+  is the start of the present tenure or later.
   It refuses a deposed owner, and a rightful one only until that owner has applied the
   re-mint of its own lease: its next apply of the lease log, or as long as it is cut off
   from the lease leader. A factor change re-mints every group at once, so an owner that
@@ -201,6 +255,15 @@ The ways out: a node returns with its disk, or an operator runs a command that n
 lost nodes and accepts the loss, which is logged per group. Nothing does this by itself.
 This is open decision O3.
 
+Accepting a loss is a committed lease entry of its own, which names the members or the
+entries given up. It is not a seal: the entry given up need not be the oldest, and one
+lost member is not an entry. A timer, if O3 goes that way, can only be such an entry
+proposed by a lease leader: the state machine has no clock, and with no leader nothing
+starts over either.
+
+A group whose chain is full is held as well (D1): no further change of its set applies
+until a seal makes room.
+
 ### D7 — The gate, and the way back
 
 - A new peer protocol version marks a node that understands agreed sets.
@@ -208,10 +271,22 @@ This is open decision O3.
   is on. Until then a cluster behaves as today, defect included.
 - **Arming** is one committed lease entry. From that entry on, a release without this
   record cannot read the lease state. It refuses to start; it does not corrupt anything.
-- **Rolling back after arming needs one step first**: disarm. The leader waits until
-  every chain is empty, commits an entry that puts the lease state back in the old shape,
-  and each node drops the lease-log entries an older release cannot read. A node then
-  reports that a rollback is safe.
+  That is a node that starts. A node of such a release that is running when the cluster
+  arms does not stop: it cannot decode the entry and goes on with the lease state it
+  had. Only the gate keeps such a node out. An arming that was refused is in the log
+  too, and is as unreadable to an older release as one that applied.
+- **Rolling back after arming needs one step first**: disarm. The entry puts the lease
+  state back in the old shape, byte for byte that of a cluster that was never armed; it
+  mints nothing. It applies only when every chain is empty, no factor change is open,
+  and the state is the one the leader looked at: it names the epoch counter. Empty
+  chains are needed and are not enough. A disarming drops every set, and each holder
+  then forms its own again at the epoch it has, so the leader first stops changing sets
+  and brings every set to what the unarmed rule forms. One held group blocks a
+  disarming, and after arming a running cluster it waits for every group's first seal.
+- **After the disarming** each node builds a new snapshot, because the stored one is
+  kept as bytes and may be of an armed state, and then drops the lease-log entries an
+  older release cannot read: the refused ones and the disarming itself among them. A
+  node then reports that a rollback is safe.
 
 Whether arming is on by default is open decision O2.
 
@@ -301,6 +376,15 @@ command.
 - With D2 rule 3, a slow or failing disk on a holder stalls its groups at factor 3.
 - After every set change the holder takes over every key of the group once.
 - A rollback after arming needs the disarm step.
+- Arming a running cluster: every holder carries every key of every group once. Until a
+  group's first seal its entry from before the arming is read by today's rule, so
+  today's defect can bite once more at arming if the views are not settled, and no copy
+  of that group is deleted meanwhile.
+- An armed cluster cannot change its replication factor until the factor change on
+  agreed sets is built.
+- The armed lease state is three to four times today's table at factor 3 with empty
+  chains, about 13 KB beside 3.6 KB, and is written whole on every apply. With every
+  limit reached at once it stays under 1 MiB.
 - A node whose store lacks fences takes no write, its own included, until it has heard
   the lease leader. After a full restart of such stores nothing durable is written
   until the lease group has a leader; today a holder goes on from the lease state on
@@ -369,7 +453,8 @@ every cut that outlasts it. Recommended: refuse, with no timer.
 holder replaces dead followers from its own copy and a takeover reads the old holder
 alone. Without it, any two of three carry an acknowledgement as today, a takeover needs
 two of the three old members, and a group whose two followers die waits for one of
-them. At factor 2 nothing changes either way. Recommended: with it.
+them. For five members that is three of the five, for seven four of the seven: enough
+to meet every majority. At factor 2 nothing changes either way. Recommended: with it.
 
 ## Alternatives
 

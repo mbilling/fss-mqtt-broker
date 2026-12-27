@@ -30,6 +30,13 @@ use crate::lease::Epoch;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod agreed;
+pub use agreed::{
+    is_armed_bytes, AgreedLease, ChainEntry, ChainLink, Counted, LeaseView, Refusal, SetChange,
+    ARMED_FORMAT, ARMED_MAGIC, CHAIN_MAX, CHAIN_SAME_HOLDER_MAX, GROUPS_MAX, NAMES_MAX,
+    NAME_MAX_BYTES, SET_MAX,
+};
+
 /// Identifier of a placement group whose ownership lease is under consensus.
 pub type GroupId = u64;
 
@@ -82,6 +89,55 @@ pub enum LeaseRequest {
         /// The factor the open change moves to.
         to: u8,
     },
+    // ── Agreed replica sets (ADR 0094 D1; see the `agreed` module). Appended
+    // variants: a release without that record cannot decode them, and a store whose
+    // log holds one does not open there. Nothing proposes them yet.
+    /// Arm the state: give every leased group its agreed set. Applied only to a
+    /// state that is not armed, has no factor change open, and whose epoch counter is
+    /// `at`; `sets` has to name every leased group, in group order, holder first.
+    /// Every lease is minted again under its holder, and the lease it replaces goes
+    /// onto the group's chain.
+    Arm {
+        /// The epoch counter the proposer read.
+        at: Epoch,
+        /// The name of every node the sets mention.
+        names: Vec<(RaftNodeId, String)>,
+        /// The set of every leased group, in group order, holder first.
+        sets: Vec<(GroupId, Vec<RaftNodeId>)>,
+    },
+    /// Change the sets of groups. Each change applies by itself, to the epoch it
+    /// names, and mints a new one; what it replaces goes onto the group's chain.
+    Place {
+        /// The name of every node the new sets mention that the state may not hold.
+        names: Vec<(RaftNodeId, String)>,
+        /// The changes, applied in order.
+        changes: Vec<SetChange>,
+    },
+    /// For each `(group, epoch)`: the group's holder at that epoch has carried
+    /// forward everything its chain holds below it. Those entries are removed.
+    Seal {
+        /// The groups and the epochs that carried.
+        seals: Vec<(GroupId, Epoch)>,
+    },
+    /// Put the state back as it is without agreed sets. Applied only to an armed
+    /// state whose epoch counter is `at`, with every chain empty, no factor change
+    /// open, and at least one lease.
+    Disarm {
+        /// The epoch counter the proposer read.
+        at: Epoch,
+    },
+}
+
+impl LeaseRequest {
+    /// Whether this is one of the requests ADR 0094 adds, which a release without
+    /// that record cannot decode.
+    #[must_use]
+    pub fn is_agreed_sets(&self) -> bool {
+        matches!(
+            self,
+            Self::Arm { .. } | Self::Place { .. } | Self::Seal { .. } | Self::Disarm { .. }
+        )
+    }
 }
 
 /// How openraft names a request in its logs (it requires `Display` of the app data).
@@ -93,6 +149,10 @@ impl std::fmt::Display for LeaseRequest {
             Self::SetReplicas { r } => write!(f, "set replicas {r}"),
             Self::BeginReplicaChange { from, to } => write!(f, "begin replicas {from} -> {to}"),
             Self::CommitReplicaChange { to } => write!(f, "commit replicas {to}"),
+            Self::Arm { at, sets, .. } => write!(f, "arm {} groups at {at}", sets.len()),
+            Self::Place { changes, .. } => write!(f, "place {} sets", changes.len()),
+            Self::Seal { seals } => write!(f, "seal {} chains", seals.len()),
+            Self::Disarm { at } => write!(f, "disarm at {at}"),
         }
     }
 }
@@ -186,7 +246,11 @@ impl ReplicationRecord {
             // A change is opened by `LeaseMap::apply`, which also re-mints the leases.
             LeaseRequest::BeginReplicaChange { .. }
             | LeaseRequest::Assign { .. }
-            | LeaseRequest::AssignMany { .. } => {}
+            | LeaseRequest::AssignMany { .. }
+            | LeaseRequest::Arm { .. }
+            | LeaseRequest::Place { .. }
+            | LeaseRequest::Seal { .. }
+            | LeaseRequest::Disarm { .. } => {}
         }
     }
 }
@@ -219,13 +283,17 @@ pub struct LeaseRecord {
 /// Its serde shape is the pre-ADR-0080 one (`leases`, `next_epoch`); the
 /// replication record rides beside it only through [`encode_state`] /
 /// [`decode_state`], so a cluster that never sets a factor persists and ships
-/// byte-identical state to what an older build reads.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// byte-identical state to what an older build reads. The agreed replica sets of
+/// ADR 0094 ride the same way, and only while the state is armed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseMap {
     leases: BTreeMap<GroupId, LeaseRecord>,
     next_epoch: Epoch,
     #[serde(skip)]
     replication: ReplicationRecord,
+    /// What ADR 0094 adds; `None` while the state is not armed.
+    #[serde(skip)]
+    agreed: Option<agreed::Agreed>,
 }
 
 /// Encode the whole state machine for persistence and snapshots (ADR 0080 §1).
@@ -238,11 +306,19 @@ pub struct LeaseMap {
 /// # Errors
 /// A postcard encoding failure.
 pub fn encode_state(map: &LeaseMap) -> Result<Vec<u8>, postcard::Error> {
-    if map.replication.is_unset() {
-        postcard::to_allocvec(map)
-    } else {
-        postcard::to_allocvec(&(map, &map.replication))
-    }
+    let Some(agreed) = &map.agreed else {
+        return if map.replication.is_unset() {
+            postcard::to_allocvec(map)
+        } else {
+            postcard::to_allocvec(&(map, &map.replication))
+        };
+    };
+    // Armed (ADR 0094): a marker no lease table can begin with, a format byte, then
+    // the table, the record, written whether set or not, and the agreed sets.
+    let mut bytes = ARMED_MAGIC.to_vec();
+    bytes.push(ARMED_FORMAT);
+    bytes.extend(postcard::to_allocvec(&(map, &map.replication, agreed))?);
+    Ok(bytes)
 }
 
 /// Decode what [`encode_state`] wrote, from either shape. Strict: each shape
@@ -253,6 +329,22 @@ pub fn encode_state(map: &LeaseMap) -> Result<Vec<u8>, postcard::Error> {
 /// # Errors
 /// Bytes that are neither shape.
 pub fn decode_state(bytes: &[u8]) -> Result<LeaseMap, postcard::Error> {
+    if let Some(body) = bytes.strip_prefix(&ARMED_MAGIC[..]) {
+        // The armed shape, or an error: bytes that begin with the marker are never
+        // tried as one of the older shapes. Those begin with a table's length, which
+        // has a byte below 0x80 among its first ten, so no bytes are both.
+        let Some((&ARMED_FORMAT, body)) = body.split_first() else {
+            return Err(postcard::Error::DeserializeBadEncoding);
+        };
+        let ((mut map, replication, agreed), rest) =
+            postcard::take_from_bytes::<(LeaseMap, ReplicationRecord, agreed::Agreed)>(body)?;
+        if !rest.is_empty() || !agreed.fits(&map.leases) {
+            return Err(postcard::Error::DeserializeBadEncoding);
+        }
+        map.replication = replication;
+        map.agreed = Some(agreed);
+        return Ok(map);
+    }
     if let Ok(((mut map, replication), rest)) =
         postcard::take_from_bytes::<(LeaseMap, ReplicationRecord)>(bytes)
     {
@@ -283,7 +375,15 @@ impl LeaseMap {
     /// counter, so a new holder always supersedes the previous one and a stale
     /// holder is fenced at the replication layer (ADR 0006 §1).
     pub fn apply(&mut self, req: &LeaseRequest) -> Option<LeaseResponse> {
+        if self.agreed.is_some() {
+            return self.apply_armed(req);
+        }
         match req {
+            // ADR 0094: of its requests only a fitting arming does anything here.
+            LeaseRequest::Arm { at, names, sets } => self.arm(*at, names, sets),
+            LeaseRequest::Place { .. }
+            | LeaseRequest::Seal { .. }
+            | LeaseRequest::Disarm { .. } => None,
             LeaseRequest::Assign { group, node } => Some(self.assign_one(*group, *node)),
             LeaseRequest::AssignMany { assignments } => assignments
                 .iter()

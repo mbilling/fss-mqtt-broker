@@ -42,8 +42,10 @@
 
 use mqtt_cluster::cluster_log::{merge_replica_logs, ReplOp, ReplicaRead, ReplicaState};
 use mqtt_cluster::durable_plane::Admission;
-use mqtt_cluster::invariants::{AckLedger, FenceLog, LeaseLog, TokenLog, Violation};
-use mqtt_cluster::lease_raft::{LeaseMap, LeaseRequest};
+use mqtt_cluster::invariants::{
+    check_agreed, check_bound, check_lease_step, AckLedger, FenceLog, LeaseLog, TokenLog, Violation,
+};
+use mqtt_cluster::lease_raft::{decode_state, encode_state, LeaseMap, LeaseRequest, SetChange};
 use mqtt_cluster::placement::{group_of_key, Placement, NUM_GROUPS};
 use mqtt_cluster::swim::MemberState;
 use mqtt_cluster::NodeId;
@@ -666,6 +668,316 @@ fn lease_minting_is_monotonic_and_replay_is_deterministic() {
             "seed {seed}: replay diverged on the epoch counter \
              (re-run with REPRO_SEED = Some({seed}))"
         );
+    }
+}
+
+/// The nodes the agreed-set schedules place groups on.
+const SET_NODES: u64 = 6;
+
+/// A seeded set of one to three of the nodes, beginning with `first` if given.
+fn seeded_set(rng: &mut Rng, first: Option<u64>) -> Vec<u64> {
+    let mut nodes: Vec<u64> = (1..=SET_NODES).collect();
+    for i in (1..nodes.len()).rev() {
+        nodes.swap(i, rng.pick(i + 1));
+    }
+    if let Some(first) = first {
+        nodes.retain(|node| *node != first);
+        nodes.insert(0, first);
+    }
+    nodes.truncate(1 + rng.pick(3));
+    nodes
+}
+
+/// The names of the nodes the agreed-set schedules place groups on.
+fn set_names() -> Vec<(u64, String)> {
+    (1..=SET_NODES).map(|n| (n, format!("n{n}"))).collect()
+}
+
+/// A request that is malformed in its sets, its names, or the epochs it names.
+fn malformed_request(rng: &mut Rng, map: &LeaseMap) -> LeaseRequest {
+    let names = set_names;
+    let epoch_of = |group: u64| map.get(group).map_or(0, |lease| lease.epoch);
+    let group = rng.range(0, 6);
+    let bad_set: Vec<u64> = match rng.range(0, 4) {
+        0 => Vec::new(),
+        1 => (1..=8).collect(),
+        2 => vec![1, 2, 1],
+        _ => vec![1, 9],
+    };
+    let mut bad_names = names();
+    match rng.range(0, 4) {
+        0 => bad_names.push((1, "other".to_owned())),
+        1 => bad_names.push((8, "n1".to_owned())),
+        2 => bad_names.push((8, String::new())),
+        _ => {}
+    }
+    match rng.range(0, 5) {
+        0 => LeaseRequest::Arm {
+            at: rng.range(0, map.high_epoch() + 2),
+            names: bad_names,
+            sets: vec![(group, bad_set)],
+        },
+        1 => LeaseRequest::Place {
+            names: bad_names,
+            changes: vec![SetChange {
+                group: [group, 256, u64::MAX][rng.pick(3)],
+                expect: [epoch_of(group), 0, u64::MAX][rng.pick(3)],
+                set: if rng.chance(1, 2) {
+                    bad_set
+                } else {
+                    seeded_set(rng, None)
+                },
+            }],
+        },
+        2 => LeaseRequest::Seal {
+            seals: vec![(
+                group,
+                [0, u64::MAX, rng.range(0, map.high_epoch() + 2)][rng.pick(3)],
+            )],
+        },
+        3 => LeaseRequest::Disarm {
+            at: rng.range(0, map.high_epoch() + 2),
+        },
+        _ => LeaseRequest::Assign {
+            group: 256,
+            node: rng.range(1, SET_NODES + 1),
+        },
+    }
+}
+
+/// The next request of an agreed-set schedule (ADR 0094 D1): what a lease leader
+/// would ask of the state it sees; a request that was made before, so that it
+/// arrives late or twice; or one that is malformed.
+fn agreed_request(rng: &mut Rng, map: &LeaseMap, issued: &[LeaseRequest]) -> LeaseRequest {
+    let names = set_names;
+    let epoch_of = |group: u64| map.get(group).map_or(0, |lease| lease.epoch);
+    if !issued.is_empty() && rng.chance(1, 8) {
+        return issued[rng.pick(issued.len())].clone();
+    }
+    if rng.chance(1, 16) {
+        return malformed_request(rng, map);
+    }
+    if !map.is_armed() {
+        let factor = map.replication();
+        return match rng.range(0, 10) {
+            0..=3 => LeaseRequest::Assign {
+                group: rng.range(0, 6),
+                node: rng.range(1, SET_NODES + 1),
+            },
+            4 => LeaseRequest::SetReplicas { r: 2 },
+            5 => LeaseRequest::BeginReplicaChange {
+                from: factor.replicas.unwrap_or(3),
+                to: if factor.replicas == Some(2) { 3 } else { 2 },
+            },
+            6 => LeaseRequest::CommitReplicaChange {
+                to: factor.change.map_or(3, |change| change.to),
+            },
+            _ => LeaseRequest::Arm {
+                at: map.high_epoch(),
+                names: names(),
+                sets: map
+                    .leases()
+                    .map(|(group, lease)| (group, seeded_set(rng, Some(lease.holder))))
+                    .collect(),
+            },
+        };
+    }
+    match rng.range(0, 10) {
+        // Set changes: a member replaced under the holder, or another holder.
+        0..=4 => LeaseRequest::Place {
+            names: if rng.chance(1, 4) {
+                Vec::new()
+            } else {
+                names()
+            },
+            changes: (0..rng.range(1, 4))
+                .map(|_| {
+                    let group = rng.range(0, 6);
+                    let holder = map.get(group).map(|lease| lease.holder);
+                    let keep = rng.chance(3, 5);
+                    SetChange {
+                        group,
+                        expect: epoch_of(group),
+                        set: seeded_set(rng, holder.filter(|_| keep)),
+                    }
+                })
+                .collect(),
+        },
+        // Seals: of the present epoch, or of one that a set change has replaced.
+        5 | 6 => LeaseRequest::Seal {
+            seals: (0..rng.range(1, 4))
+                .map(|_| {
+                    let group = rng.range(0, 6);
+                    let chain = map.view(group).agreed.map(|agreed| agreed.chain);
+                    let replaced = chain.filter(|chain| !chain.is_empty() && rng.chance(1, 3));
+                    let carried = replaced.map_or(epoch_of(group), |c| c[rng.pick(c.len())].epoch);
+                    (group, carried)
+                })
+                .collect(),
+        },
+        7 | 8 => LeaseRequest::Seal {
+            seals: map
+                .leases()
+                .map(|(group, lease)| (group, lease.epoch))
+                .collect(),
+        },
+        _ => LeaseRequest::Disarm {
+            at: map.high_epoch(),
+        },
+    }
+}
+
+/// The chains, counted independently of the state machine: an epoch of a group is
+/// unsealed from the set change that replaced it to the seal that names a later one.
+/// `map` is `before` with `req` applied.
+fn count_unsealed(
+    unsealed: &mut BTreeMap<u64, Vec<u64>>,
+    before: &LeaseMap,
+    req: &LeaseRequest,
+    map: &LeaseMap,
+) {
+    if !map.is_armed() {
+        unsealed.clear();
+        return;
+    }
+    if !before.is_armed() {
+        *unsealed = before
+            .leases()
+            .map(|(g, was)| (g, vec![was.epoch]))
+            .collect();
+        return;
+    }
+    for (group, lease) in map.leases() {
+        let chain = unsealed.entry(group).or_default();
+        match before.get(group) {
+            Some(was) if was.epoch != lease.epoch => chain.push(was.epoch),
+            _ => {}
+        }
+    }
+    if let LeaseRequest::Seal { seals } = req {
+        for (group, carried) in seals {
+            let Some(chain) = unsealed.get_mut(group) else {
+                continue;
+            };
+            let present = map.get(*group).map(|lease| lease.epoch);
+            if present == Some(*carried) || chain.contains(carried) {
+                chain.retain(|epoch| epoch >= carried);
+            }
+        }
+    }
+}
+
+/// Agreed replica sets under seeded schedules of every lease request (ADR 0094 D1):
+/// a cluster that takes leases, is armed, changes sets, seals, is disarmed and armed
+/// again, with requests that arrive late or twice and malformed ones among them.
+///
+/// After every request: the state keeps its rules and the step its own
+/// ([`check_agreed`], [`check_lease_step`]); the mint history holds; each group's
+/// chain is what an independent count of its unsealed epochs says; a second replica
+/// fed the same requests holds the same state, and so does one that was rebuilt from
+/// the state's bytes part of the way; the bytes read back as the state; and a copy's
+/// floor, read from the state, admits the present holder's earlier epochs and none
+/// of a holder it replaced.
+#[test]
+fn agreed_sets_keep_their_rules_across_seeded_schedules() {
+    use std::sync::Mutex;
+    let (mut armings, mut disarmings, mut changes, mut seals, mut refused) = (0, 0, 0, 0, 0);
+    for seed in seeds() {
+        let mut rng = Rng::new(seed);
+        let mut map = LeaseMap::new();
+        let mut replica = LeaseMap::new();
+        let mut rebuilt: Option<LeaseMap> = None;
+        let mut log = LeaseLog::new();
+        let mut issued: Vec<LeaseRequest> = Vec::new();
+        let mut unsealed: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let floors = Arc::new(Mutex::new(LeaseMap::new()));
+        let copy = Admission::default();
+        let read = floors.clone();
+        copy.arm(move |group| read.lock().unwrap().tenure_start(group), false);
+
+        let steps = rng.range(40, 120);
+        let rebuild_at = rng.range(0, steps);
+        for step in 0..steps {
+            let req = agreed_request(&mut rng, &map, &issued);
+            let before = map.clone();
+            map.apply(&req);
+            issued.push(req.clone());
+
+            let mut broken = check_agreed(&map);
+            broken.extend(check_lease_step(&before, &req, &map));
+            assert_seed_holds(seed, &format!("agreed sets, at {req}"), &broken);
+            log.observe_step(&before, &map);
+            assert_seed_holds(seed, "lease epoch monotonicity", &log.verify());
+            assert_seed_holds(seed, "lease map agreement", &log.verify_map(&map));
+
+            count_unsealed(&mut unsealed, &before, &req, &map);
+            for (group, _) in map.leases() {
+                let chain = map.view(group).agreed.map(|agreed| agreed.chain);
+                let held: Option<Vec<u64>> = chain.map(|c| c.iter().map(|l| l.epoch).collect());
+                assert_eq!(
+                    held,
+                    map.is_armed().then(|| unsealed[&group].clone()),
+                    "seed {seed}: group {group}'s chain after {req} \
+                     (re-run with REPRO_SEED = Some({seed}))"
+                );
+            }
+
+            // Replicas: the same requests, the same state; and the bytes are the state.
+            replica.apply(&req);
+            assert_eq!(replica, map, "seed {seed}: a replica diverged at {req}");
+            let bytes = encode_state(&map).unwrap();
+            assert_eq!(decode_state(&bytes).unwrap(), map, "seed {seed}: {req}");
+            assert_seed_holds(
+                seed,
+                "lease state size",
+                &check_bound("lease state", bytes.len(), 1 << 20),
+            );
+            if let Some(rebuilt) = rebuilt.as_mut() {
+                rebuilt.apply(&req);
+            }
+            if step == rebuild_at {
+                rebuilt = Some(decode_state(&bytes).unwrap());
+            }
+
+            // A copy's floor. Where the state knows the tenure, the epoch a group had
+            // is still taken exactly when its holder is the same.
+            *floors.lock().unwrap() = map.clone();
+            for (group, was) in before.leases() {
+                let now = map.get(group).expect("a lease is never taken away");
+                assert!(
+                    copy.admits(group, now.epoch),
+                    "seed {seed}: the present epoch"
+                );
+                if before.is_armed() || map.is_armed() {
+                    assert_eq!(
+                        copy.admits(group, was.epoch),
+                        was.holder == now.holder,
+                        "seed {seed}: group {group}'s epoch {} after {req} \
+                         (re-run with REPRO_SEED = Some({seed}))",
+                        was.epoch
+                    );
+                }
+            }
+
+            let moved = map != before;
+            armings += usize::from(!before.is_armed() && map.is_armed());
+            disarmings += usize::from(before.is_armed() && !map.is_armed());
+            changes += usize::from(moved && matches!(req, LeaseRequest::Place { .. }));
+            seals += usize::from(moved && matches!(req, LeaseRequest::Seal { .. }));
+            refused += usize::from(!moved && req.is_agreed_sets());
+        }
+        assert_eq!(
+            rebuilt.as_ref(),
+            Some(&map),
+            "seed {seed}: a replica rebuilt from the state's bytes diverged \
+             (re-run with REPRO_SEED = Some({seed}))"
+        );
+    }
+    // The whole sweep is one of states that are armed, changed, sealed and disarmed,
+    // and of requests that were turned away: not of one of these alone.
+    if seeds().len() >= 1000 {
+        let counts = [armings, disarmings, changes, seals, refused];
+        assert!(counts.iter().all(|count| *count >= 500), "{counts:?}");
     }
 }
 
