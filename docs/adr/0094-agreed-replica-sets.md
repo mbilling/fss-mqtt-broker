@@ -171,15 +171,18 @@ As built on 2026-12-27 (the last two; off until the gate of D7 turns them on):
   minted again for its own holder by a factor change and, rarely, when two leaders
   propose the same assignment. So the floor is the start of the present tenure or later.
   It refuses a deposed owner, and a rightful one only until that owner has applied the
-  re-mint of its own lease.
+  re-mint of its own lease: its next apply of the lease log, or as long as it is cut off
+  from the lease leader. A factor change re-mints every group at once, so an owner that
+  is behind on it gets no quorum for any group meanwhile; the fence raise of ADR 0080
+  does the same to it today, a second later.
 - **The barrier fills the fences when it lifts, and leaves a mark.** A store only ever
   got a fence for a group it took a write for, so nearly every healthy store lacks some,
   and counting them says little: the fence raise of a replication-factor change writes
   one for every group. So when the barrier lifts, every group without a fence gets one,
   at its lease's epoch, and the store gets one row more, a fence for a group number no
-  group has. A store with that row was filled and has kept its rows; any other starts
-  barred. That is a store that lost its rows, and once, a store that has not been opened
-  with these rules on. An older release reads the row and makes nothing of it. The fence
+  group has. A store with that row and a fence for every group was filled and has kept
+  its rows; any other starts barred. That is a store that lost its rows or one of its
+  files, and once, a store that has not been opened with these rules on. An older release reads the row and makes nothing of it. The fence
   raise of a factor change waits for the lift, so that the fill finds no fence below a
   lease's epoch.
 - **The point is a commit this process heard**, made under the lease leader it follows.
@@ -225,9 +228,10 @@ changes a format.
    entries lowest first. A copy left with a new tag below old ones reads to the next
    merge as a stale tail, and the merge cuts it. The fix: re-commit from the top down, on
    the owner's copy and on each follower, so that no copy ever holds a new tag below an
-   old one. A follower is sent the top entry by itself first, and nothing below it unless
-   it took that one. The merge rule stays as it was, and a node of an older release that
-   merges reads such a copy correctly too.
+   old one. The merge rule stays as it was, and a node of an older release that merges
+   reads such a copy correctly too. Where the rules of D5 are on, a follower is sent the
+   top entry by itself first, and nothing below it unless it took that one: a copy
+   behind its barrier refuses, and takes writes a moment later.
 3. **A replaced log still answers.** A caller that holds a group's old log after it was
    rebuilt can be acknowledged at an offset the new log then writes again, and so can an
    append that was under way on it. The fix: the old log gives out no offset; before the
@@ -312,8 +316,9 @@ command.
   tags below old ones, the shape the fix avoids, until the owner tries again. One frame
   for a whole re-commit, applied whole or not at all, would end that; it is a change to
   the wire.
-- A takeover's re-commit, and a catch-up, cost one more round trip to each follower:
-  the top entry goes out by itself and is answered before the rest.
+- With the rules of D5 on, a takeover's re-commit, and a catch-up, cost one more round
+  trip to each follower: the top entry goes out by itself and is answered before the
+  rest.
 - It is the largest change to the durable plane since ADR 0080, in its most delicate
   code: the lease state machine, the store's routing and recovery, the re-commit and the
   merge, and the leader's assigner. It needs a multi-node test harness over the real

@@ -281,7 +281,9 @@ pub async fn build_durable_node_with(
         // ADR 0071: owner-side local acks group-commit through the plane's
         // durable-write serializer — one fsync per concurrent batch across all
         // groups (and shared with the follower's replica applies).
-        .with_owner_writer(plane.owner_writer()),
+        .with_owner_writer(plane.owner_writer())
+        // ADR 0094 D5: where copies are guarded, one can refuse and then take.
+        .with_top_alone(guard_copies),
     );
     // The plane serves inbound catch-up requests (ADR 0043 P1) through the store's
     // group routing: a hollow replica asks, the owner re-commits the key's log.

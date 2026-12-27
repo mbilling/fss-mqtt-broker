@@ -1257,9 +1257,14 @@ impl ReplicaState {
     /// Whether the store was [filled](Self::fill_fences) and has kept its rows since
     /// (ADR 0094 D5). One that was not is new, or was never opened with that rule on,
     /// or has lost its rows, and with them what it had promised to refuse.
+    ///
+    /// The mark and a fence for every group, both. The mark lies in one of the store's
+    /// files; a store that lost another of them, and opened without it, has the mark
+    /// and lacks that file's groups.
     #[must_use]
     pub fn filled(&self) -> bool {
         self.fences.contains_key(&Self::FILLED)
+            && (0..crate::placement::NUM_GROUPS).all(|g| self.fences.contains_key(&g))
     }
 
     /// Give every group that has no fence one, durably, at `epoch_of` the group: the
@@ -1276,7 +1281,7 @@ impl ReplicaState {
             .filter(|g| !self.fences.contains_key(g))
             .map(|g| (g, epoch_of(g)))
             .collect();
-        if !self.filled() {
+        if !self.fences.contains_key(&Self::FILLED) {
             missing.insert(Self::FILLED, 0);
         }
         if missing.is_empty() {
@@ -2111,6 +2116,9 @@ pub struct ClusterLog<T: ReplicaTransport> {
     /// Every seq this log gives out is above this: what the log it replaced had
     /// reached ([`with_seq_base`](Self::with_seq_base)).
     seq_base: u64,
+    /// Whether a re-commit sends a follower the top entry by itself, and nothing below
+    /// it unless the follower took that one ([`with_top_alone`](Self::with_top_alone)).
+    top_alone: bool,
 }
 
 // Manual Debug so the transport `T` need not be `Debug` (the trait requires
@@ -2159,6 +2167,7 @@ impl<T: ReplicaTransport> ClusterLog<T> {
             closed: Arc::default(),
             seq_high: Arc::default(),
             seq_base: 0,
+            top_alone: false,
         };
         log.set_quorum(replica_set, Quorum::majority(replica_set.len()));
         log
@@ -2344,6 +2353,7 @@ impl<T: ReplicaTransport> ClusterLog<T> {
             closed: Arc::default(),
             seq_high: Arc::default(),
             seq_base: 0,
+            top_alone: false,
         };
         log.set_quorum(replica_set, Quorum::majority(replica_set.len()));
         log
@@ -2435,6 +2445,18 @@ impl<T: ReplicaTransport> ClusterLog<T> {
     #[must_use]
     pub fn with_seq_base(mut self, base: u64) -> Self {
         self.seq_base = base;
+        self
+    }
+
+    /// Send a re-commit's top entry to a follower by itself and wait for the answer;
+    /// a follower that does not take it is sent nothing below it. For a cluster whose
+    /// copies can refuse now and take writes a moment later, as a store whose barrier
+    /// lifts does (ADR 0094 D5): sent the whole burst, such a copy keeps the top at its
+    /// old tag and takes the entries below at the new ones. It costs every re-commit
+    /// one more round trip to each follower, so it comes on with those rules.
+    #[must_use]
+    pub fn with_top_alone(mut self, on: bool) -> Self {
+        self.top_alone = on;
         self
     }
 
@@ -2907,14 +2929,8 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 break;
             }
         }
-        // One task for each follower. It sends the top entry by itself and waits for the
-        // answer. A follower that does not take it is sent nothing below it: one that
-        // refuses now and takes writes a moment later, as a store whose barrier lifts
-        // does (ADR 0094 D5), would otherwise hold the lower entries at the new tags
-        // under the top at its old one. Then it starts the other deliveries in order,
-        // and a delivery puts its frame on the link when it starts, so the follower is
-        // sent them, and applies them, top down as well. Those answers are awaited
-        // together.
+        // One task for each follower (`send_top_down`).
+        let top_alone = self.top_alone;
         let mut inflight = tokio::task::JoinSet::new();
         for (f, follower) in self.followers.iter().enumerate() {
             let transport = self.transport.clone();
@@ -2922,30 +2938,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             let epoch = self.lease.epoch;
             let ops: Vec<ReplOp> = entries.iter().rev().map(recommit_op).collect();
             inflight.spawn(async move {
-                let mut accepted = Vec::with_capacity(ops.len());
-                let mut ops = ops.iter();
-                if let Some(top) = ops.next() {
-                    accepted.push(transport.deliver(&follower, epoch, top).await);
-                }
-                if accepted.first() != Some(&true) {
-                    accepted.resize(accepted.len() + ops.len(), false);
-                    return (f, accepted);
-                }
-                let mut sent = Vec::with_capacity(ops.len());
-                for op in ops {
-                    let mut delivery = transport.deliver(&follower, epoch, op);
-                    let started = std::future::poll_fn(|cx| {
-                        std::task::Poll::Ready(delivery.as_mut().poll(cx))
-                    })
-                    .await;
-                    sent.push((delivery, started));
-                }
-                for (delivery, started) in sent {
-                    accepted.push(match started {
-                        std::task::Poll::Ready(accepted) => accepted,
-                        std::task::Poll::Pending => delivery.await,
-                    });
-                }
+                let accepted = send_top_down(&transport, &follower, epoch, &ops, top_alone).await;
                 (f, accepted)
             });
         }
@@ -2968,6 +2961,48 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             Err(ReplError::NoQuorum)
         }
     }
+}
+
+/// Send one follower a re-commit's entries, `ops`, top entry first, and say which it
+/// took, in that order.
+///
+/// With `top_alone` the top entry goes by itself and is answered first, and a follower
+/// that does not take it is sent nothing below it ([`ClusterLog::with_top_alone`]).
+/// The others are started in order, and a delivery puts its frame on the link when it
+/// starts, so the follower is sent them, and applies them, top down as well. Their
+/// answers are awaited together.
+async fn send_top_down<T: ReplicaTransport>(
+    transport: &T,
+    follower: &NodeId,
+    epoch: Epoch,
+    ops: &[ReplOp],
+    top_alone: bool,
+) -> Vec<bool> {
+    let mut accepted = Vec::with_capacity(ops.len());
+    let mut ops = ops.iter();
+    if top_alone {
+        if let Some(top) = ops.next() {
+            accepted.push(transport.deliver(follower, epoch, top).await);
+        }
+        if accepted.first() != Some(&true) {
+            accepted.resize(accepted.len() + ops.len(), false);
+            return accepted;
+        }
+    }
+    let mut sent = Vec::with_capacity(ops.len());
+    for op in ops {
+        let mut delivery = transport.deliver(follower, epoch, op);
+        let started =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(delivery.as_mut().poll(cx))).await;
+        sent.push((delivery, started));
+    }
+    for (delivery, started) in sent {
+        accepted.push(match started {
+            std::task::Poll::Ready(accepted) => accepted,
+            std::task::Poll::Pending => delivery.await,
+        });
+    }
+    accepted
 }
 
 /// One stored entry together with its writing tags (ADR 0042 T7): the leadership
@@ -5363,6 +5398,30 @@ mod tests {
         }
     }
 
+    /// A store that lost one of its files and opened without it is not a filled store,
+    /// although the fill's mark may lie in a file it kept: with three files the mark is
+    /// in the second, and the first is the one a store can open without.
+    #[test]
+    fn a_store_that_lost_a_file_is_not_a_filled_store() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut r = ReplicaState::open_sharded(dir.path(), 3).unwrap();
+            assert!(r.fill_fences(|_| 4));
+            assert!(r.filled());
+        }
+        assert!(ReplicaState::open_sharded(dir.path(), 3).unwrap().filled());
+        std::fs::remove_file(dir.path().join(super::shard_file_name(0))).unwrap();
+        let r = ReplicaState::open_sharded(dir.path(), 3).unwrap();
+        assert!(
+            r.fences.contains_key(&ReplicaState::FILLED),
+            "the mark is kept"
+        );
+        assert!(
+            !r.filled(),
+            "a store without one of its files counted as filled"
+        );
+    }
+
     /// An append whose wait is dropped, by a task that was aborted here, is no longer
     /// under way: the log is not busy with it, and the next append to the key takes its
     /// offset instead of waiting behind it for good.
@@ -5603,7 +5662,9 @@ mod tests {
             holder: a.clone(),
             epoch: 2,
         };
-        let log = ClusterLog::new(a, lease, &set, transport).with_local_store(local);
+        let log = ClusterLog::new(a, lease, &set, transport)
+            .with_local_store(local)
+            .with_top_alone(true);
         // The owner's copy and one follower make the quorum.
         log.recommit_tagged(&key, &recovered).await.unwrap();
 

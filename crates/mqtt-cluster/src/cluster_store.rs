@@ -228,6 +228,9 @@ pub struct GroupRoutedLog<S: LeaseSource, T: ReplicaTransport + Clone + 'static>
     /// different shards commit at the same time.
     owner_writer:
         Option<Arc<Vec<tokio::sync::mpsc::UnboundedSender<crate::cluster_log::DurableWrite>>>>,
+    /// Whether each group's log re-commits with the top entry by itself first
+    /// ([`ClusterLog::with_top_alone`]).
+    top_alone: bool,
     /// When each `(group, refusal)` was last warned about (issue #1049), so a key
     /// whose recovery keeps refusing is named at WARN once a minute, not on every
     /// retry.
@@ -352,6 +355,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             groups: Mutex::new(BTreeMap::new()),
             recovering: Mutex::new(HashMap::new()),
             owner_writer: None,
+            top_alone: false,
             refusals_warned: Mutex::new(HashMap::new()),
             floor_turns: (0..NUM_GROUPS)
                 .map(|_| tokio::sync::Mutex::default())
@@ -481,6 +485,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         writers: Arc<Vec<tokio::sync::mpsc::UnboundedSender<crate::cluster_log::DurableWrite>>>,
     ) -> Self {
         self.owner_writer = Some(writers);
+        self
+    }
+
+    /// Re-commit with the top entry by itself first ([`ClusterLog::with_top_alone`]):
+    /// for a cluster whose copies follow ADR 0094 D5.
+    #[must_use]
+    pub fn with_top_alone(mut self, on: bool) -> Self {
+        self.top_alone = on;
         self
     }
 
@@ -725,7 +737,8 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             replica_set,
             self.transport.clone(),
         )
-        .with_seq_base(seq_base);
+        .with_seq_base(seq_base)
+        .with_top_alone(self.top_alone);
         if let Some(prefix) = joint_prefix {
             log = log.with_joint_prefix(replica_set, prefix);
         }
