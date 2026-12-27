@@ -473,7 +473,10 @@ impl DurablePlane {
     }
 
     /// This node's own copies, for a look at them: what a test prints when its
-    /// oracle fails, so that the failure carries which node held what.
+    /// oracle fails, so that the failure carries which node held what. `look` runs
+    /// with the copies locked: it must not block, and it cannot write. Not for the
+    /// broker.
+    #[doc(hidden)]
     pub fn with_copies<R>(&self, look: impl FnOnce(&ReplicaState) -> R) -> R {
         look(
             &self

@@ -498,6 +498,11 @@ impl SegmentLog {
     /// with head records is not empty, so a batch larger than the rest of it would
     /// roll once more, into a segment without that head.
     ///
+    /// A batch that does not fit makes the file longer than it was zeroed to. That one
+    /// write pays for the blocks it adds, which zeroing a segment beforehand is there
+    /// to avoid, and a reopen takes the longer file for the segment's size. Both are
+    /// meant: the alternative is a segment without its head.
+    ///
     /// # Errors
     /// As [`append`](Self::append).
     pub fn append_here(&mut self, records: &[(u8, &[u8])]) -> Result<Lsn, LogError> {
@@ -791,6 +796,28 @@ mod tests {
         drop(log);
         let (_, _, seen) = open(dir.path(), 256);
         assert_eq!(seen[1], (2, 1, big));
+    }
+
+    /// A batch written right after a roll with head records stays in that segment,
+    /// however much larger than it the batch is, and replays after the head in order.
+    /// Through `append` it rolled once more and left the head a segment to itself.
+    #[test]
+    fn a_batch_appended_here_stays_with_the_head_it_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _, _) = open(dir.path(), 256);
+        log.append(&[(1, b"before")]).unwrap();
+        let big = payload(7, 1000);
+        assert!(log.would_roll(SegmentLog::encoded_len(&[(1, &big)])));
+        let head_at = log.roll(&[(2, b"head")]).unwrap();
+        log.append_here(&[(1, &big), (1, b"after")]).unwrap();
+        assert_eq!(log.segments().len(), 2, "the batch rolled again");
+        assert_eq!(log.segments()[1].first, head_at);
+        drop(log);
+        let (log, _, seen) = open(dir.path(), 256);
+        assert_eq!(log.segments().len(), 2);
+        let kinds: Vec<u8> = seen.iter().map(|r| r.1).collect();
+        assert_eq!(kinds, [1, 2, 1, 1]);
+        assert_eq!(seen[2].2, big);
     }
 
     /// Cut the last batch mid-write, as a crash would: the log resumes at the

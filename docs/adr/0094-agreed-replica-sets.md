@@ -182,9 +182,9 @@ As built on 2026-12-27 (the last two; off until the gate of D7 turns them on):
   at its lease's epoch, and the store gets one row more, a fence for a group number no
   group has. A store with that row and a fence for every group was filled and has kept
   its rows; any other starts barred. That is a store that lost its rows or one of its
-  files, and once, a store that has not been opened with these rules on. An older release reads the row and makes nothing of it. The fence
-  raise of a factor change waits for the lift, so that the fill finds no fence below a
-  lease's epoch.
+  files, and once, a store that has not been opened with these rules on. An older
+  release reads the row and makes nothing of it. The fence raise of a factor change
+  waits for the lift, so that the fill finds no fence below a lease's epoch.
 - **The point is a commit this process heard**, made under the lease leader it follows.
   A single node hears its own first commit. If the node follows another leader by the
   time it has applied that far, it starts over. It is not a point a quorum confirmed

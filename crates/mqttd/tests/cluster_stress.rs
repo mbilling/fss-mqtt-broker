@@ -1485,6 +1485,12 @@ async fn run_schedule(seed: u64) {
             if Instant::now() >= settled {
                 break;
             }
+            // In the trace, so that a failure shows how often it was closed on: a
+            // replay that keeps failing must not pass for one that moved once.
+            let id = stress.subs[i].id.clone();
+            stress.note(format!(
+                "subscriber {id} was closed on while owed messages; reconnecting"
+            ));
             stress.bring_subscriber_online(i, true).await;
             stress.drain_subscriber(i).await;
             stress.drain_subscriber(i).await;
