@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 485 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 487 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -356,6 +356,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_missing_shard_fails_the_open_closed`
 - `cluster_log::tests::a_replica_keeps_the_newer_version_of_an_offset`
 - `cluster_log::tests::a_sharded_store_round_trips_every_key_and_survives_reopen`
+- `cluster_log::tests::a_takeover_that_stops_half_way_costs_nothing_acknowledged`
 - `cluster_log::tests::an_earlier_pipelined_append_is_unaffected_by_a_later_failure`
 - `cluster_log::tests::an_empty_recommit_still_requires_a_write_quorum`
 - `cluster_log::tests::an_empty_recovered_log_still_fences_the_old_owner`
@@ -376,6 +377,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::fences_persist_when_they_move_and_only_then`
 - `cluster_log::tests::live_range_reflects_committed_watermarks`
 - `cluster_log::tests::merge_does_not_resurrect_a_stale_replicas_truncated_prefix`
+- `cluster_log::tests::merge_keeps_what_lies_below_a_later_high_tag`
 - `cluster_log::tests::merge_resolves_a_same_offset_conflict_by_tag_not_read_order`
 - `cluster_log::tests::merge_stops_at_gaps_and_handles_truncation`
 - `cluster_log::tests::merge_takes_the_contiguous_run_from_a_quorum`
