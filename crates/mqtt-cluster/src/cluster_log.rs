@@ -1808,6 +1808,9 @@ struct KeyState {
     /// pending append at or above it fails too (tail-fail — the committed range
     /// stays gap-free by construction). Cleared when the pipeline drains.
     abort_floor: Option<Offset>,
+    /// The group's newer log has read this key from the copies
+    /// ([`ClusterLog::settle`]): nothing staged here commits any more.
+    sealed: bool,
 }
 
 /// The submit half's view of the owner's own durability (ADR 0075): either
@@ -1952,7 +1955,8 @@ pub struct ClusterLog<T: ReplicaTransport> {
     /// (experimental; [`overlap_replication`] is the process default).
     overlap: bool,
     /// Set once the group has a newer log ([`close`](Self::close)): this one then
-    /// gives out no offset and reports no commit.
+    /// gives out no offset. What it has under way may still commit, until the newer
+    /// log reads the key ([`settle`](Self::settle)).
     closed: Arc<std::sync::atomic::AtomicBool>,
     /// The highest seq this log has given out or taken over, for any key.
     seq_high: Arc<std::sync::atomic::AtomicU64>,
@@ -2219,14 +2223,65 @@ impl<T: ReplicaTransport> ClusterLog<T> {
     }
 
     /// The group has a newer log, built over another replica set or lease. This one
-    /// gives out no offset from now on and reports no commit: the new log recovers
-    /// each key from the copies, without whatever this one still has under way, and
-    /// gives the next offsets out itself. Answers the highest seq this log reached,
-    /// for the new one to start above ([`with_seq_base`](Self::with_seq_base)).
+    /// gives out no offset from now on: the new log recovers each key from the copies
+    /// and gives the next offsets out itself. What this one has under way can still
+    /// commit, until the new log reads the key ([`settle`](Self::settle)). Answers the
+    /// highest seq this log reached, for the new one to start above
+    /// ([`with_seq_base`](Self::with_seq_base)).
     pub fn close(&self) -> u64 {
         use std::sync::atomic::Ordering::SeqCst;
         self.closed.store(true, SeqCst);
         self.seq_high.load(SeqCst).max(self.seq_base)
+    }
+
+    /// Whether the group has a newer log ([`close`](Self::close)).
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The group's newer log is about to read `key` from the copies. Wait, for `wait`
+    /// at most, until this log has nothing under way for the key, and then let nothing
+    /// staged for it commit. Called on a [closed](Self::close) log.
+    ///
+    /// An append that was under way when the log was replaced is so either
+    /// acknowledged before the new log reads, and then a write quorum holds it for that
+    /// read to find, or it is not acknowledged at all. It used to be acknowledged
+    /// whenever its answers came in, also after the new log had read without it and
+    /// given its offset to another record. The wait is why it is seldom refused: an
+    /// append with nobody to send it again, a Will for one, would be lost by a refusal.
+    pub async fn settle(&self, key: &str, wait: std::time::Duration) {
+        let idle = async {
+            loop {
+                let resolved = self.commit_notify.notified();
+                tokio::pin!(resolved);
+                resolved.as_mut().enable();
+                let busy = self
+                    .state
+                    .lock()
+                    .await
+                    .get(key)
+                    .is_some_and(|ks| ks.pending > 0);
+                if !busy {
+                    return;
+                }
+                resolved.await;
+            }
+        };
+        let _ = tokio::time::timeout(wait, idle).await;
+        if let Some(ks) = self.state.lock().await.get_mut(key) {
+            ks.sealed = true;
+        }
+        self.commit_notify.notify_waiters();
+    }
+
+    /// Whether anything is still under way on this log, for any key. A log that cannot
+    /// be asked right now counts as busy.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.state
+            .try_lock()
+            .map_or(true, |state| state.values().any(|ks| ks.pending > 0))
     }
 
     /// Give out seqs above `base` only: what the log this one replaces had reached
@@ -2667,22 +2722,73 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 Err(ReplError::NoQuorum)
             };
         }
-        // The top entry first, and the rest only once a write quorum holds it (ADR 0094
-        // D8). A re-commit that stops half way then leaves, wherever it left anything of
-        // this epoch, a tag at the top that is at least every tag below it, and that is
-        // what the next owner's merge keeps a log by. Going from the lowest offset up
-        // left new tags below old ones, which reads as a stale tail of acknowledged
-        // entries. Each entry goes out at the tag `retag` chose: under a NEW epoch that
-        // is seqs 1..=n (ADR 0042 T7), superseding every older copy; under the SAME
-        // epoch it is the tag the entry already carries, so the delivery is a pure
-        // re-apply (#634).
-        let (top, rest) = match entries.split_last() {
-            Some((top, rest)) => (std::slice::from_ref(top), rest),
-            None => return Ok(()),
+        // From the top down, on the owner's own copy and on each follower (ADR 0094 D8).
+        // Whenever the re-commit stops, what it re-tagged on a copy is then the top of
+        // that copy, with no new tag below an old one, and the next owner's merge reads
+        // tags that rise along the offsets. (A follower that loses the first frames of
+        // the burst and takes later ones, over a link that came back in between, is the
+        // exception; this owner sees it in the answers and the re-commit fails and is
+        // tried again, unless it dies first.) Going from the lowest offset up left
+        // new tags below old ones, and the merge took the old ones, acknowledged
+        // entries, for a deposed owner's tail and cut them. Each entry goes out at the
+        // tag `retag` chose: under a NEW epoch that is seqs 1..=n (ADR 0042 T7),
+        // superseding every older copy; under the SAME epoch it is the tag the entry
+        // already carries, so the delivery is a pure re-apply (#634).
+        let recommit_op = |entry: &EpochEntry| ReplOp::Append {
+            key: key.to_string(),
+            offset: entry.offset,
+            seq: entry.seq,
+            record: entry.record.clone(),
         };
-        if self.recommit_wave(key, top).await
-            && (rest.is_empty() || self.recommit_wave(key, rest).await)
-        {
+        // The owner's copy counts only once the entry is applied to it (durable, ADR
+        // 0042 T8), one entry after the other. It stops at the first write its copy
+        // refuses: going on would put new tags below the old one it left there.
+        let mut acks = vec![Tally::default(); entries.len()];
+        for (i, entry) in entries.iter().enumerate().rev() {
+            let stored = self.local_ack(self.lease.epoch, &recommit_op(entry)).await;
+            acks[i] = self.tally_with_local(stored);
+            if !stored {
+                break;
+            }
+        }
+        // One task for each follower. It starts the deliveries in that order, and a
+        // delivery puts its frame on the link when it starts, so the follower is sent
+        // them, and applies them, top down as well. The answers are awaited together.
+        let mut inflight = tokio::task::JoinSet::new();
+        for (f, follower) in self.followers.iter().enumerate() {
+            let transport = self.transport.clone();
+            let follower = follower.clone();
+            let epoch = self.lease.epoch;
+            let ops: Vec<ReplOp> = entries.iter().rev().map(recommit_op).collect();
+            inflight.spawn(async move {
+                let mut sent = Vec::with_capacity(ops.len());
+                for op in &ops {
+                    let mut delivery = transport.deliver(&follower, epoch, op);
+                    let started = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(delivery.as_mut().poll(cx))
+                    })
+                    .await;
+                    sent.push((delivery, started));
+                }
+                let mut accepted = Vec::with_capacity(sent.len());
+                for (delivery, started) in sent {
+                    accepted.push(match started {
+                        std::task::Poll::Ready(accepted) => accepted,
+                        std::task::Poll::Pending => delivery.await,
+                    });
+                }
+                (f, accepted)
+            });
+        }
+        while let Some(res) = inflight.join_next().await {
+            if let Ok((f, accepted)) = res {
+                // `accepted` is in the order sent: the top entry first.
+                for (i, _) in accepted.iter().rev().enumerate().filter(|(_, ok)| **ok) {
+                    acks[i].add(self.followers_in_prefix[f]);
+                }
+            }
+        }
+        if acks.iter().all(|a| self.quorum.met(*a)) {
             Ok(())
         } else {
             tracing::warn!(
@@ -2692,42 +2798,6 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             );
             Err(ReplError::NoQuorum)
         }
-    }
-
-    /// Deliver `entries` at their tags to the owner's own copy and to every follower,
-    /// and answer whether a write quorum holds each of them. One wave: every (entry,
-    /// follower) delivery goes out at once, and the owner's copy counts only once the
-    /// entry is applied to it (durable, ADR 0042 T8).
-    async fn recommit_wave(&self, key: &str, entries: &[EpochEntry]) -> bool {
-        let recommit_op = |entry: &EpochEntry| ReplOp::Append {
-            key: key.to_string(),
-            offset: entry.offset,
-            seq: entry.seq,
-            record: entry.record.clone(),
-        };
-        let mut acks: Vec<Tally> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            acks.push(
-                self.tally_with_local(self.local_ack(self.lease.epoch, &recommit_op(entry)).await),
-            );
-        }
-        let mut inflight = tokio::task::JoinSet::new();
-        for (f, follower) in self.followers.iter().enumerate() {
-            for (i, entry) in entries.iter().enumerate() {
-                let transport = self.transport.clone();
-                let follower = follower.clone();
-                let epoch = self.lease.epoch;
-                let op = recommit_op(entry);
-                inflight
-                    .spawn(async move { (i, f, transport.deliver(&follower, epoch, &op).await) });
-            }
-        }
-        while let Some(res) = inflight.join_next().await {
-            if let Ok((i, f, true)) = res {
-                acks[i].add(self.followers_in_prefix[f]);
-            }
-        }
-        acks.iter().all(|a| self.quorum.met(*a))
     }
 }
 
@@ -2767,8 +2837,7 @@ pub struct ReplicaRead {
 /// entry at or below the **highest truncation low-water** seen, take the union of the
 /// rest by offset — resolving a same-offset conflict to the **highest `(epoch, seq)`**
 /// version (ADR 0042 T7) — and keep the contiguous run from the lowest present,
-/// stopping at the first gap, **through the last entry whose `(epoch, seq)` is at
-/// least every tag below it**.
+/// stopping at the first gap **or the first `(epoch, seq)` regression**.
 ///
 /// A gap marks an uncommitted tail: the owner commits offsets in order, so it cannot
 /// have committed past a missing offset; reading from a **quorum** guarantees every
@@ -2783,26 +2852,10 @@ pub struct ReplicaRead {
 /// **different versions of one offset** — a failed attempt whose reuse one replica
 /// missed, or a deposed owner's write superseded at a higher epoch — the higher tag is
 /// the surviving version, never whichever replica happened to be read first; and (b) an
-/// entry above the last tag that is at least every tag below it is a deposed owner's
-/// orphan adopted above a newer owner's write — a stale tail, truncated rather than
-/// served (the retained face: a recovered retained value can never regress behind an
-/// acked one).
-///
-/// A tag that dips BELOW such a later tag is not a tail (ADR 0094 D8). A takeover
-/// re-tags a key's entries at its own epoch, the top one first and on a write quorum
-/// before any other, and one that stops half way leaves old tags between new ones. The
-/// owner that wrote the later tag had every entry below it in its log, so they stay.
-/// The rule used to cut at the first dip, which cost acknowledged entries after a
-/// takeover that died in its re-commit.
-///
-/// What this does not promise: that the result is a log some owner had. With appends
-/// under way at once (ADR 0075) a copy can hold an owner's later entry without its
-/// earlier one. If an older owner's unacknowledged entry sits at the earlier offset on
-/// the copies read, both are served, where the rule before cut both. Neither was
-/// acknowledged, and nothing acknowledged is displaced: an acknowledged entry is on a
-/// write quorum, every read quorum sees it, and it wins its offset by its tag. The cost
-/// is a message delivered although its publisher was told nothing, which at least once
-/// allows and which a recovery could already do with an owner's own unacknowledged tail.
+/// entry whose tag **regresses** below its predecessor's is a deposed owner's orphan
+/// adopted above a newer owner's write — a stale tail, truncated rather than served
+/// (the retained face: a recovered retained value can never regress behind an acked
+/// one).
 #[must_use]
 pub fn merge_replica_logs(reads: &[ReplicaRead]) -> Vec<LogEntry> {
     merge_replica_logs_tagged(reads)
@@ -2835,30 +2888,27 @@ pub fn merge_replica_logs_tagged(reads: &[ReplicaRead]) -> Vec<EpochEntry> {
     }
     let mut out = Vec::new();
     let mut expected: Option<Offset> = None;
-    // The highest tag so far, and how many entries reach through the last one that
-    // was at least that high.
     let mut high: Option<(Epoch, u64)> = None;
-    let mut kept = 0;
     for (offset, (epoch, seq, record)) in by_offset {
         if let Some(e) = expected {
             if offset != e {
                 break; // a gap — the rest is an uncommitted tail
             }
         }
+        if let Some(h) = high {
+            if (epoch, seq) < h {
+                break; // a tag regression — a deposed owner's stale orphan tail
+            }
+        }
         expected = Some(offset + 1);
+        high = Some((epoch, seq));
         out.push(EpochEntry {
             epoch,
             seq,
             offset,
             record,
         });
-        if high.is_none_or(|h| (epoch, seq) >= h) {
-            high = Some((epoch, seq));
-            kept = out.len();
-        }
     }
-    // What lies above the last such tag is a deposed owner's stale orphan tail.
-    out.truncate(kept);
     out
 }
 
@@ -2870,6 +2920,9 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
     /// [`ReplicatedLog::submit_tiered`], unless this log was [closed](Self::close):
     /// then nothing is staged or sent, and the record comes back for the group's
     /// newer log.
+    ///
+    /// Whoever holds the pending has to drive it: the group's newer log waits for it
+    /// before it reads the key ([`settle`](Self::settle)).
     ///
     /// # Errors
     /// The record, when the log is closed.
@@ -2939,7 +2992,6 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         let epoch = self.lease.epoch;
         let quorum = self.quorum.clone();
         let overlap = self.overlap;
-        let closed = Arc::clone(&self.closed);
         let key = key.to_owned();
         Ok(PendingAppend::new(async move {
             // Fan out to every follower **concurrently** and count acks until
@@ -3055,10 +3107,10 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                         notify.notify_waiters();
                         return Err(ReplError::NoQuorum);
                     }
-                    if !met || closed.load(std::sync::atomic::Ordering::SeqCst) {
-                        // Not durable, or the group has a newer log that recovered
-                        // without this append: fail this offset and everything staged
-                        // above it. Do not advance the watermark; the retries
+                    if !met || ks.sealed {
+                        // Not durable, or the group's newer log has read the key
+                        // without this append (`settle`): fail this offset and
+                        // everything staged above it. Do not advance the watermark; the retries
                         // reuse these offsets at a higher seq (ADR 0042 T7),
                         // superseding any replica that stored a failed attempt.
                         ks.abort_floor = Some(ks.abort_floor.map_or(offset, |f| f.min(offset)));
@@ -4968,78 +5020,71 @@ mod tests {
         }
     }
 
-    /// A takeover re-commits a key's top entry first and the rest after it. One that
-    /// stops in the rest leaves a copy whose tags dip below the new ones and rise again
-    /// at the top. Everything up to the last tag that is at least every tag below it was
-    /// in that takeover's log, so it stays; the merge used to cut at the first dip. What
-    /// lies above that tag is still a deposed owner's tail.
-    #[test]
-    fn merge_keeps_what_lies_below_a_later_high_tag() {
-        let tagged = |epoch, seq, offset, rec: &[u8]| super::EpochEntry {
-            epoch,
-            seq,
-            offset,
-            record: rec.to_vec(),
-        };
-        // The owner's own copy: the top and the first entry re-tagged at epoch 2.
-        let owner = rd(vec![
-            tagged(2, 1, 1, b"one"),
-            tagged(1, 2, 2, b"two"),
-            tagged(2, 3, 3, b"three"),
-        ]);
-        // A follower: the top re-tagged, and a tail the old owner wrote after it.
-        let follower = rd(vec![
-            tagged(1, 1, 1, b"one"),
-            tagged(1, 2, 2, b"two"),
-            tagged(2, 3, 3, b"three"),
-            tagged(1, 4, 4, b"orphan"),
-        ]);
-        for reads in [[owner.clone(), follower.clone()], [follower, owner]] {
-            let merged = merge_replica_logs(&reads);
-            let records: Vec<_> = merged.iter().map(|e| e.record.as_slice()).collect();
-            assert_eq!(records, [b"one".as_slice(), b"two", b"three"]);
+    /// The owner's own copy refuses one write and takes the next ones. The re-commit
+    /// stops on that copy there: had it gone on, the entries below would carry new tags
+    /// under the old one it left, and the merge would cut that one, acknowledged, as a
+    /// tail.
+    #[tokio::test]
+    async fn a_takeover_whose_own_copy_refuses_a_write_leaves_no_new_tag_below_it() {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b.clone(), c.clone()];
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        let local = Arc::new(Mutex::new(ReplicaState::new()));
+        let key = "q/x".to_string();
+        for (offset, record) in [(1, b"one".as_slice()), (2, b"two"), (3, b"three")] {
+            let op = ReplOp::Append {
+                key: key.clone(),
+                offset,
+                seq: offset,
+                record: record.to_vec(),
+            };
+            assert!(local.lock().unwrap().apply(1, &op));
+            assert!(sim.plant(&b, 1, &op) && sim.plant(&c, 1, &op));
         }
-    }
+        let recovered = super::merge_replica_logs_tagged(&[sim.read(&b, &key), sim.read(&c, &key)]);
 
-    /// What the rule does not promise. With appends under way at once, a copy can hold an
-    /// owner's later entry without its earlier one. If an older owner's unacknowledged
-    /// entry sits at that earlier offset, the merge serves both, where the rule before
-    /// cut both. Neither was acknowledged. An acknowledged entry is on a write quorum,
-    /// so a read quorum sees it and it wins its offset by its tag: the second half.
-    #[test]
-    fn merge_can_serve_two_owners_unacknowledged_entries_side_by_side() {
-        let tagged = |epoch, seq, offset, rec: &[u8]| super::EpochEntry {
-            epoch,
-            seq,
-            offset,
-            record: rec.to_vec(),
+        // The writer refuses its first write, as after a failed commit, and makes the
+        // rest. The owner dies before it sends anything.
+        let (writer, mut ops) = tokio::sync::mpsc::unbounded_channel::<super::DurableWrite>();
+        let store = local.clone();
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Some((epoch, op, reply)) = ops.recv().await {
+                let stored = !std::mem::take(&mut first) && store.lock().unwrap().apply(epoch, &op);
+                reply.send(stored);
+            }
+        });
+        let transport = StopsAfter {
+            to: sim.clone(),
+            left: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stopped: Arc::new(tokio::sync::Notify::new()),
         };
-        let base = |epoch| {
-            vec![
-                tagged(epoch, 1, 1, b"one"),
-                tagged(epoch, 2, 2, b"two"),
-                tagged(epoch, 3, 3, b"three"),
-            ]
+        let stopped = transport.stopped.clone();
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 2,
         };
-        // Five copies, three read. `a` and `b` hold what the owner at epoch 1 wrote at
-        // offset 4 and never had acknowledged. The owner at epoch 2 re-committed the
-        // first three, then sent 4 and 5 at once and died; only 5 reached `b`.
-        let mut a = base(1);
-        a.push(tagged(1, 4, 4, b"four of 1, not acknowledged"));
-        let mut b = a.clone();
-        b.push(tagged(2, 5, 5, b"five of 2, not acknowledged"));
-        let d = base(2);
-        let merged = merge_replica_logs(&[rd(a.clone()), rd(b.clone()), rd(d.clone())]);
-        assert_eq!(offsets(&merged), [1, 2, 3, 4, 5]);
-        assert_eq!(&merged[3].record, b"four of 1, not acknowledged");
+        let log = ClusterLog::new(a, lease, &set, transport)
+            .with_local_store(local.clone())
+            .with_owner_writer(writer);
+        let takeover = {
+            let key = key.clone();
+            tokio::spawn(async move { log.recommit_tagged(&key, &recovered).await })
+        };
+        stopped.notified().await;
+        takeover.abort();
 
-        // Had the owner at epoch 2 been acknowledged for its offset 4, a write quorum
-        // of the five would hold it, and one of any three read does.
-        let mut d = d;
-        d.push(tagged(2, 4, 4, b"four of 2, acknowledged"));
-        let merged = merge_replica_logs(&[rd(a), rd(b), rd(d)]);
-        assert_eq!(offsets(&merged), [1, 2, 3, 4, 5]);
-        assert_eq!(&merged[3].record, b"four of 2, acknowledged");
+        let own = {
+            let r = local.lock().unwrap();
+            ReplicaRead {
+                watermark: r.watermark(&key),
+                complete: r.complete(&key),
+                entries: r.epoch_entries(&key),
+            }
+        };
+        let merged = merge_replica_logs(&[own, sim.read(&b, &key)]);
+        let records: Vec<_> = merged.iter().map(|e| e.record.as_slice()).collect();
+        assert_eq!(records, [b"one".as_slice(), b"two", b"three"]);
     }
 
     /// A transport that makes `left` deliveries and then none: every later one hangs,
@@ -5065,8 +5110,8 @@ mod tests {
     }
 
     /// The same when the owner dies in its fan-out. Its own copy has every entry at the
-    /// new epoch, a write quorum has the top, and one follower has one more. The next
-    /// owner reads the two followers: a new tag, an old one, and the top.
+    /// new epoch, one follower has them all and the other the two at the top. Whatever a
+    /// follower was sent before the owner died is the top of its copy.
     #[tokio::test]
     async fn a_takeover_that_stops_in_its_fan_out_costs_nothing_acknowledged() {
         let (a, b, c) = (n("a"), n("b"), n("c"));
@@ -5085,11 +5130,16 @@ mod tests {
             assert!(sim.plant(&b, 1, &op) && sim.plant(&c, 1, &op));
         }
         let recovered = super::merge_replica_logs_tagged(&[sim.read(&b, &key), sim.read(&c, &key)]);
+        let untouched = ReplicaRead {
+            watermark: 0,
+            complete: true,
+            entries: recovered.clone(),
+        };
 
-        // The top to both followers, and one more delivery of the rest.
+        // All three to the first follower, and the two at the top to the second.
         let transport = StopsAfter {
             to: sim.clone(),
-            left: Arc::new(std::sync::atomic::AtomicUsize::new(3)),
+            left: Arc::new(std::sync::atomic::AtomicUsize::new(5)),
             stopped: Arc::new(tokio::sync::Notify::new()),
         };
         let stopped = transport.stopped.clone();
@@ -5109,18 +5159,19 @@ mod tests {
             let read = sim.read(node, &key);
             read.entries.iter().map(|e| (e.epoch, e.seq)).collect()
         };
-        assert_eq!(tags(&b), [(2, 1), (1, 2), (2, 3)], "what the owner left");
-        assert_eq!(tags(&c), [(1, 1), (1, 2), (2, 3)], "what the owner left");
-        let merged = merge_replica_logs(&[sim.read(&b, &key), sim.read(&c, &key)]);
+        assert_eq!(tags(&b), [(2, 1), (2, 2), (2, 3)], "what the owner left");
+        assert_eq!(tags(&c), [(1, 1), (2, 2), (2, 3)], "what the owner left");
+        // The next owner reads the second follower and a copy the owner never reached.
+        let merged = merge_replica_logs(&[sim.read(&c, &key), untouched]);
         let records: Vec<_> = merged.iter().map(|e| e.record.as_slice()).collect();
         assert_eq!(records, [b"one".as_slice(), b"two", b"three"]);
     }
 
     /// A takeover that dies half way costs nothing that was acknowledged. It re-tags a
-    /// key's entries at its own epoch, on its own copy first. It used to go from the
-    /// lowest offset up: an owner that died after one or two of three left a copy with
-    /// new tags below old ones, the next merge read the old ones as a stale tail, and
-    /// two acknowledged entries, or one, were gone.
+    /// key's entries at its own epoch, on its own copy first, from the top down. It used
+    /// to go from the lowest offset up: an owner that died after one or two of three left
+    /// a copy with new tags below old ones, the next merge read the old ones as a stale
+    /// tail, and two acknowledged entries, or one, were gone.
     #[tokio::test]
     async fn a_takeover_that_stops_half_way_costs_nothing_acknowledged() {
         for writes in [1, 2] {

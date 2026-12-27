@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 492 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 493 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -359,6 +359,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_sharded_store_round_trips_every_key_and_survives_reopen`
 - `cluster_log::tests::a_takeover_that_stops_half_way_costs_nothing_acknowledged`
 - `cluster_log::tests::a_takeover_that_stops_in_its_fan_out_costs_nothing_acknowledged`
+- `cluster_log::tests::a_takeover_whose_own_copy_refuses_a_write_leaves_no_new_tag_below_it`
 - `cluster_log::tests::an_earlier_pipelined_append_is_unaffected_by_a_later_failure`
 - `cluster_log::tests::an_empty_recommit_still_requires_a_write_quorum`
 - `cluster_log::tests::an_empty_recovered_log_still_fences_the_old_owner`
@@ -378,9 +379,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::drop_through_removes_exactly_the_prefix`
 - `cluster_log::tests::fences_persist_when_they_move_and_only_then`
 - `cluster_log::tests::live_range_reflects_committed_watermarks`
-- `cluster_log::tests::merge_can_serve_two_owners_unacknowledged_entries_side_by_side`
 - `cluster_log::tests::merge_does_not_resurrect_a_stale_replicas_truncated_prefix`
-- `cluster_log::tests::merge_keeps_what_lies_below_a_later_high_tag`
 - `cluster_log::tests::merge_resolves_a_same_offset_conflict_by_tag_not_read_order`
 - `cluster_log::tests::merge_stops_at_gaps_and_handles_truncation`
 - `cluster_log::tests::merge_takes_the_contiguous_run_from_a_quorum`
@@ -422,8 +421,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::partition::a_side_without_a_copy_does_not_start_the_log_over` — `#[ignore]`d
 - `cluster_store::tests::partition::an_append_acknowledged_on_the_cut_off_side_survives_the_heal` — `#[ignore]`d
 - `cluster_store::tests::partition::two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three` — `#[ignore]`d
+- `cluster_store::tests::rebuild::a_removal_under_way_on_a_replaced_log_is_made_on_the_new_one`
 - `cluster_store::tests::rebuild::a_replaced_log_takes_no_append`
-- `cluster_store::tests::rebuild::an_append_under_way_on_a_replaced_log_is_not_acknowledged`
+- `cluster_store::tests::rebuild::an_append_still_under_way_when_the_new_log_reads_is_not_acknowledged`
+- `cluster_store::tests::rebuild::an_append_under_way_is_waited_for_and_kept`
 - `cluster_store::tests::recovery_below_quorum_fails_closed_with_noquorum`
 - `cluster_store::tests::recovery_of_a_truncated_key_continues_offsets_above_the_watermark`
 - `cluster_store::tests::recovery_refuses_a_quorum_of_hollow_replicas`
@@ -812,8 +813,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim_driver::tests::an_attested_domain_overrides_and_fills_the_self_claims`
 - `swim_driver::tests::an_unsigned_message_passes_through_unchanged`
 
-## `crates/mqtt-cluster/tests/durable_sim.rs` — 5 test(s)
+## `crates/mqtt-cluster/tests/durable_sim.rs` — 6 test(s)
 
+- `acked_durability_holds_when_takeovers_stop_half_way`
 - `every_seed_of_a_sweep_draws_its_own_schedule`
 - `fencing_and_acked_durability_hold_across_seeded_takeover_schedules`
 - `lease_minting_is_monotonic_and_replay_is_deterministic`

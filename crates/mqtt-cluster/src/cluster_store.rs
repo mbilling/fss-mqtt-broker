@@ -140,6 +140,21 @@ struct GroupEntry<T: ReplicaTransport> {
     /// The joint prefix the log counts acks by while a replication-factor change
     /// is open (ADR 0080 §4); opening or closing a change rebuilds the entry.
     joint_prefix: Option<usize>,
+    /// The logs this one replaced that still had appends under way. Before a key is
+    /// recovered here, each of them settles it ([`ClusterLog::settle`]); one with
+    /// nothing under way any more is let go of.
+    replaced: Mutex<Vec<Arc<ClusterLog<T>>>>,
+}
+
+/// How long a key's recovery on a group's new log waits for the appends that the log
+/// it replaced still has under way for that key. They resolve as soon as their
+/// replicas answer or their links drop, so this is seldom waited out; an append whose
+/// replica neither answers nor drops is refused after it.
+const REPLACED_LOG_SETTLES: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Lock `m`, also after a thread panicked while holding it.
+fn lock_or_recover<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 type RecoveryGates = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
@@ -599,12 +614,15 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         // recovered queue replay (a fresh session simply recovers to empty). The marker
         // lives in the entry, so an epoch rebuild above resets it for the group.
         //
-        // Two touches must never recover the same key at once: the re-commit retags
-        // the owner's own copy entry by entry, so a second recovery reading it midway
-        // sees `[1@E.1, 2@old, ..]`, merges that down to offset 1 (a tag regression
-        // reads as a stale tail), and whichever touch seeds first wins: a short seed
-        // lets the next append overwrite acked entries. So recovery takes the key's
-        // turn and re-checks the marker under it.
+        // Two touches must never recover the same key at once. The re-commit retags
+        // the owner's own copy entry by entry, and while it went from the lowest offset
+        // up a second recovery reading it midway saw `[1@E.1, 2@old, ..]`, merged that
+        // down to offset 1 (a tag regression reads as a stale tail), and whichever
+        // touch seeded first won: a short seed let the next append overwrite acked
+        // entries. It goes from the top down now (ADR 0094 D8) and a copy read midway
+        // merges whole, but one recovery still must not read while another writes, and
+        // a log this one replaced is settled once. So recovery takes the key's turn
+        // and re-checks the marker under it.
         let recovered = |entry: &GroupEntry<T>| {
             entry
                 .recovered
@@ -617,6 +635,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         }
         let _turn = RecoveryTurn::take(&self.recovering, key).await;
         if !recovered(&entry) {
+            // What the logs this one replaced still have under way for the key
+            // resolves first, or is refused: this read has to find every append they
+            // acknowledge (ADR 0094 D8).
+            let replaced = lock_or_recover(&entry.replaced).clone();
+            for old in &replaced {
+                old.settle(key, REPLACED_LOG_SETTLES).await;
+            }
+            lock_or_recover(&entry.replaced).retain(|old| old.busy());
             let (recovered, floor, reads_high) = self
                 .recover_key(key, &replica_set, entry.log.quorum_rule())
                 .await?;
@@ -674,12 +700,21 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         }) {
             return entry.clone();
         }
-        // The log this one replaces gives out no offset and reports no commit from
-        // here on (ADR 0094 D8). The new one recovers each key from the copies, without
-        // whatever the old one still has under way, and its tags start above the old
-        // one's: a write of the old log that is still on its way to a copy would
-        // otherwise replace, under an equal tag, what the new one wrote at that offset.
-        let seq_base = cache.get(&group).map_or(0, |replaced| replaced.log.close());
+        // The log this one replaces gives out no offset from here on (ADR 0094 D8),
+        // and what it has under way for a key is settled before the new one recovers
+        // that key. The new log's tags start above the old one's: a write of the old
+        // log that is still on its way to a copy would otherwise replace, under an
+        // equal tag, what the new one wrote at that offset.
+        let (seq_base, replaced) = match cache.get(&group) {
+            Some(old) => {
+                let seq_base = old.log.close();
+                let mut replaced = lock_or_recover(&old.replaced).clone();
+                replaced.push(old.log.clone());
+                replaced.retain(|log| log.busy());
+                (seq_base, replaced)
+            }
+            None => (0, Vec::new()),
+        };
         let lease = OwnershipLease {
             holder: self.local.clone(),
             epoch,
@@ -709,6 +744,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             recovered: Mutex::new(BTreeSet::new()),
             replica_set: replica_set.to_vec(),
             joint_prefix,
+            replaced: Mutex::new(replaced),
         });
         cache.insert(group, entry.clone());
         entry
@@ -1118,7 +1154,16 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
     }
 
     async fn remove(&self, key: &String) -> Result<(), ReplError> {
-        self.log_for_key(key, false).await?.remove(key).await
+        // A log that was replaced while its removal went out removed the key from
+        // copies that the new log may have read first, and then written back. The
+        // removal is made again on the group's present log; it can be made twice.
+        loop {
+            let log = self.log_for_key(key, false).await?;
+            log.remove(key).await?;
+            if !log.is_closed() {
+                return Ok(());
+            }
+        }
     }
 
     async fn retire(&self, key: &String, last: Offset) -> Result<bool, ReplError> {
@@ -1923,7 +1968,9 @@ mod tests {
     /// it, merged `[1@E.1, 2@old]` down to offset 1 (a tag regression reads as
     /// a stale tail), re-committed and seeded that, and A's full seed was then
     /// ignored: the next append reused offset 2 and overwrote an acked entry.
-    /// Here B's peer reads see A's half-done re-commit on the followers.
+    /// The re-commit goes from the top down since (ADR 0094 D8) and a copy read
+    /// midway merges whole, so the test asks for the turn itself: while B is at
+    /// its peer reads, A sends nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_first_touches_recover_a_key_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2002,14 +2049,17 @@ mod tests {
             parked(2, Duration::from_secs(10)).await,
             "touch B never reached its peer reads"
         );
-        // Touch A recovers in full and starts re-committing at epoch 2: offset 1
-        // lands on the followers, offset 2 parks. Serialized, A waits for B
-        // instead and this times out.
+        // Without the turn, touch A recovers in full and starts re-committing at
+        // epoch 2: its first frame to each follower, offset 2, parks. Serialized, A
+        // waits for B instead and nothing more parks.
         let a = tokio::spawn({
             let (log, qkey) = (log.clone(), qkey.clone());
             async move { log.append(&qkey, b"m3".to_vec()).await }
         });
-        let _ = parked(4, Duration::from_secs(1)).await;
+        assert!(
+            !parked(4, Duration::from_secs(1)).await,
+            "touch A re-committed while touch B was recovering the key"
+        );
         // B's peer reads now see A's half-done re-commit; let B finish first if
         // it can, then release A.
         reads_tx.send(true).unwrap();

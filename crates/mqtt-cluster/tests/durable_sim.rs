@@ -319,7 +319,9 @@ impl ReplSim {
         let merged = merge_replica_logs(&reads);
         let violations = self.ledger.verify_recovered(key, &merged);
         // Re-commit at the new epoch, re-tagged with seqs 1..=n; the owner's seq
-        // counter continues above n (the recommit_key/seed_key convention).
+        // counter continues above n (the recommit_key/seed_key convention). This
+        // takeover never stops inside its re-commit, so the order it goes in does not
+        // show; `takeover_that_stops` is the one that goes top down.
         for (i, entry) in merged.iter().enumerate() {
             let op = ReplOp::Append {
                 key: key.to_string(),
@@ -340,6 +342,38 @@ impl ReplSim {
             merged.last().map_or(1, |e| e.offset + 1).max(floor + 1),
         );
         (merged, violations)
+    }
+
+    /// A takeover whose owner dies in its re-commit (ADR 0094 D8). It reads and merges
+    /// as [`takeover_recover`](Self::takeover_recover) does and re-tags from the top
+    /// down, as `ClusterLog` does; when it dies, each replica has taken a seeded number
+    /// of the entries, the top ones. Nothing is acknowledged at this epoch, and the
+    /// next owner starts from what the copies hold.
+    fn takeover_that_stops(&mut self, key: &str, epoch: u64) -> Vec<Violation> {
+        let first = self.rng.pick(3);
+        let second = self.rng.pick(2);
+        let second = if second >= first { second + 1 } else { second };
+        let read = |r: &ReplicaState| ReplicaRead {
+            watermark: r.watermark(key),
+            complete: r.complete(key),
+            entries: r.epoch_entries(key),
+        };
+        let reads = [read(&self.replicas[first]), read(&self.replicas[second])];
+        let merged = merge_replica_logs(&reads);
+        let violations = self.ledger.verify_recovered(key, &merged);
+        for replica in 0..self.replicas.len() {
+            let taken = self.rng.pick(merged.len() + 1);
+            for (i, entry) in merged.iter().enumerate().rev().take(taken) {
+                let op = ReplOp::Append {
+                    key: key.to_string(),
+                    offset: entry.offset,
+                    seq: (i as u64) + 1,
+                    record: entry.record.clone(),
+                };
+                self.deliver(replica, epoch, &op);
+            }
+        }
+        violations
     }
 
     /// Verify the whole catalog: per-replica fencing over every decision the
@@ -404,6 +438,54 @@ fn run_replication_schedule(seed: u64, keys: &[&str]) {
     sim.drain_deferred();
     for key in keys {
         assert_seed_holds(seed, "end-of-schedule catalog", &sim.verify_all(key));
+    }
+}
+
+/// [`run_replication_schedule`], but a new owner may die in its re-commit, one
+/// generation after the other if the seed has it so, before one finishes and goes on
+/// to append. Six generations, so that a seed has room for both.
+fn run_schedule_with_takeovers_that_stop(seed: u64, keys: &[&str]) {
+    let mut sim = ReplSim::new(seed);
+    for generation in 1..=6u64 {
+        let epoch = generation;
+        if generation > 1 {
+            if sim.rng.chance(1, 3) {
+                for key in keys {
+                    let violations = sim.takeover_that_stops(key, epoch);
+                    assert_seed_holds(seed, "a takeover that then stops", &violations);
+                }
+                continue;
+            }
+            for key in keys {
+                let (_, violations) = sim.takeover_recover(key, epoch);
+                assert_seed_holds(seed, "takeover recovery", &violations);
+            }
+        }
+        let steps = sim.rng.range(3, 9);
+        for _ in 0..steps {
+            let key = keys[sim.rng.pick(keys.len())];
+            if sim.rng.chance(1, 6) {
+                sim.owner_truncate(epoch, key);
+            } else {
+                sim.owner_append(epoch, key);
+            }
+            sim.release_some_deferred();
+        }
+    }
+    sim.drain_deferred();
+    for key in keys {
+        assert_seed_holds(seed, "end-of-schedule catalog", &sim.verify_all(key));
+    }
+}
+
+/// A takeover that dies in its re-commit costs nothing acknowledged, whatever each
+/// replica had taken of it by then (ADR 0094 D8): it goes from the top down, so what
+/// a replica took is the top of its copy. From the lowest offset up, as it used to go,
+/// seeds of this test lose acknowledged entries.
+#[test]
+fn acked_durability_holds_when_takeovers_stop_half_way() {
+    for seed in seeds() {
+        run_schedule_with_takeovers_that_stop(seed, &["q/sim-a", "q/sim-b"]);
     }
 }
 

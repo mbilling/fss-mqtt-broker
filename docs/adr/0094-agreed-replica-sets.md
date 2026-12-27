@@ -193,15 +193,26 @@ They exist today, were found by reading, and need their own failing tests first.
 changes a format.
 
 1. **A fence can fall.** One step of the batched apply assigns a group's fence where it
-   should take the maximum, and the fence raised for a factor change does not go through
-   the writers.
+   should take the maximum. Two writes come from outside the shard writers and can land
+   between a batch's decision and its apply: the fence raised for a factor change, and
+   the collection's delete of a copy. The fix: both wait for the batches under way.
 2. **A takeover that dies half way can cost acknowledged entries.** It re-tags a key's
    entries lowest first. A copy left with a new tag below old ones reads to the next
-   merge as a stale tail, and the merge cuts it. The fix: re-commit the top entry first,
-   and let the merge keep everything up to the last entry whose tag is at least every
-   tag below it.
+   merge as a stale tail, and the merge cuts it. The fix: re-commit from the top down, on
+   the owner's copy and on each follower, so that no copy ever holds a new tag below an
+   old one. The merge rule stays as it was, and a node of an older release that merges
+   reads such a copy correctly too.
 3. **A replaced log still answers.** A caller that holds a group's old log after it was
-   rebuilt can be acknowledged at an offset the new log then writes again.
+   rebuilt can be acknowledged at an offset the new log then writes again, and so can an
+   append that was under way on it. The fix: the old log gives out no offset; before the
+   new one reads a key, what the old one has under way for it is waited for, for a
+   bounded time, and then refused; and the new log's tags start above the old one's.
+
+As built on 2026-12-27, items 2 and 3 are the second attempt at each. The first sent a
+key's top entry alone and changed the merge rule to keep what lies below a later high
+tag; its review found a log it refused for ever, a case it still lost, and entries of
+two owners it served side by side. The first attempt at item 3 refused every append
+under way; its review found that a Will, which nobody sends again, was then lost.
 
 ## What each side of a cut can do
 
@@ -260,6 +271,15 @@ command.
 - With D2 rule 3, a slow or failing disk on a holder stalls its groups at factor 3.
 - After every set change the holder takes over every key of the group once.
 - A rollback after arming needs the disarm step.
+- D8's re-commit from the top down writes the top of a log first. A copy that lacks an
+  entry below it, one that only a single other copy held and that was never
+  acknowledged, has a hole there until the next write. Two owners in a row that each die
+  inside that one write, and then the loss of the single holder, leave every copy with
+  the hole, and the key is refused until that holder returns. Nothing acknowledged is
+  lost. On a follower the same hole can stay if one of its writes fails and the next
+  ones do not. A follower can also lose the first frames of a re-commit and take later
+  ones, over a link that came back in between; it then holds new tags below old ones,
+  the shape the fix avoids, until the owner, which sees it in the answers, tries again.
 - It is the largest change to the durable plane since ADR 0080, in its most delicate
   code: the lease state machine, the store's routing and recovery, the re-commit and the
   merge, and the leader's assigner. It needs a multi-node test harness over the real
