@@ -104,14 +104,19 @@ are the maintainer's, and T5 onward waits for them.
 
 ## Progress
 
-2026-12-27. The three tests fail on main as intended:
+2026-12-27. The three tests fail on main as intended. Each also pins what the fix must do:
+the cut-off holder, which has its write quorum, is acknowledged, and the other side is
+refused with `NoQuorum`.
 
 - factor 3: "both sides acknowledged an append to one log: the cut-off holder at Ok(2),
   the node that took over at Ok(2)";
-- factor 2: "the side that holds no copy of the log acknowledged an append at Ok(1);
-  offset 1 was acknowledged before the cut";
-- after the heal: "Ok(2) was acknowledged on the cut-off side and is not in the log
-  after the heal: [(1, "before")]".
+- factor 2: "the side that holds no copy of the log answered Ok(1); offset 1 was
+  acknowledged before the cut, and the group has to wait for a copy";
+- after the heal: the log holds `[(1, "before")]` where `[(1, "before"), (2, "cut-off
+  side")]` was acknowledged.
+
+No tier runs them while they are ignored, so that they still fail, and for these reasons,
+is checked by hand until T7 removes the ignores.
 
 ## Changelog
 

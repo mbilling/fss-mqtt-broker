@@ -183,6 +183,11 @@ impl Cluster {
     /// three nodes are the side that holds a majority of the cluster.
     fn sides(&self) -> Sides {
         let holder: Vec<NodeId> = self.replicas().into_iter().take(2).collect();
+        // The layout leans on the set naming the group's owner first: the node that is
+        // given the lease has to be the one its own placement takes for the owner.
+        let owner = self.member(&holder[0]).placement.read().unwrap();
+        assert_eq!(owner.group_owner(self.group), holder[0]);
+        drop(owner);
         let other = self
             .members
             .iter()
@@ -197,7 +202,9 @@ impl Cluster {
 /// replica on its side, which is a write quorum of the three. The larger side has the
 /// third replica and takes the group over with it.
 ///
-/// Both sides must not acknowledge. Whichever append comes second has to be refused.
+/// The holder has its write quorum and goes on. The other side cannot read what the holder
+/// may have acknowledged, so it has to refuse: `NoQuorum`, as for any recovery that cannot
+/// reach the copies it needs (ADR 0094 D4).
 #[tokio::test]
 #[ignore = "known defect #1030: both sides of a partition acknowledge"]
 async fn two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three() {
@@ -218,7 +225,11 @@ async fn two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three() {
     let taken_over = cluster.append(taker, b"larger side").await;
 
     assert!(
-        !(cut_off.is_ok() && taken_over.is_ok()),
+        matches!(cut_off, Ok(2)),
+        "the holder has two of its three copies and was not acknowledged: {cut_off:?}"
+    );
+    assert!(
+        matches!(taken_over, Err(ReplError::NoQuorum)),
         "both sides acknowledged an append to one log: the cut-off holder at {cut_off:?}, \
          the node that took over at {taken_over:?}"
     );
@@ -243,9 +254,9 @@ async fn a_side_without_a_copy_does_not_start_the_log_over() {
 
     let taken_over = cluster.append(taker, b"larger side").await;
     assert!(
-        taken_over.is_err(),
-        "the side that holds no copy of the log acknowledged an append at {taken_over:?}; \
-         offset 1 was acknowledged before the cut"
+        matches!(taken_over, Err(ReplError::NoQuorum)),
+        "the side that holds no copy of the log answered {taken_over:?}; offset 1 was \
+         acknowledged before the cut, and the group has to wait for a copy (ADR 0094 D6)"
     );
 }
 
@@ -288,20 +299,18 @@ async fn an_append_acknowledged_on_the_cut_off_side_survives_the_heal() {
         stamp_current(&m.copy, &p);
     }
 
-    // If the cut-off holder refused, nothing was promised there and nothing is owed.
-    let after = taker.log.read(&cluster.key, 0, 10).await.unwrap();
-    let kept = |offset: &u64| {
-        after
-            .iter()
-            .any(|e| e.offset == *offset && e.record == b"cut-off side")
-    };
     assert!(
-        cut_off.as_ref().map_or(true, kept),
-        "{cut_off:?} was acknowledged on the cut-off side and is not in the log after the \
-         heal: {:?}",
-        after
-            .iter()
-            .map(|e| (e.offset, String::from_utf8_lossy(&e.record).into_owned()))
-            .collect::<Vec<_>>()
+        matches!(cut_off, Ok(2)),
+        "the holder has two of its three copies and was not acknowledged: {cut_off:?}"
+    );
+    let after = taker.log.read(&cluster.key, 0, 10).await.unwrap();
+    let records: Vec<_> = after
+        .iter()
+        .map(|e| (e.offset, String::from_utf8_lossy(&e.record).into_owned()))
+        .collect();
+    assert_eq!(
+        records,
+        [(1, "before".to_string()), (2, "cut-off side".to_string())],
+        "what the cut-off holder acknowledged is not in the log after the heal"
     );
 }
