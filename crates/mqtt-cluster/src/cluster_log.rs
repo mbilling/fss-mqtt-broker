@@ -1247,6 +1247,41 @@ impl ReplicaState {
         true
     }
 
+    /// Whether the store holds a fence for every placement group (ADR 0094 D5). One
+    /// that does has been through [`fill_fences`](Self::fill_fences) and has lost
+    /// nothing since. One that does not is new, or has lost its rows and with them what
+    /// it had promised to refuse; it only ever gets a row for a group it took a write
+    /// for, so a store nobody filled lacks some.
+    #[must_use]
+    pub fn holds_every_fence(&self) -> bool {
+        (0..crate::placement::NUM_GROUPS).all(|g| self.fences.contains_key(&g))
+    }
+
+    /// Give every group that has no fence one, durably, at `epoch_of` the group: the
+    /// epoch its lease stands at by this node's applied lease state, once that state is
+    /// current (ADR 0094 D5). A fence that exists is left alone. The rows are of the
+    /// kind an accepted write leaves, so a release that knows nothing of this reads
+    /// them. Returns whether they were stored.
+    ///
+    /// On a state the shard writers share it has to run [`alone`](Self::alone), as
+    /// [`raise_fences`](Self::raise_fences) does.
+    pub fn fill_fences(&mut self, epoch_of: impl Fn(GroupId) -> Epoch) -> bool {
+        let missing: Fences = (0..crate::placement::NUM_GROUPS)
+            .filter(|g| !self.fences.contains_key(g))
+            .map(|g| (g, epoch_of(g)))
+            .collect();
+        if missing.is_empty() {
+            return true;
+        }
+        if let Err(e) = self.persist_batch(&missing, &[]) {
+            tracing::warn!(error = %e, "writing the replica fences failed; retrying");
+            return false;
+        }
+        self.persisted_fences.extend(missing.clone());
+        self.fences.extend(missing);
+        true
+    }
+
     /// Run `write` on a state the shard writers share, with no batch under way: it
     /// waits for those that are and holds back the next. A batch decides, lets go of
     /// the state while it writes to its file, and applies afterwards. Whatever writes
@@ -5224,6 +5259,39 @@ mod tests {
         let seqs: Vec<u64> = new.retag(&recovered).iter().map(|e| e.seq).collect();
         assert_eq!(seqs, [4, 5, 6]);
         recommit.abort();
+    }
+
+    /// A store has a fence for every group only once it was filled, and keeps them over
+    /// a reopen: that is how a store that lost its rows is told from one that did not
+    /// (ADR 0094 D5). A fence it already had is left alone. Both backends.
+    #[test]
+    fn a_filled_store_holds_a_fence_for_every_group_and_keeps_them() {
+        use crate::placement::NUM_GROUPS;
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let key = "q/held".to_string();
+            let held = group_of_key(&key);
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(!r.holds_every_fence(), "a new store holds none");
+                let op = ReplOp::Append {
+                    key: key.clone(),
+                    offset: 1,
+                    seq: 1,
+                    record: b"m".to_vec(),
+                };
+                assert!(r.apply(9, &op));
+                assert!(!r.holds_every_fence(), "a write leaves one row, not all");
+                assert!(r.fill_fences(|group| group + 3));
+                assert!(r.holds_every_fence());
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert!(r.holds_every_fence(), "{backend:?}: lost over a reopen");
+            for group in 0..NUM_GROUPS {
+                let expected = if group == held { 9 } else { group + 3 };
+                assert_eq!(r.fences.get(&group), Some(&expected), "{backend:?}");
+            }
+        }
     }
 
     /// An append whose wait is dropped, by a task that was aborted here, is no longer

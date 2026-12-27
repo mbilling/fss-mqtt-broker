@@ -164,6 +164,25 @@ finished. Its entry stays in the chain, and the next holder reads it too.
 - A store that does not hold a fence for every group accepts nothing until its lease
   state has caught up to a point it heard from the lease leader after it started.
 
+As built on 2026-12-27 (the last two; off until the gate of D7 turns them on):
+
+- **The floor is the epoch the group's lease was last minted at.** That is all the
+  lease state holds for a group until D1 adds the start of the tenure, and a lease is
+  minted again for its own holder by a factor change and, rarely, when two leaders
+  propose the same assignment. So the floor is the start of the present tenure or later.
+  It refuses a deposed owner, and a rightful one only until that owner has applied the
+  re-mint of its own lease.
+- **The barrier fills the fences when it lifts.** A store only ever got a fence for a
+  group it took a write for, so nearly every healthy store lacks some. When the barrier
+  lifts, every group without a fence gets one, at its lease's epoch. From then on only a
+  store that lost its rows starts barred. A store written by an older release starts
+  barred once.
+- **The point is a commit this process heard**, made under the lease leader it follows.
+  A single node hears its own first commit. It is not a point a quorum confirmed when
+  the node asked; see what this record does not fix.
+- **The node's own writes are held too**, and a node behind its barrier reports not
+  ready.
+
 ### D6 — A group whose copies cannot be read waits
 
 A group whose old copies are cut off or destroyed is refused: publishes to its sessions
@@ -271,6 +290,10 @@ command.
 - With D2 rule 3, a slow or failing disk on a holder stalls its groups at factor 3.
 - After every set change the holder takes over every key of the group once.
 - A rollback after arming needs the disarm step.
+- A node whose store lacks fences takes no write, its own included, until it has heard
+  the lease leader. After a full restart of such stores nothing durable is written
+  until the lease group has a leader; today a holder goes on from the lease state on
+  its disk.
 - D8's re-commit from the top down writes the top of a log first. A copy that lacks an
   entry below it, one that only a single other copy held and that was never
   acknowledged, has a hole there until the next write. Two owners in a row that each die
@@ -295,6 +318,13 @@ command.
 - A key that is removed and created again: a removal is best effort and a truncation
   mark carries no epoch.
 - A data directory restored from an old backup.
+- A store that lost its fences and reaches only a lease leader that has lost its
+  quorum. That leader goes on reporting its old commit, and the store opens on it.
+  Asking the leader for a point that a quorum confirms needs a request the mesh does
+  not carry; the protocol version of D7 can carry one.
+- A founder that lost its data directory. It founds a lease group of its own and lifts
+  its barrier on its own word. The readiness quarantine for a refounded node is the
+  defence there.
 
 ## Open decisions
 

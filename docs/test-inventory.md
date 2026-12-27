@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 495 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 502 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -346,6 +346,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_durable_session_log_survives_a_full_restart_via_persisted_replicas`
 - `cluster_log::tests::a_failed_pipelined_append_fails_the_staged_tail_and_leaves_no_hole`
 - `cluster_log::tests::a_fence_raised_while_a_batch_is_written_does_not_fall`
+- `cluster_log::tests::a_filled_store_holds_a_fence_for_every_group_and_keeps_them`
 - `cluster_log::tests::a_foreign_replica_schema_version_fails_closed`
 - `cluster_log::tests::a_groups_fence_does_not_reject_another_groups_older_epoch`
 - `cluster_log::tests::a_joint_append_needs_a_quorum_of_the_new_set_too`
@@ -459,6 +460,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_first_stamp_finds_the_history_once_the_buried_member_answers`
 - `durable_node::tests::a_first_stamp_waits_for_every_committed_member_not_only_the_live_ones`
 - `durable_node::tests::a_founded_factor_is_adopted_and_outlives_a_different_setting`
+- `durable_node::tests::a_guarded_node_opens_by_itself_and_is_not_barred_after_a_restart`
 - `durable_node::tests::a_held_sweep_goes_on_past_its_budget_and_says_so_once`
 - `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`
 - `durable_node::tests::a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going`
@@ -476,7 +478,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::single_node_durable_store_bootstraps_and_serves`
 - `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
+- `durable_plane::tests::a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group`
 - `durable_plane::tests::a_learner_is_ready_under_the_scale_out_capability`
+- `durable_plane::tests::a_node_behind_its_barrier_is_not_ready`
+- `durable_plane::tests::a_restarted_node_that_hears_no_leader_stays_barred`
+- `durable_plane::tests::a_store_without_its_fences_takes_nothing_until_its_lease_state_is_current`
+- `durable_plane::tests::admission_is_off_until_armed_then_bars_and_then_floors`
 - `durable_plane::tests::deliver_to_unregistered_peer_is_unreachable`
 - `durable_plane::tests::lease_group_ready_tracks_leadership_and_voter_membership`
 - `durable_plane::tests::lease_group_ready_waits_for_the_first_lease`
@@ -815,8 +822,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim_driver::tests::an_attested_domain_overrides_and_fills_the_self_claims`
 - `swim_driver::tests::an_unsigned_message_passes_through_unchanged`
 
-## `crates/mqtt-cluster/tests/durable_sim.rs` — 6 test(s)
+## `crates/mqtt-cluster/tests/durable_sim.rs` — 7 test(s)
 
+- `a_replica_that_lost_its_store_goes_below_nothing_it_acknowledged`
 - `acked_durability_holds_when_takeovers_stop_half_way`
 - `every_seed_of_a_sweep_draws_its_own_schedule`
 - `fencing_and_acked_durability_hold_across_seeded_takeover_schedules`

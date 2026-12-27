@@ -41,12 +41,15 @@
 //! known exhibit.
 
 use mqtt_cluster::cluster_log::{merge_replica_logs, ReplOp, ReplicaRead, ReplicaState};
+use mqtt_cluster::durable_plane::Admission;
 use mqtt_cluster::invariants::{AckLedger, FenceLog, LeaseLog, TokenLog, Violation};
 use mqtt_cluster::lease_raft::{LeaseMap, LeaseRequest};
 use mqtt_cluster::placement::{group_of_key, Placement, NUM_GROUPS};
 use mqtt_cluster::swim::MemberState;
 use mqtt_cluster::NodeId;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Set to `Some(seed)` to run a single seed (e.g. to reproduce a reported failure).
 const REPRO_SEED: Option<u64> = None;
@@ -164,6 +167,15 @@ struct ReplSim {
     /// `ClusterLog` does — bumped on EVERY attempt (failed ones included), reset
     /// to the re-committed entry count at takeover (ADR 0042 T7).
     seq: BTreeMap<String, u64>,
+    /// Per replica: the epoch its own node's lease state has for the keys' groups. It
+    /// trails the owner generations by a seeded amount and never leads them.
+    views: Vec<Arc<AtomicU64>>,
+    /// Per replica: what its node asks before the copy takes a write (ADR 0094 D5).
+    /// Not armed, and so asking nothing, except in the schedule that loses a store.
+    guards: Vec<Admission>,
+    /// The replica whose store was lost, if one was. Its copies vouch for nothing from
+    /// then on (ADR 0043), so a recovery reads the other two.
+    lost: Option<usize>,
 }
 
 impl ReplSim {
@@ -178,7 +190,59 @@ impl ReplSim {
             acked_high: BTreeMap::new(),
             attempt: 0,
             seq: BTreeMap::new(),
+            views: (0..3).map(|_| Arc::new(AtomicU64::new(0))).collect(),
+            guards: (0..3).map(|_| Admission::default()).collect(),
+            lost: None,
         }
+    }
+
+    /// [`new`](Self::new), with ADR 0094 D5 on at every replica: each refuses a write
+    /// below the epoch of its own lease view.
+    fn guarded(seed: u64) -> Self {
+        let sim = Self::new(seed);
+        for (guard, view) in sim.guards.iter().zip(&sim.views) {
+            let view = view.clone();
+            guard.arm(move |_| view.load(Ordering::SeqCst), false);
+        }
+        sim
+    }
+
+    /// A replica loses its store, and its node's lease state with it: its copies and
+    /// its fences are gone. What it had acknowledged, the fence log, is kept: that is
+    /// what it must still not go below. It comes back behind the barrier.
+    fn lose_store(&mut self, replica: usize) {
+        self.replicas[replica] = ReplicaState::new();
+        self.views[replica].store(0, Ordering::SeqCst);
+        let view = self.views[replica].clone();
+        let guard = Admission::default();
+        guard.arm(move |_| view.load(Ordering::SeqCst), true);
+        self.guards[replica] = guard;
+        self.lost = Some(replica);
+    }
+
+    /// Each replica's lease state catches up, or does not, with the generation at
+    /// `epoch`. One that has caught up on what the leader holds now is current, and a
+    /// barred store opens.
+    fn lease_states_move(&mut self, epoch: u64) {
+        for replica in 0..self.replicas.len() {
+            if self.rng.chance(1, 3) {
+                self.views[replica].store(epoch, Ordering::SeqCst);
+                self.guards[replica].lift();
+            }
+        }
+    }
+
+    /// The two replicas a recovery reads, in a seeded order: any two of the three, or
+    /// the two whose store was not lost.
+    fn read_pair(&mut self) -> (usize, usize) {
+        if let Some(lost) = self.lost {
+            let kept: Vec<usize> = (0..3).filter(|r| *r != lost).collect();
+            let first = self.rng.pick(2);
+            return (kept[first], kept[1 - first]);
+        }
+        let first = self.rng.pick(3);
+        let second = self.rng.pick(2);
+        (first, if second >= first { second + 1 } else { second })
     }
 
     /// Allocate the next write-attempt seq for `key` (every attempt bumps).
@@ -191,8 +255,10 @@ impl ReplSim {
     /// Deliver `op` at `epoch` to one replica right now, recording the decision
     /// in that replica's fence log.
     fn deliver(&mut self, replica: usize, epoch: u64, op: &ReplOp) -> bool {
-        let accepted = self.replicas[replica].apply(epoch, op);
-        self.fences[replica].observe(group_of_key(op_key(op)), epoch, accepted);
+        let group = group_of_key(op_key(op));
+        let accepted =
+            self.guards[replica].admits(group, epoch) && self.replicas[replica].apply(epoch, op);
+        self.fences[replica].observe(group, epoch, accepted);
         accepted
     }
 
@@ -306,9 +372,7 @@ impl ReplSim {
         key: &str,
         epoch: u64,
     ) -> (Vec<mqtt_storage::repl::LogEntry>, Vec<Violation>) {
-        let first = self.rng.pick(3);
-        let second = self.rng.pick(2);
-        let second = if second >= first { second + 1 } else { second };
+        let (first, second) = self.read_pair();
         let read = |r: &ReplicaState| ReplicaRead {
             watermark: r.watermark(key),
             complete: r.complete(key),
@@ -350,9 +414,7 @@ impl ReplSim {
     /// of the entries, the top ones. Nothing is acknowledged at this epoch, and the
     /// next owner starts from what the copies hold.
     fn takeover_that_stops(&mut self, key: &str, epoch: u64) -> Vec<Violation> {
-        let first = self.rng.pick(3);
-        let second = self.rng.pick(2);
-        let second = if second >= first { second + 1 } else { second };
+        let (first, second) = self.read_pair();
         let read = |r: &ReplicaState| ReplicaRead {
             watermark: r.watermark(key),
             complete: r.complete(key),
@@ -383,7 +445,7 @@ impl ReplSim {
         let mut all: Vec<Violation> = self.fences.iter().flat_map(FenceLog::verify).collect();
         for first in 0..3 {
             for second in 0..3 {
-                if first == second {
+                if first == second || self.lost.is_some_and(|l| l == first || l == second) {
                     continue;
                 }
                 let read = |r: &ReplicaState| ReplicaRead {
@@ -486,6 +548,56 @@ fn run_schedule_with_takeovers_that_stop(seed: u64, keys: &[&str]) {
 fn acked_durability_holds_when_takeovers_stop_half_way() {
     for seed in seeds() {
         run_schedule_with_takeovers_that_stop(seed, &["q/sim-a", "q/sim-b"]);
+    }
+}
+
+/// [`run_replication_schedule`] over six generations, with ADR 0094 D5 on at every
+/// replica, in which one replica loses its store at a seeded step of a seeded
+/// generation: in the middle of one, so that no takeover writes to it first. Its lease
+/// view starts over and catches up at a seeded step; ops of deposed owners are still
+/// on their way to it.
+fn run_schedule_with_a_lost_store(seed: u64, keys: &[&str]) {
+    let mut sim = ReplSim::guarded(seed);
+    let lost_at = (sim.rng.range(2, 6), sim.rng.range(0, 3));
+    let loser = sim.rng.pick(3);
+    for generation in 1..=6u64 {
+        let epoch = generation;
+        if generation > 1 {
+            for key in keys {
+                let (_, violations) = sim.takeover_recover(key, epoch);
+                assert_seed_holds(seed, "takeover recovery", &violations);
+            }
+        }
+        let steps = sim.rng.range(3, 9);
+        for step in 0..steps {
+            if (generation, step) == lost_at {
+                sim.lose_store(loser);
+            }
+            sim.lease_states_move(epoch);
+            let key = keys[sim.rng.pick(keys.len())];
+            if sim.rng.chance(1, 6) {
+                sim.owner_truncate(epoch, key);
+            } else {
+                sim.owner_append(epoch, key);
+            }
+            sim.release_some_deferred();
+        }
+    }
+    sim.drain_deferred();
+    for key in keys {
+        assert_seed_holds(seed, "end-of-schedule catalog", &sim.verify_all(key));
+    }
+}
+
+/// A replica that lost its store goes below nothing it had acknowledged (ADR 0094
+/// D5). It comes back with no fence, and a deposed owner's op that reaches it then is
+/// one it had refused before. It takes nothing until its lease view is current, and
+/// from then on nothing below that view. Without either rule seeds of this test
+/// report `epoch-fencing`.
+#[test]
+fn a_replica_that_lost_its_store_goes_below_nothing_it_acknowledged() {
+    for seed in seeds() {
+        run_schedule_with_a_lost_store(seed, &["q/sim-a", "q/sim-b"]);
     }
 }
 

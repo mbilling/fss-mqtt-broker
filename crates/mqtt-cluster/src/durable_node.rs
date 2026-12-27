@@ -1708,6 +1708,60 @@ mod tests {
         plane.raft().shutdown().await.unwrap();
     }
 
+    /// ADR 0094 D5 on a single node, over a restart. Its store is new, so it starts
+    /// behind the barrier; it is its own lease leader and lifts it on its own first
+    /// commit, and writes. The store then holds a fence for every group, so the next
+    /// start over the same directory is not barred at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_guarded_node_opens_by_itself_and_is_not_barred_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = NodeId("guarded-restart".to_string());
+        let client = ClientId("c".into());
+        let msg = Message::new(
+            "t".to_string(),
+            bytes::Bytes::from_static(b"durable"),
+            QoS::AtLeastOnce,
+            false,
+        );
+        let domains = BTreeMap::new();
+        let build = || {
+            let placement = Arc::new(RwLock::new(Placement::new(node.clone(), DEFAULT_REPLICAS)));
+            build_durable_node(
+                node.clone(),
+                placement,
+                true,
+                5,
+                &domains,
+                Some(dir.path()),
+                None,
+                false,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                Some(4),
+            )
+        };
+
+        let (store, retained, plane, driver) = build().await;
+        plane.guard_replica_writes();
+        assert!(plane.admission().barred(), "a new store starts barred");
+        wait_writable(&store, &client, &msg).await;
+        assert!(!plane.admission().barred());
+        driver.abort();
+        let _ = driver.await;
+        plane.raft().shutdown().await.unwrap();
+        drop((store, retained, plane));
+
+        let (store, _retained, plane, driver) = build().await;
+        plane.guard_replica_writes();
+        assert!(
+            !plane.admission().barred(),
+            "a store that holds its fences was barred"
+        );
+        wait_writable(&store, &client, &msg).await;
+        driver.abort();
+        let _ = driver.await;
+        plane.raft().shutdown().await.unwrap();
+    }
+
     /// Build one persistent solo node over `dir` that would found a cluster at
     /// `replicas`, with the replication capability already raised (a lone founder
     /// is trivially capable; in mqttd the hub's sweep raises it).

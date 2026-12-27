@@ -20,8 +20,10 @@
 //! the hub actor's serial command loop. Wiring it into `mqttd`'s peer pump is the
 //! final integration step (4f).
 
-use crate::cluster_log::ReplicaState;
+use crate::cluster_log::{op_key, ReplicaState};
+use crate::lease::Epoch;
 use crate::lease_group::LeaseRaft;
+use crate::lease_raft::GroupId;
 use crate::node_registry::raft_id;
 use crate::peer::PeerMessage;
 use crate::placement::{group_of_key, Placement};
@@ -55,6 +57,209 @@ pub struct WriterStats {
     /// `batches` this yields the mean commit time, the passive barrier-latency
     /// signal ADR 0076's self-measurement publishes per epoch.
     pub commit_nanos: std::sync::atomic::AtomicU64,
+}
+
+/// What a node asks before one of its copies takes a replicated write, the write of a
+/// group it holds itself included (ADR 0094 D5). Two rules. Both are off until
+/// [`arm`](Self::arm) is called, and nothing in the broker calls it yet: the rules come
+/// on with the rest of ADR 0094.
+///
+/// - **The floor.** A write below the epoch the group's lease stands at, by this node's
+///   own applied lease state, is refused. The lease state holds one epoch for a group,
+///   the one its lease was last minted at. That is the start of the present tenure or
+///   later, so the floor refuses a deposed owner, and a rightful one only until it has
+///   applied a re-mint of its own lease; a write is always sent at the epoch its owner
+///   read from its own lease state.
+/// - **The barrier.** A store that came up without a fence for every group takes nothing
+///   until it is [lifted](Self::lift). Such a store is new or has lost its rows. With
+///   them it lost what it had promised to refuse, and until its lease state is current
+///   its floor is no measure either.
+///
+/// A refusal reaches the sender as the same `false` a fence or a failed write gives, so
+/// each is counted here and logged, at most one line in ten seconds.
+pub struct Admission {
+    floor: std::sync::OnceLock<Box<dyn Fn(GroupId) -> Epoch + Send + Sync>>,
+    barred: std::sync::atomic::AtomicBool,
+    below_floor: std::sync::atomic::AtomicU64,
+    while_barred: std::sync::atomic::AtomicU64,
+    since: std::time::Instant,
+    logged: std::sync::atomic::AtomicU64,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            floor: std::sync::OnceLock::new(),
+            barred: std::sync::atomic::AtomicBool::new(false),
+            below_floor: std::sync::atomic::AtomicU64::new(0),
+            while_barred: std::sync::atomic::AtomicU64::new(0),
+            since: std::time::Instant::now(),
+            logged: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission")
+            .field("armed", &self.floor.get().is_some())
+            .field("barred", &self.barred())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Admission {
+    /// Turn both rules on, once. `floor` gives the epoch a group's lease stands at by
+    /// this node's applied lease state, 0 for a group without a lease. `barred` says
+    /// whether the store came up without a fence for every group.
+    pub fn arm(&self, floor: impl Fn(GroupId) -> Epoch + Send + Sync + 'static, barred: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.floor.get().is_some() {
+            return;
+        }
+        // The barrier first: a write that sees the floor must see the barrier too.
+        self.barred.store(barred, SeqCst);
+        let _ = self.floor.set(Box::new(floor));
+    }
+
+    /// Whether a write at `epoch` to a key of `group` may go on to the copy.
+    #[must_use]
+    pub fn admits(&self, group: GroupId, epoch: Epoch) -> bool {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let Some(floor) = self.floor.get() else {
+            return true;
+        };
+        if self.barred.load(SeqCst) {
+            self.while_barred.fetch_add(1, Relaxed);
+            self.log(group, epoch, None);
+            return false;
+        }
+        let floor = floor(group);
+        if epoch < floor {
+            self.below_floor.fetch_add(1, Relaxed);
+            self.log(group, epoch, Some(floor));
+            return false;
+        }
+        true
+    }
+
+    /// The store's lease state is current and it holds a fence for every group: it
+    /// takes writes from here on.
+    pub fn lift(&self) {
+        self.barred
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the barrier is up.
+    #[must_use]
+    pub fn barred(&self) -> bool {
+        self.barred.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many writes were refused: below the floor, and while the barrier was up.
+    #[must_use]
+    pub fn refused(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.below_floor.load(Relaxed),
+            self.while_barred.load(Relaxed),
+        )
+    }
+
+    fn log(&self, group: GroupId, epoch: Epoch, floor: Option<Epoch>) {
+        let slot = self.since.elapsed().as_secs() / 10 + 1;
+        if self.logged.swap(slot, std::sync::atomic::Ordering::Relaxed) == slot {
+            return;
+        }
+        let (below_floor, while_barred) = self.refused();
+        if let Some(floor) = floor {
+            tracing::warn!(
+                group,
+                epoch,
+                floor,
+                below_floor,
+                while_barred,
+                "a replicated write was refused: it is below the epoch this node's lease \
+                 state has for the group"
+            );
+        } else {
+            tracing::warn!(
+                group,
+                epoch,
+                below_floor,
+                while_barred,
+                "a replicated write was refused: this store came up without its fences and \
+                 its lease state is not current yet"
+            );
+        }
+    }
+}
+
+/// Lift a barred store's barrier once this node's lease state is current (ADR 0094
+/// D5): it has applied up to a commit that the lease leader reported to THIS process.
+/// Then every group without a fence gets one, at the epoch its lease stands at, and the
+/// copies take writes.
+///
+/// The commit is the first one this process hears that was made under the leader it
+/// follows. openraft keeps that value in memory only, so having one means it was heard
+/// since the start; and a commit of the leader's own term is at or past the entry the
+/// leader began its term with, so it covers everything committed before. On the leader
+/// itself the value comes from its own first commit of the term, which a quorum
+/// accepted after the start: a single node lifts by itself.
+///
+/// What this does not give: the leader that reports may have lost its quorum. It goes
+/// on reporting its old commit, and a store that reaches only that leader opens on what
+/// that leader knew. A read confirmed by a quorum needs a request to the leader that the
+/// mesh does not carry.
+async fn lift_when_current(
+    raft: LeaseRaft,
+    lease: crate::lease_store::LeaseStore,
+    replicas: Arc<Mutex<ReplicaState>>,
+    admission: Arc<Admission>,
+) {
+    let mut metrics = raft.metrics();
+    let heard = loop {
+        let point = {
+            let m = metrics.borrow_watched();
+            m.cluster_committed.filter(|commit| {
+                m.vote.is_committed() && commit.committed_leader_id() == m.vote.leader_id()
+            })
+        };
+        if let Some(point) = point {
+            break point;
+        }
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    };
+    loop {
+        let applied = metrics.borrow_watched().last_applied;
+        if applied.is_some_and(|applied| applied.index >= heard.index) {
+            break;
+        }
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+    loop {
+        let (replicas, lease) = (replicas.clone(), lease.clone());
+        let filled = tokio::task::spawn_blocking(move || {
+            ReplicaState::alone(&replicas, |r| {
+                r.fill_fences(|group| lease.current_lease(group).map_or(0, |l| l.epoch))
+            })
+        })
+        .await
+        .unwrap_or(false);
+        if filled {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    admission.lift();
+    tracing::info!(
+        commit = heard.index,
+        "this node's lease state is current; its copies take replicated writes"
+    );
 }
 
 /// Serves a [`PeerMessage::ReplicaCatchUp`] request on the **owner** side
@@ -125,6 +330,11 @@ pub struct DurablePlane {
     /// The lease group's applied state, when the node wires it in: readiness waits for
     /// the first lease to be minted (issue #1035). `None` keeps the old rule.
     lease_store: Option<crate::lease_store::LeaseStore>,
+    /// What the shard writers ask before a copy takes a write (ADR 0094 D5). Off until
+    /// [`guard_replica_writes`](Self::guard_replica_writes).
+    admission: Arc<Admission>,
+    /// The task that lifts a barred store's barrier, stopped with the plane.
+    guard: Arc<std::sync::OnceLock<AbortOnDrop>>,
 }
 
 /// Aborts a spawned task when dropped — used to bound the replica-writer's lifetime to the
@@ -155,6 +365,7 @@ impl DurablePlane {
         placement: Arc<RwLock<Placement>>,
     ) -> Self {
         let writer_stats = Arc::new(WriterStats::default());
+        let admission = Arc::new(Admission::default());
         // One writer per shard (ADR 0076 T2). A single-file store gets exactly
         // one, so this is the pre-T2 shape verbatim.
         let shards = replicas
@@ -163,8 +374,12 @@ impl DurablePlane {
             .shard_count();
         let (senders, aborts): (Vec<_>, Vec<_>) = (0..shards)
             .map(|shard| {
-                let (tx, abort) =
-                    spawn_replica_writer(replicas.clone(), writer_stats.clone(), shard);
+                let (tx, abort) = spawn_replica_writer(
+                    replicas.clone(),
+                    writer_stats.clone(),
+                    admission.clone(),
+                    shard,
+                );
                 (tx, AbortOnDrop(abort))
             })
             .unzip();
@@ -180,8 +395,52 @@ impl DurablePlane {
             writer_stats,
             ownership_domain_all: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lease_store: None,
+            admission,
+            guard: Arc::new(std::sync::OnceLock::new()),
             replica_change: Arc::new(crate::replica_change::ReplicaChangeControl::new()),
         }
+    }
+
+    /// Turn ADR 0094 D5 on for this node's copies ([`Admission`]): the floor from the
+    /// lease store, and the barrier if the replica store came up without a fence for
+    /// every group. A barred store is opened by a task of the plane's once this node's
+    /// lease state is current. Needs [`with_lease_store`](Self::with_lease_store), and
+    /// does nothing without it. To be called before the node is linked to a peer.
+    ///
+    /// # Panics
+    /// Outside a tokio runtime, if the store is barred.
+    pub fn guard_replica_writes(&self) {
+        let Some(lease) = self.lease_store.clone() else {
+            return;
+        };
+        if self.guard.get().is_some() {
+            return;
+        }
+        let barred = !self
+            .replicas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .holds_every_fence();
+        let floors = lease.clone();
+        self.admission.arm(
+            move |group| floors.current_lease(group).map_or(0, |l| l.epoch),
+            barred,
+        );
+        if barred {
+            let lift = tokio::spawn(lift_when_current(
+                self.raft.clone(),
+                lease,
+                self.replicas.clone(),
+                self.admission.clone(),
+            ));
+            let _ = self.guard.set(AbortOnDrop(lift.abort_handle()));
+        }
+    }
+
+    /// What this node's copies ask before they take a write (ADR 0094 D5).
+    #[must_use]
+    pub fn admission(&self) -> &Arc<Admission> {
+        &self.admission
     }
 
     /// Share the ADR 0073 scale-out ownership flag with this plane (see the field).
@@ -328,6 +587,11 @@ impl DurablePlane {
     /// that has caught up, already has the minted leases in its applied state.
     #[must_use]
     pub fn lease_group_ready(&self) -> bool {
+        // A store behind its barrier takes no write, the node's own included (ADR 0094
+        // D5): nothing durable can be promised here yet.
+        if self.admission.barred() {
+            return false;
+        }
         if self
             .lease_store
             .as_ref()
@@ -777,6 +1041,7 @@ impl DurablePlane {
 fn spawn_replica_writer(
     replicas: Arc<Mutex<ReplicaState>>,
     stats: Arc<WriterStats>,
+    admission: Arc<Admission>,
     shard: usize,
 ) -> (
     mpsc::UnboundedSender<ReplicaWrite>,
@@ -819,8 +1084,18 @@ fn spawn_replica_writer(
             let mut ops = Vec::with_capacity(batch.len());
             let mut replies = Vec::with_capacity(batch.len());
             for (epoch, op, reply) in batch {
-                ops.push((epoch, op));
-                replies.push(reply);
+                // ADR 0094 D5: every replicated write passes here, a follower's and
+                // the owner's own. One that is refused never reaches the copy, so it
+                // raises no fence either.
+                if admission.admits(group_of_key(op_key(&op)), epoch) {
+                    ops.push((epoch, op));
+                    replies.push(reply);
+                } else {
+                    reply.send(false);
+                }
+            }
+            if ops.is_empty() {
+                continue;
             }
             // Run the (fsyncing) batch apply off the async worker; one fsync for the burst.
             let n = replies.len();
@@ -902,13 +1177,15 @@ fn linger_fraction() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{linger_fraction, DurablePlane};
+    use super::{linger_fraction, Admission, DurablePlane};
     use crate::cluster_log::{ReplOp, ReplicaState, ReplicaTransport};
     use crate::lease_group::{config, LeaseRaft};
+    use crate::lease_raft::GroupId;
     use crate::lease_raft::LeaseRequest;
     use crate::lease_store::LeaseStore;
     use crate::node_registry::raft_id;
     use crate::peer::{self, PeerMessage};
+    use crate::placement::group_of_key;
     use crate::raft_mesh::MeshRaftNetwork;
     use crate::repl_net::PeerReplicaTransport;
     use crate::NodeId;
@@ -1086,6 +1363,287 @@ mod tests {
 
         p1.raft().shutdown().await.unwrap();
         p2.raft().shutdown().await.unwrap();
+    }
+
+    /// [`node`], with its lease store handed to the plane and ADR 0094 D5 turned on for
+    /// its copies. Its replica store is new, so it starts behind the barrier.
+    async fn guarded_node(id: &str) -> DurablePlane {
+        let plane = node_over(id, LeaseStore::new()).await;
+        plane.guard_replica_writes();
+        plane
+    }
+
+    /// [`node`] over a lease store the caller keeps, which the plane is handed too. Its
+    /// replica store is new.
+    async fn node_over(id: &str, store: LeaseStore) -> DurablePlane {
+        let net = MeshRaftNetwork::new();
+        let raft: LeaseRaft = Raft::new(
+            raft_id(&n(id)),
+            config(),
+            net.clone(),
+            store.clone(),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+        DurablePlane::new(
+            raft,
+            net,
+            Arc::new(PeerReplicaTransport::new()),
+            Arc::new(Mutex::new(ReplicaState::new())),
+            Arc::new(std::sync::RwLock::new(crate::placement::Placement::new(
+                n(id),
+                crate::placement::DEFAULT_REPLICAS,
+            ))),
+        )
+        .with_lease_store(store)
+    }
+
+    /// One duplex link between `node-1` and `node-2`, as the first test of this module
+    /// wires it.
+    fn link(p1: &DurablePlane, p2: &DurablePlane) {
+        let (io1, io2) = tokio::io::duplex(256 * 1024);
+        let (out1_tx, out1_rx) = mpsc::unbounded_channel();
+        let (out2_tx, out2_rx) = mpsc::unbounded_channel();
+        p1.register(&n("node-2"), out1_tx.clone(), out1_tx.clone());
+        p2.register(&n("node-1"), out2_tx.clone(), out2_tx.clone());
+        spawn_link(p1.clone(), io1, out1_tx, out1_rx);
+        spawn_link(p2.clone(), io2, out2_tx, out2_rx);
+    }
+
+    /// An append of one record to a key of `group`.
+    fn append_in(group: GroupId) -> ReplOp {
+        let key = (0..100_000)
+            .map(|i| format!("q/k{i}"))
+            .find(|key| group_of_key(key) == group)
+            .unwrap();
+        ReplOp::Append {
+            key,
+            offset: 1,
+            seq: 1,
+            record: b"m".to_vec(),
+        }
+    }
+
+    /// Wait until `done`, fifteen seconds at most.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Found the lease group of `node-1` and `node-2` on `node-1` and wait for it to
+    /// lead.
+    async fn found(p1: &DurablePlane) {
+        p1.raft()
+            .initialize(members(&["node-1", "node-2"]))
+            .await
+            .unwrap();
+        p1.raft()
+            .wait(Some(Duration::from_secs(15)))
+            .state(ServerState::Leader, "node-1 leads")
+            .await
+            .unwrap();
+    }
+
+    /// Mint group 3's lease for `node-1` once more; the epoch it now stands at.
+    async fn mint(p1: &DurablePlane) -> u64 {
+        let request = LeaseRequest::Assign {
+            group: 3,
+            node: raft_id(&n("node-1")),
+        };
+        let minted = crate::lease_group::propose(p1.raft(), request).await;
+        minted.unwrap().data.unwrap().epoch
+    }
+
+    /// The rules by themselves: off until armed; the barrier refuses everything; once
+    /// it is lifted the floor refuses what is below a group's epoch and nothing else.
+    #[test]
+    fn admission_is_off_until_armed_then_bars_and_then_floors() {
+        let admission = Admission::default();
+        assert!(admission.admits(7, 0), "not armed: as before");
+        admission.arm(|group| if group == 7 { 5 } else { 0 }, true);
+        assert!(admission.barred());
+        assert!(!admission.admits(7, 9) && !admission.admits(8, 9));
+        admission.lift();
+        assert!(!admission.admits(7, 4), "below the group's epoch");
+        assert!(admission.admits(7, 5) && admission.admits(7, 6));
+        assert!(
+            admission.admits(8, 0),
+            "a group without a lease has no floor"
+        );
+        assert_eq!(admission.refused(), (1, 2));
+        // Armed once: a second call changes nothing.
+        admission.arm(|_| 99, true);
+        assert!(admission.admits(7, 5) && !admission.barred());
+    }
+
+    /// ADR 0094 D5, the floor. A copy refuses a write below the epoch its own node's
+    /// lease state has for the group, although its fence for the group says nothing:
+    /// it has taken no write for it, as a copy that lost its store has not. Without
+    /// the floor a deposed owner that still reaches such a copy has its write taken,
+    /// and counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group() {
+        let p1 = node("node-1").await;
+        let p2 = guarded_node("node-2").await;
+        link(&p1, &p2);
+        found(&p1).await;
+        // The barrier lifts before the group has a lease, so its fence is filled at 0.
+        until("node-2 never opened", || !p2.admission().barred()).await;
+
+        // The lease is minted five times. It stands at 5, and node-2 knows.
+        let mut epoch = 0;
+        for _ in 0..5 {
+            epoch = mint(&p1).await;
+        }
+        assert_eq!(epoch, 5);
+        let leases = p2.lease_store.clone().unwrap();
+        until("node-2 never applied the lease", || {
+            leases.current_lease(3).is_some_and(|l| l.epoch == 5)
+        })
+        .await;
+
+        let op = append_in(3);
+        let fence = |plane: &DurablePlane| {
+            let copies = plane.replicas.lock().unwrap();
+            copies.fence_for_key(crate::cluster_log::op_key(&op))
+        };
+        assert_eq!(fence(&p2), 0, "the fence must not be what refuses");
+        let to = n("node-2");
+        assert!(
+            !p1.transport().deliver(&to, 4, &op).await,
+            "a write below the lease's epoch was taken"
+        );
+        assert_eq!(p2.admission().refused(), (1, 0));
+        assert_eq!(fence(&p2), 0, "a refused write raises no fence");
+        assert!(p1.transport().deliver(&to, 5, &op).await);
+        // A group without a lease has no floor.
+        assert!(p1.transport().deliver(&to, 1, &append_in(4)).await);
+
+        p1.raft().shutdown().await.unwrap();
+        p2.raft().shutdown().await.unwrap();
+    }
+
+    /// ADR 0094 D5, the barrier. A store that comes up without a fence for every
+    /// group takes nothing until its node's lease state is current; then it holds a
+    /// fence for every group and takes writes. Such a store has lost what it had
+    /// promised to refuse, and its floor is as old as its lease state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_store_without_its_fences_takes_nothing_until_its_lease_state_is_current() {
+        let p1 = node("node-1").await;
+        let p2 = guarded_node("node-2").await;
+        link(&p1, &p2);
+        let (op, to) = (append_in(3), n("node-2"));
+
+        // No lease group yet: nothing node-2 could have caught up on.
+        assert!(p2.admission().barred());
+        assert!(
+            !p1.transport().deliver(&to, 1, &op).await,
+            "a store without its fences took a write"
+        );
+        assert_eq!(p2.admission().refused(), (0, 1));
+        // Its own writes go through the same writers and are refused the same.
+        let (reply, stored) = tokio::sync::oneshot::channel();
+        let own = (
+            1,
+            op.clone(),
+            crate::cluster_log::WriteReply::Oneshot(reply),
+        );
+        p2.writer_for_key(crate::cluster_log::op_key(&op))
+            .send(own)
+            .unwrap();
+        assert!(!stored.await.unwrap(), "a barred node took its own write");
+        assert_eq!(p2.admission().refused(), (0, 2));
+
+        found(&p1).await;
+        let epoch = mint(&p1).await;
+        until("node-2 never opened", || !p2.admission().barred()).await;
+        assert!(p2.replicas.lock().unwrap().holds_every_fence());
+        let leases = p2.lease_store.clone().unwrap();
+        until("node-2 never applied the lease", || {
+            leases.current_lease(3).is_some()
+        })
+        .await;
+        assert!(p1.transport().deliver(&to, epoch, &op).await);
+
+        p1.raft().shutdown().await.unwrap();
+        p2.raft().shutdown().await.unwrap();
+    }
+
+    /// What the lease store holds from before the start does not lift the barrier. A
+    /// node that starts over its lease store has an applied index at once, and it may
+    /// be far behind; what counts is a commit the leader reports to this process. With
+    /// its replica store lost and no leader to hear, the node stays barred.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restarted_node_that_hears_no_leader_stays_barred() {
+        // Its first life: node-2 follows node-1 and applies a lease.
+        let leases = LeaseStore::new();
+        let p1 = node("node-1").await;
+        let p2 = node_over("node-2", leases.clone()).await;
+        link(&p1, &p2);
+        found(&p1).await;
+        mint(&p1).await;
+        until("node-2 never applied the lease", || {
+            leases.current_lease(3).is_some()
+        })
+        .await;
+        p2.raft().shutdown().await.unwrap();
+        p1.raft().shutdown().await.unwrap();
+
+        // Its second: the same lease store, a new replica store, and node-1 is gone.
+        let again = node_over("node-2", leases.clone()).await;
+        again.guard_replica_writes();
+        assert!(leases.current_lease(3).is_some(), "the lease state is back");
+        assert!(again.admission().barred());
+        // SETTLE(no-leader-no-lift): nothing can end this wait early, because the test is
+        // that the barrier does NOT lift. A lift on the applied index the store came back
+        // with would happen within milliseconds of the start; half a second is far past it
+        // and well before the node's election timeout changes anything.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            again.admission().barred(),
+            "lifted on what the lease store held from before the start"
+        );
+        again.raft().shutdown().await.unwrap();
+    }
+
+    /// A node behind its barrier is not ready: its own writes are refused like any
+    /// other, so nothing durable can be promised there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_behind_its_barrier_is_not_ready() {
+        let solo = guarded_node("solo").await;
+        assert!(!solo.lease_group_ready());
+        solo.raft().initialize(members(&["solo"])).await.unwrap();
+        let request = LeaseRequest::Assign {
+            group: 3,
+            node: raft_id(&n("solo")),
+        };
+        crate::lease_group::propose(solo.raft(), request)
+            .await
+            .unwrap();
+        // It leads and holds a lease; what is left is the barrier, which a single
+        // node lifts on its own first commit.
+        until("the single node never opened", || {
+            !solo.admission().barred()
+        })
+        .await;
+        until("the single node never got ready", || {
+            solo.lease_group_ready()
+        })
+        .await;
+        // The same node, barred: everything else still holds.
+        let barred = DurablePlane {
+            admission: Arc::new(Admission::default()),
+            ..solo.clone()
+        };
+        barred.admission().arm(|_| 0, true);
+        assert!(!barred.lease_group_ready());
+        barred.admission().lift();
+        assert!(barred.lease_group_ready());
+        solo.raft().shutdown().await.unwrap();
     }
 
     /// `lease_group_ready` is the health endpoint's durable-readiness signal: false
