@@ -472,6 +472,17 @@ impl DurablePlane {
         &self.admission
     }
 
+    /// This node's own copies, for a look at them: what a test prints when its
+    /// oracle fails, so that the failure carries which node held what.
+    pub fn with_copies<R>(&self, look: impl FnOnce(&ReplicaState) -> R) -> R {
+        look(
+            &self
+                .replicas
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     /// Share the ADR 0073 scale-out ownership flag with this plane (see the field).
     #[must_use]
     pub fn with_ownership_domain_all(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {

@@ -631,11 +631,73 @@ impl Stress {
 
     fn fail(&self, what: &str) -> ! {
         panic!(
-            "seed {}: {what} (re-run with REPRO_SEED = Some({}))\nschedule trace:\n  {}",
+            "seed {}: {what} (re-run with REPRO_SEED = Some({}))\nschedule trace:\n  {}\n\
+             each subscriber's queue, as every node holds it:\n{}",
             self.seed,
             self.seed,
-            self.trace.join("\n  ")
+            self.trace.join("\n  "),
+            self.queues_as_held()
         );
+    }
+
+    /// Each subscriber's durable queue as every live node holds and places it: the
+    /// group's owner, lease epoch and replica set by that node's own view, and its
+    /// copy's entries with their tags. A failed oracle says a message is gone; this
+    /// says where the copies stood, which no rerun with logs is sure to show.
+    fn queues_as_held(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for sub in &self.subs {
+            let key = format!("q/{}", sub.id);
+            let group = mqtt_cluster::placement::group_of_key(&key);
+            let _ = writeln!(out, "  {key} (group {group}, topic {}):", sub.topic);
+            for (i, node) in self.nodes.iter().enumerate() {
+                let Some(plane) = node.plane.as_ref().filter(|_| self.alive[i]) else {
+                    let _ = writeln!(out, "    {}: down", node.node_id.0);
+                    continue;
+                };
+                let (owner, epoch, set) = {
+                    let p = node.placement.read().unwrap();
+                    (
+                        p.group_owner(group).0,
+                        p.session_lease_epoch(&sub.id),
+                        p.group_replica_set(group),
+                    )
+                };
+                let set: Vec<&str> = set.iter().map(|n| n.0.as_str()).collect();
+                let copy = plane.with_copies(|copies| {
+                    let entries: Vec<String> = copies
+                        .epoch_entries(&key)
+                        .iter()
+                        .map(|e| {
+                            let text = String::from_utf8_lossy(&e.record);
+                            let name = text
+                                .find("m-")
+                                .map(|at| text[at..].chars().take_while(char::is_ascii_graphic))
+                                .map(Iterator::collect::<String>)
+                                .unwrap_or_default();
+                            format!("{}@{}.{} {name}", e.offset, e.epoch, e.seq)
+                        })
+                        .collect();
+                    format!(
+                        "low-water {}, fence {}, gap-free {}, stamped for {:?}, entries [{}]",
+                        copies.watermark(&key),
+                        copies.fence_for_key(&key),
+                        copies.complete(&key),
+                        copies
+                            .caught_up_set(group)
+                            .map(|s| s.iter().map(|n| n.0.clone()).collect::<Vec<_>>()),
+                        entries.join(", ")
+                    )
+                });
+                let _ = writeln!(
+                    out,
+                    "    {}: sees owner {owner} at epoch {epoch:?}, set {set:?}; holds {copy}",
+                    node.node_id.0
+                );
+            }
+        }
+        out
     }
 
     fn fail_violations(&self, what: &str, violations: &[Violation]) {
@@ -1412,6 +1474,21 @@ async fn run_schedule(seed: u64) {
 
         let topic = stress.subs[i].topic.clone();
         let owed = stress.acked.get(&topic).cloned().unwrap_or_default();
+        // The quiesce does not wait for the lease moves a join sets off. A broker that
+        // finds at the replay that the session's group has moved to another node closes
+        // the connection, so that the client reconnects and is sent its queue there.
+        // The subscriber does what a client does, for as long as it is closed on.
+        let settled = Instant::now() + Duration::from_secs(30);
+        while stress.subs[i].conn.is_none()
+            && !owed.iter().all(|p| stress.subs[i].received.contains(p))
+        {
+            if Instant::now() >= settled {
+                break;
+            }
+            stress.bring_subscriber_online(i, true).await;
+            stress.drain_subscriber(i).await;
+            stress.drain_subscriber(i).await;
+        }
         let missing: Vec<String> = owed
             .iter()
             .filter(|p| !stress.subs[i].received.contains(*p))
