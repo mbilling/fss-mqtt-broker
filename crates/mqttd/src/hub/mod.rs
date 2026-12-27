@@ -41,7 +41,7 @@ use crate::backpressure::{
 use bytes::Bytes;
 use mqtt_cluster::durable_plane::DurablePlane;
 use mqtt_cluster::peer::{
-    ForwardVerdict, PeerMessage, RetainedWireEntry, PROTO_FORWARD_REACHED,
+    ForwardVerdict, PeerMessage, RetainedWireEntry, CLEAR_NOT_KEPT, PROTO_FORWARD_REACHED,
     PROTO_INCOMPLETE_INTEREST,
 };
 use mqtt_cluster::placement::Placement;
@@ -179,6 +179,14 @@ const REHOME_CLOSES_PER_TICK: usize = 32;
 /// issue #92: a transient loss must not become a permanent divergence.
 const RETAINED_ANTIENTROPY_EVERY: u32 = 30;
 
+/// How many clears a node keeps however long ago everybody agreed on them (ADR 0037 §4).
+///
+/// Agreement says that whoever is here has let go of what a clear took away. A member that
+/// is away has not, and the roster forgets it soon after it is gone; only the clear itself
+/// can refuse the old value when it returns. How long a member can be away therefore
+/// depends on how many topics are cleared meanwhile, not on time.
+const RETAINED_CLEARS_KEPT: usize = 4096;
+
 /// How many discharged clears one reap job removes the records of. A tick starts at most
 /// one, so this is also the rate: far above the rate at which one owner commits clears,
 /// which go one at a time.
@@ -191,6 +199,15 @@ const RETAINED_REAPS_AT_ONCE: usize = 16;
 /// the log's word on every topic it holds no token of.
 const RETAINED_READS_AT_ONCE: usize = 32;
 
+/// For how many sweep ticks a member has to be known to run a release from before
+/// [`PROTO_RETAINED_FLOORS`](mqtt_cluster::peer::PROTO_RETAINED_FLOORS) before clears are
+/// held as that release holds them. A node that was away and comes back upgraded is known
+/// by its old release until the first handshake, and the clears made meanwhile are the ones
+/// it needs. (One that is back before a tick has seen it gone counts all the while.) Such a
+/// release removes no clear before it is one [`RETAINED_ANTIENTROPY_EVERY`] old; those that
+/// it tells this node of can be that old, and count from the start.
+const OLDER_MEMBER_TICKS: u32 = 10;
+
 /// A clear this node holds the token of, waiting to be discharged (issue #229).
 #[derive(Debug, Clone, Copy)]
 struct HeldClear {
@@ -199,9 +216,43 @@ struct HeldClear {
     /// Its place among the clears held and the digest matches seen
     /// ([`Hub::next_retained_event`]).
     event: u64,
+    /// How this node learnt of it.
+    heard: Heard,
+    /// Held as 1.3.0 holds a clear, until everybody has agreed on it, and not one of those
+    /// that are kept. So is every clear held while a member runs such a release, for as
+    /// long as it is held, and whoever hears of it from this node is told. The owner may
+    /// have removed its record already and started the topic over at offset 1: where the
+    /// clear was kept, what is retained next would be refused for good.
+    passing: bool,
     /// How often its removal has failed. Those that did go last, so that one which cannot
     /// be removed does not keep back the ones that can.
     failed: u32,
+}
+
+impl HeldClear {
+    /// Its age among the clears held, the oldest first: the order they are let go of in.
+    ///
+    /// The clears heard of [`Later`](Heard::Later) come before all others, and of those
+    /// the last one heard of comes first. Nodes do not hold quite the same clears, and at
+    /// every digest that differs they tell each other theirs. If those counted as new, two
+    /// nodes would push out the clears they saw committed with ones they had let go of.
+    fn age(&self) -> (Heard, u64) {
+        match self.heard {
+            Heard::Later => (self.heard, u64::MAX - self.event),
+            Heard::AsNews => (self.heard, self.event),
+        }
+    }
+}
+
+/// How a node learnt of a clear. It says how old the clear can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Heard {
+    /// From the log or from a peer's snapshot, for a topic this node knew nothing of. It
+    /// may have held this very clear before and let go of it.
+    Later,
+    /// When it was committed, or later but in place of a value or an older clear that this
+    /// node still held.
+    AsNews,
 }
 
 /// For how many sweep ticks after boot the purge of retained `$SYS/` leftovers (ADR 0084)
@@ -3170,8 +3221,8 @@ pub struct Hub {
     retained_digest_matched: FastMap<NodeId, u64>,
     /// Per tombstoned topic, when this node came to hold the clear (issue #229).
     /// Present exactly while the fence is a tombstone (a re-set value discharges the
-    /// entry); the reap discharges it once every roster member's digest has matched
-    /// since.
+    /// entry). Of those beyond [`retained_clears_kept`](Self::retained_clears_kept) the
+    /// reap lets go of the oldest, once every roster member's digest has matched since.
     retained_clears: HashMap<String, HeldClear>,
     /// Topics whose value or clear came from a peer's snapshot while the durable log could
     /// not be read here. The token is held, so that it fences what is older; but the log
@@ -3181,6 +3232,11 @@ pub struct Hub {
     /// Clears whose records this owner is about to remove, with the tokens they are
     /// held at; the next free commit slot takes them.
     retained_reap_due: Vec<(String, (u64, u64))>,
+    /// [`RETAINED_CLEARS_KEPT`], which a test sets lower.
+    retained_clears_kept: usize,
+    /// For how many sweep ticks in a row a member has been known to run a release that
+    /// keeps no clears ([`OLDER_MEMBER_TICKS`]).
+    retained_older_member: u32,
     /// Sweep ticks left before another reap is tried, after one that failed.
     retained_reap_backoff: u32,
     /// Whether any retained value currently held MIGHT carry an expiry deadline
@@ -3944,6 +4000,8 @@ impl Hub {
                 retained_digest_matched: HashMap::default(),
                 retained_clears: HashMap::default(),
                 retained_reap_due: Vec::new(),
+                retained_clears_kept: RETAINED_CLEARS_KEPT,
+                retained_older_member: 0,
                 retained_reap_backoff: 0,
                 retained_unconfirmed: HashSet::default(),
                 retained_may_expire: false,
@@ -8164,6 +8222,9 @@ impl Hub {
         if self.peer_face() && (self.retained_may_expire || self.retained_may_expire_elsewhere()) {
             self.reap_expired_retained().await;
         }
+        if self.peer_face() && self.durable_retained.is_some() {
+            self.look_for_older_member();
+        }
         if !self.retained_clears.is_empty() {
             self.reap_discharged_tombstones();
         }
@@ -9526,9 +9587,10 @@ impl Hub {
                 // condition from merely under-replicated. Read from the same guard.
                 let health = p.replication_health();
                 m.set_replication_health(health.desired, health.min_actual, p.min_replicas());
-                // Held retained tombstones (issue #229): growth here means a
-                // chronically absent roster member or chronic divergence — both
-                // alert-worthy on their own.
+                // Held retained tombstones (issue #229): up to `RETAINED_CLEARS_KEPT` is
+                // normal. Growth beyond means a member that is connected but not in the
+                // lease group, one that does not converge or one that does not confirm the
+                // removal, all alert-worthy on their own.
                 m.set_retained_tombstones(
                     self.node_gauge(G::RetainedTombstones, self.retained_clears.len()),
                 );
@@ -11380,6 +11442,7 @@ mod tests {
     mod read_back;
     mod remote_group_index;
     mod replay_dup;
+    mod retained_kept;
     mod retained_reap;
     mod retained_return;
     mod retained_warm;
@@ -18453,6 +18516,8 @@ mod tests {
         ));
         hub.attach_durable_retained(handle.clone());
         hub.attach_clock(Arc::new(clock.clone()));
+        // The tests on this hub ask when a clear may go, not how many are kept.
+        hub.retained_clears_kept = 0;
         tokio::spawn(hub.run());
         (tx, handle, clock, placement)
     }

@@ -1659,7 +1659,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 ## `crates/mqttd-operator/src/main.rs` — 0 test(s)
 
 
-## `crates/mqttd/src/lib.rs` — 1103 test(s)
+## `crates/mqttd/src/lib.rs` — 1122 test(s)
 
 - `admin::cli::tests::a_page_of_keys_is_a_table_of_type_size_and_expiry`
 - `admin::cli::tests::a_refusal_shows_what_it_carries`
@@ -2310,6 +2310,22 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::retain_as_published_preserves_the_retain_flag_only_for_rap_subscribers`
 - `hub::tests::retain_handling_controls_the_replay_at_subscribe`
 - `hub::tests::retained_digest_is_offered_and_a_request_pulls_the_snapshot`
+- `hub::tests::retained_kept::a_clear_from_the_time_of_an_older_member_goes_when_that_member_has_gone`
+- `hub::tests::retained_kept::a_clear_heard_of_from_an_older_member_is_not_kept`
+- `hub::tests::retained_kept::a_clear_heard_of_later_goes_before_one_seen_committed`
+- `hub::tests::retained_kept::a_clear_read_from_the_log_goes_before_one_seen_committed`
+- `hub::tests::retained_kept::a_clear_that_is_not_kept_is_not_kept_by_those_who_hear_of_it`
+- `hub::tests::retained_kept::a_clear_waits_for_the_roster_to_forget_an_older_member_that_has_gone`
+- `hub::tests::retained_kept::a_cleared_topic_stays_cleared_however_long_a_node_was_away`
+- `hub::tests::retained_kept::a_full_node_takes_a_peers_clear_only_for_a_value_it_holds`
+- `hub::tests::retained_kept::a_member_that_only_gossip_knows_holds_the_clears_up_to_the_limit`
+- `hub::tests::retained_kept::a_node_that_is_not_on_the_roster_yet_holds_the_clears_up_to_a_limit`
+- `hub::tests::retained_kept::a_node_that_keeps_no_clears_takes_every_one`
+- `hub::tests::retained_kept::a_node_that_returns_upgraded_does_not_cost_the_clears`
+- `hub::tests::retained_kept::an_older_member_counts_while_gossip_knows_it`
+- `hub::tests::retained_kept::an_older_owners_clears_go_when_the_roster_has_agreed`
+- `hub::tests::retained_kept::no_clear_is_kept_while_a_member_is_known_to_run_an_older_release`
+- `hub::tests::retained_kept::only_the_oldest_clears_beyond_the_number_kept_go`
 - `hub::tests::retained_reap::a_clear_goes_for_good_only_where_every_member_knows_the_floors`
 - `hub::tests::retained_reap::a_digest_that_differs_takes_back_an_earlier_match`
 - `hub::tests::retained_reap::a_due_clear_does_not_delete_a_value_the_cache_could_not_take`
@@ -2322,11 +2338,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `hub::tests::retained_reap::clears_that_cannot_be_removed_do_not_hold_up_the_others`
 - `hub::tests::retained_reap::no_commit_starts_while_a_removal_is_out`
 - `hub::tests::retained_return::a_held_clear_refuses_an_untokened_value`
+- `hub::tests::retained_return::a_node_with_nothing_retained_still_offers_its_digest`
+- `hub::tests::retained_return::a_second_offer_yields_to_the_log_as_soon_as_it_is_readable`
 - `hub::tests::retained_return::a_tokened_value_yields_to_the_clear_in_the_log_once_it_is_readable`
 - `hub::tests::retained_return::an_untokened_value_yields_to_the_clear_in_the_log_once_it_is_readable`
 - `hub::tests::retained_snapshot_does_not_overwrite_existing`
 - `hub::tests::retained_sys_leftovers_are_purged_at_boot`
 - `hub::tests::retained_warm::a_clear_is_written_to_the_cache_only_if_the_cache_has_the_topic`
+- `hub::tests::retained_warm::a_new_subscriber_is_told_only_of_a_clear_that_changes_what_it_was_given`
 - `hub::tests::retained_warm::a_restarted_node_reads_the_log_for_many_topics_at_once`
 - `hub::tests::retained_warm::a_snapshot_is_held_against_the_log_for_many_topics_at_once`
 - `hub::tests::scaling_locality::a_fractional_bias_delivers_the_exact_specified_local_schedule`
@@ -3311,9 +3330,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `wildcard_subscription_receives_all_matching_retained_messages`
 - `zero_length_retained_publish_clears_retained_message`
 
-## `crates/mqttd/tests/retained_return_proc.rs` — 1 test(s)
+## `crates/mqttd/tests/retained_return_proc.rs` — 4 test(s)
 
-- `a_value_retained_after_the_clear_outlives_the_return_of_an_absent_node` — `#[ignore]`d
+- `a_cleared_value_stays_gone_when_the_others_restarted_first` — `#[ignore]`d
+- `a_frozen_node_does_not_bring_a_cleared_value_back` — `#[ignore]`d
+- `a_killed_node_does_not_bring_a_cleared_value_back` — `#[ignore]`d
+- `a_value_retained_after_its_clear_was_let_go_of_outlives_the_return` — `#[ignore]`d
 
 ## `crates/mqttd/tests/roll_cost.rs` — 1 test(s)
 

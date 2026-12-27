@@ -126,6 +126,37 @@ async fn a_restarted_node_reads_the_log_for_many_topics_at_once() {
     assert!((2..=super::super::RETAINED_READS_AT_ONCE).contains(&most));
 }
 
+/// A client that has just subscribed is sent what reached the cache right after it did.
+/// The clears a node reads back from the log are old, and not among that. One that takes a
+/// value away which this client was given is.
+#[tokio::test(start_paused = true)]
+async fn a_new_subscriber_is_told_only_of_a_clear_that_changes_what_it_was_given() {
+    let remote = Remote::with_values(b"v").await;
+    for n in 0..TOPICS {
+        remote.log.clear(&format!("warm/{n}")).await.unwrap();
+    }
+    let cache = FailingRetainedStore::new();
+    let given = Message::new(
+        "warm/2".into(),
+        Bytes::from_static(b"v"),
+        QoS::AtMostOnce,
+        true,
+    );
+    mqtt_storage::RetainedStore::set(&cache, &given)
+        .await
+        .unwrap();
+    let tx = remote.start(&cache);
+    let (mut client, _) = attach(&tx, "new", 1, true).await;
+    subscribe(&tx, "new", "warm/#");
+    first_snapshot(&tx).await;
+    let mut told = Vec::new();
+    while let Some(Packet::Publish(p)) = recv_packet(&mut client).await {
+        told.push((p.topic, p.payload.to_vec()));
+    }
+    let of = |payload: &[u8]| ("warm/2".to_string(), payload.to_vec());
+    assert_eq!(told, [of(b"v"), of(b"")]);
+}
+
 /// The same for a snapshot that arrives before this node has read anything: each entry
 /// is held against the log, and the older ones are refused.
 #[tokio::test(start_paused = true)]

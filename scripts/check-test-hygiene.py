@@ -2367,13 +2367,25 @@ IGNORE_ALLOWLIST: dict[str, tuple[str, str | None]] = {
         "nightly",
     ),
     "crates/mqttd/tests/cluster_upgrade.rs::cleared_topics_can_be_retained_again_at_every_stage_of_a_roll": (
-        "builds the previous-release binary and waits out four retained digest rounds "
+        "builds the previous-release binary and waits out several retained digest rounds "
         "(minutes); it rides the same nightly --ignored invocation as the roll",
         "nightly",
     ),
-    "crates/mqttd/tests/retained_return_proc.rs::a_value_retained_after_the_clear_outlives_the_return_of_an_absent_node": (
-        "waits, at the shipped timings, for a killed node to leave the lease group and for "
-        "several retained digest rounds: about seven minutes",
+    "crates/mqttd/tests/retained_return_proc.rs::a_killed_node_does_not_bring_a_cleared_value_back": (
+        "waits, at the shipped timings, for an absent node to leave the lease group and for "
+        "several retained digest rounds: about six minutes",
+        "nightly",
+    ),
+    "crates/mqttd/tests/retained_return_proc.rs::a_frozen_node_does_not_bring_a_cleared_value_back": (
+        "as the one above, with the node stopped instead of killed",
+        "nightly",
+    ),
+    "crates/mqttd/tests/retained_return_proc.rs::a_cleared_value_stays_gone_when_the_others_restarted_first": (
+        "as the one above, with every other node restarted before the return",
+        "nightly",
+    ),
+    "crates/mqttd/tests/retained_return_proc.rs::a_value_retained_after_its_clear_was_let_go_of_outlives_the_return": (
+        "as the one above, and it commits over 4,096 clears one at a time",
         "nightly",
     ),
     "crates/mqttd/tests/cluster_upgrade.rs::a_rolled_back_binary_reads_a_newer_config_under_warn": (

@@ -108,7 +108,7 @@ pub(super) fn remote_update(
 }
 
 /// One entry of the returning node's snapshot.
-fn returning_node_offers(tx: &HubTx, topic: &str, payload: &[u8], token: (u64, u64)) {
+pub(super) fn returning_node_offers(tx: &HubTx, topic: &str, payload: &[u8], token: (u64, u64)) {
     tx.send(HubCommand::RemoteRetainedSnapshot {
         node: NodeId("back".into()),
         messages: vec![RetainedWireEntry {
@@ -128,17 +128,25 @@ pub(super) async fn exported(tx: &HubTx, topic: &str) -> Option<(Vec<u8>, (u64, 
     let link = LINKS.fetch_add(1, Ordering::SeqCst);
     let name = format!("reader-{link}");
     let mut peer = connect_peer(tx, &name, link);
-    tx.send(HubCommand::RemoteRetainedRequest { node: NodeId(name) })
+    let node = NodeId(name);
+    tx.send(HubCommand::RemoteRetainedRequest { node: node.clone() })
         .unwrap();
+    let mut said = None;
     while let Some(frame) = recv_peer(&mut peer).await {
         if let PeerMessage::RetainedSnapshot { messages } = frame {
-            return messages
+            said = messages
                 .into_iter()
                 .find(|e| e.topic == topic)
                 .map(|e| (e.payload, (e.epoch, e.offset)));
+            break;
         }
     }
-    None
+    tx.send(HubCommand::PeerDisconnected {
+        node,
+        conn_id: link,
+    })
+    .unwrap();
+    said
 }
 
 /// A node that holds a clear refuses an untokened value for that topic, also where it
@@ -218,4 +226,46 @@ async fn an_untokened_value_yields_to_the_clear_in_the_log_once_it_is_readable()
         "the log's clear replaces the untokened value"
     );
     assert_eq!(retained_replay(&tx, "after", "back/t").await, None);
+}
+
+/// The log has the last word also on a second offer. The first one was taken while the log
+/// could not be read; the next, higher one used to be held against the first alone, and
+/// from then on counted as settled.
+#[tokio::test]
+async fn a_second_offer_yields_to_the_log_as_soon_as_it_is_readable() {
+    let durable = OwnedElsewhere::new();
+    let mut offers = Vec::new();
+    for value in [b"old".as_slice(), b"newer"] {
+        let none = AppProps::default();
+        let token = durable.log.set("back/t", value, 0, &none, None).await;
+        offers.push((value, token.unwrap()));
+    }
+    let clear = durable.log.clear("back/t").await.unwrap();
+    let tx = start_over(durable.clone());
+
+    let (value, token) = offers[0];
+    returning_node_offers(&tx, "back/t", value, token);
+    assert_eq!(
+        retained_replay(&tx, "before", "back/t").await.as_deref(),
+        Some(value)
+    );
+    durable.readable.store(true, Ordering::SeqCst);
+    let (value, token) = offers[1];
+    returning_node_offers(&tx, "back/t", value, token);
+    assert_eq!(retained_replay(&tx, "after", "back/t").await, None);
+    assert_eq!(exported(&tx, "back/t").await, Some((Vec::new(), clear)));
+}
+
+/// A node with nothing retained says so. The others need its word before they let go of a
+/// clear, and it used to fall silent when it had let go of its last one before them.
+#[tokio::test(start_paused = true)]
+async fn a_node_with_nothing_retained_still_offers_its_digest() {
+    let tx = start_over(OwnedElsewhere::new());
+    let mut peer = connect_peer(&tx, "n", 1);
+    for _ in 0..2 {
+        // SETTLE(retained-empty-digest): virtual time (`start_paused`). One period, after
+        // which the node has to have spoken again without being asked.
+        tokio::time::sleep(super::super::SESSION_SWEEP_INTERVAL * 31).await;
+        assert_eq!(latest_digest(&mut peer).await.0, 0);
+    }
 }

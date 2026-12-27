@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// A durable keyspace whose answers can be held back, whose removals can be made to
 /// fail, and which notices a commit made while a removal is out.
 #[derive(Debug)]
-struct Keyspace {
-    log: TestDurableRetained,
+pub(super) struct Keyspace {
+    pub(super) log: TestDurableRetained,
     /// While closed, a `set` that has committed does not answer yet, and nor does a
     /// `reap` that has removed the record.
     answers: tokio::sync::watch::Receiver<bool>,
@@ -21,7 +21,7 @@ struct Keyspace {
     reaps_fail: AtomicBool,
     reaps: AtomicUsize,
     /// How many of the reaps were for good.
-    for_good: AtomicUsize,
+    pub(super) for_good: AtomicUsize,
 }
 
 /// A clear of a topic that starts with this can never be removed.
@@ -78,16 +78,23 @@ impl DurableRetained for Keyspace {
 }
 
 /// A node that owns every topic, over a [`Keyspace`], on a clock the test moves.
-struct Node {
-    tx: HubTx,
-    keyspace: Arc<Keyspace>,
+pub(super) struct Node {
+    pub(super) tx: HubTx,
+    pub(super) placement: Arc<RwLock<Placement>>,
+    pub(super) keyspace: Arc<Keyspace>,
     clock: TestClock,
     answers: tokio::sync::watch::Sender<bool>,
     cache: FailingRetainedStore,
 }
 
 impl Node {
+    /// One that keeps no clear longer than it has to.
     fn start(roster: &[&str]) -> Self {
+        Self::keeping(roster, 0)
+    }
+
+    /// One that keeps the newest `clears`.
+    pub(super) fn keeping(roster: &[&str], clears: usize) -> Self {
         let clock = TestClock::new(1_000_000);
         let local = NodeId("hub-test".into());
         let placement = Arc::new(RwLock::new(Placement::new(local.clone(), DEFAULT_REPLICAS)));
@@ -107,8 +114,9 @@ impl Node {
         let (mut hub, tx) = Hub::with_config_and_placement(
             local,
             Arc::new(MemorySessionStore::new()),
-            Some(placement),
+            Some(placement.clone()),
         );
+        hub.retained_clears_kept = clears;
         let cache = FailingRetainedStore::new();
         hub.attach_retained_store(Arc::new(cache.clone()));
         hub.attach_durable_retained(keyspace.clone());
@@ -116,6 +124,7 @@ impl Node {
         tokio::spawn(hub.run());
         Self {
             tx,
+            placement,
             keyspace,
             clock,
             answers,
@@ -124,12 +133,12 @@ impl Node {
     }
 
     /// Retain `payload` on `topic`; an empty one clears it.
-    fn retain(&self, topic: &str, payload: &'static [u8]) {
+    pub(super) fn retain(&self, topic: &str, payload: &'static [u8]) {
         publish_retained_with_expiry(&self.tx, topic, payload, None);
     }
 
     /// Let `ticks` sweep ticks and as many seconds pass.
-    async fn pass(&self, ticks: u32) {
+    pub(super) async fn pass(&self, ticks: u32) {
         for _ in 0..ticks {
             self.clock.advance(1);
             // SETTLE(retained-reap-ticks): virtual time (`start_paused`). The number of
@@ -154,7 +163,7 @@ impl Node {
 
     /// Peer `n` says how many topics it holds: none, as this node after a clear, or one
     /// that this node does not know.
-    fn n_holds(&self, topics: u64) {
+    pub(super) fn n_holds(&self, topics: u64) {
         self.tx
             .send(HubCommand::RemoteRetainedDigest {
                 node: NodeId("n".into()),
@@ -165,7 +174,7 @@ impl Node {
             .unwrap();
     }
 
-    async fn record(&self, topic: &str) -> Option<RetainedEntry> {
+    pub(super) async fn record(&self, topic: &str) -> Option<RetainedEntry> {
         self.keyspace.log.get(topic).await.unwrap()
     }
 }

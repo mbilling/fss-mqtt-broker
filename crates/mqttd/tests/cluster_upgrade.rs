@@ -230,14 +230,28 @@ async fn a_rolling_upgrade_and_rollback_lose_no_acked_fact() {
     }
 }
 
-/// Clear every topic, wait until each node has let go of the clears, and retain `value`
-/// on them again: where a topic's offsets went on from is what the two releases differ in.
+/// Clear every topic, let the clears go, and retain `value` on them again.
 async fn clear_let_go_and_retain(proc: &mut proc_common::Proc, topics: &[String], value: &str) {
+    clear(proc, topics).await;
+    let_go_and_retain(proc, topics, value).await;
+}
+
+async fn clear(proc: &mut proc_common::Proc, topics: &[String]) {
     proc.quiesce().await;
-    let (from, via) = (proc.nodes[0].client_addr, proc.nodes[2].client_addr);
     for topic in topics {
-        retain_acked(from, topic, b"").await;
+        retain_acked(proc.nodes[0].client_addr, topic, b"").await;
     }
+}
+
+/// Wait until each node has let go of the clears, as it does while one node is on the
+/// baseline, and retain `value` on the topics: where a topic's offsets go on from then is
+/// what the two releases differ in.
+async fn let_go_and_retain(proc: &mut proc_common::Proc, topics: &[String], value: &str) {
+    proc.quiesce().await;
+    let via = proc.nodes[2].client_addr;
+    // SETTLE(roll-clears-counted): the gauge is refreshed once a second. Read at once it can
+    // still say that no clear is held, from before they were made.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     // A clear is held for one digest round of 30 s at the least; four rounds and the
     // removal itself are ample.
     let deadline = std::time::Instant::now() + Duration::from_mins(3);
@@ -311,12 +325,27 @@ async fn cleared_topics_can_be_retained_again_at_every_stage_of_a_roll() {
     proc.quiesce().await;
     serves(&mut proc, &topics, "two on HEAD").await;
 
+    // With every node on HEAD the clears stay, until one goes back to the baseline.
+    // SETTLE(roll-last-handshake): each node knows the last one by its old release until
+    // their first handshake, and a clear made before that is not kept. The gauge of links is
+    // refreshed once a second and can still show the link from before the restart.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    clear(&mut proc, &topics).await;
+    // SETTLE(roll-clears-kept): that nobody lets go of the clears is an absence. Two digest
+    // rounds are longer than a clear is held where it is not kept.
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    for node in &proc.nodes {
+        let clears = node.metric("mqttd_retained_tombstones").await;
+        assert_eq!(clears, Some(topics.len() as u64), "{} keeps them", node.id);
+    }
     roll(&mut proc, 0, &baseline, "baseline").await;
-    clear_let_go_and_retain(&mut proc, &topics, "one back on the baseline").await;
+    let_go_and_retain(&mut proc, &topics, "one back on the baseline").await;
+    // And clears that this node, on the baseline now, has seen made.
+    clear_let_go_and_retain(&mut proc, &topics, "with one on the baseline").await;
     roll(&mut proc, 1, &baseline, "baseline").await;
     roll(&mut proc, 2, &baseline, "baseline").await;
     proc.quiesce().await;
-    serves(&mut proc, &topics, "one back on the baseline").await;
+    serves(&mut proc, &topics, "with one on the baseline").await;
     clear_let_go_and_retain(&mut proc, &topics, "all back on the baseline").await;
     for node in &mut proc.nodes {
         node.kill().await;

@@ -277,11 +277,22 @@ impl Hub {
     /// The digest is computed once and fanned out, so the cost is one retained scan
     /// per period regardless of peer count — the same scan a link-up already pays.
     /// Peers already in sync compare equal and transfer nothing back.
+    ///
+    /// Under durable retained a node with nothing retained says that too: the others wait
+    /// for its word before they let go of a clear, and it can be done with its own before
+    /// they are.
     pub(super) async fn broadcast_retained_digest(&self) {
         if self.peers.is_empty() {
             return;
         }
-        let Some((count, hash, value_hash)) = self.local_retained_digest().await else {
+        let digest = match self.local_retained_digest().await {
+            None if self.durable_retained.is_some() => match self.retained.count().await {
+                Ok(0) => Some(retained_digest(std::iter::empty())),
+                _ => None,
+            },
+            digest => digest,
+        };
+        let Some((count, hash, value_hash)) = digest else {
             return;
         };
         for peer in self.peers.values() {
@@ -394,9 +405,9 @@ impl Hub {
                         self.adopt_retained_record(&m.topic, &authority).await;
                         RetainedWireEntry {
                             props: authority.props,
+                            qos: self.not_kept(&m.topic).unwrap_or(authority.qos),
                             topic: m.topic,
                             payload: authority.payload,
-                            qos: authority.qos,
                             epoch: authority.epoch,
                             offset: authority.offset,
                             expires_at: authority.expires_at,
@@ -427,6 +438,7 @@ impl Hub {
             .filter(|(topic, _)| !cached.contains(topic.as_str()))
             .map(|(topic, (epoch, offset))| RetainedWireEntry {
                 topic: topic.clone(),
+                qos: self.not_kept(topic).unwrap_or(0),
                 epoch: *epoch,
                 offset: *offset,
                 ..Default::default()
@@ -439,6 +451,25 @@ impl Hub {
         for messages in chunk_retained(entries.into_iter()) {
             let _ = peer_tx.send(PeerMessage::RetainedSnapshot { messages });
         }
+    }
+
+    /// The topics this node retains a value on, each with the id of its value.
+    async fn held_value_ids(&self) -> Result<HashMap<String, u64>, StorageError> {
+        let all = self.retained.all().await?.into_iter();
+        Ok(all
+            .map(|m| {
+                let props = AppProps::from(&m.app).encode();
+                let id = retained_value_id(&m.topic, m.payload.as_ref(), m.qos as u8, &props);
+                (m.topic, id)
+            })
+            .collect())
+    }
+
+    /// What a snapshot says of a clear held here that is only
+    /// [`passing`](HeldClear::passing), for whoever gets it to hold it like that too.
+    fn not_kept(&self, topic: &str) -> Option<u8> {
+        let passing = self.retained_clears.get(topic).is_some_and(|c| c.passing);
+        passing.then_some(CLEAR_NOT_KEPT)
     }
 
     /// Apply a peer's retained snapshot.
@@ -473,22 +504,12 @@ impl Hub {
         node: &NodeId,
         messages: Vec<RetainedWireEntry>,
     ) {
-        let have: HashMap<String, u64> = match self.retained.all().await {
-            Ok(all) => all
-                .into_iter()
-                .map(|m| {
-                    let id = retained_value_id(
-                        &m.topic,
-                        m.payload.as_ref(),
-                        m.qos as u8,
-                        &AppProps::from(&m.app).encode(),
-                    );
-                    (m.topic, id)
-                })
-                .collect(),
-            Err(_) => return,
+        let Ok(have) = self.held_value_ids().await else {
+            return;
         };
         let durable = self.durable_retained.is_some();
+        // A release that keeps no clears does not say so of those it sends.
+        let keeps_none = self.lets_go_of_all_clears(node);
         let log = self
             .read_unheld_from_authority(messages.iter().map(|e| e.topic.as_str()))
             .await;
@@ -564,11 +585,17 @@ impl Hub {
             };
             let topic_key = message.topic.clone();
             self.retained_may_expire |= message.expires_at.is_some();
-            let tombstone = message.payload.is_empty();
+            let clear = message
+                .payload
+                .is_empty()
+                .then(|| self.heard_now(&topic_key, held_value.is_some()));
             if self.cache_retained(&message).await.is_ok() {
                 if let Some(token) = pending_token {
                     let unread = matches!(log.get(&topic_key), Some(OnLog::Unreadable));
-                    self.hold_retained_token(topic_key.clone(), token, tombstone);
+                    self.hold_retained_token(topic_key.clone(), token, clear);
+                    if let Some(clear) = self.retained_clears.get_mut(&topic_key) {
+                        clear.passing |= keeps_none || qos == CLEAR_NOT_KEPT;
+                    }
                     if unread {
                         self.retained_unconfirmed.insert(topic_key);
                     }
@@ -635,7 +662,8 @@ impl Hub {
     ///   the token of (all a node that cannot read the topic's log has to go by) nor
     ///   one in the log (issue #87 item 4);
     /// * a token this process **already applied** must be strictly beaten — an equal
-    ///   one is a duplicate;
+    ///   one is a duplicate — and one it applied without the log's word does not stand in
+    ///   for that word when the log can be read now;
     /// * against the durable AUTHORITY (no in-memory token — a fresh process) an
     ///   EQUAL token is this very commit — the owner applying its own write, or
     ///   repairing one whose store write failed — so only strictly older is stale
@@ -647,7 +675,8 @@ impl Hub {
     /// * **no fence readable here** (never committed, or the authority lives on
     ///   another node): a committed token beats nothing. Treating unreadable as
     ///   repairable keeps the topic healable — the same principle as not recording a
-    ///   token on a failed write.
+    ///   token on a failed write. Only a clear with nothing to clear is not taken by a
+    ///   node that [holds as many as it keeps](Self::keeps_all_clears_it_can).
     ///
     /// `authority` is the topic's committed record, read by the caller for the whole
     /// snapshot at once; `None` covers "no record" and "not readable here" alike.
@@ -665,11 +694,18 @@ impl Hub {
                 && !self.retained_tokens.contains_key(topic)
                 && authority.is_none();
         }
-        if let Some(applied) = self.retained_tokens.get(topic).copied() {
-            return token > applied;
+        let held = self.retained_tokens.get(topic);
+        if held.is_some_and(|applied| token <= *applied) {
+            return false;
         }
         let Some(authority) = authority else {
-            return true;
+            if held.is_some() {
+                return true;
+            }
+            // A clear of a topic nothing is known of here has nothing to clear. It would
+            // only be kept, and a node that is full most likely held it before and has let
+            // go of it.
+            return !payload_is_empty || value_held || !self.keeps_all_clears_it_can();
         };
         if token < authority.token() {
             self.adopt_retained_record(topic, authority).await;
@@ -1423,13 +1459,15 @@ impl Hub {
     /// Record that this node applied `topic` at `token`, a clear or a value. A clear
     /// starts the discharge wait (issue #229), and a newer clear starts it again; a
     /// value taking the topic back ends it.
-    fn hold_retained_token(&mut self, topic: String, token: (u64, u64), clear: bool) {
+    fn hold_retained_token(&mut self, topic: String, token: (u64, u64), clear: Option<Heard>) {
         self.retained_tokens.insert(topic.clone(), token);
         self.retained_unconfirmed.remove(&topic);
-        if clear {
+        if let Some(heard) = clear {
             let held = HeldClear {
                 since: self.clock.now_epoch_secs(),
                 event: self.next_retained_event(),
+                heard,
+                passing: self.retained_clears_to_keep() == 0,
                 failed: 0,
             };
             self.retained_clears.insert(topic, held);
@@ -1438,24 +1476,89 @@ impl Hub {
         }
     }
 
-    /// Discharge retained tombstones the cluster has observably converged past
-    /// (issue #229) — the growth bound on durable retraction. A tombstone's fence
-    /// exists to stop an absent node's pre-clear value from resurrecting; once
-    /// every member that could still return has been SEEN converged (its digest
-    /// matched ours after the clear was held), the fence is discharged: the
-    /// in-memory token drops, and the topic's group owner also removes the
-    /// keyspace record. Gated on the durable membership ROSTER (voters and
-    /// learners; members this process cannot even name block the reap outright),
-    /// never on live gossip. A crashed member stays on the roster only until the
-    /// lease leader's reconcile drops it, a few ticks after gossip buries it, and
-    /// for as long as the group has no leader. So a member that crashed before the
-    /// clear and returns after the reap brings the cleared value back: nothing is
-    /// left here to refuse it with. Open; see ADR 0037 §4.
+    /// How a clear of `topic` counts that comes from the log or from a peer now.
+    fn heard_now(&self, topic: &str, value_held: bool) -> Heard {
+        if value_held || self.retained_tokens.contains_key(topic) {
+            Heard::AsNews
+        } else {
+            Heard::Later
+        }
+    }
+
+    /// How many clears this node keeps although everybody has agreed on them: none while a
+    /// member is [known](OLDER_MEMBER_TICKS) to run a release from before
+    /// [`PROTO_RETAINED_FLOORS`](mqtt_cluster::peer::PROTO_RETAINED_FLOORS). Such a member
+    /// lets go of every clear and then starts the topic at offset 1 again: whoever kept the
+    /// clear would refuse the new value. A member whose release is not known yet does not
+    /// count: to let go of the clears for one that is only connecting could not be undone.
+    fn retained_clears_to_keep(&self) -> usize {
+        // Asked now, and not taken from the last tick: the clears made right after the last
+        // such member has gone are kept.
+        if self.retained_older_member >= OLDER_MEMBER_TICKS && self.older_member_is_here() {
+            0
+        } else {
+            self.retained_clears_kept
+        }
+    }
+
+    /// Whether a member that is here is known to run such a release.
+    fn older_member_is_here(&self) -> bool {
+        let mut any = self.peers.keys().any(|n| self.lets_go_of_all_clears(n));
+        if let Some(placement) = &self.placement {
+            placement
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .for_each_member(|n| any |= self.lets_go_of_all_clears(n));
+        }
+        any
+    }
+
+    /// Once per tick, whether clears are held or not: count for how long that has been so.
+    pub(super) fn look_for_older_member(&mut self) {
+        self.retained_older_member = if self.older_member_is_here() {
+            self.retained_older_member.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
+    /// Whether this node holds as many clears as it [keeps](Self::retained_clears_to_keep).
+    fn keeps_all_clears_it_can(&self) -> bool {
+        let keep = self.retained_clears_to_keep();
+        keep > 0 && self.retained_clears.len() >= keep
+    }
+
+    /// Whether `node` is known to run a release that keeps no clears.
+    fn lets_go_of_all_clears(&self, node: &NodeId) -> bool {
+        self.known_peer_protos
+            .get(node)
+            .is_some_and(|proto| *proto < mqtt_cluster::peer::PROTO_RETAINED_FLOORS)
+    }
+
+    /// Let go of the oldest clears this node holds, down to the number it
+    /// [keeps](Self::retained_clears_to_keep) (issue #229, ADR 0037 §4).
+    ///
+    /// A clear is held, its token here and its record in the log, to refuse the value it
+    /// took away when a member that was not there offers it again. The roster does not say
+    /// who may still do that: a crashed member stays on it only until the lease leader's
+    /// reconcile drops it, a few ticks after gossip buries it. So agreement alone lets go
+    /// of nothing, and the newest clears stay.
+    ///
+    /// Beyond their number the oldest go, and at any number those that are only
+    /// [`passing`](HeldClear::passing), but only once every member on the durable
+    /// membership ROSTER (voters and learners) has been SEEN converged: its digest matched
+    /// ours after the clear was held. A member this process cannot even name blocks it
+    /// outright. So does a member that is here and not on the roster, or not yet: it may be
+    /// the one that was away, and nobody asks its copy of the log
+    /// ([`retire`](mqtt_storage::repl::ReplicatedLog::retire)). That holds up to twice
+    /// [`RETAINED_CLEARS_KEPT`], so that a node which never joins the roster cannot make the
+    /// clears grow for ever, and not for the topics of an owner that keeps none: it goes by
+    /// the roster alone.
     ///
     /// Each node discharges independently off the same signals. A topic this node does
     /// not own is let go here; an owned one goes through
     /// [`start_retained_reap`](Self::start_retained_reap), because its record goes too.
-    /// Runs per tick, pay-for-use (no tombstones = no work). One full anti-entropy period
+    /// Runs per tick, and does nothing up to the number kept. One full anti-entropy period
     /// must also have passed: a match is ordered by when this node handled the digest,
     /// which the peer may have sent before the clear, and within a period its next digest
     /// shows whether it still matches.
@@ -1464,6 +1567,18 @@ impl Hub {
             return;
         }
         self.retained_reap_backoff = self.retained_reap_backoff.saturating_sub(1);
+        let keep = self.retained_clears_to_keep();
+        if keep == 0 {
+            for clear in self.retained_clears.values_mut() {
+                clear.passing = true;
+            }
+        }
+        let held = self.retained_clears.len();
+        let passing = self.retained_clears.values().filter(|c| c.passing).count();
+        let beyond = (held - passing).saturating_sub(keep);
+        if passing + beyond == 0 {
+            return;
+        }
         let now = self.clock.now_epoch_secs();
         let period = u64::from(RETAINED_ANTIENTROPY_EVERY);
         let (mut owned, others) = {
@@ -1479,6 +1594,9 @@ impl Hub {
             if *unknown > 0 {
                 return; // a member we cannot even name may still hold the value
             }
+            let mut by_roster = self.peers.keys().all(|n| roster.contains(n));
+            placement.for_each_member(|n| by_roster &= roster.contains(n));
+            by_roster |= held > self.retained_clears_kept.saturating_mul(2);
             // The event every roster member has matched after, or `None` while one has
             // not matched at all.
             let matched = roster
@@ -1489,17 +1607,22 @@ impl Hub {
             let Some(matched) = matched else {
                 return;
             };
+            let oldest_kept = (beyond > 0).then(|| {
+                let lasting = self.retained_clears.values().filter(|c| !c.passing);
+                let mut ages: Vec<_> = lasting.map(HeldClear::age).collect();
+                *ages.select_nth_unstable(beyond).1
+            });
             self.retained_clears
                 .iter()
+                .filter(|(_, c)| c.passing || oldest_kept.is_some_and(|kept| c.age() < kept))
                 .filter(|(_, c)| c.event < matched && now.saturating_sub(c.since) >= period)
+                .filter(|(t, _)| by_roster || self.lets_go_of_all_clears(&placement.owner(t)))
                 .filter_map(|(t, c)| Some((t.clone(), *self.retained_tokens.get(t)?, *c)))
                 .partition::<Vec<_>, _>(|(t, ..)| placement.owner(t) == self.node_id)
         };
-        for (topic, ..) in others {
-            self.forget_clear(&topic);
-        }
+        self.forget_clears(others.iter().map(|(topic, ..)| topic.as_str()));
         if self.retained_reap_backoff == 0 && self.retained_reap_due.is_empty() {
-            owned.sort_unstable_by_key(|(_, _, clear)| (clear.failed, clear.event));
+            owned.sort_unstable_by_key(|(_, _, clear)| (clear.failed, clear.age()));
             owned.truncate(RETAINED_REAP_BATCH);
             self.retained_reap_due = owned.into_iter().map(|(t, token, _)| (t, token)).collect();
             self.kick_retained_queue();
@@ -1524,16 +1647,24 @@ impl Hub {
         Some(known)
     }
 
-    /// Stop holding `topic`'s clear: its token and its place in the discharge wait.
-    fn forget_clear(&mut self, topic: &str) {
-        self.retained_tokens.remove(topic);
-        self.retained_clears.remove(topic);
-        self.retained_unconfirmed.remove(topic);
-        info!(
-            topic = %topic,
-            "retained tombstone DISCHARGED: every durable-roster member converged \
-             past the clear (issue #229)"
-        );
+    /// Stop holding the clears of `topics`: their tokens and their places in the wait.
+    fn forget_clears<'a>(&mut self, topics: impl Iterator<Item = &'a str>) {
+        let mut gone = 0usize;
+        for topic in topics {
+            self.retained_tokens.remove(topic);
+            self.retained_clears.remove(topic);
+            self.retained_unconfirmed.remove(topic);
+            debug!(topic = %topic, "retained clear let go of");
+            gone += 1;
+        }
+        if gone > 0 {
+            info!(
+                clears = gone,
+                held = self.retained_clears.len(),
+                "let go of the oldest retained clears: every durable-roster member has \
+                 converged past them (issue #229)"
+            );
+        }
     }
 
     /// Start removing the records of the clears that are due, off the hub loop and in
@@ -1547,6 +1678,11 @@ impl Hub {
         else {
             return false;
         };
+        if !for_good && self.retained_clears_to_keep() > 0 {
+            // The older member is on the roster still, but gone: soon the clears can go for
+            // good, and until then the others keep theirs.
+            return false;
+        }
         // A commit may have taken a topic back since the tick found it due.
         let due: Vec<(String, (u64, u64))> = due
             .into_iter()
@@ -1598,11 +1734,12 @@ impl Hub {
         failed: Vec<(String, (u64, u64))>,
     ) {
         self.retained_commit_inflight = false;
-        for (topic, token) in reaped {
-            if self.retained_tokens.get(&topic) == Some(&token) {
-                self.forget_clear(&topic);
-            }
-        }
+        let gone: Vec<String> = reaped
+            .into_iter()
+            .filter(|(topic, token)| self.retained_tokens.get(topic) == Some(token))
+            .map(|(topic, _)| topic)
+            .collect();
+        self.forget_clears(gone.iter().map(String::as_str));
         if !failed.is_empty() {
             self.retained_reap_backoff = RETAINED_ANTIENTROPY_EVERY;
             // Ticks that passed while the job was out have found the same clears due.
@@ -1666,13 +1803,17 @@ impl Hub {
             app: app.clone(),
             expires_at,
         };
-        self.store_committed_retained(message, token, deliver_windowed)
+        self.store_committed_retained(message, token, Heard::AsNews, deliver_windowed)
             .await;
     }
 
     /// Apply a record this node has just read from the log, for a topic it holds no token
     /// of. What an update has to be held against is what the log says, and this is it:
     /// asking again, one topic at a time, would undo that they were read together.
+    ///
+    /// A client that has just subscribed is told of a clear only where the cache still held
+    /// a value: that is the one it was given. A node that has restarted finds every clear
+    /// it keeps here, and nobody is waiting for those.
     async fn adopt_retained_record(
         &mut self,
         topic: &str,
@@ -1686,7 +1827,10 @@ impl Hub {
             app: AppProperties::from(record.props.clone()),
             expires_at: record.expires_at,
         };
-        self.store_committed_retained(message, record.token(), true)
+        let value_held = self.retained.contains(topic).await.unwrap_or(false);
+        let heard = self.heard_now(topic, value_held);
+        let deliver = value_held || !record.tombstone;
+        self.store_committed_retained(message, record.token(), heard, deliver)
             .await;
     }
 
@@ -1695,6 +1839,7 @@ impl Hub {
         &mut self,
         message: Message,
         token: (u64, u64),
+        heard: Heard,
         deliver_windowed: bool,
     ) {
         // STORE FIRST, then record the token — and never the other way round (issue #87).
@@ -1718,7 +1863,7 @@ impl Hub {
             }
             return;
         }
-        self.hold_retained_token(message.topic.clone(), token, tombstone);
+        self.hold_retained_token(message.topic.clone(), token, tombstone.then_some(heard));
 
         // #87 item 3, delivered WINDOW-SCOPED (#219). Live delivery to an established
         // subscriber is the interest-forward path's job (`forward_to_peers` →

@@ -1232,6 +1232,12 @@ pub fn describe_readyz(r: Option<(bool, usize, bool)>) -> String {
 
 /// Read the retained value a fresh clean-session subscriber sees on `addr`.
 pub async fn retained_seen(addr: SocketAddr, client_id: &str, topic: &str) -> Option<Vec<u8>> {
+    retained_look(addr, client_id, topic).await.flatten()
+}
+
+/// [`retained_seen`], and `None` where the node did not serve the subscriber to the end:
+/// then nobody knows whether it retains something.
+async fn retained_look(addr: SocketAddr, client_id: &str, topic: &str) -> Option<Option<Vec<u8>>> {
     let (mut client, _) =
         common::Client::connect_v311_within(addr, client_id, true, Duration::from_secs(8)).await?;
     client.subscribe(1, topic, QoS::AtMostOnce).await;
@@ -1240,10 +1246,11 @@ pub async fn retained_seen(addr: SocketAddr, client_id: &str, topic: &str) -> Op
         let left = deadline.saturating_duration_since(Instant::now());
         match client.recv_bounded(left).await {
             common::Recv::Packet(Packet::Publish(p)) if p.topic == topic => {
-                return Some(p.payload.to_vec())
+                return Some(Some(p.payload.to_vec()))
             }
             common::Recv::Packet(_) => {}
-            common::Recv::Quiet | common::Recv::Closed => return None,
+            common::Recv::Quiet => return Some(None),
+            common::Recv::Closed => return None,
         }
     }
 }
@@ -1276,24 +1283,54 @@ pub async fn retain_acked(addr: SocketAddr, topic: &str, payload: &[u8]) {
     panic!("{topic} was not retained through {addr} within a minute");
 }
 
-/// Where a new subscriber is not given `expected`: `topic on node: what it got`.
+/// Clear every one of `topics` through `addr` on one connection, and wait for the acks.
+/// The cluster is expected to stay as it is meanwhile.
+pub async fn clear_many(addr: SocketAddr, topics: &[String]) {
+    let within = Duration::from_secs(30);
+    let (mut client, _) = common::Client::connect_v311_within(addr, "clear-many", true, within)
+        .await
+        .expect("the node takes connections");
+    for some in topics.chunks(50) {
+        for (topic, pkid) in some.iter().zip(1u16..) {
+            client
+                .publish_full(topic, b"", QoS::AtLeastOnce, true, Some(pkid))
+                .await;
+        }
+        let mut acked = 0;
+        while acked < some.len() {
+            match client.recv_bounded(within).await {
+                common::Recv::Packet(Packet::PubAck(_)) => acked += 1,
+                common::Recv::Packet(_) => {}
+                other => panic!(
+                    "{acked} of {} clears acknowledged, then {other:?}",
+                    some.len()
+                ),
+            }
+        }
+    }
+}
+
+/// Where a new subscriber is not given `expected`: `topic on node: what it got`. All are
+/// asked at once, since each has to wait out the silence of a topic that retains nothing.
 pub async fn retained_other_than(
     nodes: &[ProcNode],
     topics: &[String],
     expected: Option<&[u8]>,
 ) -> Vec<String> {
-    let mut other = Vec::new();
-    for node in nodes {
-        for (n, topic) in topics.iter().enumerate() {
-            let id = format!("look-{}-{n}", node.id);
-            let seen = retained_seen(node.client_addr, &id, topic).await;
-            if seen.as_deref() != expected {
+    let looks = nodes.iter().flat_map(|node| {
+        topics.iter().map(move |topic| async move {
+            let id = format!("look-{}-{topic}", node.id);
+            let Some(seen) = retained_look(node.client_addr, &id, topic).await else {
+                return Some(format!("{topic} on {}: no answer", node.id));
+            };
+            (seen.as_deref() != expected).then(|| {
                 let seen = seen.map(|p| String::from_utf8_lossy(&p).into_owned());
-                other.push(format!("{topic} on {}: {seen:?}", node.id));
-            }
-        }
-    }
-    other
+                format!("{topic} on {}: {seen:?}", node.id)
+            })
+        })
+    });
+    let seen = futures_util::future::join_all(looks).await;
+    seen.into_iter().flatten().collect()
 }
 
 /// Convergence budget for an ordinary formation: nodes form in seconds; a

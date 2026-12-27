@@ -208,6 +208,12 @@ pub const PROTO_INCOMPLETE_INTEREST: u32 = 16;
 /// of at offset 1, under the marks that a floor leaves on the topic's copies.
 pub const PROTO_RETAINED_FLOORS: u32 = 16;
 
+/// In the `qos` of a [`RetainedWireEntry`] that is a clear: its sender has held it since a
+/// member ran a release from before [`PROTO_RETAINED_FLOORS`], and does not keep it. That
+/// member may have started the topic over, at offsets below the clear's. Older releases do
+/// not look at the field of a clear.
+pub const CLEAR_NOT_KEPT: u8 = 1;
+
 /// The peer-bus proto at which a link carries rule state:
 /// [`StateKeys`](PeerMessage::StateKeys), [`StateDigest`](PeerMessage::StateDigest),
 /// [`StateWant`](PeerMessage::StateWant) and
@@ -272,7 +278,8 @@ pub struct RetainedWireEntry {
     pub topic: String,
     /// The retained payload; empty = committed clear (tombstone).
     pub payload: Vec<u8>,
-    /// The publish `QoS` as its 2-bit wire value.
+    /// The publish `QoS` as its 2-bit wire value. A clear has none, and carries
+    /// [`CLEAR_NOT_KEPT`] or `0` here.
     pub qos: u8,
     /// The lease epoch the value committed under (token high half); `0` with
     /// `offset 0` marks an uncommitted (durable-off) value.
