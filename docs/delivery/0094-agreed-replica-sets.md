@@ -1,0 +1,120 @@
+---
+adr: "0094"
+title: "Agreed replica sets: the lease group names a group's copies, and a new owner reads the old ones first"
+adr_status: Proposed
+tasks:
+  - id: 0094-T1
+    title: "Characterise and design: three tests that show both sides of a partition acknowledging one log on today's code, the map of the write path, lease plane, placement and recovery it comes from, and this record"
+    status: done
+    date: 2026-12-27
+    evidence: "Issue #1030. crates/mqtt-cluster/src/cluster_store/tests/partition.rs: five nodes with the real store each, cut two against three. All three tests fail on main and are ignored as known defects: at factor 3 both sides acknowledge offset 2; at factor 2 the side without a copy acknowledges offset 1 after the roster shrank; after the heal the log holds offset 1 only. The design was written three times independently (agreed sets in the lease state; sets recorded with requests 1.3.0 can decode; no agreed sets, read all but one), each attacked by a reviewer looking for a schedule that breaks it; ADR 0094 is the first, with the repairs its attack found. By reading throughout: no part of the design is built or run."
+  - id: 0094-T2
+    title: "D8.1: a fence never falls: the batched apply takes the maximum, fence rows are written only when higher, and the factor change's raise goes through the shard writers"
+    status: planned
+    issue: 1030
+    notes: "Size S. No format change. The failing test first: raise a group's fence between the phases of a batch in flight and show an older epoch accepted afterwards."
+  - id: 0094-T3
+    title: "D8.2: a takeover that dies half way costs nothing acknowledged: the re-commit sends a key's top entry first, and the merge keeps everything up to the last entry whose tag is at least every tag below it"
+    status: planned
+    issue: 1030
+    notes: "Size S to M. No format change. It changes the merge rule ADR 0042 T7 was built around, so two failing tests first: a takeover that dies after part of the owner's own re-tag, and one that dies after part of the fan-out; the next takeover must keep the acknowledged tail. Each recovered key then costs two quorum rounds instead of one."
+  - id: 0094-T4
+    title: "D8.3: a replaced group log is closed: it refuses a submit and reports no commit"
+    status: planned
+    issue: 1030
+    notes: "Size S. No format change. The failing test first: a caller that holds the old log across a rebuild is acknowledged at an offset the new log writes again."
+  - id: 0094-T5
+    title: "D5: a replica refuses a write below the start of the group's tenure in its own applied lease state, and a store without a fence for every group accepts nothing until its lease state has caught up to a point heard from the leader after it started"
+    status: planned
+    issue: 1030
+    notes: "Size M. No format change, but it sits on every replica write: a fault here refuses a rightful holder. To check before building: how a follower reads the leader's commit index from openraft 0.10."
+  - id: 0094-T6
+    title: "D1: the lease state holds each group's set, chain and tenure start and the nodes' names; the requests that change them; dormant until armed, with the unarmed bytes pinned by the existing golden tests"
+    status: planned
+    issue: 1030
+    notes: "Size M. Format work: a minor release only. Nothing proposes any of it yet."
+  - id: 0094-T7
+    title: "D2 and D4 in the store: the agreed set in routing, the holder's own copy in every acknowledgement, the fence round, recovery from the old holder or every other member of each chain entry, and the refusal when they do not answer; the three partition tests pass"
+    status: planned
+    issue: 1030
+    notes: "Size L. The core of the fix, in the store's routing and recovery. The test harness hands out what the lease group would commit; the tests' assertions do not change. Dormant in production until T11."
+  - id: 0094-T8
+    title: "D4 group-wide: agreed sets in placement for the sweep, health and the drain; the stamp rules; the carry in its own task; the seal; copies deleted when no set and no chain names a node"
+    status: planned
+    issue: 1030
+    notes: "Size M to L. Many readers of the replica set. Closes the second way of today's defect: an empty copy stamped once the roster dropped the members that held the data."
+  - id: 0094-T9
+    title: "D3: the leader's planner: forced, replacement and voluntary set changes, the hold when the old sets cannot be read, arming and sealing; with a multi-node test harness over the real lease group"
+    status: planned
+    issue: 1030
+    notes: "Size L. The crate has no harness that cuts a real lease group into two sides; this task builds it and a five-node partition test on it."
+  - id: 0094-T10
+    title: "D6 and operations: the decommission drain, the factor change on agreed sets, the operator's command that accepts the loss of named nodes, /statusz, the gauges for held groups and chain length, readiness"
+    status: planned
+    issue: 1030
+    notes: "Size M. T11 must not ship without the gauges."
+  - id: 0094-T11
+    title: "D7: the gate: the protocol version, the setting, arm and disarm with the snapshot and purge it needs, and the two-binary roll test (roll up, arm, write, disarm, roll back under load); the corrections to GLOSSARY and ADR 0006, 0043, 0073 and 0080"
+    status: planned
+    issue: 1030
+    notes: "Size M. Little code, but it carries the rollback story. This is the task that changes behaviour in production."
+---
+
+# Delivery 0094 — Agreed replica sets
+
+**ADR:** [docs/adr/0094-agreed-replica-sets.md](../adr/0094-agreed-replica-sets.md)
+
+The plan, progress, and changelog for ADR 0094, the fix for issue 1030: both sides of a
+partition acknowledge appends to one log. Task status lives in the frontmatter above; the
+table below is generated from it.
+
+## Plan
+
+T1 is done: the defect is shown by three failing tests, and the design is written down.
+
+T2 to T4 are defects found while reading for the design. Each stands alone, changes no
+format and needs its own failing test first. They are wanted whatever is decided about
+the rest, and none of them turns a partition test green.
+
+T5 to T11 are the fix, in dependency order. T7 is where the three partition tests pass,
+at the store, with the test handing out what the lease group would commit. Nothing
+changes in production before T11, which arms a cluster.
+
+The record is Proposed. Its four open decisions (which release, on by default or not,
+what a group without copies does, and the holder's own disk in every acknowledgement)
+are the maintainer's, and T5 onward waits for them.
+
+## Status
+
+<!-- status-table:0094 -->
+| Task | Status | Issue | When | Evidence / notes |
+|------|--------|-------|------|------------------|
+| 0094-T1 | ✅ done | — | 2026-12-27 | "Issue #1030. crates/mqtt-cluster/src/cluster_store/tests/partition.rs: five nodes with the real store each, cut two against three. All three tests fail on main and are ignored as known defects: at factor 3 both sides acknowledge offset 2; at factor 2 the side without a copy acknowledges offset 1 after the roster shrank; after the heal the log holds offset 1 only. The design was written three times independently (agreed sets in the lease state; sets recorded with requests 1.3.0 can decode; no agreed sets, read all but one), each attacked by a reviewer looking for a schedule that breaks it; ADR 0094 is the first, with the repairs its attack found. By reading throughout: no part of the design is built or run." |
+| 0094-T2 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size S. No format change. The failing test first: raise a group's fence between the phases of a batch in flight and show an older epoch accepted afterwards." |
+| 0094-T3 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size S to M. No format change. It changes the merge rule ADR 0042 T7 was built around, so two failing tests first: a takeover that dies after part of the owner's own re-tag, and one that dies after part of the fan-out; the next takeover must keep the acknowledged tail. Each recovered key then costs two quorum rounds instead of one." |
+| 0094-T4 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size S. No format change. The failing test first: a caller that holds the old log across a rebuild is acknowledged at an offset the new log writes again." |
+| 0094-T5 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size M. No format change, but it sits on every replica write: a fault here refuses a rightful holder. To check before building: how a follower reads the leader's commit index from openraft 0.10." |
+| 0094-T6 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size M. Format work: a minor release only. Nothing proposes any of it yet." |
+| 0094-T7 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size L. The core of the fix, in the store's routing and recovery. The test harness hands out what the lease group would commit; the tests' assertions do not change. Dormant in production until T11." |
+| 0094-T8 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size M to L. Many readers of the replica set. Closes the second way of today's defect: an empty copy stamped once the roster dropped the members that held the data." |
+| 0094-T9 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size L. The crate has no harness that cuts a real lease group into two sides; this task builds it and a five-node partition test on it." |
+| 0094-T10 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size M. T11 must not ship without the gauges." |
+| 0094-T11 | ⬜ planned | [#1030](https://github.com/mbilling/fss-mqtt-broker/issues/1030) | — | "Size M. Little code, but it carries the rollback story. This is the task that changes behaviour in production." |
+<!-- /status-table:0094 -->
+
+## Progress
+
+2026-12-27. The three tests fail on main as intended:
+
+- factor 3: "both sides acknowledged an append to one log: the cut-off holder at Ok(2),
+  the node that took over at Ok(2)";
+- factor 2: "the side that holds no copy of the log acknowledged an append at Ok(1);
+  offset 1 was acknowledged before the cut";
+- after the heal: "Ok(2) was acknowledged on the cut-off side and is not in the log
+  after the heal: [(1, "before")]".
+
+## Changelog
+
+- **2026-12-27** — The defect shown as three known-defect tests; ADR 0094 written as
+  Proposed from three independent designs and their reviews; the tasks listed under
+  #1030.
