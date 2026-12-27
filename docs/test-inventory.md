@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 502 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 504 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -343,6 +343,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_catch_up_back_fill_never_plants_a_dipping_tag`
 - `cluster_log::tests::a_copy_deleted_while_a_batch_is_written_stays_deleted_or_whole`
 - `cluster_log::tests::a_dropped_same_epoch_tail_still_bounds_the_next_seq`
+- `cluster_log::tests::a_dropped_wait_leaves_the_next_life_of_its_key_alone`
 - `cluster_log::tests::a_durable_session_log_survives_a_full_restart_via_persisted_replicas`
 - `cluster_log::tests::a_failed_pipelined_append_fails_the_staged_tail_and_leaves_no_hole`
 - `cluster_log::tests::a_fence_raised_while_a_batch_is_written_does_not_fall`
@@ -362,6 +363,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_takeover_that_stops_half_way_costs_nothing_acknowledged`
 - `cluster_log::tests::a_takeover_that_stops_in_its_fan_out_costs_nothing_acknowledged`
 - `cluster_log::tests::a_takeover_whose_own_copy_refuses_a_write_leaves_no_new_tag_below_it`
+- `cluster_log::tests::a_wait_that_outlived_its_key_does_not_commit_into_its_next_life`
 - `cluster_log::tests::an_append_whose_wait_is_dropped_is_no_longer_under_way`
 - `cluster_log::tests::an_earlier_pipelined_append_is_unaffected_by_a_later_failure`
 - `cluster_log::tests::an_empty_recommit_still_requires_a_write_quorum`

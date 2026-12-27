@@ -1803,6 +1803,8 @@ struct Unresolved {
     state: Arc<tokio::sync::Mutex<BTreeMap<String, KeyState>>>,
     notify: Arc<tokio::sync::Notify>,
     key: String,
+    /// The life of the key the append was staged in ([`KeyState::incarnation`]).
+    incarnation: u64,
     offset: Offset,
     armed: bool,
 }
@@ -1820,8 +1822,14 @@ impl Drop for Unresolved {
             return;
         }
         let (key, offset) = (std::mem::take(&mut self.key), self.offset);
+        let incarnation = self.incarnation;
         let fail = move |state: &mut BTreeMap<String, KeyState>| {
-            if let Some(ks) = state.get_mut(&key) {
+            // Only the life of the key the append was staged in: removed since, and
+            // perhaps created again, the key holds nothing of this append.
+            if let Some(ks) = state
+                .get_mut(&key)
+                .filter(|ks| ks.incarnation == incarnation)
+            {
                 ks.fail_from(offset);
             }
         };
@@ -1832,7 +1840,8 @@ impl Drop for Unresolved {
             return;
         }
         // The state is in use this instant. Without a runtime the process is going
-        // down, and there is nobody left to wait behind the offset.
+        // down: the append stays counted, on a log that goes down with it, and there
+        // is nobody left to wait behind the offset.
         let (state, notify) = (Arc::clone(&self.state), Arc::clone(&self.notify));
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
@@ -1933,7 +1942,15 @@ struct KeyState {
     /// The group's newer log has read this key from the copies
     /// ([`ClusterLog::settle`]): nothing staged here commits any more.
     sealed: bool,
+    /// Which life of the key this state is: set by the first append submitted to it,
+    /// never used twice. A key can be removed while an append to it is under way, and
+    /// created again by the next one; the wait of the first then finds this state under
+    /// its key's name, and must leave it alone.
+    incarnation: u64,
 }
+
+/// The source of [`KeyState::incarnation`].
+static INCARNATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The submit half's view of the owner's own durability (ADR 0075): either
 /// already known (inline apply, or a closed writer reading as not-durable) or
@@ -3076,6 +3093,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         // stage the entry, and hand the op to the shared writer, whose FIFO
         // then preserves same-key offset order. No durability is awaited here,
         // so a session's whole window can be in flight at once.
+        let incarnation;
         let (offset, op, local) = {
             let mut state = self.state.lock().await;
             let ks = state.entry(key.to_owned()).or_default();
@@ -3086,6 +3104,11 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(record);
             }
+            if ks.incarnation == 0 {
+                ks.incarnation =
+                    INCARNATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            }
+            incarnation = ks.incarnation;
             if ks.assigned < ks.committed {
                 ks.assigned = ks.committed;
             }
@@ -3127,6 +3150,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             state: Arc::clone(&self.state),
             notify: Arc::clone(&self.commit_notify),
             key: key.clone(),
+            incarnation,
             offset,
             armed: true,
         };
@@ -3231,9 +3255,14 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 notified.as_mut().enable();
                 {
                     let mut guard = state.lock().await;
-                    let Some(ks) = guard.get_mut(&key) else {
-                        // The key was removed mid-flight (session discard):
-                        // there is no watermark left to commit into.
+                    let Some(ks) = guard
+                        .get_mut(&key)
+                        .filter(|ks| ks.incarnation == incarnation)
+                    else {
+                        // The key was removed mid-flight (session discard), and
+                        // perhaps created again by a later append: there is no
+                        // watermark left to commit into, and the new one is not
+                        // this append's.
                         return Err(ReplError::NoQuorum);
                     };
                     if ks.abort_floor.is_some_and(|floor| offset >= floor) {
@@ -5327,11 +5356,160 @@ mod tests {
         assert!(wait.await.is_err_and(|e| e.is_cancelled()));
         assert!(!log.busy(), "a dropped wait still counts as under way");
 
+        // The same while the log's state is in use: the guard cannot have it there and
+        // then, and takes the append back as soon as it can.
+        let wait = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, b"given up too".to_vec()).await })
+        };
+        for _ in 0..100 {
+            if log.busy() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let in_use = log.state.lock().await;
+        wait.abort();
+        assert!(wait.await.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(in_use.get(&key).map(|ks| ks.pending), Some(1));
+        drop(in_use);
+        for _ in 0..100 {
+            if !log.busy() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!log.busy(), "the guard never took the append back");
+
         left.store(usize::MAX, Ordering::SeqCst);
         assert_eq!(log.append(&key, b"next".to_vec()).await.unwrap(), 1);
         let read = log.read(&key, 0, 10).await.unwrap();
         let records: Vec<_> = read.iter().map(|e| e.record.as_slice()).collect();
         assert_eq!(records, [b"next".as_slice()]);
+    }
+
+    /// A transport whose deliveries wait until the test opens it.
+    #[derive(Clone)]
+    struct Held {
+        to: Arc<SimCluster>,
+        open: tokio::sync::watch::Receiver<bool>,
+        waiting: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for Held {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            self.waiting
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut open = self.open.clone();
+            if open.wait_for(|open| *open).await.is_err() {
+                return false;
+            }
+            self.to.deliver(replica, epoch, op).await
+        }
+    }
+
+    /// The two lives of a key, all under way at once: an append, the key's removal,
+    /// and the next append, which creates the key again at the same offset. Every
+    /// delivery waits for `open`.
+    struct TwoLives {
+        log: Arc<ClusterLog<Held>>,
+        key: String,
+        old: tokio::task::JoinHandle<Result<Offset, ReplError>>,
+        removal: tokio::task::JoinHandle<Result<(), ReplError>>,
+        new: tokio::task::JoinHandle<Result<Offset, ReplError>>,
+        open: tokio::sync::watch::Sender<bool>,
+    }
+
+    async fn two_lives() -> TwoLives {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b, c];
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let transport = Held {
+            to: SimCluster::new(&[n("b"), n("c")]),
+            open: opened,
+            waiting: waiting.clone(),
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let key = "q/x".to_string();
+        let held = |deliveries: usize| {
+            let waiting = waiting.clone();
+            async move {
+                for _ in 0..1000 {
+                    if waiting.load(Ordering::SeqCst) >= deliveries {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(waiting.load(Ordering::SeqCst) >= deliveries);
+            }
+        };
+        let append = |record: &'static [u8]| {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, record.to_vec()).await })
+        };
+        // An append to both followers; the removal, which tells them one after the
+        // other and has dropped the key by then; the next append.
+        let old = append(b"old");
+        held(2).await;
+        let removal = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.remove(&key).await })
+        };
+        held(3).await;
+        let new = append(b"new");
+        held(5).await;
+        TwoLives {
+            log,
+            key,
+            old,
+            removal,
+            new,
+            open,
+        }
+    }
+
+    /// A wait that outlived its key is dropped. Its guard finds the key's next life
+    /// under the same name, with an append staged at the offset its own had, and must
+    /// leave it alone: it took that append back, and the offset was handed out again.
+    #[tokio::test]
+    async fn a_dropped_wait_leaves_the_next_life_of_its_key_alone() {
+        let lives = two_lives().await;
+        lives.old.abort();
+        assert!(lives.old.await.is_err_and(|e| e.is_cancelled()));
+        assert!(
+            lives.log.busy(),
+            "the old wait's guard took the new append back"
+        );
+        lives.open.send(true).unwrap();
+        assert_eq!(lives.new.await.unwrap().unwrap(), 1);
+        lives.removal.await.unwrap().unwrap();
+        let read = lives.log.read(&lives.key, 0, 10).await.unwrap();
+        let records: Vec<_> = read.iter().map(|e| e.record.as_slice()).collect();
+        assert_eq!(records, [b"new".as_slice()]);
+    }
+
+    /// The same when the old wait runs to its end. It used to commit into the key's
+    /// next life: its own offset there, at which the new append then waited for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_that_outlived_its_key_does_not_commit_into_its_next_life() {
+        let lives = two_lives().await;
+        lives.open.send(true).unwrap();
+        assert!(lives.old.await.unwrap().is_err(), "it has no key any more");
+        let new = tokio::time::timeout(std::time::Duration::from_secs(5), lives.new).await;
+        assert_eq!(
+            new.expect("the new append never resolved")
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        lives.removal.await.unwrap().unwrap();
     }
 
     /// A transport that makes `left` deliveries and then none: every later one hangs,
