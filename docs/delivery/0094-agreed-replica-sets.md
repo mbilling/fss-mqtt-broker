@@ -9,7 +9,7 @@ tasks:
     date: 2026-12-27
     evidence: "Issue #1030. crates/mqtt-cluster/src/cluster_store/tests/partition.rs: five nodes with the real store each, cut two against three. All three tests fail on main and are ignored as known defects: at factor 3 both sides acknowledge offset 2; at factor 2 the side without a copy acknowledges offset 1 after the roster shrank; after the heal the log holds offset 1 only. The design was written three times independently (agreed sets in the lease state; sets recorded with requests 1.3.0 can decode; no agreed sets, read all but one), each attacked by a reviewer looking for a schedule that breaks it; ADR 0094 is the first, with the repairs its attack found. By reading throughout: no part of the design is built or run."
   - id: 0094-T2
-    title: "D8.1: a fence never falls: the batched apply takes the maximum, fence rows are written only when higher, and the factor change's raise goes through the shard writers"
+    title: "D8.1: a fence never falls: the batched apply takes a fence only where it is higher, and what writes from outside the shard writers (the factor change's raise, the collection's delete) waits for the batches under way"
     status: done
     date: 2026-12-27
     evidence: "Issue #1030. cluster_log.rs: a batch on a shard writer decides with the state locked, writes with it released and applies with it locked again; the fence a factor change raised in between was assigned back to the batch's epoch, in memory and on disk (the test read 5 where 9 was raised). ReplicaState::raise_fences_on takes the state's gate alone, a batch holds it shared from decision to apply, and a batch's fences are taken only where higher (ReplicaState::raise). The driver raises through raise_fences_on. Tests: a_fence_raised_while_a_batch_is_written_does_not_fall (memory and after a reopen) and a_batch_cannot_lower_a_fence; each fails with its half of the fix taken out. The compare when a fence row is written, which the record names, is not built: with the gate nothing writes a lower row after a higher one, and the rows a batch writes are already only those above what the state takes the disk to hold."
@@ -83,7 +83,11 @@ changes in production before T11, which arms a cluster.
 The record is Proposed. Of its four decisions the first is taken: everything here is
 released in 1.4.0, T2 to T4 first. The other three (on by default or not, what a group
 without copies does, and the holder's own disk in every acknowledgement) are open, and
-T5 onward waits for them.
+T5 onward waits for them. So does 1.4.0.
+
+A gap the tests leave, for T7: the partition tests give every replica the write from
+before the cut (`level`). A copy on the far side that lacks the last write before the cut,
+which a real cluster can produce, is in no test yet.
 
 ## Status
 

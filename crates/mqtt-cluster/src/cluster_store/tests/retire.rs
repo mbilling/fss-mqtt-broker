@@ -179,7 +179,6 @@ impl Cluster {
         format!("r/{}", self.topic)
     }
 
-    /// Another topic of the same group.
     /// Every follower holds what the owner holds of the topic. An append is done once a
     /// quorum has it, and these followers answer so fast that the delivery to the third
     /// copy can be dropped before it is sent. A test that needs a follower to hold the
@@ -213,6 +212,7 @@ impl Cluster {
         }
     }
 
+    /// Another topic of the same group.
     fn sibling(&self, n: usize) -> String {
         let group = group_of(&self.topic);
         (0..100_000)
@@ -590,7 +590,9 @@ async fn the_floor_is_written_once_for_many_topics() {
         );
     }
     // The owner's copy has every write. A follower can have missed the floor's, which is
-    // done once a quorum has it, but one of the two has it, and neither holds a topic.
+    // done once a quorum has it, but one of the two has it. Neither holds a topic: a
+    // reap is not done on a quorum but once every member of the roster has confirmed
+    // that the topic's record is gone from its copy, so no follower can have missed it.
     let keys = |copy: &Arc<Mutex<ReplicaState>>| copy.lock().unwrap().keys();
     assert_eq!(
         keys(&c.owner),

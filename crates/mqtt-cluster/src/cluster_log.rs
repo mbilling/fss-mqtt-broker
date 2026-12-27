@@ -428,9 +428,10 @@ pub struct ReplicaState {
     dbs: Vec<Shard>,
     /// Held shared by a batch from its decision to its apply
     /// ([`apply_batch_sharded`](Self::apply_batch_sharded) lets go of the state lock in
-    /// between), and alone by whatever raises fences from outside the shard writers
-    /// ([`raise_fences_on`](Self::raise_fences_on)): a raise waits for the batches
-    /// under way, and none is decided while it runs.
+    /// between), and alone by whatever writes from outside the shard writers
+    /// ([`alone`](Self::alone)): the factor change's raise of the fences and the
+    /// collection's delete of a copy. Such a write waits for the batches under way, and
+    /// none is decided while it runs.
     gate: Arc<std::sync::RwLock<()>>,
 }
 
@@ -1246,11 +1247,16 @@ impl ReplicaState {
         true
     }
 
-    /// [`raise_fences`](Self::raise_fences) on a state the shard writers share. It waits
-    /// for the batches under way and holds back the next: a batch decides, lets go of
-    /// the state while it writes, and applies afterwards, and a raise in between was put
-    /// back to the batch's epoch when the batch applied.
-    pub fn raise_fences_on(state: &std::sync::Mutex<Self>, floor: Epoch) -> bool {
+    /// Run `write` on a state the shard writers share, with no batch under way: it
+    /// waits for those that are and holds back the next. A batch decides, lets go of
+    /// the state while it writes to its file, and applies afterwards. Whatever writes
+    /// from outside the writers has to come through here, or it lands in between: a
+    /// raised fence was put back to the batch's epoch, and a deleted key got back the
+    /// entry the batch had decided on.
+    ///
+    /// It blocks, for as long as a batch takes to reach the disk: not for an async
+    /// worker.
+    pub fn alone<R>(state: &std::sync::Mutex<Self>, write: impl FnOnce(&mut Self) -> R) -> R {
         let lock = || {
             state
                 .lock()
@@ -1260,7 +1266,13 @@ impl ReplicaState {
         let _alone = gate
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        lock().raise_fences(floor)
+        write(&mut lock())
+    }
+
+    /// [`raise_fences`](Self::raise_fences) on a state the shard writers share
+    /// ([`alone`](Self::alone)).
+    pub fn raise_fences_on(state: &std::sync::Mutex<Self>, floor: Epoch) -> bool {
+        Self::alone(state, |replicas| replicas.raise_fences(floor))
     }
 
     /// Delete this node's copy of `key` (ADR 0080 §4 collection): a `Remove`
@@ -1329,7 +1341,7 @@ impl ReplicaState {
             }
         }
         if to_persist.is_empty() {
-            self.fences.extend(advanced);
+            self.raise(&advanced, None);
             return accepted;
         }
         // One fsync for every accepted op in the batch (persist-before-mutate).
@@ -1338,8 +1350,7 @@ impl ReplicaState {
             tracing::warn!(error = %e, "replica batch persist failed; not acking the batch");
             return vec![false; batch.len()];
         }
-        self.persisted_fences.extend(to_fence);
-        self.fences.extend(advanced);
+        self.raise(&advanced, Some(&to_fence));
         for (i, ((epoch, op), ok)) in batch.iter().zip(&accepted).enumerate() {
             if *ok && !stale[i] {
                 self.apply_in_memory(*epoch, op);
@@ -1357,10 +1368,10 @@ impl ReplicaState {
     /// files exist at all, since redb serializes writers within one database.
     ///
     /// **Why this is safe.** Every op in `batch` belongs to `shard` (the sender
-    /// routes by group), and a shard's groups have exactly ONE writer. Nothing
-    /// else mutates a log or watermark of those groups, and what raises fences
-    /// from outside the writers waits at the state's gate
-    /// ([`raise_fences_on`](Self::raise_fences_on)), so no decision
+    /// routes by group), and a shard's groups have exactly ONE writer. The two
+    /// writes that come from outside the writers, the factor change's raise of
+    /// the fences and the collection's delete of a copy, wait at the state's gate
+    /// ([`alone`](Self::alone)), so no decision
     /// made in phase 1 can be invalidated before phase 3 — the property the
     /// single-writer design already relied on, now stated per shard. Readers
     /// between the phases see pre-apply state, exactly as they do today between
@@ -2783,6 +2794,15 @@ pub struct ReplicaRead {
 /// owner that wrote the later tag had every entry below it in its log, so they stay.
 /// The rule used to cut at the first dip, which cost acknowledged entries after a
 /// takeover that died in its re-commit.
+///
+/// What this does not promise: that the result is a log some owner had. With appends
+/// under way at once (ADR 0075) a copy can hold an owner's later entry without its
+/// earlier one. If an older owner's unacknowledged entry sits at the earlier offset on
+/// the copies read, both are served, where the rule before cut both. Neither was
+/// acknowledged, and nothing acknowledged is displaced: an acknowledged entry is on a
+/// write quorum, every read quorum sees it, and it wins its offset by its tag. The cost
+/// is a message delivered although its publisher was told nothing, which at least once
+/// allows and which a recovery could already do with an owner's own unacknowledged tail.
 #[must_use]
 pub fn merge_replica_logs(reads: &[ReplicaRead]) -> Vec<LogEntry> {
     merge_replica_logs_tagged(reads)
@@ -4129,6 +4149,58 @@ mod tests {
         assert!(!r.apply(5, &ap(2)), "and the raise is what the disk holds");
     }
 
+    /// The collection deletes a copy this node no longer has to hold, from outside the
+    /// shard writers. A delete that ran between a batch's decision and its apply left
+    /// the entry the batch had decided on behind, in memory and on disk: a copy that was
+    /// checked and deleted, with one entry in it again and a hole below.
+    #[test]
+    fn a_copy_deleted_while_a_batch_is_written_stays_deleted_or_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replicas.redb");
+        let ap = |offset| ReplOp::Append {
+            key: "q/a".to_string(),
+            offset,
+            seq: offset,
+            record: b"v".to_vec(),
+        };
+        let offsets =
+            |r: &ReplicaState| -> Vec<u64> { r.entries("q/a").iter().map(|e| e.offset).collect() };
+        let held = {
+            let state = Arc::new(Mutex::new(ReplicaState::open(&path).unwrap()));
+            assert!(state.lock().unwrap().apply(5, &ap(1)));
+            let (start, started) = std::sync::mpsc::channel::<()>();
+            let (deleted, done) = std::sync::mpsc::channel::<()>();
+            let collection = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    started.recv().unwrap();
+                    let stored = ReplicaState::alone(&state, |r| r.forget("q/a"));
+                    let _ = deleted.send(());
+                    stored
+                })
+            };
+            super::AFTER_DECIDE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    start.send(()).unwrap();
+                    // SETTLE(copy-delete-waits): the delete has to wait for this batch,
+                    // and a delete that is waiting shows nothing to poll. It used to go
+                    // ahead here and answer at once, which ends the wait early; with the
+                    // fix the wait runs out and the batch goes on.
+                    let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+                }));
+            });
+            let accepted = ReplicaState::apply_batch_sharded(&state, 0, &[(5, ap(2))]);
+            assert_eq!(accepted, [true]);
+            let stored = collection.join().unwrap();
+            assert!(stored, "the delete was stored");
+            let held = offsets(&state.lock().unwrap());
+            assert!(held.is_empty(), "the deleted copy holds {held:?}");
+            held
+        };
+        let reopened = ReplicaState::open(&path).unwrap();
+        assert_eq!(offsets(&reopened), held, "and the disk holds the same");
+    }
+
     /// Whatever a batch brings back from its decision, a fence only rises, and so does
     /// what the state takes the disk to hold.
     #[test]
@@ -4927,6 +4999,121 @@ mod tests {
             let records: Vec<_> = merged.iter().map(|e| e.record.as_slice()).collect();
             assert_eq!(records, [b"one".as_slice(), b"two", b"three"]);
         }
+    }
+
+    /// What the rule does not promise. With appends under way at once, a copy can hold an
+    /// owner's later entry without its earlier one. If an older owner's unacknowledged
+    /// entry sits at that earlier offset, the merge serves both, where the rule before
+    /// cut both. Neither was acknowledged. An acknowledged entry is on a write quorum,
+    /// so a read quorum sees it and it wins its offset by its tag: the second half.
+    #[test]
+    fn merge_can_serve_two_owners_unacknowledged_entries_side_by_side() {
+        let tagged = |epoch, seq, offset, rec: &[u8]| super::EpochEntry {
+            epoch,
+            seq,
+            offset,
+            record: rec.to_vec(),
+        };
+        let base = |epoch| {
+            vec![
+                tagged(epoch, 1, 1, b"one"),
+                tagged(epoch, 2, 2, b"two"),
+                tagged(epoch, 3, 3, b"three"),
+            ]
+        };
+        // Five copies, three read. `a` and `b` hold what the owner at epoch 1 wrote at
+        // offset 4 and never had acknowledged. The owner at epoch 2 re-committed the
+        // first three, then sent 4 and 5 at once and died; only 5 reached `b`.
+        let mut a = base(1);
+        a.push(tagged(1, 4, 4, b"four of 1, not acknowledged"));
+        let mut b = a.clone();
+        b.push(tagged(2, 5, 5, b"five of 2, not acknowledged"));
+        let d = base(2);
+        let merged = merge_replica_logs(&[rd(a.clone()), rd(b.clone()), rd(d.clone())]);
+        assert_eq!(offsets(&merged), [1, 2, 3, 4, 5]);
+        assert_eq!(&merged[3].record, b"four of 1, not acknowledged");
+
+        // Had the owner at epoch 2 been acknowledged for its offset 4, a write quorum
+        // of the five would hold it, and one of any three read does.
+        let mut d = d;
+        d.push(tagged(2, 4, 4, b"four of 2, acknowledged"));
+        let merged = merge_replica_logs(&[rd(a), rd(b), rd(d)]);
+        assert_eq!(offsets(&merged), [1, 2, 3, 4, 5]);
+        assert_eq!(&merged[3].record, b"four of 2, acknowledged");
+    }
+
+    /// A transport that makes `left` deliveries and then none: every later one hangs,
+    /// as the deliveries of an owner that has died do for those who wait for them.
+    #[derive(Clone)]
+    struct StopsAfter {
+        to: Arc<SimCluster>,
+        left: Arc<std::sync::atomic::AtomicUsize>,
+        stopped: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for StopsAfter {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            let made = self.left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+            if made.is_ok() {
+                return self.to.deliver(replica, epoch, op).await;
+            }
+            self.stopped.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// The same when the owner dies in its fan-out. Its own copy has every entry at the
+    /// new epoch, a write quorum has the top, and one follower has one more. The next
+    /// owner reads the two followers: a new tag, an old one, and the top.
+    #[tokio::test]
+    async fn a_takeover_that_stops_in_its_fan_out_costs_nothing_acknowledged() {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b.clone(), c.clone()];
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        let local = Arc::new(Mutex::new(ReplicaState::new()));
+        let key = "q/x".to_string();
+        for (offset, record) in [(1, b"one".as_slice()), (2, b"two"), (3, b"three")] {
+            let op = ReplOp::Append {
+                key: key.clone(),
+                offset,
+                seq: offset,
+                record: record.to_vec(),
+            };
+            assert!(local.lock().unwrap().apply(1, &op));
+            assert!(sim.plant(&b, 1, &op) && sim.plant(&c, 1, &op));
+        }
+        let recovered = super::merge_replica_logs_tagged(&[sim.read(&b, &key), sim.read(&c, &key)]);
+
+        // The top to both followers, and one more delivery of the rest.
+        let transport = StopsAfter {
+            to: sim.clone(),
+            left: Arc::new(std::sync::atomic::AtomicUsize::new(3)),
+            stopped: Arc::new(tokio::sync::Notify::new()),
+        };
+        let stopped = transport.stopped.clone();
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 2,
+        };
+        let log = ClusterLog::new(a, lease, &set, transport).with_local_store(local);
+        let takeover = {
+            let key = key.clone();
+            tokio::spawn(async move { log.recommit_tagged(&key, &recovered).await })
+        };
+        stopped.notified().await;
+        takeover.abort();
+
+        let tags = |node: &NodeId| -> Vec<(Epoch, u64)> {
+            let read = sim.read(node, &key);
+            read.entries.iter().map(|e| (e.epoch, e.seq)).collect()
+        };
+        assert_eq!(tags(&b), [(2, 1), (1, 2), (2, 3)], "what the owner left");
+        assert_eq!(tags(&c), [(1, 1), (1, 2), (2, 3)], "what the owner left");
+        let merged = merge_replica_logs(&[sim.read(&b, &key), sim.read(&c, &key)]);
+        let records: Vec<_> = merged.iter().map(|e| e.record.as_slice()).collect();
+        assert_eq!(records, [b"one".as_slice(), b"two", b"three"]);
     }
 
     /// A takeover that dies half way costs nothing that was acknowledged. It re-tags a

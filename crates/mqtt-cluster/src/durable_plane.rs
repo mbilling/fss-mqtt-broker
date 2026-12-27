@@ -833,8 +833,9 @@ fn spawn_replica_writer(
             // decide and to apply — the fsync itself runs against this shard's
             // own file with the lock RELEASED, so the K writers commit
             // concurrently instead of queueing behind one another. Safe because
-            // a shard's groups have exactly one writer: nothing else can mutate
-            // them between the decision and the apply.
+            // a shard's groups have exactly one writer, and the two writes that
+            // come from elsewhere (the factor change's fences, the collection's
+            // delete) wait for the batch (`ReplicaState::alone`).
             let results = tokio::task::spawn_blocking(move || {
                 ReplicaState::apply_batch_sharded(&replicas, shard, &ops)
             })

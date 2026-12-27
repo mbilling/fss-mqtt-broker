@@ -509,10 +509,20 @@ pub async fn collect_round(
             continue;
         }
         // Delete only the copy that was verified: a write that reached this
-        // node since (it re-entered the set) leaves it alone.
+        // node since (it re-entered the set) leaves it alone. With no batch of the
+        // shard writers under way (`ReplicaState::alone`): one that had decided on a
+        // write for the key and not applied it yet would put the entry back.
         let forgotten = {
-            let mut r = lock_replicas();
-            r.watermark(&key) == watermark && r.epoch_entries(&key) == entries && r.forget(&key)
+            let (replicas, key) = (replicas.clone(), key.clone());
+            tokio::task::spawn_blocking(move || {
+                ReplicaState::alone(&replicas, |r| {
+                    r.watermark(&key) == watermark
+                        && r.epoch_entries(&key) == entries
+                        && r.forget(&key)
+                })
+            })
+            .await
+            .unwrap_or(false)
         };
         if !forgotten {
             left += 1;

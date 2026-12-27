@@ -281,7 +281,9 @@ command.
 **O1 — Which release carries it. Decided 2026-12-27: 1.4.0.** It changes the lease
 log's format, so it cannot be a patch release (ADR 0058). The choice was between 1.4.0
 shipping with D8's three fixes and the known limit, and 1.4.0 waiting for all of it. The
-maintainer decided that every fix is released in 1.4.0, D8's three first.
+maintainer decided that every fix is released in 1.4.0, D8's three first. The
+recommendation had been the other option. 1.4.0 therefore waits for this record, and so
+for O2 to O4.
 
 **O2 — On by default, or opt-in at first.** Opt-in in its first minor keeps "rolling
 back needs nothing" true unless an operator chose otherwise, and by the time it is the

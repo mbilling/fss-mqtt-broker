@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 489 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 492 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -341,6 +341,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::replica_log::tests::the_log_store_equals_the_redb_store_live_and_after_reopen`
 - `cluster_log::tests::a_batch_cannot_lower_a_fence`
 - `cluster_log::tests::a_catch_up_back_fill_never_plants_a_dipping_tag`
+- `cluster_log::tests::a_copy_deleted_while_a_batch_is_written_stays_deleted_or_whole`
 - `cluster_log::tests::a_dropped_same_epoch_tail_still_bounds_the_next_seq`
 - `cluster_log::tests::a_durable_session_log_survives_a_full_restart_via_persisted_replicas`
 - `cluster_log::tests::a_failed_pipelined_append_fails_the_staged_tail_and_leaves_no_hole`
@@ -357,6 +358,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_replica_keeps_the_newer_version_of_an_offset`
 - `cluster_log::tests::a_sharded_store_round_trips_every_key_and_survives_reopen`
 - `cluster_log::tests::a_takeover_that_stops_half_way_costs_nothing_acknowledged`
+- `cluster_log::tests::a_takeover_that_stops_in_its_fan_out_costs_nothing_acknowledged`
 - `cluster_log::tests::an_earlier_pipelined_append_is_unaffected_by_a_later_failure`
 - `cluster_log::tests::an_empty_recommit_still_requires_a_write_quorum`
 - `cluster_log::tests::an_empty_recovered_log_still_fences_the_old_owner`
@@ -376,6 +378,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::drop_through_removes_exactly_the_prefix`
 - `cluster_log::tests::fences_persist_when_they_move_and_only_then`
 - `cluster_log::tests::live_range_reflects_committed_watermarks`
+- `cluster_log::tests::merge_can_serve_two_owners_unacknowledged_entries_side_by_side`
 - `cluster_log::tests::merge_does_not_resurrect_a_stale_replicas_truncated_prefix`
 - `cluster_log::tests::merge_keeps_what_lies_below_a_later_high_tag`
 - `cluster_log::tests::merge_resolves_a_same_offset_conflict_by_tag_not_read_order`
