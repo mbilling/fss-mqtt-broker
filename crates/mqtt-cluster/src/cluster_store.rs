@@ -24,6 +24,14 @@
 //!   without standing up the consensus group; the openraft-backed source is wired in
 //!   at step 4f.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by the takeover over agreed sets, which comes next"
+    )
+)]
+mod agreed;
 mod grant;
 pub use grant::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
 
