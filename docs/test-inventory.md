@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 629 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 631 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -364,6 +364,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_mark_that_no_quorum_took_refuses_the_takeover`
 - `cluster_log::tests::a_missing_shard_fails_the_open_closed`
 - `cluster_log::tests::a_move_a_restart_and_a_failover_keep_what_was_appended`
+- `cluster_log::tests::a_page_walks_no_further_than_its_budget_over_rows_that_are_no_keys`
 - `cluster_log::tests::a_removal_reaches_a_node_that_is_no_follower`
 - `cluster_log::tests::a_replica_keeps_the_newer_version_of_an_offset`
 - `cluster_log::tests::a_sharded_store_round_trips_every_key_and_survives_reopen`
@@ -415,6 +416,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::stale_leader_is_fenced`
 - `cluster_log::tests::the_default_layout_is_a_single_file_under_its_original_name`
 - `cluster_log::tests::the_group_index_follows_every_apply`
+- `cluster_log::tests::the_group_index_keeps_no_empty_group_and_can_be_dropped`
 - `cluster_log::tests::the_holder_fences_its_own_copy_at_its_epoch`
 - `cluster_log::tests::the_holders_copy_rules_by_themselves`
 - `cluster_log::tests::the_joint_rule_needs_both_majorities`

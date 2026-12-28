@@ -392,6 +392,16 @@ fn r_decode_key(bytes: &[u8]) -> (String, Offset) {
 /// follower's committed copy survives a restart — what a clustered durable session needs
 /// to survive a *full-cluster* restart, not only a single-node failure.
 ///
+/// One page of a group's keys on a copy ([`ReplicaState::group_keys_page`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeysPage {
+    /// The page's keys, in key order.
+    pub keys: Vec<String>,
+    /// Where the next page starts, to pass as its `after`. `None`: the group has no
+    /// more.
+    pub next: Option<String>,
+}
+
 /// The fence is **per placement group** (the group derived from the op's key): an
 /// epoch is a *group's* leadership term, and terms from one shared, globally-monotonic
 /// counter mean two healthy groups always hold different epochs — fencing across
@@ -1185,13 +1195,30 @@ impl ReplicaState {
         }
         if let Some(index) = &mut self.by_group {
             let key = op_key(op);
-            let keys = index.entry(group_of_key(key)).or_default();
+            let group = group_of_key(key);
             if matches!(op, ReplOp::Remove { .. }) {
-                keys.remove(key);
-            } else if !keys.contains(key) {
-                keys.insert(key.to_owned());
+                // A group with no row has no entry: the index does not grow with the
+                // groups a copy once held.
+                if let Some(keys) = index.get_mut(&group) {
+                    keys.remove(key);
+                    if keys.is_empty() {
+                        index.remove(&group);
+                    }
+                }
+            } else {
+                let keys = index.entry(group).or_default();
+                if !keys.contains(key) {
+                    keys.insert(key.to_owned());
+                }
             }
         }
+    }
+
+    /// Let go of the index the group listings are answered from. It holds every key's
+    /// text a second time and costs every apply a hash and a lookup, so whoever lists
+    /// groups drops it when it has no more to list. The next listing builds it again.
+    pub fn drop_group_index(&mut self) {
+        self.by_group = None;
     }
 
     /// The keys of `group` this copy holds a row for. The first call builds the index,
@@ -1231,35 +1258,40 @@ impl ReplicaState {
         held.cloned().collect()
     }
 
-    /// [`keys_of_group`](Self::keys_of_group) in pages: the keys after `after`, within
-    /// `max_bytes` of key text but at least one, and whether more follow. A page costs
-    /// what it holds, not what the group holds.
+    /// [`keys_of_group`](Self::keys_of_group) in pages: the keys after `after`, and
+    /// where the next page starts.
+    ///
+    /// A page costs what it walks, not what the group holds. It walks rows in key
+    /// order until their key text passes `max_bytes`, and at least one. Every row it
+    /// walks counts, also one that is no key: a copy holds a mark of 0 for every key
+    /// that was recovered empty, and a run of those is not walked in one go. So a page
+    /// can hold no key and still say that more follow.
     ///
     /// The cursor is a key and not a position, so a key removed between two pages
     /// moves nothing. A key that comes to be at or before the cursor between two pages
     /// is not seen: whoever pages has to see to it that none can, as a takeover does by
     /// fencing the copy first and listing what its own writes add by itself.
-    pub fn group_keys_page(
-        &mut self,
-        group: GroupId,
-        after: &str,
-        max_bytes: usize,
-    ) -> (Vec<String>, bool) {
+    pub fn group_keys_page(&mut self, group: GroupId, after: &str, max_bytes: usize) -> KeysPage {
         use std::ops::Bound::{Excluded, Unbounded};
         self.group_rows(group);
         let rows = self.by_group.as_ref().and_then(|index| index.get(&group));
         let later = rows
             .into_iter()
             .flat_map(|rows| rows.range::<str, _>((Excluded(after), Unbounded)));
-        let (mut page, mut bytes) = (Vec::new(), 0);
-        for key in later.filter(|key| self.holds_key(key)) {
-            bytes += key.len();
-            if bytes > max_bytes && !page.is_empty() {
-                return (page, true);
+        let mut page = KeysPage::default();
+        let (mut walked, mut last) = (0, None::<&String>);
+        for row in later {
+            walked += row.len();
+            if walked > max_bytes && last.is_some() {
+                page.next = last.cloned();
+                return page;
             }
-            page.push(key.clone());
+            if self.holds_key(row) {
+                page.keys.push(row.clone());
+            }
+            last = Some(row);
         }
-        (page, false)
+        page
     }
 
     /// Every key of `group` this copy holds a row for, also one whose only row is a
@@ -5808,7 +5840,8 @@ mod tests {
     }
 
     /// The group's keys in pages: every key once, in order, each page within its
-    /// budget but never empty; and a key removed between two pages moves nothing.
+    /// budget but never without a row; and a key removed between two pages moves
+    /// nothing.
     #[test]
     fn pages_of_a_groups_keys_survive_a_removal_between_them() {
         let (group, keys) = keys_in_one_group(9);
@@ -5818,31 +5851,126 @@ mod tests {
         }
         // Two keys a page by the budget; a budget below one key still gives one.
         let budget = keys[0].len() + keys[1].len();
-        let (first, more) = r.group_keys_page(group, "", budget);
-        assert!(more);
-        assert_eq!(first, keys[..2]);
-        let (one, more) = r.group_keys_page(group, &keys[1], 1);
-        assert!(more);
-        assert_eq!(one, keys[2..3]);
+        let first = r.group_keys_page(group, "", budget);
+        assert_eq!(
+            (&first.keys[..], &first.next),
+            (&keys[..2], &Some(keys[1].clone()))
+        );
+        let one = r.group_keys_page(group, &keys[1], 1);
+        assert_eq!(
+            (&one.keys[..], &one.next),
+            (&keys[2..3], &Some(keys[2].clone()))
+        );
         // The page's last key and the one after it are removed before the next page.
         for gone in [&keys[2], &keys[3]] {
             assert!(r.apply(1, &ReplOp::Remove { key: gone.clone() }));
         }
         let mut seen = Vec::new();
-        let mut after = keys[2].clone();
-        loop {
-            let (page, more) = r.group_keys_page(group, &after, budget);
-            assert!(!page.is_empty() || !more);
-            let Some(last) = page.last() else {
-                break;
-            };
-            after.clone_from(last);
-            seen.extend(page);
-            if !more {
-                break;
-            }
+        let mut after = one.next;
+        while let Some(from) = after {
+            let page = r.group_keys_page(group, &from, budget);
+            assert!(page.keys.len() <= 2 && !page.keys.is_empty());
+            seen.extend(page.keys);
+            after = page.next;
         }
         assert_eq!(seen, keys[4..]);
+        // Past the last key, and in a group the copy holds nothing of: no key, no more.
+        let last = keys.last().unwrap();
+        assert_eq!(
+            r.group_keys_page(group, last, budget),
+            super::KeysPage::default()
+        );
+        let elsewhere = (0..crate::placement::NUM_GROUPS)
+            .find(|g| *g != group)
+            .unwrap();
+        assert_eq!(
+            r.group_keys_page(elsewhere, "", budget),
+            super::KeysPage::default()
+        );
+    }
+
+    /// A page counts every row it walks, also one that is no key. A copy holds a mark
+    /// of 0 for every key that was recovered empty; a run of them is walked a budget
+    /// at a time, in pages that hold no key and say where the next one starts.
+    #[test]
+    fn a_page_walks_no_further_than_its_budget_over_rows_that_are_no_keys() {
+        let (group, keys) = keys_in_one_group(12);
+        let mut r = ReplicaState::new();
+        // Ten rows that are no keys, between a key at each end.
+        assert!(r.apply(1, &append_at(&keys[0], 1)));
+        for fenced in &keys[1..11] {
+            assert!(r.apply(1, &truncate_to(fenced, 0)));
+        }
+        assert!(r.apply(1, &append_at(&keys[11], 1)));
+        assert_eq!(r.keys_of_group(group), [keys[0].clone(), keys[11].clone()]);
+
+        let budget: usize = keys[..3].iter().map(String::len).sum();
+        let first = r.group_keys_page(group, "", budget);
+        assert_eq!(
+            (&first.keys[..], &first.next),
+            (&keys[..1], &Some(keys[2].clone()))
+        );
+        let second = r.group_keys_page(group, &keys[2], budget);
+        assert!(second.keys.is_empty(), "{second:?}");
+        assert!(second
+            .next
+            .as_ref()
+            .is_some_and(|next| *next > keys[2] && *next < keys[11]));
+
+        let (mut seen, mut pages, mut after) = (Vec::new(), 0, Some(String::new()));
+        while let Some(from) = after {
+            let page = r.group_keys_page(group, &from, budget);
+            seen.extend(page.keys);
+            after = page.next;
+            pages += 1;
+        }
+        assert_eq!(seen, [keys[0].clone(), keys[11].clone()]);
+        assert!(
+            pages >= 4,
+            "twelve rows at about three a page took {pages} pages"
+        );
+    }
+
+    /// The index holds no entry for a group the copy has no row of: a removal makes
+    /// none for a group that had none, and takes the entry of a group it empties. And
+    /// the index can be let go of; the next listing builds it again.
+    #[test]
+    fn the_group_index_keeps_no_empty_group_and_can_be_dropped() {
+        let (group, keys) = keys_in_one_group(2);
+        let other = (0..1_000_000)
+            .map(|i| format!("q/o{i}"))
+            .find(|key| group_of_key(key) != group)
+            .unwrap();
+        let mut r = ReplicaState::new();
+        assert!(r.apply(1, &append_at(&keys[0], 1)));
+        assert!(r.apply(1, &truncate_to(&keys[1], 0)));
+        assert_eq!(r.keys_of_group(group), keys[..1]);
+        let indexed = |r: &ReplicaState| -> Vec<crate::lease_raft::GroupId> {
+            r.by_group.as_ref().unwrap().keys().copied().collect()
+        };
+        assert_eq!(indexed(&r), [group]);
+        // A removal in a group the copy holds nothing of.
+        assert!(r.apply(1, &ReplOp::Remove { key: other.clone() }));
+        assert_eq!(indexed(&r), [group]);
+        // The group's last rows go.
+        for key in &keys {
+            assert!(r.apply(1, &ReplOp::Remove { key: key.clone() }));
+        }
+        assert!(indexed(&r).is_empty());
+        assert!(!r.holds_rows(group));
+
+        assert!(r.apply(1, &append_at(&keys[1], 1)));
+        r.drop_group_index();
+        assert!(r.by_group.is_none());
+        assert!(r.apply(1, &append_at(&other, 1)));
+        assert_eq!(r.keys_of_group(group), keys[1..]);
+        assert_eq!(
+            indexed(&r),
+            [
+                group_of_key(&other).min(group),
+                group_of_key(&other).max(group)
+            ]
+        );
     }
 
     /// The index of a group's keys follows every apply: over seeded appends,
