@@ -9,10 +9,10 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 
 | | |
 |---|---|
-| Tests in the inventory | **3,548**: 2,774 unit, 774 integration in 86 suites |
-| of those, first run by `ci.yml`, in a job that runs only if `needs.changes.outputs.code == 'true'` | 3,466 |
+| Tests in the inventory | **3,578**: 2,804 unit, 774 integration in 86 suites |
+| of those, first run by `ci.yml`, in a job that runs only if `needs.changes.outputs.code == 'true'` | 3,499 |
 | of those, first run by `nightly.yml` | 10 |
-| of those, run by no workflow | **72** |
+| of those, run by no workflow | **69** |
 | Feature-gated test functions outside the inventory | 17, each reached by a `cargo test` line of an enabled job |
 | Fuzz targets | 10, all in the fuzz matrix of an enabled job |
 | Benchmark targets | 9: 4 run by an enabled job, 5 by none |
@@ -23,7 +23,7 @@ The [delivery dashboard](delivery/STATUS.md) records evidence one capability at 
 
 ## Tests
 
-[test-inventory.md](test-inventory.md) names every test function in every test binary of a default-feature build: **3,548** in 109 binaries. 2,774 are unit tests, built from a crate's `src/`; 774 are integration tests in 86 suites, each a binary built from a file under a crate's `tests/`.
+[test-inventory.md](test-inventory.md) names every test function in every test binary of a default-feature build: **3,578** in 109 binaries. 2,804 are unit tests, built from a crate's `src/`; 774 are integration tests in 86 suites, each a binary built from a file under a crate's `tests/`.
 
 The inventory's own header says it is "compared in CI by `scripts/check-test-hygiene.py --check-inventory`". The jobs with a step that runs that command: for the root workspace, `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'`; for `tools/mqttui`, **no workflow**: only `ci.yml` job `mqttui (separate workspace)`, disabled.
 
@@ -32,7 +32,7 @@ The inventory's own header says it is "compared in CI by `scripts/check-test-hyg
 | `history-check` | 13 | 0 | 0 | 13 | 0 | 0 |
 | `mqtt-auth` | 149 | 0 | 0 | 149 | 0 | 0 |
 | `mqtt-bridge` | 81 | 2 | 26 | 107 | 0 | 0 |
-| `mqtt-cluster` | 578 | 4 | 49 | 627 | 7 | 1 |
+| `mqtt-cluster` | 608 | 4 | 49 | 657 | 4 | 1 |
 | `mqtt-codec` | 62 | 1 | 1 | 63 | 0 | 0 |
 | `mqtt-config` | 53 | 0 | 0 | 53 | 0 | 0 |
 | `mqtt-core` | 69 | 0 | 0 | 69 | 0 | 0 |
@@ -45,7 +45,7 @@ The inventory's own header says it is "compared in CI by `scripts/check-test-hyg
 | `mqttd` | 1,148 | 77 | 695 | 1,843 | 23 | 26 |
 | `mqttd-operator` | 38 | 0 | 0 | 38 | 0 | 0 |
 | `tools/mqttui` | 49 | 2 | 3 | 52 | 0 | 0 |
-| **All** | **2,774** | **86** | **774** | **3,548** | **30** | **27** |
+| **All** | **2,804** | **86** | **774** | **3,578** | **27** | **27** |
 
 5 binaries in the inventory hold no test: `crates/history-check/src/main.rs`, `crates/mqtt-bridge/src/main.rs`, `crates/mqttd-operator/src/bin/gen_crd.rs`, `crates/mqttd-operator/src/bin/render_sample.rs`, `crates/mqttd-operator/src/main.rs`.
 
@@ -59,16 +59,16 @@ This script stops on a cargo line it cannot read; on a shell script that starts 
 
 | Tests | Count | Run by |
 |---|---:|---|
-| The root workspace, every test that is not `#[ignore]`d | 3,466 | `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'` |
+| The root workspace, every test that is not `#[ignore]`d | 3,499 | `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'` |
 | The root workspace, `#[ignore]`d: `cluster_upgrade.rs` (3), `retained_return_proc.rs` (4) | 7 | `nightly.yml` job `two-binary rolling upgrade` |
 | The root workspace, `#[ignore]`d: `swim_formation_proc.rs` (2) | 2 | `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody` |
 | The root workspace, `#[ignore]`d: `cluster_soak.rs` (1) | 1 | `nightly.yml` job `one-hour soak (drift watermarks)` |
-| The root workspace, `#[ignore]`d: `crates/mqtt-cluster/src/lib.rs` (4), `swim_formation_sim.rs` (3), `crates/mqttd/src/lib.rs` (1), `backup_bench.rs` (1), `durable_bench.rs` (5), `false_dead_delivery.rs` (2), `replication_pause.rs` (4) | 20 | **no workflow** |
+| The root workspace, `#[ignore]`d: `crates/mqtt-cluster/src/lib.rs` (1), `swim_formation_sim.rs` (3), `crates/mqttd/src/lib.rs` (1), `backup_bench.rs` (1), `durable_bench.rs` (5), `false_dead_delivery.rs` (2), `replication_pause.rs` (4) | 17 | **no workflow** |
 | `tools/mqttui`, a separate workspace, every test that is not `#[ignore]`d | 52 | **no workflow**: only `ci.yml` job `mqttui (separate workspace)`, disabled |
 | `crates/mqtt-net/src/tls.rs`, outside the inventory: built only with feature `fips` (`cfg(all(test, feature = "fips"))`) | 3 | `ci.yml` job `fips variant (compile + posture tests)`, only if `needs.changes.outputs.code == 'true'` |
 | `crates/mqtt-wasm-sandbox/tests/jq_module.rs`, outside the inventory: built only with feature `jq-module` (`required-features = ["jq-module"]`) | 14 | `ci.yml` job `wasm sandbox (jq module from pinned sources, EMQX oracle, limits)`, only if `needs.changes.outputs.sandbox == 'true'` |
 
-The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,565 test functions: 3,548 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
+The last 2 rows are not in the inventory, which is taken from a default-feature build. A scan of the tracked `.rs` files under `crates/*/src`, `crates/*/tests` and `tools/mqttui` finds 3,595 test functions: 3,578 that a default-feature build holds, the same functions the inventory names crate by crate, and 17 behind a feature that is off by default.
 
 A test is listed once, under the workflow that reaches it first: a pull-request workflow before a scheduled one. These jobs also have `cargo test` lines. They run tests already counted above, again, under their own settings: `nightly.yml` job `out-of-process seed sweep`; `nightly.yml` job `in-process stress sweep`; `nightly.yml` job `cluster fault suites with two hub shards per node`; `nightly.yml` job `protocol suites against the fips binary` (with feature `fips`); `stress-repeat.yml` job `repeat` (only the tests a name filter picks, inside a shell `for` loop and `if`).
 
@@ -169,7 +169,7 @@ The jobs named in this table: `ci.yml` `test` is `ci.yml` job `build, test, lint
 
 ### Ignored tests
 
-30 tests are `#[ignore]`d, so `cargo test` skips them unless a job passes `--ignored` or `--include-ignored`. Each has an entry, with its reason, in `IGNORE_ALLOWLIST` in `scripts/check-test-hygiene.py`; the reasons below are quoted from there.
+27 tests are `#[ignore]`d, so `cargo test` skips them unless a job passes `--ignored` or `--include-ignored`. Each has an entry, with its reason, in `IGNORE_ALLOWLIST` in `scripts/check-test-hygiene.py`; the reasons below are quoted from there.
 
 | Binary | Test | Run by | Why it is ignored |
 |---|---|---|---|
@@ -184,9 +184,6 @@ The jobs named in this table: `ci.yml` `test` is `ci.yml` job `build, test, lint
 | `crates/mqttd/tests/swim_formation_proc.rs` | `a_broker_stopped_for_two_seconds_is_declared_dead_by_no_one` | `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody` | twelve spawned brokers, one stopped (SIGSTOP) for two seconds eight times, asserting that no broker declares it DEAD (issue #975): a verdict is a matter of deadlines, so on a loaded per-PR runner a failure would say more about the runner than about the detector, and the run takes a minute and a half. The bound itself is asserted in virtual time by `a_member_cut_off_for_up_to_three_seconds_is_not_declared_dead`, which every tier runs |
 | `crates/mqttd/tests/swim_formation_proc.rs` | `a_prober_stopped_with_its_last_probe_out_does_not_declare_the_suspect_dead` | `nightly.yml` job `a stopped broker is not declared dead, and a stopped prober declares nobody` | two spawned brokers; the one whose last direct probe of the other is out is stopped (SIGSTOP) for six ack timeouts while the other answers, four times, asserting that it declares nobody DEAD on waking (issue #1002). The test has to stop the prober inside the probe's 250 ms, so on a loaded per-PR runner most episodes would be set aside and the run would prove nothing. The order the driver takes its socket and its tick in is decided exactly, on a paused clock, by `a_prober_stalled_past_the_ack_timeout_reads_the_ack_before_it_gives_up` and `an_ack_already_in_the_socket_beats_the_tick_that_would_give_up_on_it`, which every tier runs |
 | `crates/mqtt-cluster/src/lib.rs` | `cluster_log::replica_log::tests::replay_time_at_open_per_gb` | **no workflow** | measurement for ADR 0078 criterion 5: writes a GB to disk and times the reopen; --release only, on the disk being measured |
-| `crates/mqtt-cluster/src/lib.rs` | `cluster_store::tests::partition::a_side_without_a_copy_does_not_start_the_log_over` | **no workflow** | known defect #1030: once the lease group has dropped the members it holds dead, a side that has no copy of a group recovers it as empty and acknowledges appends at offsets that were acknowledged before the cut |
-| `crates/mqtt-cluster/src/lib.rs` | `cluster_store::tests::partition::an_append_acknowledged_on_the_cut_off_side_survives_the_heal` | **no workflow** | known defect #1030: after the heal the new owner's merge cuts the entry the cut-off holder acknowledged, as a tail from a lower epoch |
-| `crates/mqtt-cluster/src/lib.rs` | `cluster_store::tests::partition::two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three` | **no workflow** | known defect #1030: a lease holder cut off with one more replica of a group goes on acknowledging appends while the other side takes the group over at a higher epoch from the copy it has, so both sides acknowledge the same offset of one log |
 | `crates/mqtt-cluster/tests/swim_formation_sim.rs` | `false_dead_report` | **no workflow** | measurement, not a pass/fail: for nine ways of deciding a suspect is dead, six cluster sizes and eight outage lengths it prints how many of 32 seeded runs end with a healthy member declared DEAD, the same in a cluster part-way through the upgrade from v1.2.0 or v1.1.0, and what each costs when the member really died (issues #973 and #975; half an hour, --release). Its figures are recorded in ADR 0016's amendments of 2026-10-13 and 2026-10-25 and ADR 0087; the default's bound and the behaviour without the last probe are asserted by `a_member_cut_off_for_up_to_three_seconds_is_not_declared_dead`, `a_member_cut_off_for_less_than_the_suspicion_window_is_not_dead_once_reachable` and `without_the_last_probe_a_short_cut_ends_in_a_false_dead`, which every tier runs |
 | `crates/mqtt-cluster/tests/swim_formation_sim.rs` | `fault_shapes_report` | **no workflow** | measurement, not a pass/fail: the default detector, v1.2.0's, and v1.2.0's without its last direct probe under packet loss, a member reachable one way only, one link lost one way, a member whose datagrams arrive late and a node that was itself stalled, 32 seeded runs per cell (issues #975 and #1002; --release). Its figures are recorded in ADR 0016's amendments of 2026-10-13 and 2026-10-25; what they show is asserted, on a few seeds, by `a_member_that_cannot_complete_a_round_trip_is_declared_dead_as_before`, `one_link_lost_one_way_raises_no_verdict`, `packet_loss_neither_keeps_a_dead_member_nor_adds_false_verdicts`, `a_prober_stalled_on_its_last_probe_declares_nobody_dead`, `a_node_stopped_for_two_seconds_neither_dies_nor_declares`, `a_real_death_is_seen_on_time_by_survivors_that_are_all_late` and `with_ticks_on_no_grid_a_cut_of_three_seconds_less_twice_the_latency_ends_in_no_dead`, which every tier runs |
 | `crates/mqtt-cluster/tests/swim_formation_sim.rs` | `formation_report` | **no workflow** | measurement, not a pass/fail: it prints what a signed-gossip formation does at seven sizes on v1.1.0's rules, with each cause removed in turn, on this tree and in mixed clusters (issue #971; minutes long, --release). Its figures are recorded in ADR 0022's 2026-10-12 amendment; the behaviour is asserted by the other tests of that file, which every tier runs with bounds |
@@ -681,6 +678,6 @@ And 3 unnamed action steps: `actions/checkout`, `dtolnay/rust-toolchain`, `Swati
 - **Whether a run passed.** This page is read from files. The runs of each workflow are linked under [Workflows, jobs and steps](#workflows-jobs-and-steps).
 - **That a test is a good one.** A count says that a function carries `#[test]`. Nothing here reads what it asserts. [TEST-PLAN.md](TEST-PLAN.md#what-this-gate-detects-and-what-it-cannot) says what the hygiene gate detects and what it cannot.
 - **A coverage percentage.** No command line and no `uses:` line of a workflow or a local action names `llvm-cov`, `tarpaulin`, `grcov`, `kcov`, `codecov` or `coveralls`, so there is no coverage figure to print. The same search finds none of `miri`, `loom` or `mutants`.
-- **That everything listed runs.** No enabled job runs 72 tests, 5 benchmarks and 5 test scripts counted above. 12 named command steps are in jobs that never run. 6 enabled jobs run only when an `if:` condition holds. The tables say which.
+- **That everything listed runs.** No enabled job runs 69 tests, 5 benchmarks and 5 test scripts counted above. 12 named command steps are in jobs that never run. 6 enabled jobs run only when an `if:` condition holds. The tables say which.
 - **Independence from the project's own code.** [TEST-PLAN.md](TEST-PLAN.md) says "Most tests speak through the project's own codec", so a codec bug could hide from both sides of a test, and that "Two things answer that": "Foreign-client interop", which it places "in the `interop` CI job", and "The `wire` suite". On this page: `scripts/interop/paho-testing.sh`, `scripts/interop/paho_conformance.py` and `scripts/interop/run.sh` are run by `ci.yml` job `foreign-client interop (mosquitto + paho)`, only if `needs.changes.outputs.code == 'true'`; `crates/mqttd/tests/wire.rs` holds 44 tests, run by `ci.yml` job `build, test, lint`, only if `needs.changes.outputs.code == 'true'`.
 - **An audit or a certification.** This is a script's count of the project's own files. [GUIDE.md](../GUIDE.md#limitations) lists, in its words, "the gaps worth knowing before you evaluate this".

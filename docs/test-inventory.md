@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 578 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 608 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -358,6 +358,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_local_failure_after_an_early_fan_out_ends_as_the_serial_path_does`
 - `cluster_log::tests::a_local_tier_append_returns_on_the_owners_durability_alone`
 - `cluster_log::tests::a_log_is_paged_from_an_offset_within_a_byte_budget`
+- `cluster_log::tests::a_log_that_puts_the_holders_copy_first_does_not_overlap`
 - `cluster_log::tests::a_log_that_replaces_another_retags_above_its_recommit`
 - `cluster_log::tests::a_mark_that_no_quorum_took_refuses_the_takeover`
 - `cluster_log::tests::a_missing_shard_fails_the_open_closed`
@@ -372,6 +373,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_takeover_writes_the_mark_it_read`
 - `cluster_log::tests::a_truncation_to_zero_raises_the_groups_fence_and_changes_no_data`
 - `cluster_log::tests::a_wait_that_outlived_its_key_does_not_commit_into_its_next_life`
+- `cluster_log::tests::a_write_the_holders_copy_did_not_take_is_not_counted_and_goes_to_nobody`
+- `cluster_log::tests::a_write_the_holders_copy_took_is_counted_as_before`
 - `cluster_log::tests::an_append_whose_wait_is_dropped_is_no_longer_under_way`
 - `cluster_log::tests::an_earlier_pipelined_append_is_unaffected_by_a_later_failure`
 - `cluster_log::tests::an_empty_recommit_still_requires_a_write_quorum`
@@ -410,6 +413,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::stale_leader_is_fenced`
 - `cluster_log::tests::the_default_layout_is_a_single_file_under_its_original_name`
 - `cluster_log::tests::the_holder_fences_its_own_copy_at_its_epoch`
+- `cluster_log::tests::the_holders_copy_rules_by_themselves`
 - `cluster_log::tests::the_joint_rule_needs_both_majorities`
 - `cluster_log::tests::the_migration_registry_covers_the_contract_range`
 - `cluster_log::tests::the_unlocked_shard_writer_matches_apply_batch`
@@ -442,12 +446,35 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::a_stale_epoch_retained_write_is_fenced_not_committed`
 - `cluster_store::tests::a_store_not_built_for_agreed_sets_refuses_an_armed_grant`
 - `cluster_store::tests::a_takeover_recovers_the_retained_value_and_its_token`
+- `cluster_store::tests::agreed::a_copy_that_does_not_vouch_does_not_count`
+- `cluster_store::tests::agreed::a_copy_with_a_hole_is_no_vote_for_the_entry_from_before_the_arming`
 - `cluster_store::tests::agreed::a_disarming_at_the_same_epoch_replaces_the_log`
+- `cluster_store::tests::agreed::a_holder_that_restarts_at_its_epoch_reads_its_own_epoch`
+- `cluster_store::tests::agreed::a_holder_whose_copy_took_a_later_epoch_is_refused`
+- `cluster_store::tests::agreed::a_member_given_up_after_the_wait_ended_is_asked_again`
+- `cluster_store::tests::agreed::a_member_is_read_only_after_its_fence_was_answered`
+- `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
 - `cluster_store::tests::agreed::a_seal_keeps_the_log`
+- `cluster_store::tests::agreed::a_seal_shortens_what_the_next_key_reads`
 - `cluster_store::tests::agreed::a_set_that_does_not_begin_with_this_node_is_refused`
+- `cluster_store::tests::agreed::a_store_that_lost_its_rows_reads_its_own_epoch_once_it_has_its_fences`
+- `cluster_store::tests::agreed::a_takeover_goes_on_above_every_tag_it_read`
+- `cluster_store::tests::agreed::a_takeover_reads_the_old_holder_and_carries_what_it_acknowledged`
+- `cluster_store::tests::agreed::a_takeover_tried_again_numbers_above_its_first_try`
+- `cluster_store::tests::agreed::a_takeover_writes_the_mark_it_read_to_the_new_set`
+- `cluster_store::tests::agreed::a_write_of_the_replaced_log_after_the_new_fence_reaches_nobody`
 - `cluster_store::tests::agreed::an_agreed_set_below_the_write_floor_takes_no_append`
+- `cluster_store::tests::agreed::an_answer_that_came_after_the_wait_ended_is_kept`
+- `cluster_store::tests::agreed::an_append_the_holders_copy_did_not_take_is_not_acknowledged`
+- `cluster_store::tests::agreed::an_append_under_way_on_the_replaced_log_is_waited_for`
 - `cluster_store::tests::agreed::an_armed_group_is_built_over_the_set_the_lease_state_names`
+- `cluster_store::tests::agreed::an_entry_from_before_the_arming_needs_a_majority`
+- `cluster_store::tests::agreed::an_old_holder_that_does_not_vouch_does_not_block_the_others`
+- `cluster_store::tests::agreed::an_old_member_takes_no_old_write_once_the_taker_has_read_it`
 - `cluster_store::tests::agreed::an_unarmed_store_built_for_agreed_sets_sends_what_it_sent_before`
+- `cluster_store::tests::agreed::only_the_witness_is_merged`
+- `cluster_store::tests::agreed::the_own_copy_is_fenced_before_any_member_is_asked`
+- `cluster_store::tests::agreed::the_own_fence_as_first_found_is_kept_for_the_logs_life`
 - `cluster_store::tests::an_acked_append_survives_owner_restart_via_its_durable_self_copy`
 - `cluster_store::tests::an_unarmed_lease_reads_as_before`
 - `cluster_store::tests::an_unstamped_owner_cannot_fabricate_an_empty_log`
@@ -457,9 +484,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::foreign_group_is_not_owned`
 - `cluster_store::tests::growing_a_one_node_group_back_fills_the_joiners`
 - `cluster_store::tests::local_lease_source_reads_an_assigned_lease`
-- `cluster_store::tests::partition::a_side_without_a_copy_does_not_start_the_log_over` — `#[ignore]`d
-- `cluster_store::tests::partition::an_append_acknowledged_on_the_cut_off_side_survives_the_heal` — `#[ignore]`d
-- `cluster_store::tests::partition::two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three` — `#[ignore]`d
+- `cluster_store::tests::partition::a_refused_takeover_leaves_no_entry_of_its_epoch`
+- `cluster_store::tests::partition::a_side_without_a_copy_does_not_start_the_log_over`
+- `cluster_store::tests::partition::a_taker_that_lacks_the_last_record_reads_it_from_the_other_member`
+- `cluster_store::tests::partition::a_taker_that_reaches_enough_of_the_old_set_serves_what_was_acknowledged`
+- `cluster_store::tests::partition::an_append_acknowledged_on_the_cut_off_side_survives_the_heal`
+- `cluster_store::tests::partition::two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three`
 - `cluster_store::tests::rebuild::a_removal_under_way_on_a_replaced_log_is_made_on_the_new_one`
 - `cluster_store::tests::rebuild::a_replaced_log_takes_no_append`
 - `cluster_store::tests::rebuild::an_append_still_under_way_when_the_new_log_reads_is_not_acknowledged`

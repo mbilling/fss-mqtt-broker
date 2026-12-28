@@ -19,10 +19,11 @@
 > **Written 2026-12-27** from three failing tests and from reading. Three designs were
 > written independently, each was attacked by a reviewer who looked for a schedule that
 > breaks it, and this record is the one that held, with the repairs the attacks found.
-> **Of the design, three parts are built and none of them runs in the broker:** the
-> fixes of D8, the rules of D5, and the lease state of D1. Each says so under "As
-> built". Every other statement about the design below is an argument from reading the
-> code, not a measurement. Four decisions were the maintainer's. The first was taken on
+> **Of the design, four parts are built and none of them runs in the broker:** the
+> fixes of D8, the rules of D5, the lease state of D1, and the store's side of D2 and
+> D4, which is the write rule and the takeover. Each says so under "As built". Every
+> other statement about the design below is an argument from reading the code, not a
+> measurement. Four decisions were the maintainer's. The first was taken on
 > 2026-12-27 and the other three on 2026-12-28: see "The decisions".
 
 ## Context
@@ -162,10 +163,21 @@ All of these hold:
    followers can carry an acknowledgement without it.
 4. A majority of `S` accepted it at `e`, the holder's copy among them.
 
-The hot path gains nothing beyond the local read it has. No clock, no call to the leader.
+The hot path gains no clock and no call to the leader: it reads the node's own applied
+lease state, as it does today.
 
 Rule 3 is what lets a live holder change its set from its own copy alone. It was
 decision O4, and is taken: the rule holds.
+
+**As built, 2026-12-28, off in the broker.** A group's log over an agreed set counts a
+write only when the holder's own copy took it, and puts that copy first: a write it
+did not take is sent to no follower. That goes for every write the log counts: an
+append, a takeover's re-commit with its fence and its truncation mark, a key's start
+above a floor, and a durable truncation. The second half matters as much as the first.
+A follower that held an attempt the holder's copy never took would hold a tag that the
+holder's next life does not know and can give out again. Still to build: armed, every
+durable operation builds the set and the chain from the lease state anew; the store is
+to keep them until the lease state moves.
 
 ### D3 — Only the lease leader changes a set
 
@@ -188,24 +200,40 @@ it: D4 enforces the read rule whatever the leader proposed.
 
 Before a holder at epoch `e` serves anything in a group:
 
-1. **Fence.** It asks every member of its own set and of every set in the chain to raise
-   its fence to `e`. A member answers after the fence is on disk, through the same writer
-   its replicated writes go through, so every write queued before the fence is in what it
-   then reads, and every write after it is refused.
-2. **Who must answer.** For every agreed entry of the chain: its holder, or every other
-   member of its set; for a set of one, its holder. With D2 rule 3 an epoch could not
-   have acknowledged anything without one of those answering; for three members they
-   are exactly the sets of which that is true, for five or seven "every other member"
-   is more than is needed. Only a copy that vouches counts: one that was filled by a
-   completed hand-over and has not lost its store since.
+1. **Fence.** Its own copy first, through the writer its own writes go through, and
+   no frame at `e` leaves the node before that copy has answered. Then, for a key that
+   its own copy cannot read by itself, the members of the earlier sets that have to be
+   read. A member answers after the fence is on disk, through the same writer its
+   replicated writes go through, so every write queued before the fence is in what it
+   then reads, and every write after it is refused. The reader sends its read only
+   after that answer: a copy does not order a read against the writes it has queued.
+   The fence needs no message of its own. It is a truncation up to 0, which changes no
+   data, at epoch `e`. The other members of the holder's own set are not asked: their
+   fences rise with the first write at `e`.
+2. **Who must answer.** For every agreed entry of the chain: its holder, or enough of
+   the other members to meet every acknowledgement, which is all but half of the set,
+   rounded down: both of two others, three of four, four of six. For a set of one, its
+   holder. With D2 rule 3 an epoch could not have acknowledged anything without one of
+   those answering. Only a copy that vouches counts.
+
+   The holder's own epoch is read as well when its own copy was fenced at `e` already:
+   an earlier life of the node may have acknowledged there. Its own copy is enough if
+   it vouches; else every other member of its set. A copy that lost its rows says
+   nothing by its fence, which is why the fence is read only from a copy that has its
+   fences from the lease state (D5), and a touch before that is refused.
 
    The entry that arming put on the chain is not an agreed one (D1). Its holder alone
-   does not vouch for it, because its copy was only counted. It is read by a rule no
-   weaker than today's, a quorum of vouching copies of its set, and no copy of the
-   group is deleted before it is sealed.
-3. **If they do not answer, the group is refused.** Never an empty log.
-4. **Per key, on first touch:** read the key from the fenced members, merge, re-commit
-   at `e` to the holder's copy and a majority of the new set, then serve.
+   does not vouch for it, because its copy was only counted. It is read from a majority
+   of the set the chain names, each copy gap-free, and no copy of the group is deleted
+   before it is sealed.
+3. **If they do not answer, the group is refused.** Never an empty log. The error is
+   the one a recovery without a quorum gives, not the one for a group another node
+   holds, which a scan takes for a clean skip.
+4. **Per key, on first touch:** one witness for each entry is chosen among the members
+   that count, their copies are merged and no other copy is, and the result is
+   re-committed at `e` to the holder's copy and a majority of the new set: first the
+   key's truncation mark, then the entries, numbered above every tag of `e` that any
+   copy read holds. Then the key is served.
 5. **Carry and seal.** In the background the holder takes over every key the fenced
    members listed. When all are carried, the lease leader commits a seal. A seal names
    the group and the epoch whose holder carried, and removes the chain's entries below
@@ -214,6 +242,15 @@ Before a holder at epoch `e` serves anything in a group:
 
 A takeover that dies half way acknowledged nothing at its epoch for a key it had not
 finished. Its entry stays in the chain, and the next holder reads it too.
+
+**As built, 2026-12-28, off in the broker:** steps 1 to 4, in the store
+(`cluster_store/takeover.rs`, and the rule in `cluster_store/agreed.rs`). What stands
+in for "vouches" until the stamp rules change (task T8): this node's own copy vouches
+when it carries a caught-up stamp for the group, and a peer by the verdict it gives
+today, which asks its copy to be gap-free and stamped for the set its own gossip
+gives. That is stricter than an agreed entry needs, and it is tied to gossip: a member
+the lease state names and its own gossip leaves out answers "not whole", and a taker
+that needs it is refused. Not built: step 5, and the leader's side (D3).
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
@@ -322,6 +359,8 @@ changes a format.
    append that was under way on it. The fix: the old log gives out no offset; before the
    new one reads a key, what the old one has under way for it is waited for, for a
    bounded time, and then refused; and the new log's tags start above the old one's.
+   Under an agreed set the new log also waits, once, for everything the old ones have
+   under way, before it fences its own copy: the fence would have them refused.
 
 As built on 2026-12-27, items 2 and 3 are the second attempt at each. The first sent a
 key's top entry alone and changed the merge rule to keep what lies below a later high
@@ -365,13 +404,15 @@ acknowledged append at an epoch was accepted by that epoch's holder and a majori
 its set.
 
 1. Before a new holder serves a key it has fenced, and got answers from, the old holder
-   or every other member of the old set, for every entry in its chain.
+   or enough of the other members to meet every acknowledgement (D4 step 2), for every
+   entry in its chain. Its own copy, which it fenced first, can be one of them.
 2. After that, the old epoch can acknowledge nothing: every acknowledgement needs the
    old holder and a majority, so it needs a member that is now fenced.
 3. Everything the old epoch acknowledged before is on a fenced member, which the new
    holder reads after the fence.
-4. If the new holder cannot get those answers, it serves nothing and the old holder goes
-   on. One owner either way.
+4. If the new holder cannot get those answers, it serves nothing. The copies it did
+   reach stay fenced, so the old holder may be stopped as well until the copies answer.
+   At most one owner either way.
 5. Nothing in this depends on time, on gossip or on the leader's view. A partition, a
    one-way cut, a false Dead verdict or a restart can only decide whether the members
    answer.
@@ -391,6 +432,13 @@ group's first seal.
 
 - A group whose old copies are cut off is refused on the side that cannot read them,
   until the heal. In a two-against-three cut that is some groups on the larger side.
+- A takeover that is refused, or dies, has fenced the copies it reached. If the old
+  holder needed one of them, it is stopped too, and nobody serves the group until the
+  copies answer. The leader's hold (D3) is what keeps such a takeover from being
+  proposed; the store does not rely on it.
+- Until the stamp rules change (D4, "As built"), a member that the lease state names
+  and that its own gossip leaves out of the set does not vouch, and a takeover that
+  needs it is refused.
 - Every set change needs a lease leader. A replica's death at factor 2 pauses its groups
   until the leader has committed a new set.
 - With D2 rule 3, a slow or failing disk on a holder stalls its groups at factor 3.
