@@ -2119,6 +2119,32 @@ pub struct ClusterLog<T: ReplicaTransport> {
     /// Whether a re-commit sends a follower the top entry by itself, and nothing below
     /// it unless the follower took that one ([`with_top_alone`](Self::with_top_alone)).
     top_alone: bool,
+    /// What a write needs beside its quorum ([`with_holder_copy`](Self::with_holder_copy)).
+    /// Read by [`counted`] and [`follows`] only.
+    write_rule: WriteRule,
+}
+
+/// What a write needs beside the group's quorum to count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteRule {
+    /// Nothing: the holder's own copy is one vote among the others.
+    AnyQuorum,
+    /// The holder's own copy, which also goes first: a write it did not take is sent
+    /// to no follower.
+    HolderFirst,
+}
+
+/// Whether a write is counted: the group's quorum rule over `acks`, and, in a log
+/// whose holder's copy is in every acknowledgement, that copy (`local`) among them.
+fn counted(quorum: &Quorum, rule: WriteRule, local: bool, acks: Tally) -> bool {
+    (local || rule == WriteRule::AnyQuorum) && quorum.met(acks)
+}
+
+/// Whether the followers are sent a write that the holder's own copy answered with
+/// `local`: always, except in a log that puts the holder's copy first, where a write
+/// that copy did not take goes to nobody.
+fn follows(rule: WriteRule, local: bool) -> bool {
+    local || rule == WriteRule::AnyQuorum
 }
 
 // Manual Debug so the transport `T` need not be `Debug` (the trait requires
@@ -2168,6 +2194,7 @@ impl<T: ReplicaTransport> ClusterLog<T> {
             seq_high: Arc::default(),
             seq_base: 0,
             top_alone: false,
+            write_rule: WriteRule::AnyQuorum,
         };
         log.set_quorum(replica_set, Quorum::majority(replica_set.len()));
         log
@@ -2354,6 +2381,7 @@ impl<T: ReplicaTransport> ClusterLog<T> {
             seq_high: Arc::default(),
             seq_base: 0,
             top_alone: false,
+            write_rule: WriteRule::AnyQuorum,
         };
         log.set_quorum(replica_set, Quorum::majority(replica_set.len()));
         log
@@ -2484,6 +2512,28 @@ impl<T: ReplicaTransport> ClusterLog<T> {
         self
     }
 
+    /// Count a write only when this node's own copy holds it, and send no follower a
+    /// write that copy did not take: the write rule of a log over an agreed replica
+    /// set (ADR 0094 D2).
+    ///
+    /// It is what lets a takeover read the holder's copy alone
+    /// (`cluster_store::agreed`): every write this log ever counted is on that copy,
+    /// and no other copy holds an attempt at this epoch that the holder's copy never
+    /// took, whose tag a later life of the holder could give out again. It goes for
+    /// every counted write: an append, a re-commit and its empty fence, a truncation
+    /// mark, a key's start above a floor, and a durable truncation. A `Local`-tier
+    /// append then means the holder's own durable copy and nothing else. Overlapped
+    /// replication, which sends before the own copy has answered, is off in such a log.
+    #[must_use]
+    pub fn with_holder_copy(mut self, on: bool) -> Self {
+        self.write_rule = if on {
+            WriteRule::HolderFirst
+        } else {
+            WriteRule::AnyQuorum
+        };
+        self
+    }
+
     /// `seq` was given out or taken over.
     fn note_seq(&self, seq: u64) {
         self.seq_high
@@ -2577,7 +2627,17 @@ impl<T: ReplicaTransport> ClusterLog<T> {
     /// delivery of its still on the way would land under an equal tag.
     #[must_use]
     pub fn retag(&self, entries: &[EpochEntry]) -> Vec<EpochEntry> {
-        let mut prev = self.seq_base;
+        self.retag_above(entries, 0)
+    }
+
+    /// [`retag`](Self::retag), with every seq above `above` as well: for a takeover
+    /// that read copies holding tags of this epoch up to `above`. They are what an
+    /// earlier try of the same takeover left, which may have merged other copies and
+    /// so put other records at these offsets. Numbered from the same start, this try's
+    /// records would stand under that try's tags on the copies that took both, and
+    /// beside them on a copy that took only the first.
+    fn retag_above(&self, entries: &[EpochEntry], above: u64) -> Vec<EpochEntry> {
+        let mut prev = self.seq_base.max(above);
         entries
             .iter()
             .map(|e| {
@@ -2714,14 +2774,25 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             key: key.to_string(),
             up_to: floor,
         };
-        let mut set = vec![self.local.clone()];
-        set.extend(self.followers.iter().cloned());
-        let mut sends = self.send_to(&set, &op);
+        // Everyone at once, this node's own copy among them, at index 0. Or, where the
+        // holder's copy goes first, that copy alone and then the followers.
         let mut acks = Tally::default();
+        let (set, first) = if self.write_rule == WriteRule::HolderFirst {
+            if !self.local_ack(self.lease.epoch, &op).await {
+                return Err(ReplError::NoQuorum);
+            }
+            acks.add(self.local_in_prefix);
+            (self.followers.clone(), 0)
+        } else {
+            let mut set = vec![self.local.clone()];
+            set.extend(self.followers.iter().cloned());
+            (set, 1)
+        };
+        let mut sends = self.send_to(&set, &op);
         while !self.quorum.met(acks) {
             match sends.join_next().await {
-                Some(Ok((0, true))) => acks.add(self.local_in_prefix),
-                Some(Ok((i, true))) => acks.add(self.followers_in_prefix[i - 1]),
+                Some(Ok((i, true))) if i < first => acks.add(self.local_in_prefix),
+                Some(Ok((i, true))) => acks.add(self.followers_in_prefix[i - first]),
                 Some(_) => {}
                 None => return Err(ReplError::NoQuorum),
             }
@@ -2878,7 +2949,11 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             key: key.to_string(),
             up_to,
         };
-        let mut acks = self.tally_with_local(self.local_ack(self.lease.epoch, &mark).await);
+        let local = self.local_ack(self.lease.epoch, &mark).await;
+        if !follows(self.write_rule, local) {
+            return false;
+        }
+        let mut acks = self.tally_with_local(local);
         let mut inflight = tokio::task::JoinSet::new();
         for (f, follower) in self.followers.iter().enumerate() {
             let transport = self.transport.clone();
@@ -2892,7 +2967,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 acks.add(self.followers_in_prefix[f]);
             }
         }
-        self.quorum.met(acks)
+        counted(&self.quorum, self.write_rule, local, acks)
     }
 
     /// Put `key`'s truncation mark, `floor`, on a write quorum of this log's set, at
@@ -2924,9 +2999,15 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
 
     /// [`recommit_tagged`](Self::recommit_tagged), with the truncation mark the
     /// recovery read: the mark goes to a write quorum first
-    /// ([`commit_floor`](Self::commit_floor)), then the entries. A mark of 0 is none,
-    /// and this is `recommit_tagged`. With a mark and no entry the mark's round is all
-    /// there is: it has raised the fences of a quorum as the empty re-commit would.
+    /// ([`commit_floor`](Self::commit_floor)), then the entries. A mark of 0 is none.
+    /// With a mark and no entry the mark's round is all there is: it has raised the
+    /// fences of a quorum as the empty re-commit would. The entries are numbered above
+    /// `above`, the highest seq of this epoch on any copy the recovery read
+    /// (`retag_above`); 0 when it read none.
+    ///
+    /// The mark and the entries are counted in two rounds, so they can land on two
+    /// different quorums. A later read finds both all the same: every read rule meets
+    /// every acknowledgement of this epoch, the mark's and the entries' alike.
     ///
     /// # Errors
     /// [`ReplError::NoQuorum`] as for the two.
@@ -2935,15 +3016,16 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         key: &str,
         entries: &[EpochEntry],
         floor: Offset,
+        above: u64,
     ) -> Result<Vec<EpochEntry>, ReplError> {
-        if floor == 0 {
-            return self.recommit_tagged(key, entries).await;
+        if floor > 0 {
+            self.commit_floor(key, floor).await?;
+            if entries.is_empty() {
+                return Ok(Vec::new());
+            }
         }
-        self.commit_floor(key, floor).await?;
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.recommit_tagged(key, entries).await
+        self.recommit_numbered(key, self.retag_above(entries, above))
+            .await
     }
 
     /// [`recommit_key`](Self::recommit_key) over a TAGGED base (issue #634): each
@@ -2960,7 +3042,15 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         key: &str,
         entries: &[EpochEntry],
     ) -> Result<Vec<EpochEntry>, ReplError> {
-        let entries = self.retag(entries);
+        self.recommit_numbered(key, self.retag(entries)).await
+    }
+
+    /// Re-deliver `entries` at the tags they carry, which are this epoch's.
+    async fn recommit_numbered(
+        &self,
+        key: &str,
+        entries: Vec<EpochEntry>,
+    ) -> Result<Vec<EpochEntry>, ReplError> {
         // Noted before anything is sent: a log that replaces this one meanwhile has to
         // start above these seqs too.
         if let Some(top) = entries.last() {
@@ -3029,12 +3119,23 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         // 0042 T8), one entry after the other. It stops at the first write its copy
         // refuses: going on would put new tags below the old one it left there.
         let mut acks = vec![Tally::default(); entries.len()];
+        let mut stored = vec![false; entries.len()];
         for (i, entry) in entries.iter().enumerate().rev() {
-            let stored = self.local_ack(self.lease.epoch, &recommit_op(entry)).await;
-            acks[i] = self.tally_with_local(stored);
-            if !stored {
+            stored[i] = self.local_ack(self.lease.epoch, &recommit_op(entry)).await;
+            acks[i] = self.tally_with_local(stored[i]);
+            if !stored[i] {
                 break;
             }
+        }
+        // Where the holder's copy goes first, a re-commit that copy did not take whole
+        // goes to no follower.
+        if !follows(self.write_rule, stored.iter().all(|took| *took)) {
+            tracing::warn!(
+                key,
+                epoch = self.lease.epoch,
+                "the holder's own copy did not take a takeover's re-commit; refusing to                  serve the recovered log"
+            );
+            return Err(ReplError::NoQuorum);
         }
         // One task for each follower (`send_top_down`).
         let top_alone = self.top_alone;
@@ -3057,7 +3158,9 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 }
             }
         }
-        if acks.iter().all(|a| self.quorum.met(*a)) {
+        let all_counted = (acks.iter().zip(&stored))
+            .all(|(acks, took)| counted(&self.quorum, self.write_rule, *took, *acks));
+        if all_counted {
             Ok(())
         } else {
             tracing::warn!(
@@ -3309,6 +3412,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         let epoch = self.lease.epoch;
         let quorum = self.quorum.clone();
         let overlap = self.overlap;
+        let write_rule = self.write_rule;
         let key = key.to_owned();
         let unresolved = Unresolved {
             state: Arc::clone(&self.state),
@@ -3332,7 +3436,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             // The ack rule below is unchanged — the same tally, counted only
             // after the local outcome is known — so this moves timing only.
             let mut inflight = tokio::task::JoinSet::new();
-            let overlapped = !local_only && overlap;
+            let overlapped = !local_only && overlap && follows(write_rule, false);
             if overlapped {
                 for (f, follower) in followers.iter().enumerate() {
                     let transport = transport.clone();
@@ -3357,15 +3461,17 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             }
             // `Local` needs the owner's own copy only; the others the group's
             // quorum rule, joint while a factor change is open (ADR 0080 §4).
+            // Where the holder's copy goes first, a write it did not take is sent to no
+            // follower, and the one vote of a `Local` append can only be that copy.
             let met_now = |acks: Tally| {
                 if local_only {
                     acks.all >= 1
                 } else {
-                    quorum.met(acks)
+                    counted(&quorum, write_rule, local_durable, acks)
                 }
             };
             if !met_now(acks) {
-                if !overlapped {
+                if !overlapped && follows(write_rule, local_durable) {
                     for (f, follower) in followers.iter().enumerate() {
                         let transport = transport.clone();
                         let follower = follower.clone();
@@ -3550,7 +3656,11 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
             key: key.clone(),
             up_to,
         };
-        let mut acks = self.tally_with_local(self.local_ack(self.lease.epoch, &op).await);
+        let local = self.local_ack(self.lease.epoch, &op).await;
+        if !follows(self.write_rule, local) {
+            return Err(ReplError::NoQuorum);
+        }
+        let mut acks = self.tally_with_local(local);
         for (f, follower) in self.followers.iter().enumerate() {
             if self
                 .transport
@@ -3560,7 +3670,7 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
                 acks.add(self.followers_in_prefix[f]);
             }
         }
-        if !self.quorum.met(acks) {
+        if !counted(&self.quorum, self.write_rule, local, acks) {
             return Err(ReplError::NoQuorum);
         }
         if let Some(ks) = self.state.lock().await.get_mut(key) {
@@ -5624,7 +5734,9 @@ mod tests {
 
         // A mark and no entry.
         assert_eq!(
-            log.recommit_with_floor("q/empty", &[], 100).await.unwrap(),
+            log.recommit_with_floor("q/empty", &[], 100, 0)
+                .await
+                .unwrap(),
             []
         );
         assert_eq!(watermarks("q/empty"), [100, 100, 100]);
@@ -5641,7 +5753,7 @@ mod tests {
             })
             .collect();
         let sent = log
-            .recommit_with_floor("q/two", &entries, 100)
+            .recommit_with_floor("q/two", &entries, 100, 0)
             .await
             .unwrap();
         assert_eq!(
@@ -5653,7 +5765,10 @@ mod tests {
         assert_eq!(own.lock().unwrap().entries("q/two").len(), 2);
 
         // No mark: the re-commit as it was, its fence for an empty log included.
-        assert_eq!(log.recommit_with_floor("q/none", &[], 0).await.unwrap(), []);
+        assert_eq!(
+            log.recommit_with_floor("q/none", &[], 0, 0).await.unwrap(),
+            []
+        );
         assert_eq!(watermarks("q/none"), [0, 0, 0]);
         let followers = sim.replicas.lock().unwrap();
         assert_eq!(followers.get(&b).unwrap().fence_for_key("q/none"), 2);
@@ -5681,7 +5796,7 @@ mod tests {
         assert!(own.lock().unwrap().apply(9, &later));
         let log = log_over_three(2, &sim, &own);
         let refused = log
-            .recommit_with_floor("q/k", std::slice::from_ref(&entry), 100)
+            .recommit_with_floor("q/k", std::slice::from_ref(&entry), 100, 0)
             .await;
         assert!(matches!(refused, Err(ReplError::NoQuorum)));
         assert_eq!(
@@ -5696,7 +5811,7 @@ mod tests {
         sim.down(&c);
         let own = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
         let log = log_over_three(2, &sim, &own);
-        let refused = log.recommit_with_floor("q/k", &[], 100).await;
+        let refused = log.recommit_with_floor("q/k", &[], 100, 0).await;
         assert!(matches!(refused, Err(ReplError::NoQuorum)));
     }
 
@@ -5728,7 +5843,7 @@ mod tests {
 
         // The group moves to `a` at epoch 2. Its recovery reads no entry and a mark.
         let log = log_over_three(2, &sim, &own);
-        log.recommit_with_floor(&key, &[], 100).await.unwrap();
+        log.recommit_with_floor(&key, &[], 100, 0).await.unwrap();
         log.seed_key(&key, Vec::new(), 100, 0).await;
         drop(log);
 
@@ -6740,6 +6855,239 @@ mod tests {
                 "overlap={overlap}: both followers were asked"
             );
         }
+    }
+
+    // --- ADR 0094 D2: the holder's own copy in every counted write ----------
+
+    type CountedLog = Arc<ClusterLog<CountingFollowers>>;
+    type Parked = tokio::sync::mpsc::UnboundedReceiver<super::DurableWrite>;
+
+    /// A log of `a` over [a, b, c] at epoch 1. Its own writes go to a writer the test
+    /// answers; its followers take everything and count what they are sent.
+    fn log_with_a_parked_writer(holder_copy: bool) -> (CountedLog, CountingFollowers, Parked) {
+        let followers = CountingFollowers::default();
+        let (writer, parked) = tokio::sync::mpsc::unbounded_channel::<super::DurableWrite>();
+        let set = vec![n("a"), n("b"), n("c")];
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let log = ClusterLog::new(n("a"), lease, &set, followers.clone())
+            .with_local_store(Arc::new(std::sync::Mutex::new(ReplicaState::new())))
+            .with_owner_writer(writer)
+            .with_overlap(false)
+            .with_holder_copy(holder_copy);
+        (Arc::new(log), followers, parked)
+    }
+
+    /// Run `write` while the test, as the node's writer, answers the log's own writes
+    /// with `answers`, in turn.
+    async fn answering<F: std::future::Future>(
+        parked: &mut Parked,
+        answers: &[bool],
+        write: F,
+    ) -> F::Output {
+        tokio::pin!(write);
+        let mut answers = answers.iter();
+        loop {
+            tokio::select! {
+                done = &mut write => return done,
+                Some((_, _, reply)) = parked.recv() => {
+                    reply.send(*answers.next().expect("an own write the test did not script"));
+                }
+            }
+        }
+    }
+
+    /// One counted write: its name, what the own copy answers to the writes it makes,
+    /// how many of those come before the one under test, and the write itself, which
+    /// says whether it was counted.
+    type CountedWrite = (
+        &'static str,
+        &'static [bool],
+        usize,
+        fn(CountedLog) -> futures_util::future::BoxFuture<'static, bool>,
+    );
+
+    fn two_entries() -> Vec<super::EpochEntry> {
+        let entry = |offset| super::EpochEntry {
+            epoch: 0,
+            seq: 0,
+            offset,
+            record: vec![1],
+        };
+        vec![entry(1), entry(2)]
+    }
+
+    fn key_x() -> String {
+        "x".to_string()
+    }
+
+    /// Append one record to the key "x" at `tier`.
+    async fn append_x(log: &CountedLog, tier: DurabilityTier) -> Result<Offset, ReplError> {
+        let key = key_x();
+        log.submit_tiered(&key, b"m".to_vec(), tier).await.await
+    }
+
+    /// Every write the log counts, each with an own copy that refuses it.
+    fn counted_writes() -> [CountedWrite; 7] {
+        use futures_util::FutureExt;
+        [
+            ("an append", &[false], 0, |log| {
+                async move { append_x(&log, DurabilityTier::Quorum).await.is_ok() }.boxed()
+            }),
+            ("a Local-tier append", &[false], 0, |log| {
+                async move { append_x(&log, DurabilityTier::Local).await.is_ok() }.boxed()
+            }),
+            ("the fence of an empty re-commit", &[false], 0, |log| {
+                async move { log.recommit_tagged(&key_x(), &[]).await.is_ok() }.boxed()
+            }),
+            // The top entry is taken and the one below it refused.
+            ("a re-commit", &[true, false], 0, |log| {
+                async move { log.recommit_tagged(&key_x(), &two_entries()).await.is_ok() }.boxed()
+            }),
+            ("a truncation mark", &[false], 0, |log| {
+                async move { log.commit_floor(&key_x(), 5).await.is_ok() }.boxed()
+            }),
+            ("a key's start above a floor", &[false], 0, |log| {
+                async move { log.start_above(&key_x(), 5).await.is_ok() }.boxed()
+            }),
+            // One append first, which the own copy takes: there is something to let go.
+            ("a durable truncation", &[true, false], 1, |log| {
+                async move {
+                    assert_eq!(append_x(&log, DurabilityTier::Quorum).await.unwrap(), 1);
+                    log.truncate_durable(&key_x(), 1).await.is_ok()
+                }
+                .boxed()
+            }),
+        ]
+    }
+
+    /// In a log that puts the holder's copy first, a write that copy does not take is
+    /// not counted, whatever the followers would have said, and no follower is sent it.
+    /// That goes for every write the log counts. Without the rule each of them is
+    /// counted by the two followers, as it always was.
+    #[tokio::test]
+    async fn a_write_the_holders_copy_did_not_take_is_not_counted_and_goes_to_nobody() {
+        for (name, answers, before, write) in counted_writes() {
+            for holder_copy in [true, false] {
+                let (log, followers, mut parked) = log_with_a_parked_writer(holder_copy);
+                let sent = || followers.0.load(std::sync::atomic::Ordering::SeqCst);
+                let counted = answering(&mut parked, answers, write(log)).await;
+                // What the followers were sent before the write under test: each of
+                // those went to both.
+                let after = sent() - 2 * before;
+                if holder_copy {
+                    assert!(!counted, "{name}: counted without the holder's copy");
+                    assert_eq!(after, 0, "{name}: a follower was sent it");
+                } else {
+                    assert!(counted, "{name}: two followers of three are a quorum");
+                    assert!(after >= 2, "{name}: the followers were not sent it");
+                }
+            }
+        }
+    }
+
+    /// The same writes with an own copy that takes them: counted with the rule as
+    /// without it, and sent to the followers. And the followers are sent nothing
+    /// before the own copy has answered.
+    #[tokio::test]
+    async fn a_write_the_holders_copy_took_is_counted_as_before() {
+        for (name, answers, _, write) in counted_writes() {
+            for holder_copy in [true, false] {
+                let (log, followers, mut parked) = log_with_a_parked_writer(holder_copy);
+                let all = vec![true; answers.len()];
+                assert!(
+                    answering(&mut parked, &all, write(log)).await,
+                    "{name}, holder's copy first {holder_copy}"
+                );
+                // A `Local` append sends to its followers from a task of its own.
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                let sent = followers.0.load(std::sync::atomic::Ordering::SeqCst);
+                assert!(sent >= 2, "{name}: the followers were sent {sent} frames");
+            }
+        }
+        let (log, followers, mut parked) = log_with_a_parked_writer(true);
+        let append = {
+            let log = log.clone();
+            tokio::spawn(async move { append_x(&log, DurabilityTier::Quorum).await })
+        };
+        let (_, _, reply) = parked.recv().await.expect("the own write");
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(followers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        reply.send(true);
+        assert_eq!(append.await.unwrap().unwrap(), 1);
+    }
+
+    /// The two rules by themselves. A write is counted with the holder's copy among a
+    /// quorum, never by the others alone; and it follows to the others only once the
+    /// holder's copy took it. Without the rule both are what they were. (At a write's
+    /// site the count cannot be reached without the holder's copy while the write is
+    /// not sent without it: the count is the second lock on the same door.)
+    #[test]
+    fn the_holders_copy_rules_by_themselves() {
+        use super::{counted, follows, Quorum, Tally, WriteRule};
+        let (any, first) = (WriteRule::AnyQuorum, WriteRule::HolderFirst);
+        let tally = |n: usize| {
+            let mut tally = Tally::default();
+            for _ in 0..n {
+                tally.add(true);
+            }
+            tally
+        };
+        for width in 1..=7 {
+            let quorum = Quorum::majority(width);
+            for acks in 0..=width {
+                let met = acks > width / 2;
+                for local in [true, false] {
+                    let name = format!("{width} members, {acks} acks, own copy {local}");
+                    assert_eq!(counted(&quorum, any, local, tally(acks)), met, "{name}");
+                    assert_eq!(
+                        counted(&quorum, first, local, tally(acks)),
+                        met && local,
+                        "{name}"
+                    );
+                }
+            }
+        }
+        assert!(follows(any, false) && follows(any, true) && follows(first, true));
+        assert!(!follows(first, false));
+    }
+
+    /// Overlapped replication sends to the followers before the own copy has answered.
+    /// A log that puts the holder's copy first does not overlap, whatever it was told.
+    #[tokio::test]
+    async fn a_log_that_puts_the_holders_copy_first_does_not_overlap() {
+        let followers = CountingFollowers::default();
+        let (writer, mut parked) = tokio::sync::mpsc::unbounded_channel::<super::DurableWrite>();
+        let set = vec![n("a"), n("b"), n("c")];
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let log: CountedLog = Arc::new(
+            ClusterLog::new(n("a"), lease, &set, followers.clone())
+                .with_local_store(Arc::new(std::sync::Mutex::new(ReplicaState::new())))
+                .with_owner_writer(writer)
+                .with_overlap(true)
+                .with_holder_copy(true),
+        );
+        let append = {
+            let log = log.clone();
+            tokio::spawn(async move { append_x(&log, DurabilityTier::Quorum).await })
+        };
+        let (_, _, reply) = parked.recv().await.expect("the own write");
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(followers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        reply.send(false);
+        assert!(matches!(append.await.unwrap(), Err(ReplError::NoQuorum)));
+        assert_eq!(followers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// A mid-pipeline failure fails every staged offset above it (tail-fail),
