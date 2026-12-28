@@ -186,6 +186,10 @@ struct GroupEntry<T: ReplicaTransport> {
     /// The joint prefix the log counts acks by while a replication-factor change
     /// is open (ADR 0080 §4); opening or closing a change rebuilds the entry.
     joint_prefix: Option<usize>,
+    /// Whether the set is one the lease state agreed on (ADR 0094). A disarming keeps
+    /// the epoch, and the set gossip then gives can be the very same nodes: the log
+    /// is still another one, counted and recovered by the other rules.
+    armed: bool,
     /// The logs this one replaced that still had appends under way. Before a key is
     /// recovered here, each of them settles it ([`ClusterLog::settle`]); one with
     /// nothing under way any more is let go of.
@@ -277,6 +281,10 @@ pub struct GroupRoutedLog<S: LeaseSource, T: ReplicaTransport + Clone + 'static>
     /// Whether each group's log re-commits with the top entry by itself first
     /// ([`ClusterLog::with_top_alone`]).
     top_alone: bool,
+    /// Whether this store reads agreed replica sets (ADR 0094): builds a group's log
+    /// over the set its lease grants. Without it a grant that carries a set is
+    /// refused.
+    agreed_sets: bool,
     /// When each `(group, refusal)` was last warned about (issue #1049), so a key
     /// whose recovery keeps refusing is named at WARN once a minute, not on every
     /// retry.
@@ -311,6 +319,11 @@ enum RecoveryRefusal {
     /// The lease counts over an agreed replica set (ADR 0094), and this store was not
     /// built to read one.
     AgreedSetsOff,
+    /// The agreed set the lease grants is not one this node can lead a log over.
+    SetUnusable,
+    /// An earlier epoch of the group that is not sealed could not be read from enough
+    /// of its set (ADR 0094 D4).
+    ChainUnread,
 }
 
 impl RecoveryRefusal {
@@ -324,6 +337,8 @@ impl RecoveryRefusal {
             Self::UnionGap => "all-hollow-union-gap",
             Self::RecommitShort => "recommit-short",
             Self::AgreedSetsOff => "agreed-sets-off",
+            Self::SetUnusable => "agreed-set-unusable",
+            Self::ChainUnread => "chain-unread",
         }
     }
 }
@@ -406,6 +421,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             recovering: Mutex::new(HashMap::new()),
             owner_writer: None,
             top_alone: false,
+            agreed_sets: false,
             refusals_warned: Mutex::new(HashMap::new()),
             floor_turns: (0..NUM_GROUPS)
                 .map(|_| tokio::sync::Mutex::default())
@@ -546,6 +562,20 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         self
     }
 
+    /// Read agreed replica sets (ADR 0094 D2 rule 1): where the lease source grants a
+    /// group with its set, build the group's log over that set and not over the one
+    /// gossip gives this node. A store without this refuses such a grant.
+    ///
+    /// For a node whose copies are guarded (ADR 0094 D5), and only there. What a
+    /// holder reads of its own epoch after a restart goes by whether its own copy was
+    /// fenced at that epoch already, and a store that lost its rows shows a fence
+    /// there only once D5's fill has given it one.
+    #[must_use]
+    pub fn with_agreed_sets(mut self, on: bool) -> Self {
+        self.agreed_sets = on;
+        self
+    }
+
     /// The writer that owns `group`'s shard (ADR 0076 T2).
     fn writer_for(
         &self,
@@ -615,71 +645,32 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         let grant = self.lease_of(key, group, &ring_owner).await?;
         // ADR 0094: the lease's epoch counts over the set the lease state names. This
         // store forms a group's set from gossip, so it serves no such lease.
-        if grant.agreed.is_some() {
+        if grant.agreed.is_some() && !self.agreed_sets {
             return Err(self.refuse(
                 key,
                 RecoveryRefusal::AgreedSetsOff,
                 "the lease counts over an agreed replica set, which this store does not read",
             ));
         }
-        let (epoch, replication) = (grant.epoch, grant.replication);
-
-        let (replica_set, joint_prefix) = {
-            let placement = self
-                .placement
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Ownership may have moved while the lease was read; the log is only
-            // ever built over a set this node leads.
-            if placement.group_owner(group) != *placement.local() {
-                return Err(ReplError::NotOwner);
+        // A log is built over a set its holder leads, and this node is the holder.
+        if let Some(agreed) = grant.agreed.as_deref() {
+            if agreed.set.first() != Some(&self.local) {
+                return Err(self.refuse(
+                    key,
+                    RecoveryRefusal::SetUnusable,
+                    "the agreed set does not begin with this node",
+                ));
             }
-            // The set's width and joint prefix follow the record read WITH the epoch;
-            // a source without one (test harnesses) follows the placement's factor.
-            let (width, joint_prefix) = match replication {
-                Some(record) => match record.change {
-                    Some(change) => (
-                        usize::from(change.joint_width()),
-                        Some(usize::from(change.prefix_width())),
-                    ),
-                    None => (usize::from(record.effective()), None),
-                },
-                None => (placement.desired_replicas(), placement.joint_prefix()),
-            };
-            // Memoized inside `Placement` on its ring version (at the adopted factor, which
-            // the record's width equals outside the tick a change lands in), so the
-            // O(N log N) HRW pass this used to run on every message is paid once per
-            // topology change. Still
-            // read under THIS guard (see the doc above) so the floor below is judged
-            // against the very set the returned `ClusterLog` is built over.
-            let replica_set = placement.group_replica_set_of_width(group, width);
-            let joint_prefix = joint_prefix.filter(|p| *p < replica_set.len());
-            // The min-replicas write floor (issues #167, #239): replica sets truncate to
-            // min(R, members), so a shrinking cluster silently commits new durability
-            // promises on fewer copies than the operator configured — down to
-            // quorum-of-1. Below the resolved floor, REFUSE instead: transient like
-            // NoQuorum (capacity returning lifts it), and gating only NEW promises —
-            // reads, acked-driven truncation and removal come through here with
-            // `gate_write_floor = false`, so the node degrades to serving what it already
-            // promised rather than dying. A resolved floor of 1 = no refusal: a lone node
-            // stays healthy when alone.
-            if gate_write_floor {
-                let floor = placement.min_replicas();
-                if floor > 1 && replica_set.len() < floor {
-                    return Err(ReplError::UnderReplicated {
-                        actual: replica_set.len(),
-                        floor,
-                    });
-                }
-            }
-            (replica_set, joint_prefix)
-        };
+        }
+        let epoch = grant.epoch;
+        let (replica_set, joint_prefix) = self.replica_set_for(group, &grant, gate_write_floor)?;
 
         // Get-or-(re)build the group entry at the current epoch **and replica set**.
         // A replica-set change rebuilds (and re-recovers, which re-commits to the
         // new set — ADR 0043 P1) even under an unchanged lease. Resolve to an owned
         // `Arc` and drop the guard before any await (the guard is not `Send`).
-        let entry = self.group_entry(group, epoch, &replica_set, joint_prefix);
+        let armed = grant.agreed.is_some();
+        let entry = self.group_entry(group, epoch, &replica_set, joint_prefix, armed);
 
         // Recover this key once per epoch: a new owner was a replica, so the committed
         // log lives in the replica set (its own copy + peers). Seeding it lets the
@@ -715,6 +706,13 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                 old.settle(key, REPLACED_LOG_SETTLES).await;
             }
             lock_or_recover(&entry.replaced).retain(|old| old.busy());
+            if armed {
+                return Err(self.refuse(
+                    key,
+                    RecoveryRefusal::ChainUnread,
+                    "the takeover over agreed sets is not built",
+                ));
+            }
             let (recovered, floor, reads_high) = self
                 .recover_key(key, &replica_set, entry.log.quorum_rule())
                 .await?;
@@ -755,20 +753,93 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         Ok(entry.log.clone())
     }
 
-    /// The group's cached entry at `epoch`, `replica_set` and `joint_prefix`, rebuilt
-    /// (with its recovery markers reset) when any of them moved.
+    /// The replica set a log for `group` is built over under `grant`, with the joint
+    /// prefix it counts by, read under one placement guard: the agreed set when the
+    /// grant carries one (ADR 0094 D2 rule 1), else the set gossip gives this node at
+    /// the width the grant's replication record says. With `gate_write_floor`, a set
+    /// below the min-replicas floor is refused.
+    fn replica_set_for(
+        &self,
+        group: GroupId,
+        grant: &LeaseGrant,
+        gate_write_floor: bool,
+    ) -> Result<(Vec<NodeId>, Option<usize>), ReplError> {
+        let replication = grant.replication;
+        let placement = self
+            .placement
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Ownership may have moved while the lease was read; the log is only
+        // ever built over a set this node leads.
+        if placement.group_owner(group) != *placement.local() {
+            return Err(ReplError::NotOwner);
+        }
+        let (replica_set, joint_prefix) = if let Some(agreed) = grant.agreed.as_deref() {
+            // ADR 0094 D2 rule 1: the set is the one the lease state names for
+            // this epoch, whatever gossip shows this node. No factor change is
+            // ever open in a lease state that holds agreed sets.
+            (agreed.set.clone(), None)
+        } else {
+            // The set's width and joint prefix follow the record read WITH the
+            // epoch; a source without one (test harnesses) follows the placement's
+            // factor.
+            let (width, joint_prefix) = match replication {
+                Some(record) => match record.change {
+                    Some(change) => (
+                        usize::from(change.joint_width()),
+                        Some(usize::from(change.prefix_width())),
+                    ),
+                    None => (usize::from(record.effective()), None),
+                },
+                None => (placement.desired_replicas(), placement.joint_prefix()),
+            };
+            // Memoized inside `Placement` on its ring version (at the adopted
+            // factor, which the record's width equals outside the tick a change
+            // lands in), so the O(N log N) HRW pass this used to run on every
+            // message is paid once per topology change. Still read under THIS
+            // guard (see the doc above) so the floor below is judged against the
+            // very set the returned `ClusterLog` is built over.
+            let replica_set = placement.group_replica_set_of_width(group, width);
+            let joint_prefix = joint_prefix.filter(|p| *p < replica_set.len());
+            (replica_set, joint_prefix)
+        };
+        // The min-replicas write floor (issues #167, #239): replica sets truncate to
+        // min(R, members), so a shrinking cluster silently commits new durability
+        // promises on fewer copies than the operator configured — down to
+        // quorum-of-1. Below the resolved floor, REFUSE instead: transient like
+        // NoQuorum (capacity returning lifts it), and gating only NEW promises —
+        // reads, acked-driven truncation and removal come through here with
+        // `gate_write_floor = false`, so the node degrades to serving what it already
+        // promised rather than dying. A resolved floor of 1 = no refusal: a lone node
+        // stays healthy when alone.
+        if gate_write_floor {
+            let floor = placement.min_replicas();
+            if floor > 1 && replica_set.len() < floor {
+                return Err(ReplError::UnderReplicated {
+                    actual: replica_set.len(),
+                    floor,
+                });
+            }
+        }
+        Ok((replica_set, joint_prefix))
+    }
+
+    /// The group's cached entry at `epoch`, `replica_set` and `joint_prefix`, armed or
+    /// not, rebuilt (with its recovery markers reset) when any of them moved.
     fn group_entry(
         &self,
         group: GroupId,
         epoch: Epoch,
         replica_set: &[NodeId],
         joint_prefix: Option<usize>,
+        armed: bool,
     ) -> Arc<GroupEntry<T>> {
         let mut cache = self.cache();
         if let Some(entry) = cache.get(&group).filter(|entry| {
             entry.log.epoch() == epoch
                 && entry.replica_set == replica_set
                 && entry.joint_prefix == joint_prefix
+                && entry.armed == armed
         }) {
             return entry.clone();
         }
@@ -817,6 +888,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             recovered: Mutex::new(BTreeSet::new()),
             replica_set: replica_set.to_vec(),
             joint_prefix,
+            armed,
             replaced: Mutex::new(replaced),
         });
         cache.insert(group, entry.clone());
@@ -1305,6 +1377,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
 
 #[cfg(test)]
 mod tests {
+    mod agreed;
     mod partition;
     mod rebuild;
     mod restart;

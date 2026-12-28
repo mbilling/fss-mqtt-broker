@@ -283,7 +283,9 @@ pub async fn build_durable_node_with(
         // groups (and shared with the follower's replica applies).
         .with_owner_writer(plane.owner_writer())
         // ADR 0094 D5: where copies are guarded, one can refuse and then take.
-        .with_top_alone(guard_copies),
+        .with_top_alone(guard_copies)
+        // ADR 0094 D2: and there the store reads the sets the lease state agreed on.
+        .with_agreed_sets(guard_copies),
     );
     // The plane serves inbound catch-up requests (ADR 0043 P1) through the store's
     // group routing: a hollow replica asks, the owner re-commits the key's log.
