@@ -348,7 +348,7 @@ const FLOOR_STEP: Offset = 1024;
 /// without floors too, until the topic has been written as often as before; with one,
 /// that is a thousand times or more. So no floor is raised while a member is known to be
 /// older ([`peer::PROTO_RETAINED_FLOORS`](crate::peer::PROTO_RETAINED_FLOORS)).
-fn floor_key(group: GroupId) -> &'static str {
+pub(crate) fn floor_key(group: GroupId) -> &'static str {
     static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let keys = KEYS.get_or_init(|| {
         let mut keys = BTreeMap::new();

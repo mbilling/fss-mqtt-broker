@@ -1658,6 +1658,80 @@ mod tests {
         p2.raft().shutdown().await.unwrap();
     }
 
+    /// The write the fence round of ADR 0094 D4 sends: a truncation up to 0 on `op`'s
+    /// key, which raises the group's fence and changes no data.
+    fn fence_for(op: &ReplOp) -> ReplOp {
+        ReplOp::Truncate {
+            key: crate::cluster_log::op_key(op).to_string(),
+            up_to: 0,
+        }
+    }
+
+    /// What the fence round leans on, on a copy with the rules of D5 on. A copy takes
+    /// a fence from any node: it asks its floor and its fence, not who sends or whether
+    /// that node holds anything. And a fence is ordered against the writes on the same
+    /// link: one sent before it is in the copy when the fence is answered, and one sent
+    /// after it at an older epoch is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent() {
+        let p1 = node("node-1").await;
+        let p2 = guarded_node("node-2").await;
+        link(&p1, &p2);
+        found(&p1).await;
+        until("node-2 never opened", || !p2.admission().barred()).await;
+        // node-2 holds group 3 itself, from epoch 1: node-1 holds nothing there.
+        let request = LeaseRequest::Assign {
+            group: 3,
+            node: raft_id(&n("node-2")),
+        };
+        let minted = crate::lease_group::propose(p1.raft(), request).await;
+        assert_eq!(minted.unwrap().data.unwrap().epoch, 1);
+        let leases = p2.lease_store.clone().unwrap();
+        until("node-2 never applied its lease", || {
+            leases.current_lease(3).is_some()
+        })
+        .await;
+
+        let (op, to) = (append_in(3), n("node-2"));
+        let fence = fence_for(&op);
+        let transport = p1.transport();
+        // On one link, in this order: a write at 5, the fence at 9, the write again.
+        let (before, fenced, after) = tokio::join!(
+            transport.deliver(&to, 5, &op),
+            transport.deliver(&to, 9, &fence),
+            transport.deliver(&to, 5, &op),
+        );
+        assert_eq!((before, fenced, after), (true, true, false));
+        let key = crate::cluster_log::op_key(&op);
+        let (fence, held) = {
+            let copies = p2.replicas.lock().unwrap();
+            (copies.fence_for_key(key), copies.entries(key).len())
+        };
+        assert_eq!(fence, 9);
+        assert_eq!(held, 1, "the write from before the fence");
+
+        p1.raft().shutdown().await.unwrap();
+        p2.raft().shutdown().await.unwrap();
+    }
+
+    /// A store behind its barrier takes no fence either: it cannot vouch for what a
+    /// fence promises, having lost what it had promised before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_store_behind_its_barrier_refuses_a_fence() {
+        let p1 = node("node-1").await;
+        let p2 = guarded_node("node-2").await;
+        link(&p1, &p2);
+        let (op, to) = (append_in(3), n("node-2"));
+        assert!(p2.admission().barred());
+        assert!(
+            !p1.transport().deliver(&to, 9, &fence_for(&op)).await,
+            "a store without its fences took a fence"
+        );
+        assert_eq!(p2.admission().refused(), (0, 1));
+        let key = crate::cluster_log::op_key(&op);
+        assert_eq!(p2.replicas.lock().unwrap().fence_for_key(key), 0);
+    }
+
     /// ADR 0094 D5, the barrier. A store that comes up without a fence for every
     /// group takes nothing until its node's lease state is current; then it holds a
     /// fence for every group and takes writes. Such a store has lost what it had

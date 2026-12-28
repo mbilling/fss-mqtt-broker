@@ -2430,6 +2430,30 @@ impl<T: ReplicaTransport> ClusterLog<T> {
         self.commit_notify.notify_waiters();
     }
 
+    /// Wait, for `wait` at most, until this log has nothing under way for any key. It
+    /// seals nothing: what is still under way afterwards goes on, and
+    /// [`settle`](Self::settle) is what stops it for a key.
+    ///
+    /// A fence for the whole group at a newer epoch (ADR 0094 D4 step 1) makes every
+    /// copy refuse what this log still has on its way. Waiting first lets those
+    /// writes land, as [`settle`](Self::settle) does for one key: an append with nobody
+    /// to send it again would be lost by the refusal.
+    pub async fn quiesce(&self, wait: std::time::Duration) {
+        let idle = async {
+            loop {
+                let resolved = self.commit_notify.notified();
+                tokio::pin!(resolved);
+                resolved.as_mut().enable();
+                let busy = self.state.lock().await.values().any(|ks| ks.pending > 0);
+                if !busy {
+                    return;
+                }
+                resolved.await;
+            }
+        };
+        let _ = tokio::time::timeout(wait, idle).await;
+    }
+
     /// Whether anything is still under way on this log, for any key. A log that cannot
     /// be asked right now counts as busy.
     #[must_use]
@@ -2761,6 +2785,31 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         Ok(())
     }
 
+    /// Raise the fence of this node's own copy, for `key`'s group, to this log's epoch,
+    /// and answer when the copy holds it durably (ADR 0094 D4 step 1). It is a
+    /// truncation up to 0: it changes no data, and it goes through the writer every
+    /// write to the copy goes through, so what was queued before it is in the copy
+    /// when it answers and what comes after at an older epoch is refused. `false`
+    /// when the copy refused or could not store it. It touches no key of this log.
+    pub async fn fence_own_copy(&self, key: &str) -> bool {
+        let fence = ReplOp::Truncate {
+            key: key.to_string(),
+            up_to: 0,
+        };
+        self.local_ack(self.lease.epoch, &fence).await
+    }
+
+    /// Tell `nodes` to drop `key`, at this log's epoch, all at once: nodes that are
+    /// not this log's followers, which a removal through the log does not reach.
+    /// Whether each did is not judged, only that it has answered or not.
+    pub async fn remove_on(&self, nodes: &[NodeId], key: &str) {
+        let removal = ReplOp::Remove {
+            key: key.to_string(),
+        };
+        let mut sends = self.send_to(nodes, &removal);
+        while sends.join_next().await.is_some() {}
+    }
+
     /// The second half of letting go of `key`: the record at `last` goes, on this node and
     /// `members`. Whether it did is not waited for, only that each has answered or not.
     ///
@@ -2821,6 +2870,82 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         self.recommit_tagged(key, &untagged).await.map(|_| ())
     }
 
+    /// A truncation of `key` up to `up_to`, at this log's epoch, counted like a write:
+    /// this node's own copy first, then every follower at once. Whether a write quorum
+    /// holds it durably.
+    async fn truncate_counted(&self, key: &str, up_to: Offset) -> bool {
+        let mark = ReplOp::Truncate {
+            key: key.to_string(),
+            up_to,
+        };
+        let mut acks = self.tally_with_local(self.local_ack(self.lease.epoch, &mark).await);
+        let mut inflight = tokio::task::JoinSet::new();
+        for (f, follower) in self.followers.iter().enumerate() {
+            let transport = self.transport.clone();
+            let follower = follower.clone();
+            let epoch = self.lease.epoch;
+            let op = mark.clone();
+            inflight.spawn(async move { (f, transport.deliver(&follower, epoch, &op).await) });
+        }
+        while let Some(res) = inflight.join_next().await {
+            if let Ok((f, true)) = res {
+                acks.add(self.followers_in_prefix[f]);
+            }
+        }
+        self.quorum.met(acks)
+    }
+
+    /// Put `key`'s truncation mark, `floor`, on a write quorum of this log's set, at
+    /// this log's epoch.
+    ///
+    /// A takeover reads the mark with the entries, and kept it in memory only: the
+    /// copies it read from had it, and its own copy and the new members did not. An
+    /// owner that then came back by its own copy alone, which ADR 0094 D4 lets a
+    /// holder do, started the key's offsets below the mark the older copies still
+    /// held, and the next recovery that read one of those dropped everything the
+    /// owner had acknowledged since.
+    ///
+    /// # Errors
+    /// [`ReplError::NoQuorum`] when no write quorum took it.
+    pub async fn commit_floor(&self, key: &str, floor: Offset) -> Result<(), ReplError> {
+        if self.truncate_counted(key, floor).await {
+            Ok(())
+        } else {
+            tracing::warn!(
+                key,
+                floor,
+                epoch = self.lease.epoch,
+                "a takeover could not put the key's truncation mark on a write quorum; \
+                 refusing to serve the key"
+            );
+            Err(ReplError::NoQuorum)
+        }
+    }
+
+    /// [`recommit_tagged`](Self::recommit_tagged), with the truncation mark the
+    /// recovery read: the mark goes to a write quorum first
+    /// ([`commit_floor`](Self::commit_floor)), then the entries. A mark of 0 is none,
+    /// and this is `recommit_tagged`. With a mark and no entry the mark's round is all
+    /// there is: it has raised the fences of a quorum as the empty re-commit would.
+    ///
+    /// # Errors
+    /// [`ReplError::NoQuorum`] as for the two.
+    pub async fn recommit_with_floor(
+        &self,
+        key: &str,
+        entries: &[EpochEntry],
+        floor: Offset,
+    ) -> Result<Vec<EpochEntry>, ReplError> {
+        if floor == 0 {
+            return self.recommit_tagged(key, entries).await;
+        }
+        self.commit_floor(key, floor).await?;
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.recommit_tagged(key, entries).await
+    }
+
     /// [`recommit_key`](Self::recommit_key) over a TAGGED base (issue #634): each
     /// entry is re-delivered at [`retag`](Self::retag)'s tag, and the entries as
     /// re-delivered are returned so the caller seeds the log with the tags the
@@ -2869,25 +2994,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             // through `apply`, advancing each follower's fence to this epoch. It must reach
             // the same write quorum a real re-commit would — an owner that cannot fence to
             // quorum must not serve (ADR 0042 T6, ADR 0017).
-            let fence = ReplOp::Truncate {
-                key: key.to_string(),
-                up_to: 0,
-            };
-            let mut acks = self.tally_with_local(self.local_ack(self.lease.epoch, &fence).await);
-            let mut inflight = tokio::task::JoinSet::new();
-            for (f, follower) in self.followers.iter().enumerate() {
-                let transport = self.transport.clone();
-                let follower = follower.clone();
-                let epoch = self.lease.epoch;
-                let op = fence.clone();
-                inflight.spawn(async move { (f, transport.deliver(&follower, epoch, &op).await) });
-            }
-            while let Some(res) = inflight.join_next().await {
-                if let Ok((f, true)) = res {
-                    acks.add(self.followers_in_prefix[f]);
-                }
-            }
-            return if self.quorum.met(acks) {
+            return if self.truncate_counted(key, 0).await {
                 Ok(())
             } else {
                 tracing::warn!(
@@ -5398,6 +5505,295 @@ mod tests {
         }
     }
 
+    /// What the fence round of ADR 0094 D4 sends is a truncation up to 0 at the new
+    /// epoch. On a copy it raises the group's fence and changes nothing else, for a key
+    /// the copy holds and for one it does not; it is on disk when it is answered; and
+    /// from then on the copy takes nothing at an older epoch. Both backends.
+    #[test]
+    fn a_truncation_to_zero_raises_the_groups_fence_and_changes_no_data() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let key = "q/held".to_string();
+            let group = group_of_key(&key);
+            let other = (0..100_000)
+                .map(|i| format!("f/{i}"))
+                .find(|k| group_of_key(k) == group)
+                .unwrap();
+            let append = |offset| ReplOp::Append {
+                key: key.clone(),
+                offset,
+                seq: offset,
+                record: b"m".to_vec(),
+            };
+            let fence = |key: &str| ReplOp::Truncate {
+                key: key.to_string(),
+                up_to: 0,
+            };
+            let state = |r: &ReplicaState| {
+                let held: Vec<Offset> = r.entries(&key).iter().map(|e| e.offset).collect();
+                (
+                    held,
+                    r.watermark(&key),
+                    r.keys(),
+                    r.complete(&key),
+                    r.complete(&other),
+                )
+            };
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.apply(3, &append(1)));
+                assert!(r.apply(3, &append(2)));
+                let before = state(&r);
+                assert_eq!(r.fence_for_key(&key), 3);
+                // On a key of the group the copy does not hold, then on one it does.
+                assert!(r.apply(9, &fence(&other)));
+                assert_eq!(r.fence_for_key(&key), 9, "{backend:?}");
+                assert!(r.apply(11, &fence(&key)));
+                assert_eq!(r.fence_for_key(&key), 11, "{backend:?}");
+                assert_eq!(state(&r), before, "{backend:?}: the fence changed data");
+                assert!(
+                    !r.apply(10, &append(3)),
+                    "{backend:?}: an older epoch got in"
+                );
+                assert!(!r.apply(10, &fence(&key)), "{backend:?}: a fence fell");
+            }
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert_eq!(r.fence_for_key(&key), 11, "{backend:?}: lost over a reopen");
+            assert!(!r.apply(10, &append(3)));
+            assert!(r.apply(11, &append(3)));
+        }
+    }
+
+    /// The holder fences its own copy through the log: at the log's epoch, on the
+    /// copy the log writes to, and with the copy's answer.
+    #[tokio::test]
+    async fn the_holder_fences_its_own_copy_at_its_epoch() {
+        let (a, b) = (n("a"), n("b"));
+        let set = vec![a.clone(), b.clone()];
+        let key = "q/held";
+        let copy = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let log_at = |epoch| {
+            let lease = OwnershipLease {
+                holder: a.clone(),
+                epoch,
+            };
+            ClusterLog::new(
+                a.clone(),
+                lease,
+                &set,
+                SimCluster::new(std::slice::from_ref(&b)),
+            )
+            .with_local_store(copy.clone())
+        };
+        assert!(log_at(7).fence_own_copy(key).await);
+        assert_eq!(copy.lock().unwrap().fence_for_key(key), 7);
+        assert!(copy.lock().unwrap().keys().is_empty());
+        // A log at an older epoch is refused by the copy, and says so.
+        assert!(!log_at(6).fence_own_copy(key).await);
+        assert_eq!(copy.lock().unwrap().fence_for_key(key), 7);
+    }
+
+    /// A log of `a` at `epoch` over [a, b, c], writing to `own` as its own copy.
+    fn log_over_three(
+        epoch: Epoch,
+        sim: &Arc<SimCluster>,
+        own: &Arc<std::sync::Mutex<ReplicaState>>,
+    ) -> ClusterLog<Arc<SimCluster>> {
+        let set = vec![n("a"), n("b"), n("c")];
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch,
+        };
+        ClusterLog::new(n("a"), lease, &set, sim.clone()).with_local_store(own.clone())
+    }
+
+    /// A takeover writes the truncation mark it read: to its own copy and to its
+    /// followers, counted like a write. With entries above the mark, the mark goes
+    /// first and the entries after it.
+    #[tokio::test]
+    async fn a_takeover_writes_the_mark_it_read() {
+        let (b, c) = (n("b"), n("c"));
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        let own = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let log = log_over_three(2, &sim, &own);
+        let watermarks = |key: &str| {
+            let followers = sim.replicas.lock().unwrap();
+            let on = |node: &NodeId| followers.get(node).unwrap().watermark(key);
+            [own.lock().unwrap().watermark(key), on(&b), on(&c)]
+        };
+
+        // A mark and no entry.
+        assert_eq!(
+            log.recommit_with_floor("q/empty", &[], 100).await.unwrap(),
+            []
+        );
+        assert_eq!(watermarks("q/empty"), [100, 100, 100]);
+        assert_eq!(own.lock().unwrap().fence_for_key("q/empty"), 2);
+
+        // A mark and two entries above it.
+        let entries: Vec<super::EpochEntry> = [101, 102]
+            .into_iter()
+            .map(|offset| super::EpochEntry {
+                epoch: 1,
+                seq: offset,
+                offset,
+                record: vec![1],
+            })
+            .collect();
+        let sent = log
+            .recommit_with_floor("q/two", &entries, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            sent.iter().map(|e| e.offset).collect::<Vec<_>>(),
+            [101, 102]
+        );
+        assert_eq!(watermarks("q/two"), [100, 100, 100]);
+        assert_eq!(sim.entries(&b, "q/two"), [101, 102]);
+        assert_eq!(own.lock().unwrap().entries("q/two").len(), 2);
+
+        // No mark: the re-commit as it was, its fence for an empty log included.
+        assert_eq!(log.recommit_with_floor("q/none", &[], 0).await.unwrap(), []);
+        assert_eq!(watermarks("q/none"), [0, 0, 0]);
+        let followers = sim.replicas.lock().unwrap();
+        assert_eq!(followers.get(&b).unwrap().fence_for_key("q/none"), 2);
+    }
+
+    /// The mark is a counted write: without a write quorum the takeover is refused,
+    /// and the entries are not sent.
+    #[tokio::test]
+    async fn a_mark_that_no_quorum_took_refuses_the_takeover() {
+        let (b, c) = (n("b"), n("c"));
+        let entry = super::EpochEntry {
+            epoch: 1,
+            seq: 1,
+            offset: 101,
+            record: vec![1],
+        };
+        // Its own copy refuses (it has taken a later epoch), and one follower is down.
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        sim.down(&c);
+        let own = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let later = ReplOp::Truncate {
+            key: "q/k".to_string(),
+            up_to: 0,
+        };
+        assert!(own.lock().unwrap().apply(9, &later));
+        let log = log_over_three(2, &sim, &own);
+        let refused = log
+            .recommit_with_floor("q/k", std::slice::from_ref(&entry), 100)
+            .await;
+        assert!(matches!(refused, Err(ReplError::NoQuorum)));
+        assert_eq!(
+            sim.entries(&b, "q/k"),
+            Vec::<u64>::new(),
+            "the entries went out"
+        );
+
+        // Its own copy alone is no quorum of three either.
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        sim.down(&b);
+        sim.down(&c);
+        let own = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let log = log_over_three(2, &sim, &own);
+        let refused = log.recommit_with_floor("q/k", &[], 100).await;
+        assert!(matches!(refused, Err(ReplError::NoQuorum)));
+    }
+
+    /// Why the mark has to be written. A group moves to a node whose copy is new; the
+    /// node restarts and comes back by its own copy; then it is lost. With the mark
+    /// only in the first takeover's memory, the node's copy says the key starts at 1,
+    /// its appends go below the mark the older copies hold, and the next recovery
+    /// drops every one of them.
+    #[tokio::test]
+    async fn a_move_a_restart_and_a_failover_keep_what_was_appended() {
+        let (b, c) = (n("b"), n("c"));
+        let key = "q/moved".to_string();
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        // The older copies: everything up to 100 was acknowledged and let go of.
+        let mark = ReplOp::Truncate {
+            key: key.clone(),
+            up_to: 100,
+        };
+        for node in [&b, &c] {
+            assert!(sim
+                .replicas
+                .lock()
+                .unwrap()
+                .get_mut(node)
+                .unwrap()
+                .apply(1, &mark));
+        }
+        let own = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+
+        // The group moves to `a` at epoch 2. Its recovery reads no entry and a mark.
+        let log = log_over_three(2, &sim, &own);
+        log.recommit_with_floor(&key, &[], 100).await.unwrap();
+        log.seed_key(&key, Vec::new(), 100, 0).await;
+        drop(log);
+
+        // `a` restarts and goes by its own copy, as the holder of an epoch may.
+        let floor = own.lock().unwrap().watermark(&key);
+        let log = log_over_three(2, &sim, &own);
+        log.seed_key(&key, Vec::new(), floor, 0).await;
+        for record in 0..5u8 {
+            log.append(&key, vec![record]).await.unwrap();
+        }
+
+        // `a` is lost. The next holder reads the two copies that are left.
+        let reads = [sim.read(&b, &key), sim.read(&c, &key)];
+        let kept = merge_replica_logs(&reads);
+        assert_eq!(
+            kept.iter().map(|e| e.record[0]).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4],
+            "acknowledged appends were dropped below an older copy's mark"
+        );
+        assert_eq!(kept[0].offset, 101);
+    }
+
+    /// A removal through the log reaches the log's followers. A node outside them
+    /// can hold a copy of the key too: one that an earlier set named. `remove_on`
+    /// reaches the nodes it is given.
+    #[tokio::test]
+    async fn a_removal_reaches_a_node_that_is_no_follower() {
+        let (a, b, d) = (n("a"), n("b"), n("d"));
+        let set = vec![a.clone(), b.clone()];
+        let sim = SimCluster::new(&[b.clone(), d.clone()]);
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 4,
+        };
+        let log = ClusterLog::new(a, lease, &set, sim.clone());
+        let key = "q/gone".to_string();
+        // The node outside the set holds a copy from an earlier epoch.
+        let old = ReplOp::Append {
+            key: key.clone(),
+            offset: 1,
+            seq: 1,
+            record: b"old".to_vec(),
+        };
+        assert!(sim
+            .replicas
+            .lock()
+            .unwrap()
+            .get_mut(&d)
+            .unwrap()
+            .apply(2, &old));
+        log.append(&key, b"new".to_vec()).await.unwrap();
+        log.remove(&key).await.unwrap();
+        assert_eq!(sim.entries(&b, &key), Vec::<u64>::new());
+        assert_eq!(
+            sim.entries(&d, &key),
+            [1],
+            "the removal reached a node it does not name"
+        );
+        log.remove_on(std::slice::from_ref(&d), &key).await;
+        assert_eq!(sim.entries(&d, &key), Vec::<u64>::new());
+        // A node that is down is not waited for.
+        sim.down(&d);
+        log.remove_on(&[d], &key).await;
+    }
+
     /// A store that lost one of its files and opened without it is not a filled store,
     /// although the fill's mark may lie in a file it kept: with three files the mark is
     /// in the second, and the first is the one a store can open without.
@@ -5506,6 +5902,109 @@ mod tests {
             }
             self.to.deliver(replica, epoch, op).await
         }
+    }
+
+    /// A log of `a` over [a, b, c] with one append under way: both deliveries are out
+    /// and wait for `open`.
+    async fn one_append_under_way() -> (
+        Arc<ClusterLog<Held>>,
+        tokio::task::JoinHandle<Result<Offset, ReplError>>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b, c];
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let transport = Held {
+            to: SimCluster::new(&[n("b"), n("c")]),
+            open: opened,
+            waiting: waiting.clone(),
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let append = {
+            let log = log.clone();
+            tokio::spawn(async move { log.append(&"q/x".to_string(), b"held".to_vec()).await })
+        };
+        for _ in 0..1000 {
+            if waiting.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            waiting.load(Ordering::SeqCst),
+            2,
+            "the append's deliveries are not out"
+        );
+        assert!(log.busy());
+        (log, append, open)
+    }
+
+    /// The wait for a whole log is no wait when nothing is under way: not a moment of
+    /// its bound passes.
+    #[tokio::test(start_paused = true)]
+    async fn quiesce_returns_at_once_when_nothing_is_under_way() {
+        let (a, b) = (n("a"), n("b"));
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let set = vec![a.clone(), b.clone()];
+        let log = ClusterLog::new(a, lease, &set, SimCluster::new(&[b]));
+        log.append(&"q/x".to_string(), b"done".to_vec())
+            .await
+            .unwrap();
+        let before = tokio::time::Instant::now();
+        log.quiesce(std::time::Duration::from_hours(1)).await;
+        assert_eq!(tokio::time::Instant::now(), before);
+    }
+
+    /// It returns when the last thing under way resolves, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn quiesce_returns_when_the_last_append_resolves() {
+        let (log, append, open) = one_append_under_way().await;
+        let before = tokio::time::Instant::now();
+        let quiet = {
+            let log = log.clone();
+            tokio::spawn(async move { log.quiesce(std::time::Duration::from_hours(1)).await })
+        };
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !quiet.is_finished(),
+            "it did not wait for the append under way"
+        );
+        open.send(true).unwrap();
+        quiet.await.unwrap();
+        assert_eq!(append.await.unwrap().unwrap(), 1);
+        assert!(!log.busy());
+        assert!(
+            before.elapsed() < std::time::Duration::from_hours(1),
+            "it waited out its bound"
+        );
+    }
+
+    /// It gives up after its bound and stops nothing: the append commits when its
+    /// followers answer later.
+    #[tokio::test(start_paused = true)]
+    async fn quiesce_gives_up_after_its_bound_and_seals_nothing() {
+        let (log, append, open) = one_append_under_way().await;
+        let before = tokio::time::Instant::now();
+        log.quiesce(std::time::Duration::from_secs(2)).await;
+        assert_eq!(before.elapsed(), std::time::Duration::from_secs(2));
+        assert!(log.busy(), "the append is still under way");
+        open.send(true).unwrap();
+        assert_eq!(
+            append.await.unwrap().unwrap(),
+            1,
+            "the wait stopped the append"
+        );
     }
 
     /// The two lives of a key, all under way at once: an append, the key's removal,
