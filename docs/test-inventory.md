@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 624 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 627 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -343,6 +343,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_batch_cannot_lower_a_fence`
 - `cluster_log::tests::a_catch_up_back_fill_never_plants_a_dipping_tag`
 - `cluster_log::tests::a_copy_deleted_while_a_batch_is_written_stays_deleted_or_whole`
+- `cluster_log::tests::a_drained_queue_is_listed_by_its_mark`
 - `cluster_log::tests::a_dropped_same_epoch_tail_still_bounds_the_next_seq`
 - `cluster_log::tests::a_dropped_wait_leaves_the_next_life_of_its_key_alone`
 - `cluster_log::tests::a_durable_session_log_survives_a_full_restart_via_persisted_replicas`
@@ -401,6 +402,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::merge_takes_the_contiguous_run_from_a_quorum`
 - `cluster_log::tests::merge_truncates_a_tail_whose_tag_regresses`
 - `cluster_log::tests::overlap_starts_the_fan_out_before_the_local_write_is_durable`
+- `cluster_log::tests::pages_of_a_groups_keys_survive_a_removal_between_them`
 - `cluster_log::tests::pipelined_appends_overlap_and_commit_in_offset_order`
 - `cluster_log::tests::quiesce_gives_up_after_its_bound_and_seals_nothing`
 - `cluster_log::tests::quiesce_returns_at_once_when_nothing_is_under_way`
@@ -412,6 +414,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::session_store_over_cluster_log_survives_replica_loss`
 - `cluster_log::tests::stale_leader_is_fenced`
 - `cluster_log::tests::the_default_layout_is_a_single_file_under_its_original_name`
+- `cluster_log::tests::the_group_index_follows_every_apply`
 - `cluster_log::tests::the_holder_fences_its_own_copy_at_its_epoch`
 - `cluster_log::tests::the_holders_copy_rules_by_themselves`
 - `cluster_log::tests::the_joint_rule_needs_both_majorities`

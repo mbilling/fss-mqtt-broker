@@ -433,6 +433,11 @@ pub struct ReplicaState {
     /// collection's delete of a copy. Such a write waits for the batches under way, and
     /// none is decided while it runs.
     gate: Arc<std::sync::RwLock<()>>,
+    /// Per group, the keys this copy holds a row for: entries, or a truncation mark,
+    /// also a mark of 0. `None` until a group is first listed
+    /// ([`keys_of_group`](Self::keys_of_group)); from then on every apply keeps it. A
+    /// copy that never lists a group pays one branch an op.
+    by_group: Option<BTreeMap<GroupId, BTreeSet<String>>>,
 }
 
 #[cfg(test)]
@@ -693,6 +698,7 @@ impl ReplicaState {
                         .map(|l| Shard::Log(Arc::new(std::sync::Mutex::new(l))))
                         .collect(),
                     gate: Arc::default(),
+                    by_group: None,
                 })
             }
         }
@@ -1176,6 +1182,93 @@ impl ReplicaState {
                 self.truncated.remove(key);
             }
         }
+        if let Some(index) = &mut self.by_group {
+            let key = op_key(op);
+            let keys = index.entry(group_of_key(key)).or_default();
+            if matches!(op, ReplOp::Remove { .. }) {
+                keys.remove(key);
+            } else if !keys.contains(key) {
+                keys.insert(key.to_owned());
+            }
+        }
+    }
+
+    /// The keys of `group` this copy holds a row for, built on the first call.
+    fn group_rows(&mut self, group: GroupId) -> impl Iterator<Item = &String> + '_ {
+        if self.by_group.is_none() {
+            let mut index: BTreeMap<GroupId, BTreeSet<String>> = BTreeMap::new();
+            for key in self.logs.keys().chain(self.truncated.keys()) {
+                index
+                    .entry(group_of_key(key))
+                    .or_default()
+                    .insert(key.clone());
+            }
+            self.by_group = Some(index);
+        }
+        let rows = self.by_group.as_ref().and_then(|index| index.get(&group));
+        rows.into_iter().flatten()
+    }
+
+    /// Whether the copy holds something of `key`: an entry, or a truncation mark above
+    /// 0. A mark of 0 alone is the row a fence leaves, and is no key.
+    fn holds_key(&self, key: &str) -> bool {
+        self.logs.get(key).is_some_and(|log| !log.is_empty())
+            || self.truncated.get(key).is_some_and(|mark| *mark > 0)
+    }
+
+    /// Every key of `group` this copy holds an entry or a truncation mark for, in key
+    /// order.
+    ///
+    /// [`keys`](Self::keys) lists the keys with entries. A queue that was read to its
+    /// end holds none, and a mark at its last offset: it is listed here. What takes a
+    /// group over has to find it, or the queue's next record is written below the mark
+    /// the older copies hold, and a later merge drops it (ADR 0094 D4 step 5).
+    pub fn keys_of_group(&mut self, group: GroupId) -> Vec<String> {
+        let rows: Vec<String> = self.group_rows(group).cloned().collect();
+        rows.into_iter().filter(|key| self.holds_key(key)).collect()
+    }
+
+    /// [`keys_of_group`](Self::keys_of_group) in pages: the keys after `after`, within
+    /// `max_bytes` of key text but at least one, and whether more follow. The cursor is
+    /// a key and not a position, so a key removed between two pages moves nothing.
+    pub fn group_keys_page(
+        &mut self,
+        group: GroupId,
+        after: &str,
+        max_bytes: usize,
+    ) -> (Vec<String>, bool) {
+        let later: Vec<String> = (self.group_rows(group))
+            .filter(|key| key.as_str() > after)
+            .cloned()
+            .collect();
+        let (mut page, mut bytes) = (Vec::new(), 0);
+        for key in later.into_iter().filter(|key| self.holds_key(key)) {
+            bytes += key.len();
+            if bytes > max_bytes && !page.is_empty() {
+                return (page, true);
+            }
+            page.push(key);
+        }
+        (page, false)
+    }
+
+    /// Every key of `group` this copy holds a row for, also one whose only row is a
+    /// truncation mark of 0: what emptying the copy of the group has to remove.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used when a copy is emptied of a group, which comes next"
+        )
+    )]
+    pub(crate) fn rows_of_group(&mut self, group: GroupId) -> Vec<String> {
+        self.group_rows(group).cloned().collect()
+    }
+
+    /// Whether this copy holds an entry or a truncation mark for any key of `group`.
+    pub fn holds_rows(&mut self, group: GroupId) -> bool {
+        let rows: Vec<String> = self.group_rows(group).cloned().collect();
+        rows.iter().any(|key| self.holds_key(key))
     }
 
     /// The highest leadership epoch this replica has acknowledged **for `key`'s
@@ -5614,6 +5707,175 @@ mod tests {
             let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
             assert!(!r.filled(), "{backend:?}: a fence raise counted as a fill");
         }
+    }
+
+    /// Keys of one group, for the listing tests: `n` of them, in key order.
+    fn keys_in_one_group(n: usize) -> (crate::lease_raft::GroupId, Vec<String>) {
+        let group = group_of_key("q/first");
+        let mut keys: Vec<String> = (0..1_000_000)
+            .map(|i| format!("q/k{i}"))
+            .filter(|key| group_of_key(key) == group)
+            .take(n)
+            .collect();
+        keys.sort();
+        (group, keys)
+    }
+
+    fn append_at(key: &str, offset: Offset) -> ReplOp {
+        ReplOp::Append {
+            key: key.to_string(),
+            offset,
+            seq: offset,
+            record: b"m".to_vec(),
+        }
+    }
+
+    fn truncate_to(key: &str, up_to: Offset) -> ReplOp {
+        ReplOp::Truncate {
+            key: key.to_string(),
+            up_to,
+        }
+    }
+
+    /// A queue that was read to its end holds no entry and a mark at its last offset.
+    /// The listing of keys with entries does not have it; the listing of a group does,
+    /// before and after a reopen. A mark of 0 alone, which a fence leaves, is a row and
+    /// no key. A removed key is in neither. Both backends.
+    #[test]
+    fn a_drained_queue_is_listed_by_its_mark() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (group, keys) = keys_in_one_group(4);
+            let [drained, live, fenced, removed] = [&keys[0], &keys[1], &keys[2], &keys[3]];
+            let check = |r: &mut ReplicaState, when: &str| {
+                assert_eq!(r.keys(), vec![live.clone()], "{backend:?} {when}");
+                let listed = vec![drained.clone(), live.clone()];
+                assert_eq!(r.keys_of_group(group), listed, "{backend:?} {when}");
+                let rows = vec![drained.clone(), live.clone(), fenced.clone()];
+                assert_eq!(r.rows_of_group(group), rows, "{backend:?} {when}");
+                assert!(r.holds_rows(group), "{backend:?} {when}");
+                let elsewhere = (0..crate::placement::NUM_GROUPS)
+                    .find(|g| *g != group)
+                    .unwrap();
+                assert_eq!(r.keys_of_group(elsewhere), Vec::<String>::new());
+                assert!(!r.holds_rows(elsewhere));
+            };
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                // Listed once before anything is applied: the index exists from here on.
+                assert_eq!(r.keys_of_group(group), Vec::<String>::new());
+                for offset in 1..=3 {
+                    assert!(r.apply(1, &append_at(drained, offset)));
+                }
+                assert!(r.apply(1, &truncate_to(drained, 3)));
+                assert!(r.apply(1, &append_at(live, 1)));
+                assert!(r.apply(1, &truncate_to(fenced, 0)));
+                assert!(r.apply(1, &append_at(removed, 1)));
+                assert!(r.apply(
+                    1,
+                    &ReplOp::Remove {
+                        key: removed.clone()
+                    }
+                ));
+                check(&mut r, "as applied");
+            }
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            check(&mut r, "after a reopen");
+        }
+    }
+
+    /// The group's keys in pages: every key once, in order, each page within its
+    /// budget but never empty; and a key removed between two pages moves nothing.
+    #[test]
+    fn pages_of_a_groups_keys_survive_a_removal_between_them() {
+        let (group, keys) = keys_in_one_group(9);
+        let mut r = ReplicaState::new();
+        for key in &keys {
+            assert!(r.apply(1, &append_at(key, 1)));
+        }
+        // Two keys a page by the budget; a budget below one key still gives one.
+        let budget = keys[0].len() + keys[1].len();
+        let (first, more) = r.group_keys_page(group, "", budget);
+        assert!(more);
+        assert_eq!(first, keys[..2]);
+        let (one, more) = r.group_keys_page(group, &keys[1], 1);
+        assert!(more);
+        assert_eq!(one, keys[2..3]);
+        // The page's last key and the one after it are removed before the next page.
+        for gone in [&keys[2], &keys[3]] {
+            assert!(r.apply(1, &ReplOp::Remove { key: gone.clone() }));
+        }
+        let mut seen = Vec::new();
+        let mut after = keys[2].clone();
+        loop {
+            let (page, more) = r.group_keys_page(group, &after, budget);
+            assert!(!page.is_empty() || !more);
+            let Some(last) = page.last() else {
+                break;
+            };
+            after.clone_from(last);
+            seen.extend(page);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(seen, keys[4..]);
+    }
+
+    /// The index of a group's keys follows every apply: over seeded appends,
+    /// truncations and removals, a copy that has listed a group before lists what a
+    /// copy that never did finds by looking at everything it holds.
+    #[test]
+    fn the_group_index_follows_every_apply() {
+        let (group, keys) = keys_in_one_group(6);
+        let other = (0..1_000_000)
+            .map(|i| format!("q/o{i}"))
+            .find(|key| group_of_key(key) != group)
+            .unwrap();
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut kept = ReplicaState::new();
+        assert!(kept.keys_of_group(group).is_empty());
+        let mut ops = Vec::new();
+        for step in 0..600 {
+            let key = match next(7) {
+                6 => &other,
+                i => &keys[usize::try_from(i).unwrap()],
+            };
+            let op = match next(10) {
+                0..=5 => append_at(key, next(8) + 1),
+                6..=8 => truncate_to(key, next(9)),
+                _ => ReplOp::Remove { key: key.clone() },
+            };
+            assert!(kept.apply(1, &op));
+            ops.push(op);
+            // A copy that is given the same ops and lists the group for the first time.
+            let mut fresh = ReplicaState::new();
+            for op in &ops {
+                assert!(fresh.apply(1, op));
+            }
+            assert_eq!(
+                kept.keys_of_group(group),
+                fresh.keys_of_group(group),
+                "step {step}"
+            );
+            assert_eq!(
+                kept.rows_of_group(group),
+                fresh.rows_of_group(group),
+                "step {step}"
+            );
+            assert_eq!(
+                kept.holds_rows(group),
+                fresh.holds_rows(group),
+                "step {step}"
+            );
+        }
+        assert!(ops.len() == 600 && !kept.rows_of_group(group).is_empty());
     }
 
     /// What the fence round of ADR 0094 D4 sends is a truncation up to 0 at the new
