@@ -540,6 +540,10 @@ struct Tally {
     carrying: usize,
     /// The stamps to write; an empty set clears one.
     stamps: Vec<(GroupId, Vec<NodeId>)>,
+    /// For each group this sweep read: how often the copy had been emptied of it
+    /// then ([`ReplicaState::purges_of`]). A stamp is laid only where that still
+    /// holds when it is written.
+    purges_seen: BTreeMap<GroupId, u64>,
     /// The members that did not say what they hold above a mark in this sweep.
     unanswered: BTreeSet<NodeId>,
     /// The nodes a group's own sets name that did not answer key discovery.
@@ -548,7 +552,8 @@ struct Tally {
     marks_below: usize,
     /// The groups whose set the lease state cannot name in full.
     unnamed_sets: Vec<GroupId>,
-    /// Hollow groups whose present set does not name this node: nothing is asked.
+    /// Hollow groups whose present set does not name this node: nothing is asked
+    /// for, and they are not among `pending`.
     outside: usize,
 }
 
@@ -668,7 +673,10 @@ impl CatchUp {
     ///
     /// With `heard_of`, only those nodes' lists count ([`GroupView::heard_of`]): a
     /// key that this copy holds no entry of and none of them listed is not the
-    /// group's, and a node outside them is not asked what it holds of a key.
+    /// group's, and a node outside them is not asked what it holds of a key. A key
+    /// this copy holds an entry of is judged as ever, a gap in it included: the skip
+    /// is for a key of which the copy holds a mark at most, and a mark alone is no
+    /// history that a re-commit of nothing could complete.
     async fn hollow_keys(
         &self,
         keys: Option<&BTreeSet<String>>,
@@ -822,18 +830,21 @@ impl CatchUp {
             else {
                 continue;
             };
+            if !view.reached {
+                // The owner re-commits to the group's present set, which does not
+                // name this node: asked at every sweep, it would re-commit every such
+                // key for nobody. The copy is stamped as it stands or not at all, and
+                // no sweep changes which: the group is not one that is pending, or
+                // the sweep would use its budget up on it, and where a member's
+                // answer is out as well it would never stand down.
+                tally.outside += 1;
+                continue;
+            }
             tally.pending += 1;
             tally.marks_below += hollow.below_a_member;
             if hollow.unsure {
                 // The group waits for a member's answer, whatever else it waits for.
                 tally.held += 1;
-            }
-            if !view.reached {
-                // The owner re-commits to the group's present set, which does not
-                // name this node: asked at every sweep, it would re-commit every such
-                // key for nobody. The copy is stamped as it stands or not at all.
-                tally.outside += 1;
-                continue;
             }
             // Under agreed sets the holder first carries the group's entries from
             // the sets before to the present one, and a re-commit of a key before
@@ -863,7 +874,11 @@ impl CatchUp {
         group_keys: &BTreeMap<GroupId, BTreeSet<String>>,
         tally: &mut Tally,
     ) -> Option<Hollow> {
-        let stored = self.lock_replicas().caught_up_set(group).cloned();
+        let stored = {
+            let copy = self.lock_replicas();
+            tally.purges_seen.insert(group, copy.purges_of(group));
+            copy.caught_up_set(group).cloned()
+        };
         let first_stamp = stored.as_ref().is_none_or(BTreeSet::is_empty);
         let Some(set) = &view.target else {
             // The lease state names a member of the set by an id it holds no name
@@ -944,6 +959,7 @@ impl CatchUp {
             held,
             carrying,
             stamps,
+            purges_seen,
             mut unanswered,
             silent_named,
             marks_below,
@@ -993,12 +1009,21 @@ impl CatchUp {
                 pending, "catch-up sweep stamped groups current (ADR 0043 P1)"
             );
             // The stamp is one fsync'd batch; run it off the async worker.
+            //
+            // A stamp says what this sweep found of the copy, and the sweep waited on
+            // its peers since. A copy that was emptied of the group meanwhile (ADR
+            // 0094 D4) is not what it found: its stamp is not laid, and the next sweep
+            // looks again. A stamp that is cleared is cleared whatever happened.
             let replicas = self.replicas.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                replicas
+                let mut copy = replicas
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .mark_groups_current(&stamps);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let as_found = |(group, set): &(GroupId, Vec<NodeId>)| {
+                    set.is_empty() || purges_seen.get(group) == Some(&copy.purges_of(*group))
+                };
+                let stamps: Vec<_> = stamps.into_iter().filter(as_found).collect();
+                copy.mark_groups_current(&stamps);
             })
             .await;
         }
@@ -1288,6 +1313,8 @@ async fn run_driver(
     // node's copies are stamped for; run every few ticks until nothing is hollow or
     // the budget is spent.
     let mut sweep_schedule = SweepSchedule::default();
+    // The pass for the copies this node's lease state no longer wants (ADR 0094 D4).
+    let mut unwanted = UnwantedPass::default();
     // Static-seed overrides already warned about, so the mismatch is loud once per
     // (node, label) rather than per tick (ADR 0016 T6 loudness rule).
     let mut warned_overrides: BTreeSet<(RaftNodeId, FailureDomain)> = BTreeSet::new();
@@ -1524,6 +1551,10 @@ async fn run_driver(
             barred: change.admission.barred(),
         };
         sweep_tick(&mut sweep_schedule, basis, &placement, &catch_up).await;
+        let armed = lease_store.is_armed();
+        unwanted
+            .tick(armed, &change.admission, &catch_up.replicas)
+            .await;
     }
 }
 
@@ -1883,8 +1914,61 @@ impl ChangeDriver {
     }
 }
 
+/// Driver ticks between two passes over this node's copies for the ones its lease
+/// state no longer wants (ADR 0094 D4).
+const UNWANTED_PASS_EVERY: u32 = 5;
+
+/// The driver's pass for the copies this node's lease state no longer wants
+/// ([`crate::custody::sweep_unwanted`]): every [`UNWANTED_PASS_EVERY`] ticks while
+/// the state is armed and the copies are guarded, on a blocking thread, one at a
+/// time. What it finds is asked of the plane's task, which empties a group at a time
+/// ([`crate::durable_plane::Admission::request_purge`]).
+///
+/// A write that reaches a copy to be emptied asks for the same, sooner; the pass is
+/// for the copy nothing writes to.
+#[derive(Default)]
+struct UnwantedPass {
+    /// The pass under way.
+    running: Option<tokio::task::JoinHandle<Vec<GroupId>>>,
+    ticks_to_pass: u32,
+}
+
+impl UnwantedPass {
+    async fn tick(
+        &mut self,
+        armed: bool,
+        admission: &Arc<crate::durable_plane::Admission>,
+        replicas: &Arc<Mutex<ReplicaState>>,
+    ) {
+        let done = (self.running.as_ref()).is_some_and(tokio::task::JoinHandle::is_finished);
+        if let Some(pass) = self.running.take_if(|_| done) {
+            for group in pass.await.unwrap_or_default() {
+                admission.request_purge(group);
+            }
+        }
+        let Some(custody) = admission.custody() else {
+            return;
+        };
+        if self.running.is_some() || !armed {
+            return;
+        }
+        if self.ticks_to_pass > 0 {
+            self.ticks_to_pass -= 1;
+            return;
+        }
+        self.ticks_to_pass = UNWANTED_PASS_EVERY - 1;
+        let copy = replicas.clone();
+        self.running = Some(tokio::task::spawn_blocking(move || {
+            crate::custody::sweep_unwanted(&copy, &*custody)
+        }));
+    }
+}
+
 /// Whether the lease state holds agreed replica sets, asked of `leases` at each
-/// call: the applied state, not placement's copy of it, which is a tick behind.
+/// call: the applied state, not placement's copy of it, which is a tick behind. The
+/// two can disagree for that tick: the factor change stands down by this one while
+/// the sweep still goes by gossip's sets, and the other way round at a disarming.
+/// Neither order deletes or stamps anything the other would not.
 fn armed_probe(leases: &LeaseStore) -> crate::replica_change::Armed {
     let leases = leases.clone();
     Arc::new(move || leases.is_armed())
@@ -1970,6 +2054,9 @@ async fn sweep_tick(
 /// over the groups whose stamp target names this node and the groups it holds a stamp
 /// for. `None` while the lease state is not armed, and then the copy is not read.
 ///
+/// It also moves each time the copy is emptied of a group
+/// ([`ReplicaState::purges`]).
+///
 /// A sweep that clears a stamp takes the group out of the number, so one more sweep
 /// follows it, at the usual spacing, and finds nothing to do. Taking the number
 /// again after a sweep would hide a change of the sets that fell inside it.
@@ -1982,18 +2069,24 @@ fn stamp_targets(placement: &Arc<RwLock<Placement>>, catch_up: &CatchUp) -> Opti
         return None;
     }
     // The copy's lock and placement's are never held together.
-    let stamped: BTreeSet<GroupId> = {
+    let (stamped, purges): (BTreeSet<GroupId>, u64) = {
         let copy = catch_up.lock_replicas();
         let has = |group: &GroupId| {
             copy.caught_up_set(*group)
                 .is_some_and(|set| !set.is_empty())
         };
-        (0..NUM_GROUPS).filter(has).collect()
+        ((0..NUM_GROUPS).filter(has).collect(), copy.purges())
     };
-    placement
+    let sets = placement
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .stamp_digest(&stamped)
+        .stamp_digest(&stamped)?;
+    // And how often the copy was emptied of a group: one that a set names anew is
+    // emptied first, stamp included, and has to be swept to be filled again. No
+    // change of the sets says when that has happened.
+    let mut number = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(sets, purges), &mut number);
+    Some(std::hash::Hasher::finish(&number))
 }
 
 /// Push the COMMITTED durable owner map (group → holder) into [`Placement`] so the data
@@ -3946,7 +4039,12 @@ mod tests {
         replicas: Arc<std::sync::Mutex<crate::cluster_log::ReplicaState>>,
         copies: BTreeMap<NodeId, Arc<std::sync::Mutex<crate::cluster_log::ReplicaState>>>,
         asked: Arc<std::sync::Mutex<Vec<(NodeId, String)>>>,
+        /// Run once, before a peer answers the next read of a key.
+        before_read: Arc<std::sync::Mutex<Option<Once>>>,
     }
+
+    /// Something a test has a peer do once.
+    type Once = Box<dyn FnOnce() + Send>;
 
     impl ArmedSweep {
         fn start(width: usize, peers: &[&str]) -> Self {
@@ -3967,6 +4065,7 @@ mod tests {
             // The default deadline: every peer here answers, and none is waited out.
             let transport = Arc::new(PeerReplicaTransport::new());
             let asked = Arc::new(Mutex::new(Vec::new()));
+            let before_read: Arc<Mutex<Option<Once>>> = Arc::default();
             let mut copies = BTreeMap::new();
             for peer in ids(peers) {
                 let copy = Arc::new(Mutex::new(ReplicaState::new()));
@@ -3979,11 +4078,17 @@ mod tests {
                     served_rx,
                     placement.clone(),
                 );
-                let (asked, name) = (asked.clone(), peer.clone());
+                let (asked, name, hook) = (asked.clone(), peer.clone(), before_read.clone());
                 tokio::spawn(async move {
                     while let Some(msg) = rx.recv().await {
                         if let PeerMessage::ReplicaCatchUp { key } = &msg {
                             asked.lock().unwrap().push((name.clone(), key.clone()));
+                        }
+                        if matches!(msg, PeerMessage::ReplicaRead { .. }) {
+                            let first = hook.lock().unwrap().take();
+                            if let Some(run) = first {
+                                run();
+                            }
                         }
                         let _ = served_tx.send(msg);
                     }
@@ -4003,6 +4108,7 @@ mod tests {
                 replicas,
                 copies,
                 asked,
+                before_read,
             }
         }
 
@@ -4371,7 +4477,9 @@ mod tests {
         t.holds("b", &key, 2);
         t.agree(vec![(group, agreed_from_before(&["b", "c"], &["b", "a"]))]);
         let swept = t.swept().await;
-        assert_eq!((swept.pending, swept.held), (1, 0), "{swept:?}");
+        // Nor is the group one that is pending: no sweep would change it, and the
+        // sweep is not to go on for it.
+        assert_eq!((swept.pending, swept.held), (0, 0), "{swept:?}");
         assert_eq!(t.stamped(group), None);
         assert_eq!(t.asked("b").await, Vec::<String>::new());
 
@@ -4456,6 +4564,165 @@ mod tests {
             sets: Vec::new(),
         });
         assert!(armed());
+    }
+
+    /// A sweep decides on a stamp by what it finds of the copy and writes it at its
+    /// end, after it has waited on its peers. A copy that was emptied of the group in
+    /// between is not what the sweep found: the stamp is not laid, or an emptied copy
+    /// would carry a stamp for its set, and no later sweep would look at it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stamp_decided_before_a_purge_is_not_laid_after_it() {
+        use crate::cluster_log::ReplOp;
+        use crate::placement::group_of_key;
+        for purged in [true, false] {
+            let t = ArmedSweep::start(2, &["b"]);
+            // A group the sweep reaches late, with a key whose verdict needs a
+            // member's answer: this copy holds a mark of it, the member entries.
+            let key = (0..100_000)
+                .map(|i| format!("q/late-{i}"))
+                .find(|key| group_of_key(key) > 0)
+                .expect("a key of a group above 0");
+            t.holds("b", &key, 2);
+            let mark = ReplOp::Truncate {
+                key: key.clone(),
+                up_to: 2,
+            };
+            assert!(t.replicas.lock().unwrap().fill_fences(|_| 0));
+            assert!(t.replicas.lock().unwrap().apply(3, &mark));
+            t.agree(vec![(0, agreed_set(&["b", "a"]))]);
+            if purged {
+                // While the member is asked, group 0, which the sweep has decided
+                // to stamp, is emptied.
+                let copy = t.replicas.clone();
+                *t.before_read.lock().unwrap() = Some(Box::new(move || {
+                    let _ = copy.lock().unwrap().purge_group(0, 10);
+                }));
+            }
+            let swept = t.swept().await;
+            assert_eq!(swept.pending, 0, "{swept:?}");
+            assert!(
+                t.before_read.lock().unwrap().is_none() || !purged,
+                "no read was asked"
+            );
+            let stamp = if purged {
+                None
+            } else {
+                Some(names(&["a", "b"]))
+            };
+            assert_eq!(t.stamped(0), stamp, "purged {purged}");
+            // The next sweep looks again, and stamps the copy as it is then.
+            t.swept().await;
+            assert_eq!(t.stamped(0), Some(names(&["a", "b"])));
+        }
+    }
+
+    /// The number that arms the sweep moves when the copy is emptied of a group: a
+    /// node a set names anew is emptied first, stamp and all, and has to be swept to
+    /// be filled again, and no change of the sets says when that has happened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_drivers_number_moves_when_a_copy_is_emptied() {
+        use super::stamp_targets;
+        let t = ArmedSweep::start(2, &["b"]);
+        assert!(t.replicas.lock().unwrap().fill_fences(|_| 0));
+        t.agree(vec![(3, agreed_set(&["b", "a"]))]);
+        let before = stamp_targets(&t.placement, &t.sweep);
+        assert_eq!(
+            stamp_targets(&t.placement, &t.sweep),
+            before,
+            "it is steady"
+        );
+        let _ = t.replicas.lock().unwrap().purge_group(3, 10);
+        let after = stamp_targets(&t.placement, &t.sweep);
+        assert!(before.is_some() && after.is_some());
+        assert_ne!(after, before);
+        // Unarmed there is no number, emptied or not.
+        t.placement.write().unwrap().set_agreed(None);
+        assert_eq!(stamp_targets(&t.placement, &t.sweep), None);
+    }
+
+    /// One tick of the driver's pass for unwanted copies, and the pass it began run
+    /// to its end.
+    async fn pass_tick(
+        pass: &mut super::UnwantedPass,
+        armed: bool,
+        admission: &Arc<crate::durable_plane::Admission>,
+        copy: &Arc<super::Mutex<super::ReplicaState>>,
+    ) {
+        let ended = |pass: &super::UnwantedPass| {
+            (pass.running.as_ref()).is_none_or(tokio::task::JoinHandle::is_finished)
+        };
+        pass.tick(armed, admission, copy).await;
+        for _ in 0..100_000 {
+            if ended(pass) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(ended(pass), "the pass did not end");
+    }
+
+    /// The driver's pass for the copies this node's lease state no longer wants:
+    /// every few ticks while the state is armed and the copies are guarded, and what
+    /// it finds is asked of the plane's task. Nothing is read while the state is not
+    /// armed, or before the custody is given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_drivers_pass_asks_for_the_copies_its_lease_state_no_longer_wants() {
+        use super::{Mutex, ReplicaState, UnwantedPass, UNWANTED_PASS_EVERY};
+        use crate::custody::Custody;
+        use crate::durable_plane::Admission;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let key = (0..100_000)
+            .map(|i| format!("q/k{i}"))
+            .find(|key| crate::placement::group_of_key(key) == 7)
+            .unwrap();
+        let mut copy = ReplicaState::new();
+        assert!(copy.fill_fences(|_| 0));
+        copy.count_rows();
+        let wrote = crate::cluster_log::ReplOp::Append {
+            key,
+            offset: 1,
+            seq: 1,
+            record: b"m".to_vec(),
+        };
+        assert!(copy.apply(1, &wrote));
+        let copy = Arc::new(Mutex::new(copy));
+        let admission = Arc::new(Admission::default());
+        let mut pass = UnwantedPass::default();
+        // No custody yet: nothing runs.
+        pass_tick(&mut pass, true, &admission, &copy).await;
+        assert!(pass.running.is_none());
+        // The node's lease state: group 7 is past epoch 1 and names the node nowhere.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        admission.arm_custody(move |group| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Custody {
+                armed: true,
+                high: 5,
+                leased: group == 7,
+                present: 5,
+                legacy: None,
+                named_at: Vec::new(),
+            }
+        });
+        let passes = || asked.load(Ordering::SeqCst) / 256;
+        for _ in 0..2 * UNWANTED_PASS_EVERY {
+            pass_tick(&mut pass, false, &admission, &copy).await;
+        }
+        assert_eq!(passes(), 0, "the state is not armed");
+
+        pass_tick(&mut pass, true, &admission, &copy).await;
+        assert_eq!(passes(), 1);
+        assert!(admission.purges_waiting().is_empty(), "not looked at yet");
+        pass_tick(&mut pass, true, &admission, &copy).await;
+        assert_eq!(admission.purges_waiting(), vec![7]);
+        // And again every few ticks, no sooner.
+        for _ in 2..UNWANTED_PASS_EVERY {
+            pass_tick(&mut pass, true, &admission, &copy).await;
+        }
+        assert_eq!(passes(), 1);
+        pass_tick(&mut pass, true, &admission, &copy).await;
+        assert_eq!(passes(), 2);
     }
 
     /// What a holder's own store says of its carry, and what the sweep asked of it.
@@ -4662,6 +4929,7 @@ mod tests {
             [false; 2],
             "the copy holds none of the messages"
         );
+        t.settled().await;
         assert_eq!(t.asked("catch up"), [1, 1]);
         let groups = t
             .keys
@@ -4701,6 +4969,7 @@ mod tests {
         assert_eq!(t.sweep.sweep(&t.placement).await.pending, 0);
         assert_eq!(t.stamped(), [true; 2]);
         assert_eq!(t.asked("read"), [1, 1], "the member is asked once a key");
+        t.settled().await;
         assert_eq!(t.asked("catch up"), [0, 0]);
     }
 
@@ -4724,6 +4993,7 @@ mod tests {
         assert_eq!(swept.waits_for, Some(super::ViewHold::Silent(mate)));
         assert_eq!(t.stamped(), [false; 2]);
         assert_eq!(t.asked("read").iter().sum::<usize>(), 1);
+        t.settled().await;
         assert_eq!(t.asked("catch up"), [0, 0]);
     }
 
@@ -4743,6 +5013,7 @@ mod tests {
         assert_eq!(t.stamped(), [false; 2]);
         // The mate was asked, about each key, and said it holds nothing above.
         assert_eq!(t.asked("read"), [1, 1]);
+        t.settled().await;
         assert_eq!(t.asked("catch up"), [0, 0]);
     }
 
@@ -4766,6 +5037,7 @@ mod tests {
         assert_eq!((swept.pending, swept.held), (1, 1), "{swept:?}");
         let also = [NodeId("also".into())].into_iter().collect();
         assert_eq!(swept.waits_for, Some(super::ViewHold::Silent(also)));
+        t.settled().await;
         assert_eq!(t.asked("catch up"), [1, 0]);
         assert_eq!(t.stamped(), [false; 2]);
     }

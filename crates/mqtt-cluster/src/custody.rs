@@ -2,7 +2,8 @@
 //! sets (ADR 0094 D4 and D5): the rules, as functions of what the node's own lease
 //! state says ([`Naming`]) and of what the copy is ([`CopyFacts`]). No lock, no I/O.
 //! The two rules of what a copy vouches for are what a takeover counts copies by
-//! (`cluster_store/takeover.rs`); [`judge`] and [`unwanted`] have no caller yet.
+//! (`cluster_store/takeover.rs`). [`unwanted`] is what a copy is emptied by
+//! ([`sweep_unwanted`], [`purge`]); [`judge`] has no caller yet.
 //!
 //! A copy has custody of a group at the epochs whose sets name its node. Between two
 //! such epochs the node may have been named nowhere, and what became of the group
@@ -26,10 +27,11 @@
 //! covered, and a known limit: a key that was removed during the hole, whose removal
 //! did not reach the node, stays on the copy after the seal as rows nothing reads.
 
-use crate::cluster_log::CopyFacts;
+use crate::cluster_log::{CopyFacts, ReplicaState};
 use crate::lease::Epoch;
-use crate::lease_raft::Naming;
+use crate::lease_raft::{GroupId, Naming};
 use crate::NodeId;
+use std::sync::Mutex;
 
 /// What a copy's custody is judged by: what the node's lease state says of the node
 /// in the group.
@@ -162,6 +164,81 @@ pub fn unwanted(c: &Custody, fence: Epoch) -> bool {
         None => fence < c.present,
         Some(n) => *n > fence,
     }
+}
+
+/// How many keys one section of a purge removes. The copy is held for a section, and
+/// no write of any group of its file is decided meanwhile.
+const PURGE_SECTION: usize = 1024;
+
+/// Whether the copy holds something of `group` that a purge takes: a key, or a
+/// caught-up stamp.
+fn holds(copy: &ReplicaState, group: GroupId) -> bool {
+    let stamped = (copy.caught_up_set(group)).is_some_and(|set| !set.is_empty());
+    stamped || copy.rows_held(group)
+}
+
+/// The groups this node's copy is to be emptied of: those [`unwanted`] by what
+/// `custody` says of the node, of which the copy holds a key or a stamp.
+///
+/// One pass over the groups, under the copy's plain lock, a group at a time: its
+/// fence, then the custody, and what the copy holds only for a group that is
+/// unwanted. It reads a count ([`ReplicaState::rows_held`]) and builds nothing, so
+/// a node whose copies are all wanted pays 256 fences and 256 readings of its lease
+/// state. The copy's lock is taken first and the lease store's inside it, the order
+/// the copy's own sections keep.
+///
+/// A mark of 0 alone, the row a fence leaves, is no key, and a copy that holds
+/// nothing else of a group is not listed for it.
+pub fn sweep_unwanted(
+    state: &Mutex<ReplicaState>,
+    custody: &dyn Fn(GroupId) -> Custody,
+) -> Vec<GroupId> {
+    let unwanted_here = |group: &GroupId| {
+        let copy = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unwanted(&custody(*group), copy.group_fence(*group)) && holds(&copy, *group)
+    };
+    (0..crate::placement::NUM_GROUPS)
+        .filter(unwanted_here)
+        .collect()
+}
+
+/// Empty this node's copy of `group`, if it is [`unwanted`] still. Returns how many
+/// keys went. It blocks: call it off the async workers.
+///
+/// In sections of [`PURGE_SECTION`] keys, each with no batch of the shard writers
+/// under way ([`ReplicaState::alone`]), so that a write decided before a section
+/// lands before it or after it and never across it. Every section reads the fence
+/// and the custody anew, the copy first and then the lease state: a write that
+/// raised the fence to an epoch that names the node, or a lease state that has moved
+/// on, ends the purge where it stands. What a section leaves is a copy that vouches
+/// for nothing below its fence ([`ReplicaState::purge_group`]), so stopping between
+/// two of them is safe, and the next pass goes on.
+///
+/// A section that could not write stops it too: the next pass tries again. And it
+/// stops between two sections when `go_on` says no, which is how the node's plane
+/// ends a purge that is under way when the plane goes.
+pub fn purge(
+    state: &Mutex<ReplicaState>,
+    custody: &dyn Fn(GroupId) -> Custody,
+    group: GroupId,
+    go_on: &dyn Fn() -> bool,
+) -> usize {
+    let mut removed = 0;
+    while go_on() {
+        let (went, more) = ReplicaState::alone(state, |copy| {
+            if !unwanted(&custody(group), copy.group_fence(group)) || !holds(copy, group) {
+                return (0, false);
+            }
+            copy.purge_group(group, PURGE_SECTION)
+        });
+        removed += went;
+        if !more || went == 0 {
+            break;
+        }
+    }
+    removed
 }
 
 /// Whether a copy vouches for the epochs from `below` on: its store is filled and
@@ -528,5 +605,440 @@ mod tests {
         ));
         let stamped = facts(true, 3, &["a", "b"]);
         assert!(!vouches_legacy(&stamped, &[], 9, true), "a set of nobody");
+    }
+    // ── A copy that is emptied: the rules above against a real lease state and a
+    // real copy, in both storage engines.
+
+    use crate::cluster_log::{ReplOp, ReplicaState, StoreBackend};
+    use crate::lease_raft::{GroupId, LeaseRequest, SetChange};
+    use crate::lease_store::LeaseStore;
+
+    const G: GroupId = 7;
+
+    fn raft(name: &str) -> crate::lease_raft::RaftNodeId {
+        crate::node_registry::raft_id(&NodeId(name.into()))
+    }
+
+    /// Node "x": its applied lease state and its copy, with two keys of group `G`
+    /// written at epoch 1, a caught-up stamp for it, and a key of another group.
+    struct Kept {
+        leases: LeaseStore,
+        copy: std::sync::Mutex<ReplicaState>,
+        keys: [String; 2],
+        elsewhere: String,
+        backend: StoreBackend,
+        dir: tempfile::TempDir,
+    }
+
+    impl Kept {
+        /// The group is leased to "a" at epoch 1, and no state is armed yet.
+        fn open(backend: StoreBackend) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut copy = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert!(copy.fill_fences(|_| 0));
+            copy.count_rows();
+            let of = |group: GroupId, nth: usize| {
+                let all = (0..1_000_000).map(|i| format!("q/k{i}"));
+                let mut in_group = all.filter(|key| crate::placement::group_of_key(key) == group);
+                in_group.nth(nth).unwrap()
+            };
+            let keys = [of(G, 0), of(G, 1)];
+            let elsewhere = of(G + 1, 0);
+            let leases = LeaseStore::new();
+            leases.apply(&LeaseRequest::Assign {
+                group: G,
+                node: raft("a"),
+            });
+            let kept = Self {
+                leases,
+                copy: std::sync::Mutex::new(copy),
+                keys,
+                elsewhere,
+                backend,
+                dir,
+            };
+            for key in kept.keys.iter().chain([&kept.elsewhere]) {
+                kept.take(1, &append(key, 1));
+            }
+            let stamp = vec![NodeId("a".into()), NodeId("x".into())];
+            let mut copy = kept.copy.lock().unwrap();
+            copy.mark_groups_current(&[(G, stamp.clone()), (G + 1, stamp)]);
+            drop(copy);
+            kept
+        }
+
+        fn names() -> Vec<(crate::lease_raft::RaftNodeId, String)> {
+            (["a", "b", "c", "x"].iter())
+                .map(|name| (raft(name), (*name).to_owned()))
+                .collect()
+        }
+
+        /// The state is armed with `set` for the group: its epoch is 2 from here.
+        fn arm(&self, set: &[&str]) {
+            self.leases.apply(&LeaseRequest::Arm {
+                at: 1,
+                names: Self::names(),
+                sets: vec![(G, set.iter().map(|name| raft(name)).collect())],
+            });
+            assert_eq!(self.custody().present, 2, "the arming mints one epoch");
+        }
+
+        /// One set change, to the next epoch.
+        fn place(&self, set: &[&str]) {
+            let expect = self.custody().present;
+            self.leases.apply(&LeaseRequest::Place {
+                names: Self::names(),
+                changes: vec![SetChange {
+                    group: G,
+                    expect,
+                    set: set.iter().map(|name| raft(name)).collect(),
+                }],
+            });
+            assert_eq!(self.custody().present, expect + 1, "the change was refused");
+        }
+
+        /// The chain is sealed up to the group's present epoch.
+        fn seal(&self) {
+            let at = self.custody().present;
+            self.leases.apply(&LeaseRequest::Seal {
+                seals: vec![(G, at)],
+            });
+            assert_eq!(self.custody().legacy, None, "the seal was refused");
+        }
+
+        fn custody(&self) -> Custody {
+            self.leases.naming(G, raft("x"))
+        }
+
+        /// The node goes down and comes back: its store is opened again.
+        fn reopen(&self) {
+            let mut copy = self.copy.lock().unwrap();
+            drop(std::mem::take(&mut *copy));
+            *copy = ReplicaState::open_store(self.dir.path(), 2, self.backend).unwrap();
+            copy.count_rows();
+        }
+
+        /// The copy takes `op` at `epoch`.
+        fn take(&self, epoch: Epoch, op: &ReplOp) {
+            assert!(self.copy.lock().unwrap().apply(epoch, op), "{op:?}");
+        }
+
+        fn unwanted(&self) -> Vec<GroupId> {
+            super::sweep_unwanted(&self.copy, &|group| self.leases.naming(group, raft("x")))
+        }
+
+        fn purge(&self) -> usize {
+            let custody = |group| self.leases.naming(group, raft("x"));
+            super::purge(&self.copy, &custody, G, &|| true)
+        }
+
+        /// The rows the copy holds of the group, its fence, its start, and whether
+        /// it holds a stamp for it.
+        fn held(&self) -> (Vec<String>, Epoch, Epoch, bool) {
+            let mut copy = self.copy.lock().unwrap();
+            let stamped = copy.caught_up_set(G).is_some_and(|set| !set.is_empty());
+            let (fence, start) = (copy.group_fence(G), copy.start_of(G));
+            (copy.rows_of_group(G), fence, start, stamped)
+        }
+
+        /// A pass and a purge that must leave the copy as it is.
+        fn stays(&self, why: &str) {
+            let before = self.held();
+            assert_eq!(self.unwanted(), Vec::<GroupId>::new(), "{why}");
+            assert_eq!(self.purge(), 0, "{why}");
+            assert_eq!(self.held(), before, "{why}");
+        }
+    }
+
+    fn append(key: &str, offset: u64) -> ReplOp {
+        ReplOp::Append {
+            key: key.to_owned(),
+            offset,
+            seq: offset,
+            record: b"m".to_vec(),
+        }
+    }
+
+    fn mark(key: &str, up_to: u64) -> ReplOp {
+        ReplOp::Truncate {
+            key: key.to_owned(),
+            up_to,
+        }
+    }
+
+    const BACKENDS: [StoreBackend; 2] = [StoreBackend::Redb, StoreBackend::Log];
+
+    /// Nothing is emptied before a state is armed, and nothing while the entry
+    /// from before the arming stands: until its seal a copy outside every set may
+    /// be the only one that holds what an earlier holder acknowledged.
+    #[test]
+    fn no_copy_goes_while_the_entry_from_before_the_arming_stands() {
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.stays("no state is armed");
+            kept.arm(&["a", "b"]);
+            assert_eq!(kept.custody().legacy, Some(false));
+            kept.stays("the entry from before the arming stands");
+            kept.place(&["a", "c"]);
+            kept.stays("it still stands after a set change");
+        }
+    }
+
+    /// A copy that no set and no chain entry names, with a fence below the group's
+    /// present epoch: the group has moved past everything it took. It goes with its
+    /// marks and its stamp. Its fence stays where it was, its start is raised to it,
+    /// the store is still filled, and another group's rows are untouched.
+    #[test]
+    fn a_copy_no_set_and_no_chain_names_is_deleted_with_its_marks_and_its_stamp() {
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.take(1, &mark(&kept.keys[1], 1));
+            kept.arm(&["a", "b"]);
+            kept.seal();
+            assert_eq!(kept.custody().named_at, Vec::<Epoch>::new());
+            assert_eq!(kept.held().0.len(), 2, "{backend:?}");
+
+            assert_eq!(kept.unwanted(), vec![G], "{backend:?}");
+            assert_eq!(kept.purge(), 2, "{backend:?}");
+            assert_eq!(kept.held(), (Vec::new(), 1, 1, false), "{backend:?}");
+            let copy = kept.copy.lock().unwrap();
+            assert!(copy.filled());
+            assert_eq!(copy.keys(), vec![kept.elsewhere.clone()]);
+            assert!(copy.caught_up_set(G + 1).is_some_and(|set| !set.is_empty()));
+            drop(copy);
+            // Nothing more to do: the group is not listed again.
+            assert_eq!(kept.unwanted(), Vec::<GroupId>::new());
+            assert_eq!(kept.purge(), 0);
+        }
+    }
+
+    /// A node no set names keeps what it took at the group's present epoch (choice
+    /// 12): a state that is a disarming behind cannot tell whether the holder still
+    /// counts it. It goes once the group has a newer epoch.
+    #[test]
+    fn a_node_no_set_names_keeps_a_truncation_it_took_at_the_present_epoch() {
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.arm(&["a", "b"]);
+            kept.seal();
+            kept.take(2, &mark(&kept.keys[0], 1));
+            assert_eq!(kept.held().1, 2, "its fence is the present epoch");
+            kept.stays("it answered for the present epoch");
+
+            kept.place(&["a", "c"]);
+            assert_eq!(kept.unwanted(), vec![G], "{backend:?}");
+            assert_eq!(kept.purge(), 2, "{backend:?}");
+            assert_eq!(kept.held(), (Vec::new(), 2, 2, false), "{backend:?}");
+        }
+    }
+
+    /// A fence that came with no write delays the deletion and does not stop it: a
+    /// copy that was about to go and is fenced at the present epoch is kept for that
+    /// epoch, and goes at the next.
+    #[test]
+    fn a_fence_that_is_no_write_only_delays_the_deletion() {
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.arm(&["a", "b"]);
+            kept.seal();
+            assert_eq!(kept.unwanted(), vec![G]);
+            // The fence a takeover sends: a mark of 0 at its epoch.
+            kept.take(2, &mark(&kept.keys[0], 0));
+            assert_eq!(kept.held().1, 2);
+            kept.stays("fenced at the present epoch");
+
+            kept.place(&["a", "c"]);
+            assert_eq!(kept.unwanted(), vec![G], "{backend:?}");
+            assert_eq!(kept.purge(), 2, "{backend:?}");
+            assert_eq!(kept.held(), (Vec::new(), 2, 2, false), "{backend:?}");
+        }
+    }
+
+    /// A node that is behind on the lease log and holds the writes of a set that
+    /// names it keeps them: its fence is above everything its own state has minted,
+    /// and such a copy is never one the group has moved past.
+    #[test]
+    fn a_node_behind_on_the_lease_log_keeps_the_writes_of_a_set_that_names_it() {
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.arm(&["a", "b"]);
+            kept.seal();
+            // The cluster has placed [a, x] at 3 and written there. This node's
+            // state still shows the group at 2, with the node named nowhere.
+            kept.take(3, &append(&kept.keys[0], 2));
+            assert_eq!((kept.custody().present, kept.held().1), (2, 3));
+            kept.stays("its fence is above its state's counter");
+            // It catches up: named at its fence.
+            kept.place(&["a", "x"]);
+            assert_eq!(kept.custody().named_at, vec![3]);
+            kept.stays("the present set names it at its fence");
+        }
+    }
+
+    /// A copy that an unsealed chain entry names, at or below its fence, keeps its
+    /// rows although the present set does not name the node: until the seal it is a
+    /// witness of that entry.
+    #[test]
+    fn a_copy_a_chain_names_at_its_fence_keeps_its_rows() {
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.arm(&["a", "x"]);
+            kept.take(2, &append(&kept.keys[0], 2));
+            kept.place(&["a", "b"]);
+            kept.seal();
+            assert_eq!(kept.custody().named_at, Vec::<Epoch>::new());
+            // Sealed at 3, the chain names it no more, and the group is past its
+            // fence of 2.
+            assert_eq!(kept.unwanted(), vec![G], "{backend:?}");
+        }
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.arm(&["a", "x"]);
+            kept.take(2, &append(&kept.keys[0], 2));
+            kept.place(&["a", "b"]);
+            kept.place(&["a", "c"]);
+            // The entry of epoch 2 is on the chain, which is sealed only below it.
+            kept.leases.apply(&LeaseRequest::Seal {
+                seals: vec![(G, 2)],
+            });
+            let custody = kept.custody();
+            assert_eq!((custody.legacy, custody.named_at), (None, vec![2]));
+            kept.stays("the chain names it at its fence");
+        }
+    }
+
+    /// A node that a set names again, after a time nothing named it: what the copy
+    /// held before is not what the group holds now, a key removed meanwhile among
+    /// it. The copy is emptied before it takes a write of the new epoch, and stands
+    /// from its fence.
+    #[test]
+    fn a_copy_named_only_above_its_fence_is_emptied() {
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.arm(&["a", "b"]);
+            kept.seal();
+            kept.place(&["a", "x"]);
+            assert_eq!((kept.custody().named_at, kept.held().1), (vec![3], 1));
+            assert_eq!(kept.unwanted(), vec![G], "{backend:?}");
+            assert_eq!(kept.purge(), 2, "{backend:?}");
+            assert_eq!(kept.held(), (Vec::new(), 1, 1, false), "{backend:?}");
+            // Its first write of the new epoch: named at its fence from here.
+            kept.take(3, &append(&kept.keys[0], 1));
+            kept.stays("named at its fence");
+            assert_eq!(kept.held().0, vec![kept.keys[0].clone()]);
+        }
+    }
+
+    /// A mark that reaches an emptied copy at an epoch below the group's present
+    /// one, a late truncation of an earlier holder, is a row of a group that has
+    /// moved past it: the next pass takes it.
+    #[test]
+    fn a_mark_planted_below_the_present_epoch_on_a_deleted_copy_goes_with_the_next_pass() {
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.arm(&["a", "b"]);
+            kept.seal();
+            assert_eq!(kept.purge(), 2);
+            kept.take(1, &mark(&kept.keys[0], 5));
+            assert_eq!(kept.held().0.len(), 1);
+            assert_eq!(kept.unwanted(), vec![G], "{backend:?}");
+            assert_eq!(kept.purge(), 1, "{backend:?}");
+            assert_eq!(kept.held(), (Vec::new(), 1, 1, false), "{backend:?}");
+        }
+    }
+
+    /// A purge that is cut short, here by the node going down between two sections,
+    /// leaves a copy that vouches for nothing below its fence: the stamp is cleared
+    /// and the start raised with the first section, whatever keys are still there.
+    /// The next purge finishes it. Both backends, over a reopen.
+    #[test]
+    fn a_purge_cut_short_is_finished_by_the_next_one() {
+        for backend in BACKENDS {
+            let kept = Kept::open(backend);
+            kept.arm(&["a", "b"]);
+            kept.seal();
+            let section = ReplicaState::alone(&kept.copy, |copy| copy.purge_group(G, 1));
+            assert_eq!(section, (1, true), "{backend:?}");
+            kept.reopen();
+            let (rows, fence, start, stamped) = kept.held();
+            assert_eq!(
+                (rows.len(), fence, start, stamped),
+                (1, 1, 1, false),
+                "{backend:?}"
+            );
+
+            assert_eq!(kept.unwanted(), vec![G], "{backend:?}");
+            assert_eq!(kept.purge(), 1, "{backend:?}");
+            kept.reopen();
+            assert_eq!(kept.held(), (Vec::new(), 1, 1, false), "{backend:?}");
+            assert!(kept.copy.lock().unwrap().filled());
+        }
+    }
+
+    /// A stamp is something to empty a copy of, also where no key is left: a copy
+    /// nothing names must not go on vouching for the group.
+    #[test]
+    fn a_stamp_without_a_key_is_cleared_too() {
+        let kept = Kept::open(StoreBackend::Redb);
+        for key in &kept.keys {
+            kept.take(1, &ReplOp::Remove { key: key.clone() });
+        }
+        kept.arm(&["a", "b"]);
+        kept.seal();
+        assert_eq!(kept.held(), (Vec::new(), 1, 0, true));
+        assert_eq!(kept.unwanted(), vec![G]);
+        assert_eq!(kept.purge(), 0, "no key went");
+        assert_eq!(kept.held(), (Vec::new(), 1, 1, false), "the stamp did");
+    }
+
+    /// A purge asks before every section whether to go on, and stops when it is
+    /// told not to: the node's plane is gone, and the store with it.
+    #[test]
+    fn a_purge_stops_when_it_is_told_to() {
+        let kept = Kept::open(StoreBackend::Redb);
+        kept.arm(&["a", "b"]);
+        kept.seal();
+        let custody = |group| kept.leases.naming(group, raft("x"));
+        assert_eq!(super::purge(&kept.copy, &custody, G, &|| false), 0);
+        assert_eq!(kept.held().0.len(), 2, "nothing went");
+        assert_eq!(super::purge(&kept.copy, &custody, G, &|| true), 2);
+    }
+
+    /// A pass over a node whose copies are all wanted reads counts and builds no
+    /// index of the keys: it runs every few seconds on every node.
+    #[test]
+    fn a_pass_over_a_settled_node_builds_no_index() {
+        let kept = Kept::open(StoreBackend::Redb);
+        kept.arm(&["a", "x"]);
+        assert_eq!(kept.unwanted(), Vec::<GroupId>::new());
+        assert_eq!(kept.purge(), 0);
+        assert!(!kept.copy.lock().unwrap().has_group_index());
+        // Nor does one over a node with a copy to empty, until it is emptied.
+        kept.place(&["a", "b"]);
+        kept.place(&["a", "c"]);
+        kept.seal();
+        assert_eq!(kept.unwanted(), vec![G]);
+        assert!(!kept.copy.lock().unwrap().has_group_index());
+    }
+
+    /// A copy is emptied in sections, and a write that lands between two of them
+    /// at an epoch that names the node ends the purge: what is left is the copy of a
+    /// node the group counts.
+    #[test]
+    fn a_purge_reads_the_custody_anew_at_every_section() {
+        let kept = Kept::open(StoreBackend::Redb);
+        kept.arm(&["a", "b"]);
+        kept.seal();
+        let custody = |group| kept.leases.naming(group, raft("x"));
+        // One section by hand, then the lease state names the node at its fence.
+        let section = ReplicaState::alone(&kept.copy, |copy| copy.purge_group(G, 1));
+        assert_eq!(section, (1, true));
+        kept.place(&["a", "x"]);
+        kept.take(3, &append(&kept.keys[0], 1));
+        assert_eq!(super::purge(&kept.copy, &custody, G, &|| true), 0);
+        assert!(
+            kept.held().0.len() >= 2,
+            "the write and the key not yet removed"
+        );
     }
 }

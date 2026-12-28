@@ -61,8 +61,9 @@ pub struct WriterStats {
 
 /// What a node asks before one of its copies takes a replicated write, the write of a
 /// group it holds itself included (ADR 0094 D5). Two rules. Both are off until
-/// [`arm`](Self::arm) is called, and nothing in the broker calls it yet: the rules come
-/// on with the rest of ADR 0094.
+/// [`arm`](Self::arm) is called, which the broker does not do yet
+/// (`build_durable_node_with`'s `guard_copies`): the rules come on with the rest of
+/// ADR 0094.
 ///
 /// - **The floor.** A write below the epoch the group's present tenure began at, as far
 ///   as this node's own applied lease state knows it, is refused
@@ -81,8 +82,23 @@ pub struct WriterStats {
 ///
 /// A refusal reaches the sender as the same `false` a fence or a failed write gives, so
 /// each is counted here and logged, one line for each ten seconds that have one.
+///
+/// It also holds what a copy's custody is judged by under agreed sets (ADR 0094 D4,
+/// [`crate::custody`]), once [`arm_custody`](Self::arm_custody) gave it, and the
+/// groups whose copy is to be emptied ([`request_purge`](Self::request_purge)).
 pub struct Admission {
     floor: std::sync::OnceLock<Box<dyn Fn(GroupId) -> Epoch + Send + Sync>>,
+    /// What this node's applied lease state says of the node in a group.
+    custody: std::sync::OnceLock<Arc<CustodyOf>>,
+    /// The groups whose copy is to be emptied, each once however often it is asked
+    /// while it waits. One that the task has taken can be asked for again.
+    purges: Mutex<std::collections::BTreeSet<GroupId>>,
+    /// Wakes the task that empties them.
+    purge_asked: tokio::sync::Notify,
+    /// How many requests the task has been through.
+    purges_done: std::sync::atomic::AtomicU64,
+    /// Set when the plane is dropped: a purge under way stops at its next section.
+    purges_stopped: std::sync::atomic::AtomicBool,
     barred: std::sync::atomic::AtomicBool,
     below_floor: std::sync::atomic::AtomicU64,
     while_barred: std::sync::atomic::AtomicU64,
@@ -90,10 +106,18 @@ pub struct Admission {
     logged: std::sync::atomic::AtomicU64,
 }
 
+/// What a node's lease state says of the node in a group, asked at each call.
+pub type CustodyOf = dyn Fn(GroupId) -> crate::custody::Custody + Send + Sync;
+
 impl Default for Admission {
     fn default() -> Self {
         Self {
             floor: std::sync::OnceLock::new(),
+            custody: std::sync::OnceLock::new(),
+            purges: Mutex::new(std::collections::BTreeSet::new()),
+            purge_asked: tokio::sync::Notify::new(),
+            purges_done: std::sync::atomic::AtomicU64::new(0),
+            purges_stopped: std::sync::atomic::AtomicBool::new(false),
             barred: std::sync::atomic::AtomicBool::new(false),
             below_floor: std::sync::atomic::AtomicU64::new(0),
             while_barred: std::sync::atomic::AtomicU64::new(0),
@@ -125,6 +149,69 @@ impl Admission {
         // The barrier first: a write that sees the floor must see the barrier too.
         self.barred.store(barred, SeqCst);
         let _ = self.floor.set(Box::new(floor));
+    }
+
+    /// Give what a copy's custody is judged by, once: what this node's applied lease
+    /// state says of the node in a group (ADR 0094 D4). In a state that is not armed
+    /// it says nothing, and nothing is emptied.
+    pub fn arm_custody(
+        &self,
+        custody: impl Fn(GroupId) -> crate::custody::Custody + Send + Sync + 'static,
+    ) {
+        let _ = self.custody.set(Arc::new(custody));
+    }
+
+    /// What a copy's custody is judged by, if it was given: a handle of its own, for
+    /// whatever asks from a blocking thread.
+    #[must_use]
+    pub fn custody(&self) -> Option<Arc<CustodyOf>> {
+        self.custody.get().cloned()
+    }
+
+    /// How many requests to empty a copy the plane's task has been through, whether
+    /// or not anything went.
+    #[must_use]
+    pub fn purges_done(&self) -> u64 {
+        self.purges_done.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Ask for this node's copy of `group` to be emptied, if its lease state still
+    /// says so when the plane's task gets to it ([`crate::custody::purge`]). A group
+    /// that waits already is not put in line twice.
+    pub fn request_purge(&self, group: GroupId) {
+        let mut waiting = self
+            .purges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waiting.insert(group) {
+            self.purge_asked.notify_one();
+        }
+    }
+
+    /// The groups that wait to be emptied.
+    #[must_use]
+    pub fn purges_waiting(&self) -> Vec<GroupId> {
+        let waiting = self
+            .purges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.iter().copied().collect()
+    }
+
+    /// The next group to empty, lowest first; waits until there is one.
+    async fn next_purge(&self) -> GroupId {
+        loop {
+            let next = self
+                .purges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_first();
+            if let Some(group) = next {
+                return group;
+            }
+            // A request made since the look above left a permit: this returns at once.
+            self.purge_asked.notified().await;
+        }
     }
 
     /// Whether a write at `epoch` to a key of `group` may go on to the copy.
@@ -287,6 +374,41 @@ async fn lift_when_current(
     );
 }
 
+/// Empty the copies this node's lease state no longer wants (ADR 0094 D4), one group
+/// at a time, as they are asked for ([`Admission::request_purge`]). Each on a blocking
+/// thread: a purge holds the copy a section at a time and writes to disk
+/// ([`crate::custody::purge`]). One at a time, so that the copy is held for one
+/// section and not for several groups' at once.
+async fn purge_when_asked(replicas: Arc<Mutex<ReplicaState>>, admission: Arc<Admission>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    loop {
+        let group = admission.next_purge().await;
+        let (copy, asked) = (replicas.clone(), admission.clone());
+        let emptied = tokio::task::spawn_blocking(move || {
+            let custody = asked.custody()?;
+            // Stopping this task does not stop the thread: the purge asks, section
+            // by section, whether the plane is still there, and lets go of the store
+            // when it is not.
+            let go_on = || !asked.purges_stopped.load(SeqCst);
+            Some(crate::custody::purge(&copy, &*custody, group, &go_on))
+        })
+        .await;
+        admission.purges_done.fetch_add(1, SeqCst);
+        match emptied {
+            Ok(Some(keys)) if keys > 0 => tracing::info!(
+                group,
+                keys,
+                "this node's copy of a group was emptied: its lease state names the node \
+                 for it nowhere, or anew after a time it did not (ADR 0094)"
+            ),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(group, error = %e, "emptying a copy failed; it is asked again");
+            }
+        }
+    }
+}
+
 /// Serves a [`PeerMessage::ReplicaCatchUp`] request on the **owner** side
 /// ([ADR 0043](../../../docs/adr/0043-elastic-cluster-resize.md) P1): re-commit
 /// `key`'s committed log to the current replica set so a hollow replica (a node
@@ -370,6 +492,9 @@ pub struct DurablePlane {
     admission: Arc<Admission>,
     /// The task that lifts a barred store's barrier, stopped with the plane.
     guard: Arc<std::sync::OnceLock<AbortOnDrop>>,
+    /// The task that empties the copies the lease state no longer wants, stopped
+    /// with the plane.
+    purger: Arc<std::sync::OnceLock<StopPurges>>,
 }
 
 /// Aborts a spawned task when dropped — used to bound the replica-writer's lifetime to the
@@ -378,6 +503,18 @@ struct AbortOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Stops the task that empties copies when dropped, and the purge it has under way
+/// on a blocking thread, which an abort alone leaves running with the store's files
+/// open.
+struct StopPurges(tokio::task::AbortHandle, Arc<Admission>);
+
+impl Drop for StopPurges {
+    fn drop(&mut self) {
+        (self.1.purges_stopped).store(true, std::sync::atomic::Ordering::SeqCst);
         self.0.abort();
     }
 }
@@ -432,6 +569,7 @@ impl DurablePlane {
             lease_store: None,
             admission,
             guard: Arc::new(std::sync::OnceLock::new()),
+            purger: Arc::new(std::sync::OnceLock::new()),
             replica_change: Arc::new(crate::replica_change::ReplicaChangeControl::new()),
         }
     }
@@ -446,23 +584,49 @@ impl DurablePlane {
     /// peer, as `build_durable_node_with` does: a write that arrives before it is taken
     /// as before, and so is a fence raise.
     ///
+    /// It also turns the custody rules on (ADR 0094 D4): the copy counts its rows
+    /// group by group from here, before it takes a write, the admission is given what
+    /// the lease state says of this node, and a task of the plane's empties the
+    /// copies that are asked for. Under a lease state that is not armed nothing is
+    /// asked for.
+    ///
     /// # Panics
-    /// Outside a tokio runtime, if the store is barred.
+    /// Outside a tokio runtime.
     pub fn guard_replica_writes(&self) {
         let Some(lease) = self.lease_store.clone() else {
             return;
         };
-        if self.guard.get().is_some() {
+        if self.guard.get().is_some() || self.purger.get().is_some() {
             return;
         }
-        let barred = !self
-            .replicas
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .filled();
+        let barred = {
+            let mut copy = self
+                .replicas
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            copy.count_rows();
+            !copy.filled()
+        };
         let floors = lease.clone();
         self.admission
             .arm(move |group| floors.tenure_start(group), barred);
+        // Then the custody rules. The barrier is up by now where the store needs it,
+        // and a store that is not filled is not emptied.
+        let local = raft_id(
+            self.placement
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .local(),
+        );
+        let names = lease.clone();
+        self.admission
+            .arm_custody(move |group| names.naming(group, local));
+        let purger = tokio::spawn(purge_when_asked(
+            self.replicas.clone(),
+            self.admission.clone(),
+        ));
+        let stop = StopPurges(purger.abort_handle(), self.admission.clone());
+        let _ = self.purger.set(stop);
         if barred {
             tracing::info!(
                 "this node's replica store came up without a fence for every group; its \
@@ -1547,6 +1711,133 @@ mod tests {
             seq: 1,
             record: b"m".to_vec(),
         }
+    }
+
+    /// A plane over `leases` whose replica store is filled, so that guarding it
+    /// leaves it open, with one key written at epoch 1 in each of `groups`.
+    async fn open_node_with_rows(leases: &LeaseStore, groups: &[GroupId]) -> DurablePlane {
+        let plane = node_over("node-1", leases.clone()).await;
+        {
+            let mut copy = plane.replicas.lock().unwrap();
+            assert!(copy.fill_fences(|_| 0));
+            for group in groups {
+                assert!(copy.apply(1, &append_in(*group)));
+            }
+        }
+        plane
+    }
+
+    /// A lease state that is armed and sealed for `groups`, each held by "a" over
+    /// "a" and "b": this node is named nowhere, and the groups are past epoch 1.
+    fn armed_elsewhere(leases: &LeaseStore, groups: &[GroupId]) {
+        let ids = [raft_id(&n("a")), raft_id(&n("b"))];
+        for group in groups {
+            leases.apply(&LeaseRequest::Assign {
+                group: *group,
+                node: ids[0],
+            });
+        }
+        leases.apply(&LeaseRequest::Arm {
+            at: leases.high_epoch(),
+            names: vec![(ids[0], "a".into()), (ids[1], "b".into())],
+            sets: groups.iter().map(|g| (*g, ids.to_vec())).collect(),
+        });
+        let local = raft_id(&n("node-1"));
+        let seals: Vec<_> = (groups.iter())
+            .map(|g| (*g, leases.naming(*g, local).present))
+            .collect();
+        leases.apply(&LeaseRequest::Seal { seals });
+        for group in groups {
+            let naming = leases.naming(*group, local);
+            assert!(naming.armed && naming.legacy.is_none() && naming.present > 1);
+        }
+    }
+
+    /// Guarding a plane's copies has the copy count its rows group by group before
+    /// it takes a write: what asks whether the copy holds anything of a group, at
+    /// every pass and at every first write of an epoch, reads a number. A plane that
+    /// is not guarded keeps no count.
+    #[tokio::test]
+    async fn a_guarded_plane_counts_its_rows_before_it_takes_a_write() {
+        let leases = LeaseStore::new();
+        let plane = open_node_with_rows(&leases, &[3]).await;
+        assert!(!plane.replicas.lock().unwrap().counts_rows());
+        plane.guard_replica_writes();
+        {
+            let copy = plane.replicas.lock().unwrap();
+            assert!(copy.counts_rows());
+            assert!(copy.rows_held(3) && !copy.rows_held(4));
+        }
+        assert!(!plane.admission().barred(), "the store was filled");
+        assert!(plane.admission().custody().is_some());
+        plane.raft().shutdown().await.unwrap();
+    }
+
+    /// Under a lease state that is not armed nothing is emptied, whatever is asked
+    /// for: the custody rules say nothing of such a state.
+    #[tokio::test]
+    async fn an_unarmed_guarded_plane_purges_nothing() {
+        let leases = LeaseStore::new();
+        leases.apply(&LeaseRequest::Assign {
+            group: 3,
+            node: raft_id(&n("a")),
+        });
+        leases.apply(&LeaseRequest::Assign {
+            group: 3,
+            node: raft_id(&n("b")),
+        });
+        let plane = open_node_with_rows(&leases, &[3]).await;
+        plane.guard_replica_writes();
+        plane.admission().request_purge(3);
+        let admission = plane.admission().clone();
+        until("the task took the request", || admission.purges_done() == 1).await;
+        assert!(admission.purges_waiting().is_empty());
+        assert_eq!(plane.replicas.lock().unwrap().keys().len(), 1);
+        plane.raft().shutdown().await.unwrap();
+    }
+
+    /// The copies that are asked for are emptied by one task, a group at a time,
+    /// lowest first, and a group that is asked for again while it waits is emptied
+    /// once.
+    #[tokio::test]
+    async fn the_purge_task_takes_one_group_at_a_time_and_a_group_once() {
+        let leases = LeaseStore::new();
+        armed_elsewhere(&leases, &[3, 9]);
+        let plane = open_node_with_rows(&leases, &[3, 9, 12]).await;
+        // What the task asks of the lease state, in order.
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (record, names, local) = (asked.clone(), leases.clone(), raft_id(&n("node-1")));
+        plane.admission().arm_custody(move |group| {
+            record.lock().unwrap().push(group);
+            names.naming(group, local)
+        });
+        for group in [9, 3, 9, 3, 3] {
+            plane.admission().request_purge(group);
+        }
+        assert_eq!(plane.admission().purges_waiting(), vec![3, 9]);
+
+        plane.guard_replica_writes();
+        let admission = plane.admission().clone();
+        until("both groups were emptied", || admission.purges_done() == 2).await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![3, 9],
+            "each once, lowest first"
+        );
+        {
+            let copy = plane.replicas.lock().unwrap();
+            assert!(!copy.rows_held(3) && !copy.rows_held(9));
+            assert!(copy.rows_held(12), "a group nobody asked for");
+            assert_eq!((copy.group_fence(3), copy.start_of(3)), (1, 1));
+        }
+        // A group taken by the task can be asked for again: nothing is left of it.
+        admission.request_purge(3);
+        until("the second request was taken", || {
+            admission.purges_done() == 3
+        })
+        .await;
+        assert_eq!(asked.lock().unwrap().len(), 3);
+        plane.raft().shutdown().await.unwrap();
     }
 
     /// Wait until `done`, fifteen seconds at most.

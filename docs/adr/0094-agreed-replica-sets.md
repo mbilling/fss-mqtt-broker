@@ -388,6 +388,38 @@ own, which can be behind: a node that has not applied the arming still deletes, 
 that is safe once a copy refuses an append of an epoch its state has not minted
 (choice 10, with the writer's decision in task T8).
 
+**A copy that is emptied. As built, 2026-12-28, off in the broker.** A guarded copy
+counts its keys group by group: an entry, or a truncation mark above 0. A mark of 0
+alone, which a fence leaves, is no key. Every five seconds while its lease state is
+armed, a node reads each group's fence and what its own lease state says of the node
+there, and lists the groups whose copy is unwanted by the rule of choice 12 and holds
+a key or a stamp; a settled node pays 256 readings of its lease state for that and
+builds nothing. One task empties the listed groups, one at a time, in sections of
+1,024 keys. A section runs with no write of the store under way and reads the fence
+and the lease state anew, so a write that names the node again, or a lease state that
+has moved on, ends the purge where it stands. A section first clears the group's
+caught-up stamp, in a write of its own, and then, in one batch, raises the copy's
+start to its fence and removes the keys, a mark of 0 with them. The fence, the start
+and the store's fill mark stay, and the fence is not raised: the copy still refuses
+what it refused, and stopped anywhere it vouches for nothing below its fence. A store
+that was never filled is not emptied.
+
+What goes and what stays is choice 12. Nothing goes while the entry from before the
+arming stands. A copy nothing names goes once its fence is below the group's present
+epoch, and one whose fence stands at that epoch stays, a fence that came with no
+write included: that only delays it by an epoch. A copy named only above its fence,
+a node that a set names again after a time nothing did, is emptied before it stands
+for the epoch that names it. A node behind on the lease log keeps what it took above
+its own state's counter. Until the writer's gate refuses the first write of the
+naming epoch onto such a copy (task T8), it is the pass that finds it, and a write
+can land first.
+
+The sweep and the purge keep out of each other's way by two rules. A stamp the sweep
+decided on before the copy was emptied of the group is not laid after it: the sweep
+waits on its peers between the two, and an emptied copy with a stamp for its set
+would never be looked at again. And each purge arms a sweep, at the usual spacing,
+which is what fills a copy that a set names anew.
+
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
 - A replica's fence for a group only rises. Today one path assigns it and can put an
@@ -629,12 +661,18 @@ window closes with the group's first seal.
 - The copies a committed shrink of the factor took a node out of are not collected
   once the state is armed, and are not taken up again at a disarming. They stay
   until the node is in the group's set again, where they become its copy, or until
-  they are removed by hand: the deletion of a copy nothing names (choice 12) is not
-  built yet, and reaches them only while the state is armed. After a disarming such
+  they are removed by hand: the deletion of a copy nothing names (choice 12) reaches
+  them only while the state is armed and the group's first seal is past. After a disarming such
   rows are listed in key discovery as any stale leftover is, and a key removed since
   can keep a member that needs a new stamp from getting it.
 - While the state is armed a proposed replication factor is held, with a note on
   `/statusz`, and is proposed after a disarming by whichever node then leads.
+- A guarded copy keeps a count of its keys for every group, at two lookups of the
+  key for every write it applies. And every node reads its lease state 256 times
+  every five seconds while armed, to find the copies it is to empty.
+- A purge that cannot write to disk is tried again at every pass, and logs each time.
+- A copy that is being emptied holds the store's write gate for a section of 1,024
+  keys at a time: no write of any group of the node is decided meanwhile.
 - Until a group is sealed, letting go of a retained topic's last record waits for the
   members of the group's earlier sets, also one that is dead: the record stays, as a
   cleared topic's record, and is let go after the seal. A removal is sent to them

@@ -461,6 +461,19 @@ pub struct ReplicaState {
     /// copy that never lists a group pays one branch an op. One that has pays, an op,
     /// the key's hash and a lookup, and holds every key's text a second time.
     by_group: Option<BTreeMap<GroupId, BTreeSet<String>>>,
+    /// Per group, how many keys this copy holds: an entry, or a truncation mark above
+    /// 0 ([`holds_key`](Self::holds_key)). A group without one has no entry. `None`
+    /// until [`count_rows`](Self::count_rows); from then on every apply keeps it, for
+    /// two lookups of the op's key. A store that never counts pays one branch an op.
+    /// What asks whether a copy holds anything of a group, at every write of a new
+    /// epoch and for every group at every pass, reads a number and builds no index
+    /// (ADR 0094 D4).
+    counts: Option<BTreeMap<GroupId, usize>>,
+    /// How often this copy was emptied of each group since the store was opened
+    /// ([`purge_group`](Self::purge_group)), a section counting as one. In memory
+    /// only: what decided on a caught-up stamp before a purge and lays it after
+    /// compares the two readings ([`purges_of`](Self::purges_of)).
+    purged: BTreeMap<GroupId, u64>,
     /// Set once the store was found [filled](Self::filled). A fence row is written
     /// and never taken away, so a store that is filled stays so for this value's
     /// life, and the question, which every read that carries the copy's facts asks,
@@ -737,6 +750,8 @@ impl ReplicaState {
                         .collect(),
                     gate: Arc::default(),
                     by_group: None,
+                    counts: None,
+                    purged: BTreeMap::new(),
                     known_filled: std::sync::atomic::AtomicBool::new(false),
                 })
             }
@@ -1196,7 +1211,10 @@ fn commit_shard(shard: &Shard, plan: &ShardPlan) -> Result<(), ReplError> {
 
 impl ReplicaState {
     /// Apply one op's mutation to the in-memory copy (after it is durable on disk).
+    /// The one place that changes what the copy holds after the load: the group
+    /// index and the row counts are kept here and nowhere else.
     fn apply_in_memory(&mut self, epoch: Epoch, op: &ReplOp) {
+        let held = self.counts.is_some() && self.holds_key(op_key(op));
         match op {
             ReplOp::Append {
                 key,
@@ -1240,6 +1258,123 @@ impl ReplicaState {
                 }
             }
         }
+        let holds = self.holds_key(op_key(op));
+        if let Some(counts) = self.counts.as_mut().filter(|_| held != holds) {
+            let group = group_of_key(op_key(op));
+            if holds {
+                *counts.entry(group).or_default() += 1;
+            } else if let Some(count) = counts.get_mut(&group) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&group);
+                }
+            }
+        }
+    }
+
+    /// Count the keys this copy holds, group by group, and keep the counts from here
+    /// on ([`rows_held`](Self::rows_held)). One pass over what the copy holds, with
+    /// no key copied; nothing when the counts stand.
+    pub fn count_rows(&mut self) {
+        if self.counts.is_some() {
+            return;
+        }
+        let mut counts: BTreeMap<GroupId, usize> = BTreeMap::new();
+        let entries = (self.logs.iter()).filter(|(_, log)| !log.is_empty());
+        for (key, _) in entries {
+            *counts.entry(group_of_key(key)).or_default() += 1;
+        }
+        // A key with entries and a mark is one key.
+        let has_entries = |key: &String| self.logs.get(key).is_some_and(|log| !log.is_empty());
+        let marks = (self.truncated.iter()).filter(|(key, mark)| **mark > 0 && !has_entries(key));
+        for (key, _) in marks {
+            *counts.entry(group_of_key(key)).or_default() += 1;
+        }
+        self.counts = Some(counts);
+    }
+
+    /// Whether this copy holds an entry or a truncation mark above 0 for any key of
+    /// `group`: the count where one is kept, else a pass over every key the copy
+    /// holds.
+    #[must_use]
+    pub fn rows_held(&self, group: GroupId) -> bool {
+        if let Some(counts) = &self.counts {
+            return counts.contains_key(&group);
+        }
+        let entries = (self.logs.iter()).filter(|(_, log)| !log.is_empty());
+        let marks = (self.truncated.iter()).filter(|(_, mark)| **mark > 0);
+        let mut keys = entries.map(|(key, _)| key).chain(marks.map(|(key, _)| key));
+        keys.any(|key| group_of_key(key) == group)
+    }
+
+    /// Empty this copy of `group`, at most `at_most` keys at a time: what a node does
+    /// with a copy its lease state names nowhere, or names anew after a time it did
+    /// not (ADR 0094 D4, [`crate::custody`]). Returns how many keys went, and whether
+    /// more are left.
+    ///
+    /// In this order, each step durable before the next. The group's caught-up stamp
+    /// is cleared, in a write of its own: a copy that is being emptied vouches for
+    /// nothing, and if that write does not take, nothing is removed. Then, in one
+    /// batch, the group's start is raised to its fence, since the copy no longer
+    /// holds the group as its epochs left it, and the keys are removed at the group's
+    /// own fence, also one whose only row is a mark of 0. Memory follows the disk. A
+    /// batch that is cut leaves the stamp cleared and the start raised with keys still
+    /// there: the copy vouches for nothing below its fence, and the next call goes on.
+    ///
+    /// The fence, the start and the mark of a filled store are never removed, and
+    /// the fence is not raised: the copy still refuses what it refused. A store that
+    /// was never [filled](Self::filled) is left alone; it has no start to raise.
+    ///
+    /// On a state the shard writers share it has to run [`alone`](Self::alone), as
+    /// [`forget`](Self::forget) does.
+    pub fn purge_group(&mut self, group: GroupId, at_most: usize) -> (usize, bool) {
+        if !self.filled() {
+            return (0, false);
+        }
+        let stamped = |r: &Self| r.caught_up.get(&group).is_some_and(|set| !set.is_empty());
+        // Counted before anything goes: a stamp decided on what the copy held until
+        // now is not to be laid, also when this call is cut short.
+        *self.purged.entry(group).or_default() += 1;
+        if stamped(self) {
+            self.mark_groups_current(&[(group, Vec::new())]);
+            if stamped(self) {
+                return (0, true);
+            }
+        }
+        let fence = self.group_fence(group);
+        let mut keys = self.rows_of_group(group);
+        let more = keys.len() > at_most;
+        keys.truncate(at_most);
+        let removes: Vec<ReplOp> = (keys.into_iter())
+            .map(|key| ReplOp::Remove { key })
+            .collect();
+        let rows = Fences::from([(group, fence), (Self::START_BASE + group, fence)]);
+        let to_store = self.unpersisted(&rows);
+        if removes.is_empty() && to_store.is_empty() {
+            return (0, false);
+        }
+        let ops: Vec<(Epoch, &ReplOp)> = removes.iter().map(|op| (fence, op)).collect();
+        if let Err(e) = self.persist_batch(&to_store, &ops) {
+            tracing::warn!(group, error = %e, "replica persist failed; the copy is not emptied");
+            return (0, true);
+        }
+        self.raise(&rows, Some(&to_store));
+        for op in &removes {
+            self.apply_in_memory(fence, op);
+        }
+        (removes.len(), more)
+    }
+
+    /// Whether the rows are counted group by group.
+    #[cfg(test)]
+    pub(crate) fn counts_rows(&self) -> bool {
+        self.counts.is_some()
+    }
+
+    /// Whether the index the group listings are answered from stands.
+    #[cfg(test)]
+    pub(crate) fn has_group_index(&self) -> bool {
+        self.by_group.is_some()
     }
 
     /// Let go of the index the group listings are answered from. It holds every key's
@@ -1322,25 +1457,31 @@ impl ReplicaState {
         page
     }
 
+    /// How often this copy was emptied of `group` since the store was opened, a
+    /// section counting as one.
+    #[must_use]
+    pub fn purges_of(&self, group: GroupId) -> u64 {
+        self.purged.get(&group).copied().unwrap_or(0)
+    }
+
+    /// How often this copy was emptied of any group since the store was opened.
+    #[must_use]
+    pub fn purges(&self) -> u64 {
+        self.purged.values().sum()
+    }
+
     /// Every key of `group` this copy holds a row for, also one whose only row is a
     /// truncation mark of 0: what emptying the copy of the group has to remove.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used when a copy is emptied of a group, which comes next"
-        )
-    )]
     pub(crate) fn rows_of_group(&mut self, group: GroupId) -> Vec<String> {
         let rows = self.group_rows(group);
         rows.into_iter().flatten().cloned().collect()
     }
 
-    /// Whether this copy holds an entry or a truncation mark for any key of `group`.
-    pub fn holds_rows(&mut self, group: GroupId) -> bool {
-        self.group_rows(group);
-        let rows = self.by_group.as_ref().and_then(|index| index.get(&group));
-        rows.into_iter().flatten().any(|key| self.holds_key(key))
+    /// Whether this copy holds an entry or a truncation mark for any key of `group`
+    /// ([`rows_held`](Self::rows_held)).
+    #[must_use]
+    pub fn holds_rows(&self, group: GroupId) -> bool {
+        self.rows_held(group)
     }
 
     /// The highest leadership epoch this replica has acknowledged **for `key`'s
@@ -6802,6 +6943,174 @@ mod tests {
                 assert!(r.group_current(8, &set), "{which}: another group's stamp");
             }
         }
+    }
+
+    /// What a count of the rows has to come to: for every group, the keys the copy
+    /// holds an entry or a truncation mark above 0 of, found by looking at everything.
+    fn recount(r: &ReplicaState) -> BTreeMap<crate::lease_raft::GroupId, usize> {
+        let mut keys: std::collections::BTreeSet<&String> = r.logs.keys().collect();
+        keys.extend(r.truncated.keys());
+        let mut counts = BTreeMap::new();
+        for key in keys.into_iter().filter(|key| r.holds_key(key)) {
+            *counts.entry(group_of_key(key)).or_default() += 1;
+        }
+        counts
+    }
+
+    /// The counts of a copy's rows follow every apply: over seeded appends,
+    /// truncations to 0 and above, removals and keys that come back, they are what a
+    /// recount finds, group by group, and a group without a key has no count. A store
+    /// that is opened again holds none until it counts, and then counts the same.
+    /// Both backends.
+    #[test]
+    fn the_row_counts_equal_a_recount_after_seeded_ops_and_after_a_reopen() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let keys: Vec<String> = (0..12).map(|i| format!("q/c{i}")).collect();
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let last = {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                // Something is held before the count is taken.
+                assert!(r.apply(1, &append_at(&keys[0], 1)));
+                assert!(r.apply(1, &truncate_to(&keys[1], 0)));
+                assert!(r.apply(1, &truncate_to(&keys[2], 3)));
+                r.count_rows();
+                assert_eq!(r.counts.as_ref(), Some(&recount(&r)), "{backend:?}");
+                for step in 0..400 {
+                    let key = &keys[usize::try_from(next(12)).unwrap()];
+                    let op = match next(10) {
+                        0..=4 => append_at(key, next(8) + 1),
+                        5..=7 => truncate_to(key, next(9)),
+                        _ => ReplOp::Remove { key: key.clone() },
+                    };
+                    if step % 2 == 0 {
+                        assert!(r.apply(1, &op));
+                    } else {
+                        assert_eq!(r.apply_batch(&[(1, op)]), [true]);
+                    }
+                    let counted = r.counts.clone().expect("the counts are kept");
+                    assert_eq!(counted, recount(&r), "{backend:?}, step {step}");
+                    assert!(counted.values().all(|count| *count > 0));
+                    for group in 0..crate::placement::NUM_GROUPS {
+                        assert_eq!(r.rows_held(group), counted.contains_key(&group));
+                    }
+                }
+                assert!(!recount(&r).is_empty(), "the ops left nothing to count");
+                recount(&r)
+            };
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert_eq!(r.counts, None, "{backend:?}: a count that was never taken");
+            r.count_rows();
+            assert_eq!(r.counts, Some(last), "{backend:?}: after a reopen");
+        }
+    }
+
+    /// A truncation mark of 0 alone is the row a fence leaves for a key that was
+    /// recovered empty, and is no key: the group holds nothing, counted or not. A mark
+    /// above 0 is a queue read to its end, and is one.
+    #[test]
+    fn a_mark_of_zero_alone_is_no_row() {
+        for counted in [true, false] {
+            let (key, _) = first_of(7);
+            let mut r = ReplicaState::new();
+            if counted {
+                r.count_rows();
+            }
+            assert!(r.apply(1, &truncate_to(&key, 0)));
+            assert!(!r.rows_held(7), "counted {counted}");
+            assert_eq!(r.rows_of_group(7), vec![key.clone()], "the row is there");
+            assert!(r.apply(1, &truncate_to(&key, 4)));
+            assert!(r.rows_held(7), "counted {counted}");
+            assert!(!r.rows_held(8));
+            assert!(r.apply(1, &ReplOp::Remove { key: key.clone() }));
+            assert!(!r.rows_held(7), "counted {counted}");
+        }
+    }
+
+    /// A store that never asked for the counts keeps none, whatever it applies, and
+    /// answers by looking at what it holds.
+    #[test]
+    fn an_unguarded_store_keeps_no_count() {
+        let (key, wrote) = first_of(7);
+        let mut r = ReplicaState::new();
+        assert!(r.apply(1, &wrote));
+        assert_eq!(r.apply_batch(&[(1, append_at(&key, 2))]), [true]);
+        assert!(r.forget(&key));
+        assert!(r.apply(1, &wrote));
+        assert_eq!(r.counts, None);
+        assert!(r.rows_held(7) && !r.rows_held(8));
+    }
+
+    /// Emptying a copy of a group removes every key of the group, also one that is
+    /// only a mark of 0, a section at a time, and nothing of another group. The fence
+    /// stays where it was, the start is raised to it, the stamp is cleared, and the
+    /// store is still filled. After a reopen the same. Both backends.
+    #[test]
+    fn a_purged_group_is_gone_with_its_marks_and_its_stamp_and_keeps_its_fence() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (group, keys) = keys_in_one_group(5);
+            let (other_key, other) = first_of(if group == 7 { 8 } else { 7 });
+            let other_group = group_of_key(&other_key);
+            let set = vec![n("a"), n("b")];
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.fill_fences(|_| 2));
+                r.count_rows();
+                assert!(r.apply(6, &append_at(&keys[0], 1)));
+                assert!(r.apply(6, &append_at(&keys[1], 1)));
+                assert!(r.apply(6, &truncate_to(&keys[2], 9)));
+                assert!(r.apply(6, &truncate_to(&keys[3], 0)));
+                assert!(r.apply(4, &other));
+                r.mark_groups_current(&[(group, set.clone()), (other_group, set.clone())]);
+
+                assert_eq!(r.purge_group(group, 3), (3, true), "{backend:?}");
+                assert!(!r.group_current(group, &set), "the stamp goes first");
+                assert_eq!(r.start_of(group), 6, "and the start with the first section");
+                assert_eq!(r.purge_group(group, 3), (1, false), "{backend:?}");
+                assert_eq!(r.purge_group(group, 3), (0, false), "nothing is left");
+                assert!(r.rows_of_group(group).is_empty() && !r.rows_held(group));
+            }
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            let which = format!("{backend:?}, after a reopen");
+            assert!(r.rows_of_group(group).is_empty(), "{which}");
+            assert_eq!((r.group_fence(group), r.start_of(group)), (6, 6), "{which}");
+            assert!(!r.group_current(group, &set), "{which}");
+            assert!(r.filled(), "{which}");
+            // Another group is as it was.
+            assert_eq!(r.keys(), vec![other_key.clone()], "{which}");
+            assert_eq!(
+                (r.group_fence(other_group), r.start_of(other_group)),
+                (4, 2)
+            );
+            assert!(r.group_current(other_group, &set), "{which}");
+            // And the copy still refuses what it refused.
+            assert!(!r.apply(5, &append_at(&keys[0], 1)), "{which}");
+        }
+    }
+
+    /// A start never falls when a copy is emptied either, and a store that was never
+    /// filled is not emptied: it has no start to raise, and nothing counts its copies
+    /// by one.
+    #[test]
+    fn a_purge_raises_no_start_above_its_own_and_leaves_an_unfilled_store_alone() {
+        let (key, wrote) = first_of(7);
+        let mut r = ReplicaState::new();
+        assert!(r.apply(5, &wrote));
+        assert_eq!(r.purge_group(7, 10), (0, false));
+        assert_eq!(r.keys(), vec![key.clone()]);
+
+        assert!(r.fill_fences(|_| 9));
+        assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9));
+        assert_eq!(r.purge_group(7, 10), (1, false));
+        assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9));
+        assert!(r.keys().is_empty());
     }
 
     /// The start rows change nothing the fences are read for: a write is judged by
