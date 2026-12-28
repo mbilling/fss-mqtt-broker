@@ -222,3 +222,7 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   forms, pushed by the driver with the names the lease state holds. Armed, the owner
   it gives is the lease state's holder, buried or not; the sets it gives are still
   gossip's.
+- **2026-12-28** — T8, from the review: the sweep, the factor change and the drain
+  read the gossip set with the owner gossip gives, as one pair, until they read the
+  agreed sets; a targeted catch-up hands a copy only to a member of the agreed set;
+  a holder the lease state cannot name is no committed owner.

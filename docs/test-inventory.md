@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 732 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 733 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -470,6 +470,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::a_store_not_built_for_agreed_sets_refuses_an_armed_grant`
 - `cluster_store::tests::a_takeover_recovers_the_retained_value_and_its_token`
 - `cluster_store::tests::agreed::a_copy_filled_at_the_first_agreed_epoch_does_not_count_for_the_entry_from_before`
+- `cluster_store::tests::agreed::a_copy_is_handed_only_to_a_member_of_the_agreed_set`
 - `cluster_store::tests::agreed::a_copy_that_does_not_vouch_does_not_count`
 - `cluster_store::tests::agreed::a_copy_with_a_hole_is_no_vote_for_the_entry_from_before_the_arming`
 - `cluster_store::tests::agreed::a_delivery_that_dies_counts_as_a_no`

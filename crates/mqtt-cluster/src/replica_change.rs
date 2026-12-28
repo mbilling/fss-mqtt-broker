@@ -360,7 +360,11 @@ impl ChangeVerifier {
                     .placement
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (p.group_replica_set(group), p.group_owner(group))
+                // The set gossip forms and the owner that leads it: one pair. Armed,
+                // `group_owner` is the lease state's holder, which is no member of
+                // this set's reading; this pass goes by gossip until it reads the
+                // agreed sets (ADR 0094 T8).
+                (p.group_replica_set(group), p.gossip_owner(group))
             };
             let prefix = usize::from(change.prefix_width()).min(set.len());
             let quorum = Quorum::joint(set.len(), prefix);
@@ -479,7 +483,8 @@ pub async fn collect_round(
             let p = placement
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (p.group_replica_set(group), p.group_owner(group))
+            // The gossip set with the owner that leads it, as in the round above.
+            (p.group_replica_set(group), p.gossip_owner(group))
         };
         if set.contains(node) {
             // Back in the set: the copy is live again, not ours to collect.

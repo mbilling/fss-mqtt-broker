@@ -912,6 +912,51 @@ async fn the_tick_after_a_disarming_builds_no_log_over_an_agreed_set() {
     assert_eq!(refusals(&rig.log), []);
 }
 
+/// A copy is handed only to a member of the agreed set. The targeted catch-up, which
+/// the decommission drain and the factor change ask for by the sets gossip forms,
+/// gives a member of the set this log leads the key, and a node outside it nothing:
+/// that node would hold the key at this epoch with no fence, stamp or seal of the
+/// group accounting for the copy.
+#[tokio::test(start_paused = true)]
+async fn a_copy_is_handed_only_to_a_member_of_the_agreed_set() {
+    use crate::durable_plane::CatchUpSource;
+    let rig = Rig::armed();
+    rig.place(&["owner", "f1"]);
+    assert_eq!(rig.log.append(&rig.key, b"a".to_vec()).await.unwrap(), 1);
+    let before = rig.sent("f1").len();
+    rig.log.catch_up_key_to(&rig.key, &nid("f2")).await;
+    assert_eq!(
+        rig.sent("f2"),
+        Vec::<String>::new(),
+        "a node outside the set"
+    );
+    assert!(rig.held("f2").is_empty());
+    rig.log.catch_up_key_to(&rig.key, &nid("f1")).await;
+    assert!(rig.sent("f1").len() > before, "a member was handed nothing");
+
+    // Not armed, the target is whom the caller names, as before.
+    let mut state = LeaseMap::new();
+    state.apply(&LeaseRequest::SetReplicas { r: 3 });
+    let rig = Rig::start(Setup {
+        state,
+        ..Setup::armed()
+    });
+    rig.apply(&LeaseRequest::Assign {
+        group: rig.group,
+        node: id("owner"),
+    });
+    assert_eq!(rig.log.append(&rig.key, b"a".to_vec()).await.unwrap(), 1);
+    let outside = FOLLOWERS
+        .into_iter()
+        .find(|f| !rig.gossip_set().contains(&(*f).to_owned()))
+        .expect("a node outside the gossip set");
+    rig.log.catch_up_key_to(&rig.key, &nid(outside)).await;
+    assert!(
+        !rig.sent(outside).is_empty(),
+        "the unarmed catch-up was held back"
+    );
+}
+
 /// A holder that cannot read its chain reports its sessions unread, whatever gossip
 /// says. Its scan of the sessions is not complete, and names the first of them
 /// (`SessionScan::UNREAD_KEPT`) beside their number. Answering as for a group another

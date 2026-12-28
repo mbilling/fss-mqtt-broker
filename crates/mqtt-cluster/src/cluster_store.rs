@@ -1528,6 +1528,23 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> crate::durable_plane
                 return;
             }
         };
+        // Over an agreed set (ADR 0094) a copy is handed only to a member of the set
+        // this log leads. A node outside it would hold the key at this epoch with no
+        // fence, stamp or seal of the group accounting for the copy; whoever asked
+        // went by a set the lease state does not name.
+        let outside = {
+            let cache = self.cache();
+            let entry = cache.get(&group_of_key(key));
+            entry.is_some_and(|entry| entry.armed && !entry.replica_set.contains(target))
+        };
+        if outside {
+            tracing::debug!(
+                key,
+                target = %target.0,
+                "targeted catch-up: the target is no member of the group's agreed set"
+            );
+            return;
+        }
         log.recommit_key_to(key, target).await;
     }
 }

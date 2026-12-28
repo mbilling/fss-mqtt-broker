@@ -704,7 +704,11 @@ impl CatchUp {
                 let p = placement
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (p.group_replica_set(group), p.group_owner(group))
+                // The set gossip forms and the owner that leads it: one pair. Armed,
+                // `group_owner` is the lease state's holder, which is no member of
+                // this set's reading; this pass goes by gossip until it reads the
+                // agreed sets (ADR 0094 T8).
+                (p.group_replica_set(group), p.gossip_owner(group))
             };
             let (decision, first_stamp) = {
                 let r = self.lock_replicas();
@@ -1601,7 +1605,8 @@ fn push_committed_lease_owners(
                 id,
                 name = %name,
                 "the lease state holds a name for a node id that is not that name's: \
-                 the name is used for nothing, and the agreed sets it is in are held"
+                 the name is used for nothing, and the node is unnamed in the agreed \
+                 sets it is in"
             );
         }
     }
@@ -1663,6 +1668,7 @@ fn agreed_group(
     for link in &agreed.chain {
         let members: Vec<NodeId> = link.set.iter().filter_map(named).collect();
         if link.counted == crate::lease_raft::Counted::Legacy {
+            debug_assert!(group.legacy.is_none(), "two entries from before the arming");
             group.legacy_unnamed = link.set.len() - members.len();
             group.legacy = Some(members.clone());
         }
@@ -1954,6 +1960,7 @@ mod tests {
             assert_eq!(placement.stamp_target(7), None);
             let by_gossip = seen.then(|| node("b"));
             assert_eq!(placement.committed_owner(7), by_gossip, "seen {seen}");
+            assert_eq!(placement.committed_group_owner(7), None, "seen {seen}");
             if seen {
                 assert_eq!(placement.group_owner(7), node("b"));
             }

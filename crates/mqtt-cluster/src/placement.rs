@@ -320,7 +320,9 @@ impl CommittedOwnership {
     /// The cluster-agreed owner of `client`'s session, or `None` when its group has no
     /// committed lease (or the holder is no longer eligible) — see
     /// [`Placement::committed_group_owner`]. Under agreed sets (ADR 0094) it is the
-    /// holder the lease state names, also one gossip has buried.
+    /// holder the lease state names, also one gossip has buried: such an owner has
+    /// no address here ([`is_relocatable`](Self::is_relocatable)), and a caller that
+    /// moves a session to it asks that first.
     #[must_use]
     pub fn session_owner(&self, client: &str) -> Option<&NodeId> {
         self.committed.get(&group_of(client))
@@ -793,11 +795,13 @@ impl Placement {
             .map(|(g, holder)| (*g, holder.clone()))
             .collect();
         // Armed, the lease state's holder is the owner whatever gossip makes of it
-        // ([`group_owner`](Self::group_owner)).
+        // ([`group_owner`](Self::group_owner)). A holder it has no usable name for
+        // is no owner this node can commit to: the group has none here.
         for (group, agreed) in self.agreed.iter().flatten() {
-            if let Some(holder) = &agreed.holder {
-                committed.insert(*group, holder.clone());
-            }
+            match &agreed.holder {
+                Some(holder) => committed.insert(*group, holder.clone()),
+                None => committed.remove(group),
+            };
         }
         CommittedOwnership {
             epoch: self.ownership_epoch,
@@ -1000,7 +1004,11 @@ impl Placement {
     /// with membership, and a node that took itself for the owner because gossip had
     /// buried the holder would serve a group it does not hold. A holder gossip has
     /// buried stays the owner until the lease leader moves the lease
-    /// ([`holder_buried`](Self::holder_buried)).
+    /// ([`holder_buried`](Self::holder_buried)). A holder the state has no usable name
+    /// for cannot be given: the owner is then what gossip makes of the group, as for
+    /// a group without a lease, and no committed owner
+    /// ([`committed_group_owner`](Self::committed_group_owner)); the store of the
+    /// node that gossip names refuses the group unless the lease is its own.
     #[must_use]
     pub fn group_owner(&self, group: GroupId) -> NodeId {
         match self.agreed_holder(group) {
@@ -1042,11 +1050,13 @@ impl Placement {
     /// ordinary convergence. Used by the hub's rehome-on-settle (issue #284).
     ///
     /// Armed, it is the holder the lease state names, without the liveness filter, as
-    /// for [`group_owner`](Self::group_owner).
+    /// for [`group_owner`](Self::group_owner). When the state has no usable name for
+    /// the holder it is `None`: what gossip makes of the group is no committed owner
+    /// of a group the lease state gives to a node this one cannot name.
     #[must_use]
     pub fn committed_group_owner(&self, group: GroupId) -> Option<NodeId> {
-        if let Some(holder) = self.agreed_holder(group) {
-            return Some(holder.clone());
+        if let Some(agreed) = self.agreed(group) {
+            return agreed.holder.clone();
         }
         self.lease_owners
             .get(&group)
@@ -1743,13 +1753,24 @@ mod tests {
         );
         p.set_lease_owners(std::collections::BTreeMap::new());
         assert_eq!(p.gossip_owner(g), node("a"));
-        // A group without an entry, and one whose holder has no usable name: as before.
+        // A group without an entry: as before.
         let other = (0..NUM_GROUPS).find(|o| *o != g).unwrap();
         assert_eq!(p.group_owner(other), p.gossip_owner(other));
+        // A holder the lease state has no usable name for: the owner is what gossip
+        // makes of the group, and no committed owner, also where gossip names a live
+        // lease owner. A guess is not acted on by what moves sessions.
         let mut unnamed = agreed_of(4, &["c", "b"]);
         unnamed.holder = None;
         p.set_agreed(Some(view(g, unnamed)));
         assert_eq!(p.group_owner(g), node("a"));
+        assert_eq!(p.committed_group_owner(g), None);
+        p.set_lease_owners(std::collections::BTreeMap::from([(g, node("b"))]));
+        assert_eq!(p.group_owner(g), node("b"));
+        assert_eq!(p.committed_group_owner(g), None);
+        assert_eq!(p.committed_ownership().committed.get(&g), None);
+        // Disarmed, the live lease owner is the committed owner again.
+        p.set_agreed(None);
+        assert_eq!(p.committed_group_owner(g), Some(node("b")));
     }
 
     /// Armed, a holder gossip has buried is still the owner: no node takes itself for

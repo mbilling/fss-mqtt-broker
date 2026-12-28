@@ -171,9 +171,12 @@ impl Drain {
                     .placement
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // The owner gossip gives, beside the set gossip gives: the drain
+                // reads the agreed sets in a later task (ADR 0094 T8), and until
+                // then asks whom it asked before there were any.
                 (
                     p.group_replica_set_without(group, &self.node),
-                    p.group_owner(group),
+                    p.gossip_owner(group),
                 )
             };
             let (our_watermark, our_entries) = {
