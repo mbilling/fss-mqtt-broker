@@ -436,7 +436,8 @@ pub struct ReplicaState {
     /// Per group, the keys this copy holds a row for: entries, or a truncation mark,
     /// also a mark of 0. `None` until a group is first listed
     /// ([`keys_of_group`](Self::keys_of_group)); from then on every apply keeps it. A
-    /// copy that never lists a group pays one branch an op.
+    /// copy that never lists a group pays one branch an op. One that has pays, an op,
+    /// the key's hash and a lookup, and holds every key's text a second time.
     by_group: Option<BTreeMap<GroupId, BTreeSet<String>>>,
 }
 
@@ -1193,8 +1194,9 @@ impl ReplicaState {
         }
     }
 
-    /// The keys of `group` this copy holds a row for, built on the first call.
-    fn group_rows(&mut self, group: GroupId) -> impl Iterator<Item = &String> + '_ {
+    /// The keys of `group` this copy holds a row for. The first call builds the index,
+    /// for every group, in one pass over what the copy holds.
+    fn group_rows(&mut self, group: GroupId) -> Option<&BTreeSet<String>> {
         if self.by_group.is_none() {
             let mut index: BTreeMap<GroupId, BTreeSet<String>> = BTreeMap::new();
             for key in self.logs.keys().chain(self.truncated.keys()) {
@@ -1205,8 +1207,7 @@ impl ReplicaState {
             }
             self.by_group = Some(index);
         }
-        let rows = self.by_group.as_ref().and_then(|index| index.get(&group));
-        rows.into_iter().flatten()
+        self.by_group.as_ref().and_then(|index| index.get(&group))
     }
 
     /// Whether the copy holds something of `key`: an entry, or a truncation mark above
@@ -1224,30 +1225,39 @@ impl ReplicaState {
     /// group over has to find it, or the queue's next record is written below the mark
     /// the older copies hold, and a later merge drops it (ADR 0094 D4 step 5).
     pub fn keys_of_group(&mut self, group: GroupId) -> Vec<String> {
-        let rows: Vec<String> = self.group_rows(group).cloned().collect();
-        rows.into_iter().filter(|key| self.holds_key(key)).collect()
+        self.group_rows(group);
+        let rows = self.by_group.as_ref().and_then(|index| index.get(&group));
+        let held = rows.into_iter().flatten().filter(|key| self.holds_key(key));
+        held.cloned().collect()
     }
 
     /// [`keys_of_group`](Self::keys_of_group) in pages: the keys after `after`, within
-    /// `max_bytes` of key text but at least one, and whether more follow. The cursor is
-    /// a key and not a position, so a key removed between two pages moves nothing.
+    /// `max_bytes` of key text but at least one, and whether more follow. A page costs
+    /// what it holds, not what the group holds.
+    ///
+    /// The cursor is a key and not a position, so a key removed between two pages
+    /// moves nothing. A key that comes to be at or before the cursor between two pages
+    /// is not seen: whoever pages has to see to it that none can, as a takeover does by
+    /// fencing the copy first and listing what its own writes add by itself.
     pub fn group_keys_page(
         &mut self,
         group: GroupId,
         after: &str,
         max_bytes: usize,
     ) -> (Vec<String>, bool) {
-        let later: Vec<String> = (self.group_rows(group))
-            .filter(|key| key.as_str() > after)
-            .cloned()
-            .collect();
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.group_rows(group);
+        let rows = self.by_group.as_ref().and_then(|index| index.get(&group));
+        let later = rows
+            .into_iter()
+            .flat_map(|rows| rows.range::<str, _>((Excluded(after), Unbounded)));
         let (mut page, mut bytes) = (Vec::new(), 0);
-        for key in later.into_iter().filter(|key| self.holds_key(key)) {
+        for key in later.filter(|key| self.holds_key(key)) {
             bytes += key.len();
             if bytes > max_bytes && !page.is_empty() {
                 return (page, true);
             }
-            page.push(key);
+            page.push(key.clone());
         }
         (page, false)
     }
@@ -1262,13 +1272,15 @@ impl ReplicaState {
         )
     )]
     pub(crate) fn rows_of_group(&mut self, group: GroupId) -> Vec<String> {
-        self.group_rows(group).cloned().collect()
+        let rows = self.group_rows(group);
+        rows.into_iter().flatten().cloned().collect()
     }
 
     /// Whether this copy holds an entry or a truncation mark for any key of `group`.
     pub fn holds_rows(&mut self, group: GroupId) -> bool {
-        let rows: Vec<String> = self.group_rows(group).cloned().collect();
-        rows.iter().any(|key| self.holds_key(key))
+        self.group_rows(group);
+        let rows = self.by_group.as_ref().and_then(|index| index.get(&group));
+        rows.into_iter().flatten().any(|key| self.holds_key(key))
     }
 
     /// The highest leadership epoch this replica has acknowledged **for `key`'s
@@ -5852,7 +5864,12 @@ mod tests {
                 6..=8 => truncate_to(key, next(9)),
                 _ => ReplOp::Remove { key: key.clone() },
             };
-            assert!(kept.apply(1, &op));
+            // Through the batch path every other time: it keeps the index as well.
+            if step % 2 == 0 {
+                assert!(kept.apply(1, &op));
+            } else {
+                assert_eq!(kept.apply_batch(&[(1, op.clone())]), [true]);
+            }
             ops.push(op);
             // A copy that is given the same ops and lists the group for the first time.
             let mut fresh = ReplicaState::new();
