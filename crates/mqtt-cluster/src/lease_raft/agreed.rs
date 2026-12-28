@@ -112,7 +112,9 @@ impl Agreed {
     /// Whether this can stand beside `leases` at all: what the accessors and `apply`
     /// would otherwise trip over. The decoder asks no more than this. A check there
     /// that is stricter than what `apply` can write would keep a node from starting
-    /// on its own state.
+    /// on its own state. So it does not ask that every node a set mentions has a
+    /// name: on damaged bytes a view can hold a member that its names leave out, and
+    /// whoever reads the names has to take such a member as one it cannot name.
     pub(super) fn fits(&self, leases: &BTreeMap<GroupId, LeaseRecord>) -> bool {
         self.groups.len() == leases.len()
             && self.groups.iter().all(|(group, sets)| {

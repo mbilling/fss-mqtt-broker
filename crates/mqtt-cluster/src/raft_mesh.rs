@@ -57,11 +57,12 @@ type RaftNodeId = u64;
 /// ceiling anyone should meet.
 ///
 /// That holds for the requests proposed today. The set changes of ADR 0094 are
-/// larger, about 19 KiB for one over every group at factor 7, and openraft bounds an
-/// append-entries batch by its count of entries, 300, not by its bytes: a follower far
-/// enough behind such entries would be sent a batch over this bound, which fails
-/// here and is sent again as it is. A batch has to be bounded by bytes before
-/// anything proposes those requests.
+/// larger, about 20 KiB for one over every group at factor 7, and openraft bounds an
+/// append-entries batch by its count of entries, 300, not by its bytes. A batch over
+/// this bound fails at the sender and would be read and sent again as it is, so the
+/// lease store hands out no more entries for one RPC than fit half of it
+/// (`LeaseStore::limited_get_log_entries`). One entry over the bound still cannot be
+/// sent: whoever proposes a request keeps it far below.
 pub(crate) const MAX_RAFT_RPC: usize = 4 * 1024 * 1024;
 
 /// How long a sender waits before it retries an unreachable node: openraft 0.9's
@@ -784,6 +785,77 @@ mod tests {
         for group in 0..3 {
             assert_eq!(store2.current_lease(group).map(|l| l.holder), Some(1));
         }
+
+        raft1.shutdown().await.unwrap();
+        raft2.shutdown().await.unwrap();
+    }
+
+    /// A member that is far behind is sent the log in batches that fit one RPC.
+    /// openraft bounds a batch by its count of entries, 300, and the set changes of
+    /// ADR 0094 run to about 20 KiB each: 300 of them are over the 4 MiB an RPC may
+    /// be. Such a batch fails at the sender and would be read and sent again as it is,
+    /// for good. The lease store hands out no more than fits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_far_behind_large_entries_catches_up_over_the_wire() {
+        use crate::lease_raft::SetChange;
+        const WAIT: Option<Duration> = Some(Duration::from_secs(15));
+        let net1 = MeshRaftNetwork::new();
+        let net2 = MeshRaftNetwork::new();
+        let (raft1, _store1) = start(net1.clone(), 1).await;
+        raft1.initialize(members(&[1])).await.unwrap();
+        raft1
+            .wait(WAIT)
+            .state(ServerState::Leader, "node 1 leads alone")
+            .await
+            .unwrap();
+
+        // A set change over every group at factor 7, with the longest ids. The state
+        // is not armed, so it changes nothing; it is in the log all the same.
+        let wide = LeaseRequest::Place {
+            names: Vec::new(),
+            changes: (0..256)
+                .map(|group| SetChange {
+                    group,
+                    expect: u64::MAX,
+                    set: (0..7).map(|i| u64::MAX - i).collect(),
+                })
+                .collect(),
+        };
+        let one = postcard::to_allocvec(&wide).unwrap().len();
+        assert!(
+            one * 300 > super::MAX_RAFT_RPC,
+            "300 of {one} bytes fit one RPC"
+        );
+        let mut last = None;
+        for _ in 0..300 {
+            let resp = crate::lease_group::propose(&raft1, wide.clone())
+                .await
+                .unwrap();
+            last = Some(resp.log_id);
+        }
+        let last = last.unwrap();
+
+        let (raft2, _store2) = start(net2.clone(), 2).await;
+        let (io1, io2) = tokio::io::duplex(256 * 1024);
+        let (out1_tx, out1_rx) = mpsc::unbounded_channel();
+        let (out2_tx, out2_rx) = mpsc::unbounded_channel();
+        net1.register(2, out1_tx.clone());
+        net2.register(1, out2_tx.clone());
+        spawn_link(raft1.clone(), net1.clone(), io1, out1_tx, out1_rx);
+        spawn_link(raft2.clone(), net2.clone(), io2, out2_tx, out2_rx);
+
+        let joined = raft1.add_learner(2, BasicNode::default(), true);
+        let joined = tokio::time::timeout(Duration::from_secs(30), joined).await;
+        assert!(
+            joined.is_ok(),
+            "the learner never caught up: its first batch did not fit"
+        );
+        joined.unwrap().unwrap();
+        raft2
+            .wait(WAIT)
+            .applied_index_at_least(Some(last.index), "the learner has the whole log")
+            .await
+            .unwrap();
 
         raft1.shutdown().await.unwrap();
         raft2.shutdown().await.unwrap();

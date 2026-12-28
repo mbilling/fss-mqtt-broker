@@ -83,6 +83,11 @@ const LEASE_MIGRATIONS: &[mqtt_storage::schema::MigrationStep] = &[];
 #[cfg(test)]
 const LEASE_MIGRATE_FLOOR: u32 = 1;
 
+/// The encoded size of the entries the store hands out for one replication RPC: half
+/// of what an RPC may be, which leaves the rest of the request, a vote and two log
+/// ids, far more room than it takes. One entry alone is handed out whatever its size.
+const REPLICATION_BATCH_BYTES: usize = crate::raft_mesh::MAX_RAFT_RPC / 2;
+
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta");
 
@@ -478,6 +483,27 @@ impl RaftLogReader<LeaseConfig> for LeaseStore {
 
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
         Ok(self.lock().vote)
+    }
+
+    /// The entries of `[start, end)` to send a follower in one RPC: as many from the
+    /// front as stay under [`REPLICATION_BATCH_BYTES`] encoded, and always the first.
+    ///
+    /// openraft asks for up to 300 entries and bounds a batch by that count alone,
+    /// while the mesh refuses an RPC over [`MAX_RAFT_RPC`](crate::raft_mesh) at the
+    /// sender. A batch over that bound would fail, be read again as it is, and fail
+    /// again, and the follower would not catch up before the leader purged past it.
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
+        let inner = self.lock();
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for entry in inner.log.range(start..end).map(|(_, entry)| entry) {
+            bytes += ser(entry)?.len();
+            if bytes > REPLICATION_BATCH_BYTES && !batch.is_empty() {
+                break;
+            }
+            batch.push(entry.clone());
+        }
+        Ok(batch)
     }
 }
 
@@ -1269,6 +1295,84 @@ mod tests {
         assert_eq!(store.older_release_blockers(), blockers(false, false, 4));
         store.purge(log_id(3, 1, 6)).await?;
         assert!(store.older_release_blockers().is_clear());
+        Ok(())
+    }
+
+    /// What the store hands out for one replication RPC is bounded by its bytes: a
+    /// prefix of the range that fits, never nothing, and the whole range when it is
+    /// small. Read on from where a batch ended, the range comes out whole and in order.
+    #[tokio::test]
+    async fn a_replication_read_is_bounded_by_bytes_and_never_empty() -> TestResult {
+        use super::REPLICATION_BATCH_BYTES;
+        use crate::lease_raft::SetChange;
+        // About 21 KiB an entry: a set change over every group at factor 7.
+        let wide = |groups: u64| LeaseRequest::Place {
+            names: Vec::new(),
+            changes: (0..groups)
+                .map(|group| SetChange {
+                    group,
+                    expect: u64::MAX,
+                    set: (0..7).map(|i| u64::MAX - i).collect(),
+                })
+                .collect(),
+        };
+        let mut store = LeaseStore::new();
+        let entries: Vec<Entry> = (1..=300)
+            .map(|index| Entry {
+                log_id: log_id(3, 1, index),
+                payload: EntryPayload::Normal(wide(256)),
+            })
+            .collect();
+        let size = |entries: &[Entry]| -> usize {
+            let encoded = entries
+                .iter()
+                .map(|e| postcard::to_allocvec(e).unwrap().len());
+            encoded.sum()
+        };
+        assert!(
+            size(&entries) > crate::raft_mesh::MAX_RAFT_RPC,
+            "the range fits one RPC"
+        );
+        store.blocking_append(entries.clone()).await?;
+
+        let mut next = 1;
+        let mut read = Vec::new();
+        while next <= 300 {
+            let batch = store.limited_get_log_entries(next, 301).await?;
+            assert!(!batch.is_empty(), "nothing from {next}");
+            assert!(
+                size(&batch) <= REPLICATION_BATCH_BYTES,
+                "a batch of {}",
+                size(&batch)
+            );
+            // And no shorter than it has to be: one entry more would not fit.
+            let more = batch.len() + 1;
+            let rest = &entries[usize::try_from(next).unwrap() - 1..];
+            assert!(rest.len() < more || size(&rest[..more]) > REPLICATION_BATCH_BYTES);
+            next += batch.len() as u64;
+            read.extend(batch);
+        }
+        assert!(
+            read == entries,
+            "the batches are not the range, whole and in order"
+        );
+        assert!(store.limited_get_log_entries(301, 301).await?.is_empty());
+
+        // A small range comes whole; an entry larger than the bound comes alone.
+        let small = store.limited_get_log_entries(5, 9).await?;
+        assert!(small == entries[4..8], "a small range did not come whole");
+        let huge = Entry {
+            log_id: log_id(3, 1, 301),
+            payload: EntryPayload::Normal(LeaseRequest::Place {
+                names: (0..30_000).map(|id| (id, "n".repeat(80))).collect(),
+                changes: Vec::new(),
+            }),
+        };
+        assert!(size(std::slice::from_ref(&huge)) > REPLICATION_BATCH_BYTES);
+        store.blocking_append([huge]).await?;
+        let alone = store.limited_get_log_entries(301, 302).await?;
+        let ids: Vec<_> = alone.iter().map(|entry| entry.log_id).collect();
+        assert_eq!(ids, [log_id(3, 1, 301)]);
         Ok(())
     }
 }

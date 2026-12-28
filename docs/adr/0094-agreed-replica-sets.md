@@ -128,7 +128,8 @@ As built on 2026-12-27 (dormant: nothing proposes these requests before the gate
   one.
 - **A set never changes within an epoch, within one armed period.** A disarming mints
   nothing, so an epoch that had an agreed set goes on without one.
-- **A chain is bounded**: 16 entries from changes that keep the holder, 32 in all. A
+- **A chain is bounded.** A change that keeps the holder is not applied once the chain
+  holds 16 entries, whatever made them, and no change is applied once it holds 32. A
   full chain holds the group (D6). The higher limit for a change of holder is the way
   out for a group whose members were replaced faster than its holder could carry:
   another holder can still be given it.

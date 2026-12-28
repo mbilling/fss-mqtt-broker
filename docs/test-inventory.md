@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 542 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 544 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -600,6 +600,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_raft::tests::unset_state_encodes_exactly_as_the_legacy_table`
 - `lease_store::tests::a_foreign_lease_schema_version_fails_closed`
 - `lease_store::tests::a_lease_redb_written_by_1_3_opens`
+- `lease_store::tests::a_replication_read_is_bounded_by_bytes_and_never_empty`
 - `lease_store::tests::a_store_says_what_a_release_without_agreed_sets_cannot_read`
 - `lease_store::tests::an_armed_state_survives_reopen_and_snapshot_install`
 - `lease_store::tests::lease_redb_values_keep_the_1_3_bytes`
@@ -676,6 +677,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::visiting_the_member_set_never_calls_the_allocating_one`
 - `placement::tests::voter_restricted_owner_is_always_a_voter`
 - `raft_mesh::tests::a_1_3_vote_request_carries_no_leadership_transfer`
+- `raft_mesh::tests::a_member_far_behind_large_entries_catches_up_over_the_wire`
 - `raft_mesh::tests::a_new_member_catches_up_from_a_snapshot_over_the_wire`
 - `raft_mesh::tests::a_prev_log_id_newer_than_the_applied_entry_at_or_below_its_index_contradicts`
 - `raft_mesh::tests::the_raft_rpcs_keep_the_1_3_wire`
