@@ -9,7 +9,6 @@
 
 use crate::lease::Epoch;
 use crate::lease_raft::{Counted, LeaseView, RaftNodeId, ReplicationRecord};
-use crate::node_registry::raft_id;
 use crate::NodeId;
 use mqtt_storage::repl::ReplError;
 use std::sync::Arc;
@@ -72,8 +71,7 @@ pub fn grant_from_view(view: &LeaseView, local: RaftNodeId) -> Result<LeaseGrant
         return Err(ReplError::NoQuorum);
     };
     let named = |id: &RaftNodeId| -> Option<NodeId> {
-        let node = NodeId(agreed.names.get(id)?.clone());
-        (raft_id(&node) == *id).then_some(node)
+        crate::node_registry::named(*id, agreed.names.get(id)?)
     };
     let Some(set) = agreed.set.iter().map(named).collect::<Option<Vec<_>>>() else {
         return Err(ReplError::NoQuorum);

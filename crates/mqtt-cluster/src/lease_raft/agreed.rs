@@ -204,6 +204,26 @@ pub struct LeaseView {
     pub agreed: Option<AgreedLease>,
 }
 
+/// What one state says of a node and a group ([`LeaseMap::naming`]): what a copy's
+/// custody is judged by ([`crate::custody`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Naming {
+    /// Whether the state is armed. In one that is not, only `high` says anything.
+    pub armed: bool,
+    /// The last epoch the state minted.
+    pub high: Epoch,
+    /// Whether the group has a lease.
+    pub leased: bool,
+    /// The group's present epoch; 0 without a lease.
+    pub present: Epoch,
+    /// While the group's chain holds the entry from before the arming: whether that
+    /// entry's set names the node. `None` once it is sealed.
+    pub legacy: Option<bool>,
+    /// Every epoch, of the chain or the present one, whose set names the node,
+    /// ascending.
+    pub named_at: Vec<Epoch>,
+}
+
 /// Why a request would leave the state as it is ([`LeaseMap::refusal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -410,6 +430,56 @@ impl LeaseMap {
             self.replication(),
             self.armed_at(),
             self.chain_len(group),
+        )
+    }
+
+    /// What this state says of `node` in `group` ([`Naming`]), all of it from the one
+    /// state.
+    #[must_use]
+    pub fn naming(&self, group: GroupId, node: RaftNodeId) -> Naming {
+        let high = self.high_epoch();
+        let Some(agreed) = &self.agreed else {
+            return Naming {
+                high,
+                ..Naming::default()
+            };
+        };
+        let lease = self.get(group);
+        let present = lease.map_or(0, |lease| lease.epoch);
+        let mut naming = Naming {
+            armed: true,
+            high,
+            leased: lease.is_some(),
+            present,
+            ..Naming::default()
+        };
+        let Some(sets) = agreed.groups.get(&group) else {
+            return naming;
+        };
+        let names = |set: &[RaftNodeId]| set.contains(&node);
+        naming.legacy = (sets.chain.iter())
+            .find(|entry| entry.epoch <= agreed.armed_at)
+            .map(|entry| names(&entry.set));
+        naming.named_at = (sets.chain.iter())
+            .filter(|entry| names(&entry.set))
+            .map(|entry| entry.epoch)
+            .collect();
+        if names(&sets.set) {
+            naming.named_at.push(present);
+        }
+        naming
+    }
+
+    /// Every leased group with its lease and what the armed state holds for it, in
+    /// group order; `None` when the state is not armed.
+    #[must_use]
+    pub fn agreed_groups(&self) -> Option<Vec<(GroupId, LeaseRecord, AgreedLease)>> {
+        self.agreed.as_ref()?;
+        let groups = self.leases();
+        Some(
+            groups
+                .filter_map(|(group, lease)| Some((group, lease, self.view(group).agreed?)))
+                .collect(),
         )
     }
 
@@ -916,6 +986,121 @@ mod tests {
         assert_eq!(map.refusal(req), Some(why), "{req}");
         assert_eq!(map.apply(req), None, "{req}");
         assert_eq!(*map, before, "{req} changed the state");
+    }
+
+    /// What a state says of a node in a group lists every epoch whose set names the
+    /// node, of the chain and the present one, and whether the entry from before the
+    /// arming does, while it stands: across an arming, a set change, a seal and a
+    /// disarming. Every step is one the lease rules allow.
+    #[test]
+    fn naming_lists_every_epoch_that_names_a_node() {
+        use super::Naming;
+        let step = |map: &mut LeaseMap, req: &LeaseRequest| {
+            let before = map.clone();
+            map.apply(req);
+            assert_ne!(*map, before, "{req} changed nothing");
+            let faults = crate::invariants::check_lease_step(&before, req, map);
+            assert!(faults.is_empty(), "{req}: {faults:?}");
+        };
+        let of = |map: &LeaseMap, group, node| {
+            let naming = map.naming(group, node);
+            (naming.legacy, naming.named_at)
+        };
+        let mut map = table();
+        let unarmed = Naming {
+            high: 3,
+            ..Naming::default()
+        };
+        assert_eq!(
+            map.naming(9, 1),
+            unarmed,
+            "a state that is not armed says nothing"
+        );
+
+        // Armed: group 9 ran under node 1 at epoch 1 and is minted again at 5.
+        step(&mut map, &arming());
+        assert_eq!(of(&map, 9, 1), (Some(true), vec![1, 5]));
+        assert_eq!(of(&map, 9, 2), (Some(true), vec![1, 5]));
+        assert_eq!(of(&map, 9, 7), (Some(false), vec![]));
+        assert_eq!(of(&map, 200, 7), (Some(true), vec![3, 6]));
+        // A group without a lease: armed, and nothing else.
+        let unleased = map.naming(77, 1);
+        assert!(unleased.armed && !unleased.leased && unleased.present == 0);
+        assert_eq!((unleased.legacy, unleased.named_at), (None, vec![]));
+
+        // The set changes: node 2 leaves and node 5 comes, at epoch 7.
+        step(&mut map, &moved(&[(9, 5, &[1, 5])]));
+        assert_eq!(of(&map, 9, 1), (Some(true), vec![1, 5, 7]));
+        assert_eq!(
+            of(&map, 9, 2),
+            (Some(true), vec![1, 5]),
+            "named by the chain only"
+        );
+        assert_eq!(of(&map, 9, 5), (Some(false), vec![7]), "a newcomer");
+        assert_eq!(of(&map, 3, 5), (Some(false), vec![]), "another group");
+
+        // The seal takes the chain, and with it the entry from before the arming.
+        step(&mut map, &seal(&[(9, 7)]));
+        assert_eq!(of(&map, 9, 1), (None, vec![7]));
+        assert_eq!(of(&map, 9, 2), (None, vec![]));
+        assert_eq!(of(&map, 9, 5), (None, vec![7]));
+        assert_eq!(
+            of(&map, 3, 2),
+            (Some(true), vec![2, 4]),
+            "an unsealed group stands"
+        );
+
+        // Another set change puts an agreed entry on the chain. It is not the entry
+        // from before the arming, which stays gone.
+        step(&mut map, &moved(&[(9, 7, &[1, 2])]));
+        assert_eq!(of(&map, 9, 1), (None, vec![7, 8]));
+        assert_eq!(of(&map, 9, 5), (None, vec![7]));
+        assert_eq!(of(&map, 9, 2), (None, vec![8]));
+
+        // Every chain has to be empty for a disarming.
+        step(&mut map, &seal(&[(3, 4), (9, 8), (200, 6)]));
+        let high = map.high_epoch();
+        step(&mut map, &LeaseRequest::Disarm { at: high });
+        let unarmed = Naming {
+            high,
+            ..Naming::default()
+        };
+        assert_eq!(map.naming(9, 1), unarmed);
+    }
+
+    /// The present epoch a state gives for a group is the group's lease epoch, not
+    /// the counter: other groups mint epochs too. And the counter is the last epoch
+    /// minted anywhere.
+    #[test]
+    fn naming_gives_the_groups_present_epoch() {
+        let mut map = armed();
+        let at = |map: &LeaseMap, group| {
+            let naming = map.naming(group, 1);
+            (naming.present, naming.high)
+        };
+        assert_eq!(
+            (at(&map, 3), at(&map, 9), at(&map, 200)),
+            ((4, 6), (5, 6), (6, 6))
+        );
+        map.apply(&moved(&[(9, 5, &[1, 5])]));
+        assert_eq!((at(&map, 3), at(&map, 9)), ((4, 7), (7, 7)));
+        // Every leased group, with what the armed state holds for it.
+        let groups = map.agreed_groups().expect("armed");
+        let listed: Vec<(GroupId, Epoch, Vec<RaftNodeId>, usize)> = groups
+            .iter()
+            .map(|(group, lease, agreed)| {
+                (*group, lease.epoch, agreed.set.clone(), agreed.chain.len())
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (3, 4, vec![2, 1], 1),
+                (9, 7, vec![1, 5], 2),
+                (200, 6, vec![7], 1)
+            ]
+        );
+        assert_eq!(table().agreed_groups(), None, "a state that is not armed");
     }
 
     /// The limits are part of the format: two builds that differ in one would apply

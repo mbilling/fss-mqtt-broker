@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 656 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 669 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -558,6 +558,17 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::the_lease_source_keeps_a_grant_until_the_lease_state_moves`
 - `cluster_store::tests::the_lease_source_refuses_an_armed_lease_it_holds`
 - `cluster_store::tests::the_ownership_gate_follows_the_committed_lease_in_both_directions`
+- `custody::tests::a_copy_is_unwanted_only_once_the_group_has_moved_past_it`
+- `custody::tests::a_copy_vouches_for_the_entry_from_before_the_arming_by_its_stamp`
+- `custody::tests::a_copy_vouches_for_the_epochs_above_its_start`
+- `custody::tests::a_copy_with_rows_from_before_a_gap_is_emptied_or_held_until_the_seal`
+- `custody::tests::a_minted_epoch_is_taken_where_the_state_is_not_armed_or_the_group_not_leased`
+- `custody::tests::above_the_fence_three_cases_are_taken_without_asking_for_rows`
+- `custody::tests::an_append_ahead_of_the_state_is_refused_whatever_the_copy_holds`
+- `custody::tests::an_append_at_an_epoch_that_does_not_name_the_node_is_refused`
+- `custody::tests::an_op_ahead_that_is_no_append_is_taken_only_onto_an_empty_copy`
+- `custody::tests::below_the_first_naming_epoch_is_refused_until_the_copy_answered_for_it`
+- `custody::tests::the_new_order_gives_the_earlier_orders_verdicts`
 - `decommission::tests::a_solo_drain_completes_immediately`
 - `decommission::tests::a_successor_with_divergent_content_is_not_sufficient`
 - `decommission::tests::the_drain_hands_off_and_verifies_a_held_key`
@@ -685,6 +696,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_raft::agreed::tests::armed_bytes_are_an_armed_state_or_an_error`
 - `lease_raft::agreed::tests::arming_keeps_every_holder_and_chains_the_lease_it_replaces`
 - `lease_raft::agreed::tests::names_come_with_the_sets_and_go_with_the_last_mention`
+- `lease_raft::agreed::tests::naming_gives_the_groups_present_epoch`
+- `lease_raft::agreed::tests::naming_lists_every_epoch_that_names_a_node`
 - `lease_raft::agreed::tests::one_version_of_a_group_is_one_view`
 - `lease_raft::agreed::tests::the_format_constants_are_pinned`
 - `lease_raft::agreed::tests::the_largest_armed_state_fits_a_snapshot_four_times_over`

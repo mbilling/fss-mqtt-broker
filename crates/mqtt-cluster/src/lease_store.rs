@@ -345,6 +345,23 @@ impl LeaseStore {
         self.lock().sm.copy_wanted(group, node)
     }
 
+    /// What the applied state says of `node` in `group` ([`LeaseMap::naming`]), from
+    /// ONE applied state.
+    #[must_use]
+    pub fn naming(&self, group: GroupId, node: RaftNodeId) -> crate::lease_raft::Naming {
+        self.lock().sm.naming(group, node)
+    }
+
+    /// Every leased group with its agreed set, tenure and chain
+    /// ([`LeaseMap::agreed_groups`]), from ONE applied state; `None` when it is not
+    /// armed.
+    #[must_use]
+    pub fn agreed_groups(
+        &self,
+    ) -> Option<Vec<(GroupId, LeaseRecord, crate::lease_raft::AgreedLease)>> {
+        self.lock().sm.agreed_groups()
+    }
+
     /// The name of every node the agreed sets and their chains mention. Empty when
     /// the state is not armed.
     #[must_use]

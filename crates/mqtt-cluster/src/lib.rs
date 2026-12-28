@@ -14,6 +14,7 @@
 pub mod cluster_identity;
 pub mod cluster_log;
 pub mod cluster_store;
+pub mod custody;
 pub mod decommission;
 pub mod durable_node;
 pub mod durable_plane;
