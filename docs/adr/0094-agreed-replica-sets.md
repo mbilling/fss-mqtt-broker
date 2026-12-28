@@ -301,7 +301,8 @@ answered as before, also by an armed node, for a reader that is not armed trusts
 verdict by the rules from before. A touch waits for a member only as long as its answer can
 change the outcome, the keys of a group wait together, and a member whose link is up
 and that does not take the fence, because it refuses it or does not answer, is asked
-once and then left alone for a second. A removal reaches the
+once and then left alone for a moment: half a second after a refusal that came at
+once, a second after one the link gave up. A removal reaches the
 members of the earlier sets, which hold the key until the seal. Seeded schedules over
 five real stores (lease moves to any set, cuts, stalled links, restarts, a lost store)
 find no offset acknowledged twice and no acknowledged append missing from what the
@@ -514,10 +515,14 @@ window closes with the group's first seal.
   holder needed one of them, it is stopped too, and nobody serves the group until the
   copies answer. The leader's hold (D3) is what keeps such a takeover from being
   proposed; the store does not rely on it.
-- A member that does not take the fence is asked again a second later, not by the
-  next touch. One that refuses because it stands behind its barrier (D5), or because
-  it is a moment behind, costs the touches that need it up to that second of refusals
-  even when it could have answered sooner. That adds to the time a takeover takes.
+- A member that does not take the fence is asked again a moment later, not by the
+  next touch: after a second when it was slow to say no, and after half a second,
+  the lease group's heartbeat, when it refused at once. One that refuses because it
+  stands behind its barrier (D5), or because its lease state is a moment behind,
+  costs the touches that need it up to that half second of refusals even when it
+  could have answered sooner. That adds to the time a takeover takes. The answer to
+  a fence is one bit, so a member fenced at a later epoch, which will never take
+  it, is asked twice a second as well.
 - A member on a link that does not carry the read with a copy's facts (peer protocol
   17) does not count, and a takeover that needs it is refused. The gate (D7) arms only
   once every link carries it.

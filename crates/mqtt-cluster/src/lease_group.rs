@@ -36,7 +36,7 @@ pub type LeaseRaft = openraft::Raft<LeaseConfig, LeaseStore>;
 /// fails with.
 pub type WriteError = RaftError<LeaseConfig, ClientWriteError<LeaseConfig>>;
 
-const HEARTBEAT_MS: u64 = 500;
+pub(crate) const HEARTBEAT_MS: u64 = 500;
 const ELECTION_TIMEOUT_MIN_MS: u64 = 1500;
 const ELECTION_TIMEOUT_MAX_MS: u64 = 3000;
 

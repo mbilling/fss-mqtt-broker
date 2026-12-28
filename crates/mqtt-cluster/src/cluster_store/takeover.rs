@@ -45,11 +45,14 @@
 //! A wait ends as soon as its outcome is decided, either way: when the members that
 //! answered can be read from, and when those still out could no longer make up what
 //! is missing. A member whose link is up and that does not take the fence, because it
-//! refuses it or because it does not answer, is not asked again for a moment
-//! ([`FENCE_RETRY`]), and the touches in between that need it are refused at once: a
-//! member that does not answer costs one touch one wait, and one that refuses is sent
-//! one frame a moment and not one a touch. One with no link says so at once, and is
-//! asked again by the next touch. A touch that holds a member's read keeps it when
+//! refuses it or because it does not answer, is not asked again for a moment, and the
+//! touches in between that need it are refused at once: a member that does not answer
+//! costs one touch one wait, and one that refuses is sent one frame a moment and not
+//! one a touch. The moment is a second for a member that was slow to say no
+//! ([`FENCE_RETRY`]), and the lease group's heartbeat for one that refused at once
+//! ([`REFUSED_RETRY`]): a member whose lease state was a moment behind takes the fence
+//! one heartbeat later. One with no link says so at once, and is asked again by the
+//! next touch. A touch that holds a member's read keeps it when
 //! another key's touch has to fence the member again, and waits for that fence like
 //! for any answer that can still decide it.
 //!
@@ -75,12 +78,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// A member that took this long to fail a read has a link that is up and does not
-/// answer: the transport gave it up.
+/// A member that took this long to say no to the fence, or to fail a read, has a
+/// link that is up and does not answer: the transport gave it up.
 const FENCE_SLOW: Duration = Duration::from_secs(1);
-/// A member that said no to the fence over a link that is up, or gave no read for
-/// [`FENCE_SLOW`], is not asked again for this long.
+/// A member that took [`FENCE_SLOW`] to say no to the fence over a link that is up,
+/// or to give no read, is not asked again for this long.
 pub(super) const FENCE_RETRY: Duration = Duration::from_secs(1);
+/// A member that said no to the fence sooner than [`FENCE_SLOW`], over a link that is
+/// up, is asked again after this long: the lease group's heartbeat. It refused,
+/// having taken a later epoch, or standing behind its barrier, or because its lease
+/// state has not reached the epoch yet. The answer is one bit, so the asker cannot
+/// tell which: the last of them is over a heartbeat later, and the others are asked
+/// twice a second for it.
+pub(super) const REFUSED_RETRY: Duration = Duration::from_millis(crate::lease_group::HEARTBEAT_MS);
 
 /// What a group's log remembers of its fence round, for every key it takes over.
 #[derive(Default)]
@@ -121,23 +131,30 @@ struct Answers {
     /// The members whose answer is out.
     out: BTreeSet<NodeId>,
     /// The members that did not take the fence over a link that is up, or were slow
-    /// to give no read ([`FENCE_SLOW`]), and when: left alone for [`FENCE_RETRY`].
+    /// to give no read ([`FENCE_SLOW`]), each with the instant until which it is left
+    /// alone.
     slow: BTreeMap<NodeId, Instant>,
 }
 
 impl Members {
-    /// A member's answer to the fence. A no over a link that is up (`linked`) is a
-    /// member that refuses, having taken a later epoch or standing behind its barrier,
-    /// or one that does not answer: the next touch would hear the same, so it is left
-    /// alone for a moment. A no over no link is asked again by the next touch, which
-    /// finds the link back as soon as it is.
-    fn answer(&self, node: NodeId, took: bool, linked: bool) {
+    /// A member's answer to the fence, which came `after` it was sent. A no over a
+    /// link that is up (`linked`) is a member that refuses, having taken a later epoch
+    /// or standing behind its barrier, or one that does not answer: the next touch
+    /// would hear the same, so it is left alone for a moment, a shorter one when it
+    /// said no at once ([`REFUSED_RETRY`]). A no over no link is asked again by the
+    /// next touch, which finds the link back as soon as it is.
+    fn answer(&self, node: NodeId, took: bool, linked: bool, after: Duration) {
         let mut answers = lock_or_recover(&self.answers);
         answers.out.remove(&node);
         if took {
             answers.fenced.insert(node);
         } else if linked {
-            answers.slow.insert(node, Instant::now());
+            let pause = if after < FENCE_SLOW {
+                REFUSED_RETRY
+            } else {
+                FENCE_RETRY
+            };
+            answers.slow.insert(node, Instant::now() + pause);
         }
         drop(answers);
         self.answered.notify_waiters();
@@ -149,7 +166,9 @@ impl Members {
         let mut answers = lock_or_recover(&self.answers);
         answers.fenced.remove(node);
         if after >= FENCE_SLOW {
-            answers.slow.insert(node.clone(), Instant::now());
+            answers
+                .slow
+                .insert(node.clone(), Instant::now() + FENCE_RETRY);
         }
     }
 }
@@ -161,12 +180,15 @@ impl Members {
 struct Asking {
     members: Arc<Members>,
     node: Option<NodeId>,
+    /// When the fence was sent.
+    sent: Instant,
 }
 
 impl Asking {
     fn answer(&mut self, took: bool, linked: bool) {
         if let Some(node) = self.node.take() {
-            self.members.answer(node, took, linked);
+            let after = self.sent.elapsed();
+            self.members.answer(node, took, linked, after);
         }
     }
 }
@@ -206,9 +228,7 @@ impl Round {
         }
         let mut answers = lock_or_recover(&self.members.answers);
         let now = Instant::now();
-        answers
-            .slow
-            .retain(|_, since| now.duration_since(*since) < FENCE_RETRY);
+        answers.slow.retain(|_, until| now < *until);
         for node in targets {
             let skip = answers.fenced.contains(node)
                 || answers.slow.contains_key(node)
@@ -219,6 +239,7 @@ impl Round {
             let mut asked = Asking {
                 members: self.members.clone(),
                 node: Some(node.clone()),
+                sent: now,
             };
             let (transport, node, fence) = (transport.clone(), node.clone(), fence.clone());
             asking.spawn(async move {

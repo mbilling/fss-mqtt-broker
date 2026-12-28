@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 702 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 704 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -474,6 +474,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_disarming_at_the_same_epoch_replaces_the_log`
 - `cluster_store::tests::agreed::a_drained_queue_the_vouching_copy_never_held_goes_on_above_the_holders_mark`
 - `cluster_store::tests::agreed::a_fenced_member_that_gives_no_read_is_fenced_again`
+- `cluster_store::tests::agreed::a_fenced_member_that_was_slow_to_give_no_read_is_left_alone_for_a_second`
 - `cluster_store::tests::agreed::a_first_touch_after_a_failed_try_and_a_seal_numbers_above_that_try`
 - `cluster_store::tests::agreed::a_first_touch_after_a_seal_goes_on_above_its_own_mark`
 - `cluster_store::tests::agreed::a_follower_hollow_at_the_arming_does_not_hold_the_group_at_factor_2`
@@ -486,7 +487,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_member_on_a_link_without_the_facts_does_not_count`
 - `cluster_store::tests::agreed::a_member_that_is_no_longer_fenced_has_not_answered_for_the_entry_from_before`
 - `cluster_store::tests::agreed::a_member_that_is_not_needed_is_not_waited_for`
-- `cluster_store::tests::agreed::a_member_that_refuses_the_fence_at_once_is_asked_once_a_moment`
+- `cluster_store::tests::agreed::a_member_that_refuses_at_once_is_asked_again_after_half_a_second`
+- `cluster_store::tests::agreed::a_member_that_was_slow_to_refuse_is_left_alone_for_a_second`
 - `cluster_store::tests::agreed::a_member_whose_link_came_back_without_the_facts_is_not_fenced_again`
 - `cluster_store::tests::agreed::a_member_whose_start_lies_between_two_entries_counts_for_the_later_one`
 - `cluster_store::tests::agreed::a_member_with_no_link_is_asked_again_at_once`

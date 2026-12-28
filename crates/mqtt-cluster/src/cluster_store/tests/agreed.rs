@@ -2501,10 +2501,13 @@ async fn the_keys_of_a_group_wait_for_a_silent_member_once() {
 }
 
 /// A member whose link is up and that refuses the fence at once, having taken a later
-/// epoch, is sent the fence once a moment and not once a touch: a hundred touches in
-/// a row cost it one frame, and each of them is refused without a wait.
+/// epoch, is sent the fence twice a second and not once a touch: a hundred touches in
+/// a row cost it one frame, and each of them is refused without a wait. Half a second
+/// is the lease group's heartbeat: a member that refused because its lease state was
+/// a moment behind takes the fence one heartbeat later, and is not kept waiting a
+/// whole second for it.
 #[tokio::test(start_paused = true)]
-async fn a_member_that_refuses_the_fence_at_once_is_asked_once_a_moment() {
+async fn a_member_that_refuses_at_once_is_asked_again_after_half_a_second() {
     let rig = Rig::armed();
     let epoch = rig.taken_from_f1();
     // Both old members have taken a later epoch for the group.
@@ -2513,11 +2516,7 @@ async fn a_member_that_refuses_the_fence_at_once_is_asked_once_a_moment() {
         up_to: 0,
     };
     for old in ["f1", "f2"] {
-        assert!(rig.followers[old]
-            .copy
-            .lock()
-            .unwrap()
-            .apply(epoch + 1, &later));
+        assert!(rig.copy_of(old).lock().unwrap().apply(epoch + 1, &later));
     }
     let started = tokio::time::Instant::now();
     for _ in 0..100 {
@@ -2526,12 +2525,43 @@ async fn a_member_that_refuses_the_fence_at_once_is_asked_once_a_moment() {
     assert_eq!(started.elapsed(), Duration::ZERO);
     assert_eq!((rig.fences("f1", epoch), rig.fences("f2", epoch)), (1, 1));
 
-    // A moment later they are asked again, once.
-    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
-    for _ in 0..100 {
+    // Touches every tenth of a second for two seconds: asked at 0, and again by the
+    // first touch half a second after each refusal, the one at two seconds included.
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
     }
-    assert_eq!((rig.fences("f1", epoch), rig.fences("f2", epoch)), (2, 2));
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+    assert_eq!((rig.fences("f1", epoch), rig.fences("f2", epoch)), (5, 5));
+}
+
+/// A member that was slow to say no, one the link gave up after seconds, is left
+/// alone for a whole second: it does not answer, and half a second later it would
+/// cost the touch that asks it the same wait again.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_was_slow_to_refuse_is_left_alone_for_a_second() {
+    let rig = Rig::start(slow_links());
+    let epoch = rig.taken_from_f1();
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    assert_eq!((rig.fences("f1", epoch), rig.fences("f2", epoch)), (1, 1));
+
+    // Half a second later: refused at once, and nobody is asked.
+    tokio::time::sleep(super::super::takeover::REFUSED_RETRY).await;
+    let started = tokio::time::Instant::now();
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!((rig.fences("f1", epoch), rig.fences("f2", epoch)), (1, 1));
+
+    // After the whole second the member is asked again.
+    let rest = (super::super::takeover::FENCE_RETRY)
+        .checked_sub(super::super::takeover::REFUSED_RETRY)
+        .expect("the pause after a slow no is the longer one");
+    tokio::time::sleep(rest).await;
+    rig.set_silent("f1", false);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    assert_eq!(rig.fences("f1", epoch), 2);
 }
 
 /// A touch keeps the read it holds from a member when another key's touch has to
@@ -2819,6 +2849,44 @@ async fn a_fenced_member_that_gives_no_read_is_fenced_again() {
     ));
     assert_eq!(rig.fences("f1", epoch), 1, "it was fenced, and only read");
     rig.set_silent("f1", false);
+    assert_eq!(rig.log.read(&other, 0, 10).await.unwrap().len(), 0);
+    assert_eq!(rig.fences("f1", epoch), 2);
+}
+
+/// A fenced member whose read the link gave up after seconds is left alone for a
+/// second, like one that was slow to refuse the fence: the touches in between are
+/// refused at once and send it nothing. Then it is fenced again, and read.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_member_that_was_slow_to_give_no_read_is_left_alone_for_a_second() {
+    let rig = Rig::start(slow_links());
+    let epoch = rig.taken_from_f1();
+    // The other old member answers and does not vouch: only the old holder reads.
+    rig.set_hollow("f2");
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    assert_eq!(rig.fences("f1", epoch), 1);
+
+    // Another key: the old holder takes the read and does not answer it.
+    let other = rig.other_key();
+    rig.set_silent("f1", true);
+    let started = tokio::time::Instant::now();
+    let refused = rig.log.read(&other, 0, 10).await;
+    assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "it was not waited for"
+    );
+    let sent = rig.sent("f1").len();
+
+    // It answers again. Straight after it is still left alone.
+    rig.set_silent("f1", false);
+    let started = tokio::time::Instant::now();
+    let refused = rig.log.read(&other, 0, 10).await;
+    assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(rig.sent("f1").len(), sent, "it was sent something");
+
+    // A second later it is fenced again and read.
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
     assert_eq!(rig.log.read(&other, 0, 10).await.unwrap().len(), 0);
     assert_eq!(rig.fences("f1", epoch), 2);
 }

@@ -204,3 +204,6 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
 - **2026-12-28** — T8, from the review: a member whose link cannot carry the read with
   a copy's facts is sent nothing, its fence neither (it was fenced at every touch);
   the chain shape the pre-arming bound rests on is asserted.
+- **2026-12-28** — T8, a member that refuses the fence at once is asked again after
+  half a second, the lease group's heartbeat; one that was slow to say no after a
+  second, as before.
