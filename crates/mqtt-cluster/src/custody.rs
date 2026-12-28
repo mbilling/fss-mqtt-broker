@@ -13,6 +13,17 @@
 //! All of it is judged by the node's OWN applied lease state, which can be behind.
 //! That is why an epoch the state has not minted is its own case, and comes first:
 //! the state cannot say whom that epoch names.
+//!
+//! A copy is kept, and written onto, while an entry of the group's chain at or below
+//! its fence names its node, also when a later entry does not and the present set
+//! does again: a hole inside the chain. It cannot be emptied there. Until the seal it
+//! is a witness of the entry that names it, possibly the only one. What it missed in
+//! the hole is covered otherwise: every write of a later epoch carries that epoch's
+//! tag, and a takeover takes from a witness only what it took at its entry's epoch or
+//! later; a takeover re-commits a key's truncation mark with its entries; and a key
+//! removed under an unsealed chain keeps a mark its next life starts above. Not
+//! covered, and a known limit: a key that was removed during the hole, whose removal
+//! did not reach the node, stays on the copy after the seal as rows nothing reads.
 
 use crate::cluster_log::CopyFacts;
 use crate::lease::Epoch;
@@ -71,7 +82,9 @@ pub enum Verdict {
 /// 6. The node is in the set of the entry from before the arming: taken. That entry
 ///    says nothing of a gap.
 /// 7. `n` is at or below the fence: taken. The copy has answered for an epoch that
-///    names the node, and has been in custody since.
+///    names the node, and the chain or the present set still names it: it is kept,
+///    as a witness of that entry if nothing else (the module docs say what covers a
+///    hole between two such epochs).
 /// 8. Before the first seal, a node nothing names: taken. Nothing is emptied then.
 /// 9. A copy without rows: taken.
 /// 10. Before the first seal, a newcomer with rows: refused until the seal.
@@ -169,11 +182,9 @@ pub fn vouches_legacy(
     first_agreed: Epoch,
     gap_free: bool,
 ) -> bool {
-    let stamped = set.iter().all(|member| {
-        member
-            .as_ref()
-            .is_some_and(|node| facts.stamp.contains(node))
-    });
+    let named =
+        |member: &Option<NodeId>| (member.as_ref()).is_some_and(|node| facts.stamp.contains(node));
+    let stamped = !set.is_empty() && set.iter().all(named);
     stamped && vouches_for(facts, first_agreed) && gap_free
 }
 
@@ -514,5 +525,7 @@ mod tests {
             9,
             true
         ));
+        let stamped = facts(true, 3, &["a", "b"]);
+        assert!(!vouches_legacy(&stamped, &[], 9, true), "a set of nobody");
     }
 }

@@ -467,6 +467,13 @@ impl LeaseMap {
         if names(&sets.set) {
             naming.named_at.push(present);
         }
+        // What reads this takes the first for the lowest: the chain is oldest first,
+        // and every entry of it is below the present epoch.
+        debug_assert!(sets
+            .chain
+            .windows(2)
+            .all(|pair| pair[0].epoch < pair[1].epoch));
+        debug_assert!(sets.chain.last().is_none_or(|last| last.epoch < present));
         naming
     }
 

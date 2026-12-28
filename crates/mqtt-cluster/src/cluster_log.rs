@@ -1417,13 +1417,17 @@ impl ReplicaState {
     /// (ADR 0094 D5). One that was not is new, or was never opened with that rule on,
     /// or has lost its rows, and with them what it had promised to refuse.
     ///
-    /// The mark and a fence for every group, both. The mark lies in one of the store's
-    /// files; a store that lost another of them, and opened without it, has the mark
-    /// and lacks that file's groups.
+    /// The mark, and a fence and a [start](Self::start_of) for every group, all three.
+    /// The mark lies in one of the store's files; a store that lost another of them,
+    /// and opened without it, has the mark and lacks that file's groups. And a store
+    /// that got its mark before starts were written has the mark and every fence: it
+    /// is filled once more, or it would give 0 for every start, which says that the
+    /// copy stands from the beginning.
     #[must_use]
     pub fn filled(&self) -> bool {
-        self.fences.contains_key(&Self::FILLED)
-            && (0..crate::placement::NUM_GROUPS).all(|g| self.fences.contains_key(&g))
+        let row = |row: GroupId| self.fences.contains_key(&row);
+        row(Self::FILLED)
+            && (0..crate::placement::NUM_GROUPS).all(|g| row(g) && row(Self::START_BASE + g))
     }
 
     /// The first of the rows that hold the groups' starts: group `g`'s is the fence
@@ -1477,7 +1481,9 @@ impl ReplicaState {
     /// starts that file's groups anew and no other; a store that was never filled gets
     /// a start for every group. The starts are flushed first: a store that reads as
     /// filled then has them, wherever the fill was cut. Tried again, a fill raises
-    /// them and never lowers one.
+    /// them and never lowers one. A group without a lease starts at 0, and holds
+    /// nothing: a group gets its lease when the cluster is founded and keeps one from
+    /// then on, so no write was ever made for a group that has none.
     ///
     /// On a state the shard writers share it has to run [`alone`](Self::alone), as
     /// [`raise_fences`](Self::raise_fences) does.
@@ -1574,6 +1580,7 @@ impl ReplicaState {
         if !self.filled() {
             return self.apply(fence, &remove);
         }
+        // The fence was read above: clearing a stamp writes no fence and moves none.
         let stamped = |r: &Self| r.caught_up.get(&group).is_some_and(|set| !set.is_empty());
         if stamped(self) {
             self.mark_groups_current(&[(group, Vec::new())]);
@@ -6542,6 +6549,28 @@ mod tests {
                 assert_eq!(r.start_of(group), expected);
             }
             assert!(r.filled());
+        }
+    }
+
+    /// A store that has the fill's mark and a fence for every group, and no starts,
+    /// got its mark before starts were written. It does not read as filled: left so,
+    /// every start would read 0, which says the copy stands from the beginning. It
+    /// is filled once more and has its starts then.
+    #[test]
+    fn a_store_with_the_mark_and_no_starts_is_filled_once_more() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.raise_fences(5));
+                assert!(r.raise_rows(&super::Fences::from([(ReplicaState::FILLED, 0)])));
+                assert!(!r.filled(), "{backend:?}: filled without a start");
+            }
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert!(!r.filled(), "{backend:?}: filled without a start");
+            assert!(r.fill_fences(|_| 3));
+            assert!(r.filled());
+            assert_eq!(starts(&r), vec![5; 256]);
         }
     }
 

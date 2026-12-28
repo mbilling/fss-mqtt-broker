@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 678 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 679 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -379,6 +379,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_start_row_lies_in_its_groups_file`
 - `cluster_log::tests::a_store_that_lost_a_file_is_not_a_filled_store`
 - `cluster_log::tests::a_store_that_lost_a_file_starts_only_that_files_groups_anew`
+- `cluster_log::tests::a_store_with_the_mark_and_no_starts_is_filled_once_more`
 - `cluster_log::tests::a_takeover_that_stops_half_way_costs_nothing_acknowledged`
 - `cluster_log::tests::a_takeover_that_stops_in_its_fan_out_costs_nothing_acknowledged`
 - `cluster_log::tests::a_takeover_whose_own_copy_refuses_a_write_leaves_no_new_tag_below_it`
