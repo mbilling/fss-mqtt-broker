@@ -17,7 +17,10 @@
 //!    a copy does not order a read against its writes, the reader does.
 //! 5. A witness is chosen for every entry ([`agreed::chosen`]) from the members that
 //!    took the fence, were read after it, and vouch for their copy. If an entry has
-//!    none, the key is refused: `NoQuorum`, with nothing written for it.
+//!    none, the key is refused: `NoQuorum`, with nothing written for it. The entry
+//!    from before the arming has a second way: when those that vouch are no majority
+//!    of its set, every member is a witness, once all of them took the fence and were
+//!    read and at least one vouches.
 //! 6. The witnesses' copies are merged, and no other copy. The caller re-commits the
 //!    result, numbered above every tag of this epoch on any copy that was read: an
 //!    earlier try may have merged other copies.
@@ -287,7 +290,9 @@ impl Reading<'_> {
     /// Whether every entry could be read if each member that has not been read yet
     /// vouched: one that took the fence, or one whose answer is `pending`. A member
     /// that was read and vouches counts as well while its answer is `pending`:
-    /// another key's touch found it without a read and is fencing it again.
+    /// another key's touch found it without a read and is fencing it again. For the
+    /// entry from before the arming, which can ask every member to have answered, a
+    /// member that was read is an answer in the same way, whether it vouches or not.
     ///
     /// The read such a touch holds is from before the renewed fence, and stands. The
     /// member took the first fence before it was read, and a copy has a fence on disk
@@ -297,23 +302,38 @@ impl Reading<'_> {
     /// it was committed before the first fence was sent. So no write of an earlier
     /// epoch reaches the member between the read and the second fence.
     fn readable_with(&self, fenced: &BTreeSet<NodeId>, pending: &BTreeSet<NodeId>) -> bool {
+        // A member that was read, or can still be: fenced, or its answer is out.
+        let live = |node: &NodeId| {
+            (fenced.contains(node) || pending.contains(node))
+                && (self.reads.contains_key(node) || !self.silent.contains(node))
+        };
         let may_count = |entry: &ReadEntry, node: &NodeId| {
             if node == self.local {
                 self.vouches(entry, node)
             } else if self.reads.contains_key(node) {
-                self.vouches(entry, node) && (fenced.contains(node) || pending.contains(node))
+                self.vouches(entry, node) && live(node)
             } else {
-                !self.silent.contains(node) && (fenced.contains(node) || pending.contains(node))
+                live(node)
             }
         };
-        (self.required.iter()).all(|entry| agreed::readable(entry, |node| may_count(entry, node)))
+        let may_answer = |node: &NodeId| node == self.local || live(node);
+        (self.required.iter())
+            .all(|entry| agreed::readable(entry, |node| may_count(entry, node), may_answer))
+    }
+
+    /// Whether `node` answered: it is this node, whose copy was fenced when the round
+    /// began and is read; or it took the fence and was read after it, whatever its
+    /// copy is.
+    fn answered(&self, fenced: &BTreeSet<NodeId>, node: &NodeId) -> bool {
+        (node == self.local || fenced.contains(node)) && self.reads.contains_key(node)
     }
 
     /// A witness for every entry, or the first entry that has none.
     fn witnesses(&self, fenced: &BTreeSet<NodeId>) -> Result<Vec<Vec<NodeId>>, Unread> {
         let chosen = |entry: &ReadEntry| {
             let counts = |node: &NodeId| self.counts(entry, fenced, node);
-            agreed::chosen(entry, self.local, self.present, counts).ok_or_else(|| {
+            let answered = |node: &NodeId| self.answered(fenced, node);
+            agreed::chosen(entry, self.local, self.present, counts, answered).ok_or_else(|| {
                 let missing: Vec<&str> = (entry.set.iter().flatten())
                     .filter(|node| !counts(node))
                     .map(|node| node.0.as_str())
@@ -597,8 +617,17 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
 /// was counted is on a witness of its epoch, as every counted write is. One that was
 /// not counted, the kind an acknowledgement sends along without waiting, can be on
 /// that copy alone: what it had let go is then served again, as it can be today when
-/// the copies a recovery reads did not get it. A mark is not taken from a copy that
-/// vouches for nothing, because it can be from an earlier life of the key.
+/// the copies a recovery reads did not get it.
+///
+/// The entry from before the arming can be read from every member of its set, when
+/// those that vouch are not more than half of it (`agreed::chosen`). Then a copy that
+/// vouches for nothing is a witness too, and is merged with its mark: the floor is
+/// the highest mark of all of them, as the recovery from before the arming takes the
+/// highest over every copy it reads. A truncation of that time was counted over any
+/// majority, so it can lie on the copies that do not vouch alone, and left out it
+/// would hand back what a queue had let go, or a key's earlier life below a counted
+/// start. What that costs is today's limit and no more: a mark from an earlier life
+/// of a key that was begun again, on any copy read, can hide the new life.
 fn merge_witnesses(
     reads: BTreeMap<NodeId, ReplicaRead>,
     required: &[ReadEntry],

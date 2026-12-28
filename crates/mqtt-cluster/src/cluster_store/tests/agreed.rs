@@ -417,14 +417,43 @@ impl Rig {
         self.followers[follower].frames.lock().unwrap().clone()
     }
 
+    /// The copy of `node`: a follower's, or the owner's.
+    fn copy_of(&self, node: &str) -> &Arc<Mutex<ReplicaState>> {
+        match node {
+            "owner" => &self.own,
+            follower => &self.followers[follower].copy,
+        }
+    }
+
+    /// The copy of `node` holds `records` of the rig's key at the offsets given, as
+    /// `epoch` wrote them.
+    fn puts(&self, node: &str, epoch: Epoch, records: &[(u64, &str)]) {
+        let mut copy = self.copy_of(node).lock().unwrap();
+        for (offset, record) in records {
+            let op = ReplOp::Append {
+                key: self.key.clone(),
+                offset: *offset,
+                seq: *offset,
+                record: record.as_bytes().to_vec(),
+            };
+            assert!(copy.apply(epoch, &op), "{node} refused a write at {epoch}");
+        }
+    }
+
+    /// The copy of `node` has let go of the rig's key up to `up_to`, at `epoch`.
+    fn mark(&self, node: &str, epoch: Epoch, up_to: u64) {
+        let op = ReplOp::Truncate {
+            key: self.key.clone(),
+            up_to,
+        };
+        assert!(self.copy_of(node).lock().unwrap().apply(epoch, &op));
+    }
+
     /// The store of `node` (a follower, or the owner) is gone. The one in its place
     /// holds nothing, and got its fences when every lease stood at `epoch`: its
     /// copies stand from there.
     fn lost(&self, node: &str, epoch: Epoch) {
-        let copy = match node {
-            "owner" => &self.own,
-            follower => &self.followers[follower].copy,
-        };
+        let copy = self.copy_of(node);
         let mut fresh = ReplicaState::new();
         assert!(fresh.fill_fences(|_| epoch));
         *copy.lock().unwrap() = fresh;
@@ -433,10 +462,7 @@ impl Rig {
     /// The copy of `node` (a follower, or the owner) carries a caught-up stamp for
     /// `set` in the rig's group, as the sweep leaves one.
     fn stamped_for(&self, node: &str, set: &[&str]) {
-        let copy = match node {
-            "owner" => &self.own,
-            follower => &self.followers[follower].copy,
-        };
+        let copy = self.copy_of(node);
         let set: Vec<NodeId> = set.iter().map(|name| nid(name)).collect();
         (copy.lock().unwrap()).mark_groups_current(&[(self.group, set)]);
     }
@@ -444,10 +470,7 @@ impl Rig {
     /// The copy of `node` (a follower, or the owner) holds `records` of the rig's key
     /// at offsets 1.., as `epoch` wrote them.
     fn holds(&self, node: &str, epoch: Epoch, records: &[&str]) {
-        let copy = match node {
-            "owner" => &self.own,
-            follower => &self.followers[follower].copy,
-        };
+        let copy = self.copy_of(node);
         let mut copy = copy.lock().unwrap();
         for (offset, record) in (1..).zip(records) {
             let op = ReplOp::Append {
@@ -522,10 +545,7 @@ impl Rig {
 
     /// What the copy of `node` holds of the rig's key: offset, tag and record.
     fn held(&self, node: &str) -> Vec<(u64, (Epoch, u64), String)> {
-        let copy = match node {
-            "owner" => &self.own,
-            follower => &self.followers[follower].copy,
-        };
+        let copy = self.copy_of(node);
         let entries = copy.lock().unwrap().epoch_entries(&self.key);
         let text = |record: &[u8]| String::from_utf8_lossy(record).into_owned();
         (entries.iter())
@@ -1277,11 +1297,12 @@ async fn only_the_witness_is_merged() {
     );
 }
 
-/// The entry from before the arming is read from a majority of the set the lease
-/// state names for it, each of them gap-free: its holder's copy was one vote among
-/// the others, and alone it reads nothing.
+/// While a member of its set does not answer, the entry from before the arming is
+/// read only from a majority of the set the lease state names for it, each of them
+/// vouching: its holder's copy was one vote among the others, and alone it reads
+/// nothing.
 #[tokio::test(start_paused = true)]
-async fn an_entry_from_before_the_arming_needs_a_majority() {
+async fn an_entry_from_before_the_arming_needs_a_majority_while_a_member_is_silent() {
     for (second_answers, served) in [(true, true), (false, false)] {
         // The group ran unarmed under f1, at epoch 1. Arming names its set as
         // [f1, f2, f3] and mints epoch 2; then it moves to this node at epoch 3.
@@ -1355,6 +1376,192 @@ async fn an_entry_from_before_the_arming_gives_what_an_earlier_holder_wrote() {
     assert_eq!(rig.place(&["owner", "f1"]), 4);
     rig.set_silent("f3", true);
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+}
+
+/// A rig whose group ran unarmed under `holder` at epoch 1 and was armed over `set`,
+/// which mints epoch 2 under the same holder: the chain is the entry from before the
+/// arming alone. No copy holds anything, and only the owner's has a stamp, if
+/// `own_stamped` says so.
+fn armed_at_one(holder: &str, set: &[&str], own_stamped: bool) -> Rig {
+    let group = Rig::armed().group;
+    let mut state = LeaseMap::new();
+    state.apply(&LeaseRequest::Assign {
+        group,
+        node: id(holder),
+    });
+    let all = ["owner", "f1", "f2", "f3"];
+    state.apply(&LeaseRequest::Arm {
+        at: 1,
+        names: all.iter().map(|n| (id(n), (*n).to_owned())).collect(),
+        sets: vec![(group, set.iter().map(|n| id(n)).collect())],
+    });
+    let rig = Rig::start(Setup {
+        state,
+        stamped: own_stamped,
+        ..Setup::armed()
+    });
+    assert_eq!(rig.epoch(), 2, "the arming mints the first agreed epoch");
+    // A follower's stamp is laid by the test that wants one.
+    for follower in FOLLOWERS {
+        rig.lost(follower, 0);
+    }
+    rig
+}
+
+/// At factor 2 a follower that was hollow at the arming does not hold the group for
+/// good. It has no stamp and lacks a key, so it does not vouch, and it can never make
+/// up more than half with the holder. Every member answered after its fence, and the
+/// holder's copy vouches: the key is read from both, and the re-commit gives the
+/// follower what it lacked.
+#[tokio::test(start_paused = true)]
+async fn a_follower_hollow_at_the_arming_does_not_hold_the_group_at_factor_2() {
+    let rig = armed_at_one("owner", &["owner", "f1"], true);
+    rig.holds("owner", 1, &["a", "b"]);
+    rig.stamped_for("owner", &["owner", "f1"]);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    let healed = rig.copy_of("f1").lock().unwrap().epoch_entries(&rig.key);
+    let tags: Vec<_> = healed.iter().map(|e| (e.offset, e.epoch)).collect();
+    assert_eq!(tags, [(1, 2), (2, 2)]);
+}
+
+/// The same with the holder the hollow one. Its copy does not vouch, and it holds a
+/// truncation the follower was never sent, the kind an acknowledgement sends along
+/// without waiting. Its copy is merged with its mark all the same: what the queue had
+/// let go is not delivered again.
+#[tokio::test(start_paused = true)]
+async fn the_same_with_the_holder_hollow_honours_its_own_lazy_mark() {
+    let rig = armed_at_one("owner", &["owner", "f1"], false);
+    rig.holds("owner", 1, &["a", "b", "c"]);
+    rig.mark("owner", 1, 2);
+    rig.holds("f1", 1, &["a", "b", "c"]);
+    rig.stamped_for("f1", &["owner", "f1"]);
+    assert_eq!(rig.records().await.unwrap(), ["c"]);
+}
+
+/// A member of that set that does not answer holds the group: with one copy unread
+/// the others are not all of them, and one that vouches is no majority. The key is
+/// refused and never served as an empty log. At factor 2 with the holder's copy
+/// vouching; and at factor 3 with a follower's, where the two that answered would be
+/// enough to write what they hold, and are still not all that may hold something.
+#[tokio::test(start_paused = true)]
+async fn a_member_of_that_set_that_does_not_answer_holds_the_group() {
+    let rig = armed_at_one("owner", &["owner", "f1"], true);
+    rig.holds("owner", 1, &["a", "b"]);
+    rig.stamped_for("owner", &["owner", "f1"]);
+    rig.set_silent("f1", true);
+    let read = rig.records().await;
+    assert!(matches!(read, Err(ReplError::NoQuorum)), "{read:?}");
+    assert_eq!(
+        refusals(&rig.log),
+        vec![(rig.group, RecoveryRefusal::ChainUnread)]
+    );
+
+    let rig = armed_at_one("owner", &["owner", "f1", "f2"], false);
+    rig.holds("owner", 1, &["a", "b"]);
+    rig.holds("f1", 1, &["a", "b"]);
+    rig.stamped_for("f1", &["owner", "f1", "f2"]);
+    rig.set_silent("f2", true);
+    let read = rig.records().await;
+    assert!(matches!(read, Err(ReplError::NoQuorum)), "{read:?}");
+    assert_eq!(
+        refusals(&rig.log),
+        vec![(rig.group, RecoveryRefusal::ChainUnread)]
+    );
+
+    // And the silent member is the one whose copy would vouch.
+    let rig = armed_at_one("owner", &["owner", "f1"], false);
+    rig.holds("owner", 1, &["a", "b"]);
+    rig.holds("f1", 1, &["a", "b"]);
+    rig.stamped_for("f1", &["owner", "f1"]);
+    rig.set_silent("f1", true);
+    let read = rig.records().await;
+    assert!(matches!(read, Err(ReplError::NoQuorum)), "{read:?}");
+    rig.set_silent("f1", false);
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+}
+
+/// A set in which no copy vouches is refused, though every member answered: nothing
+/// rules out that all of them joined hollow.
+#[tokio::test(start_paused = true)]
+async fn a_set_in_which_no_copy_vouches_is_refused() {
+    let rig = armed_at_one("owner", &["owner", "f1"], false);
+    rig.holds("owner", 1, &["a", "b"]);
+    rig.holds("f1", 1, &["a", "b"]);
+    let read = rig.records().await;
+    assert!(matches!(read, Err(ReplError::NoQuorum)), "{read:?}");
+    assert_eq!(
+        refusals(&rig.log),
+        vec![(rig.group, RecoveryRefusal::ChainUnread)]
+    );
+}
+
+/// At factor 3, one copy that vouches and two that answer: all three are merged. An
+/// append the two that do not vouch were acknowledged for, and the vouching copy
+/// never got, is served. Read from the vouching copy alone it would be gone.
+#[tokio::test(start_paused = true)]
+async fn at_factor_3_one_copy_that_vouches_and_two_that_answer_merge_all_three() {
+    let rig = armed_at_one("f1", &["f1", "f2", "f3"], true);
+    rig.holds("f1", 1, &["a", "b"]);
+    rig.stamped_for("f1", &["f1", "f2", "f3"]);
+    for member in ["f2", "f3"] {
+        rig.holds(member, 1, &["a", "b", "c"]);
+    }
+    assert_eq!(rig.place(&["owner", "f1"]), 3);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b", "c"]);
+}
+
+/// A truncation the vouching copy missed is honoured. The vouching copy holds 1 to
+/// 5. The two others, which do not vouch, were acknowledged for a truncation up to 7
+/// and hold 8 to 10. With every copy's mark taken, 8 to 10 are served, 1 to 5 are not,
+/// and the key goes on at 11.
+#[tokio::test(start_paused = true)]
+async fn a_truncation_the_vouching_copy_missed_is_honoured() {
+    let rig = armed_at_one("f1", &["f1", "f2", "f3"], true);
+    rig.holds("f1", 1, &["a", "b", "c", "d", "e"]);
+    rig.stamped_for("f1", &["f1", "f2", "f3"]);
+    for member in ["f2", "f3"] {
+        rig.mark(member, 1, 7);
+        rig.puts(member, 1, &[(8, "h"), (9, "i"), (10, "j")]);
+    }
+    assert_eq!(rig.place(&["owner", "f1"]), 3);
+    assert_eq!(rig.records().await.unwrap(), ["h", "i", "j"]);
+    assert_eq!(rig.log.append(&rig.key, b"k".to_vec()).await.unwrap(), 11);
+}
+
+/// A key's start that two copies counted is honoured though neither vouches. They
+/// hold a mark at 1024 and a record at 1025: the key was removed and begun again at
+/// a counted start. The vouching copy holds a mark at 4 and a cleared record at 5,
+/// from the life before. The record at 1025 is served, and the cleared one is not.
+#[tokio::test(start_paused = true)]
+async fn a_start_counted_by_two_copies_that_do_not_vouch_is_honoured() {
+    let rig = armed_at_one("f1", &["f1", "f2", "f3"], true);
+    rig.mark("f1", 1, 4);
+    rig.puts("f1", 1, &[(5, "cleared")]);
+    rig.stamped_for("f1", &["f1", "f2", "f3"]);
+    for member in ["f2", "f3"] {
+        rig.mark(member, 1, 1024);
+        rig.puts(member, 1, &[(1025, "new")]);
+    }
+    assert_eq!(rig.place(&["owner", "f1"]), 3);
+    assert_eq!(rig.records().await.unwrap(), ["new"]);
+}
+
+/// A drained queue the vouching copy never held goes on above the holder's mark. The
+/// holder does not vouch, and holds a mark at 10 and nothing else; the follower
+/// vouches and holds no row of the key. The next append is 11, and a restart of the
+/// holder still serves it.
+#[tokio::test(start_paused = true)]
+async fn a_drained_queue_the_vouching_copy_never_held_goes_on_above_the_holders_mark() {
+    let rig = armed_at_one("owner", &["owner", "f1"], false);
+    rig.mark("owner", 1, 10);
+    rig.stamped_for("f1", &["owner", "f1"]);
+    assert_eq!(rig.records().await.unwrap(), Vec::<String>::new());
+    assert_eq!(rig.log.append(&rig.key, b"k".to_vec()).await.unwrap(), 11);
+    let restarted = rig.store(true);
+    let served = restarted.read(&rig.key, 0, 100).await.unwrap();
+    let offsets: Vec<u64> = served.iter().map(|e| e.offset).collect();
+    assert_eq!(offsets, [11]);
 }
 
 /// A rig whose group ran unarmed under `f1` at epoch 1, was armed over
@@ -2402,6 +2609,61 @@ async fn a_read_from_a_member_that_is_no_longer_fenced_does_not_count() {
     assert_eq!((reads("f1"), reads("f2")), (1, 1));
 
     // Fenced again over its link, the first holder is read again, and the key served.
+    rig.relink("f1");
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+}
+
+/// For the entry from before the arming a member has answered only while it is
+/// fenced. One copy of three vouches, so the entry is read from all three once each
+/// has answered. A touch holds the reads of two and waits for the third's fence.
+/// Another key's touch gets no read from one of the two, which is therefore no longer
+/// taken as fenced. When the third answers, the read the first touch holds of that
+/// member is not an answer, and the touch is refused.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_is_no_longer_fenced_has_not_answered_for_the_entry_from_before() {
+    let rig = Arc::new(armed_at_one("f1", &["f1", "f2", "f3"], true));
+    for member in ["f1", "f2", "f3"] {
+        rig.holds(member, 1, &["a", "b"]);
+    }
+    rig.stamped_for("f2", &["f1", "f2", "f3"]);
+    // The new set leaves the first member out: what is read is written to this
+    // node and the second member, whatever becomes of the first.
+    assert_eq!(rig.place(&["owner", "f2"]), 3);
+    rig.followers["f3"].hold.send(true).unwrap();
+    let first = {
+        let rig = rig.clone();
+        tokio::spawn(async move { rig.records().await })
+    };
+    let read = facts_read(&rig.key);
+    let reads = |node: &str| rig.sent(node).iter().filter(|f| **f == read).count();
+    rig.until(|| reads("f1") == 1 && reads("f2") == 1).await;
+
+    // Another key: the first member has no link and gives it no read.
+    rig.unlink("f1");
+    let other = rig.other_key();
+    let second = {
+        let (rig, other) = (rig.clone(), other.clone());
+        tokio::spawn(async move { rig.log.read(&other, 0, 10).await })
+    };
+    let read_other = facts_read(&other);
+    rig.until(|| rig.sent("f2").contains(&read_other)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    // The third member answers, and is read. The first touch now holds a read of
+    // every member, one of them from a member that is no longer fenced.
+    rig.followers["f3"].hold.send(false).unwrap();
+    let served = first.await.unwrap();
+    assert!(matches!(served, Err(ReplError::NoQuorum)), "{served:?}");
+    let refused = second.await.unwrap();
+    assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+    assert_eq!((reads("f1"), reads("f3")), (1, 1));
+    assert_eq!(
+        refusals(&rig.log),
+        vec![(rig.group, RecoveryRefusal::ChainUnread)]
+    );
+
+    // Fenced again over its link, the member is read again, and the key served.
     rig.relink("f1");
     tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);

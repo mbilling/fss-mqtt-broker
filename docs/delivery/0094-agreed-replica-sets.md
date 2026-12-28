@@ -197,3 +197,7 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   entry from before the arming that holds for a store lost after the arming; and that
   entry's stamp is still shrunk by the gossip sweep until the armed sweep is built, so
   a member's death before the first seal leaves it unread (ADR, costs).
+- **2026-12-28** — T8, the entry from before the arming is read from a majority that
+  vouches, or from every member when all answered and one vouches, every copy's mark
+  taken (choice 3). A follower that was hollow at the arming no longer holds a group
+  of two for good.

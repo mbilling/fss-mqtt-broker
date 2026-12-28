@@ -16,10 +16,13 @@
 //!   new log goes on from the tags that epoch reached, and has to know them all.
 //! - **The entry from before the arming** ran by the rules from before: its holder's
 //!   copy was one vote among the others. It is read from a majority of the set the
-//!   lease state names for it, and its holder alone reads nothing.
+//!   lease state names for it, each copy counting, and its holder alone reads nothing.
+//!   Or, when those that count are no majority, from every member of that set, once
+//!   every one of them answered and at least one counts ([`readable`]).
 //!
 //! A member counts when it took the fence at the new epoch, was read after that, and
-//! vouches for its copy. That is the caller's to say.
+//! vouches for its copy. It answered when it took the fence and was read after that,
+//! whatever its copy is. Both are the caller's to say.
 
 use super::AgreedGrant;
 use crate::lease::Epoch;
@@ -113,12 +116,33 @@ fn others_needed(kind: Kind, n: usize) -> usize {
     }
 }
 
+/// Whether every member of `entry` has a name and answered.
+fn all_answered(entry: &ReadEntry, answered: &impl Fn(&NodeId) -> bool) -> bool {
+    let answered = |node: &Option<NodeId>| node.as_ref().is_some_and(answered);
+    entry.set.iter().all(answered)
+}
+
 /// Whether the members of `entry` that count are enough to read it.
-pub(super) fn readable(entry: &ReadEntry, counts: impl Fn(&NodeId) -> bool) -> bool {
+///
+/// The entry from before the arming has two ways. More than half of its set count:
+/// any acknowledgement of that time needed a majority of the set its holder counted
+/// over, and meets them. Or every member answered and at least one counts: then all
+/// of them are read, which is the recovery rule from before the arming with its wait
+/// for every member made strict, and the one that counts rules out a set of copies
+/// that all joined hollow. Without the second way one member that did not vouch at
+/// the arming, hollow or unstamped, would hold a group of two for good: it never
+/// makes up more than half, and nothing heals it while the group is refused.
+/// `answered` is asked for that entry only.
+pub(super) fn readable(
+    entry: &ReadEntry,
+    counts: impl Fn(&NodeId) -> bool,
+    answered: impl Fn(&NodeId) -> bool,
+) -> bool {
     let n = entry.set.len();
     let counting = members(entry, &counts).filter(|(_, _, counts)| *counts);
     if entry.kind == Kind::Legacy {
-        return counting.count() > n / 2;
+        let counting = counting.count();
+        return counting > n / 2 || (counting > 0 && all_answered(entry, &answered));
     }
     let (mut holder, mut others) = (false, 0);
     for (i, _, _) in counting {
@@ -139,23 +163,32 @@ pub(super) fn readable(entry: &ReadEntry, counts: impl Fn(&NodeId) -> bool) -> b
 /// Members of the present set first, because their copies are the ones the group goes
 /// on with. And no more than it takes: a copy that is not needed is not merged, so a
 /// mark or an entry that only it holds does not enter the new epoch by chance.
+///
+/// The one exception is the entry from before the arming when those that count are
+/// not more than half of it and every member answered ([`readable`]): then it is
+/// every member, those that do not count too. An append that two of three were
+/// acknowledged for can lie on the two that do not count, and a truncation that was
+/// counted can too: all of them are merged, entries and mark alike.
 pub(super) fn chosen(
     entry: &ReadEntry,
     local: &NodeId,
     present: &[NodeId],
     counts: impl Fn(&NodeId) -> bool,
+    answered: impl Fn(&NodeId) -> bool,
 ) -> Option<Vec<NodeId>> {
-    if !readable(entry, &counts) {
+    if !readable(entry, &counts, &answered) {
         return None;
     }
     let counting: Vec<(usize, &NodeId)> = members(entry, &counts)
         .filter(|(_, _, counts)| *counts)
         .map(|(i, node, _)| (i, node))
         .collect();
-    if entry.kind != Kind::Legacy {
-        if let Some((_, holder)) = counting.iter().find(|(i, _)| *i == 0) {
-            return Some(vec![(*holder).clone()]);
+    if entry.kind == Kind::Legacy {
+        if counting.len() <= entry.set.len() / 2 {
+            return Some(entry.set.iter().flatten().cloned().collect());
         }
+    } else if let Some((_, holder)) = counting.iter().find(|(i, _)| *i == 0) {
+        return Some(vec![(*holder).clone()]);
     }
     // The order of preference among those that count.
     let rank = |node: &NodeId| {
@@ -173,7 +206,7 @@ pub(super) fn chosen(
     let mut picked: Vec<NodeId> = Vec::new();
     for (_, node) in order {
         picked.push(node.clone());
-        if readable(entry, |candidate| picked.contains(candidate)) {
+        if readable(entry, |candidate| picked.contains(candidate), |_| false) {
             return Some(picked);
         }
     }
@@ -201,11 +234,18 @@ mod tests {
         }
     }
 
-    /// Whether `entry` is readable when exactly the members in `who` count.
+    /// Whether `entry` is readable when exactly the members in `who` count, and
+    /// nobody else answered.
     fn reads(entry: &ReadEntry, who: &[usize]) -> bool {
-        readable(entry, |candidate| {
-            who.iter().any(|i| node(*i) == *candidate)
-        })
+        reads_with(entry, who, who)
+    }
+
+    /// Whether `entry` is readable when exactly the members in `who` count and those
+    /// in `answered` answered.
+    fn reads_with(entry: &ReadEntry, who: &[usize], answered: &[usize]) -> bool {
+        let among =
+            |list: &[usize], candidate: &NodeId| list.iter().any(|i| node(*i) == *candidate);
+        readable(entry, |c| among(who, c), |c| among(answered, c))
     }
 
     /// The rule for an agreed entry: its holder, or enough of the others to meet
@@ -241,16 +281,131 @@ mod tests {
         assert!(reads(&of(5), &[1, 2, 3, 4]) && !reads(&of(5), &[1, 2, 3]));
     }
 
-    /// The entry from before the arming: a majority, and the holder's copy is one
-    /// vote among the others.
+    /// The entry from before the arming: a majority that counts, and the holder's
+    /// copy is one vote among the others; or every member answered and one counts.
     #[test]
-    fn the_entry_from_before_the_arming_needs_a_majority() {
+    fn the_entry_from_before_the_arming_is_read_from_a_majority_that_vouches_or_from_all_with_one()
+    {
         let of = |n| entry(Kind::Legacy, n);
+        // A majority that counts, whoever else answered.
         assert!(reads(&of(1), &[0]));
         assert!(reads(&of(2), &[0, 1]) && !reads(&of(2), &[0]) && !reads(&of(2), &[1]));
         assert!(reads(&of(3), &[0, 1]) && reads(&of(3), &[1, 2]) && !reads(&of(3), &[0]));
         assert!(reads(&of(5), &[1, 2, 3]) && !reads(&of(5), &[0, 1]));
         assert!(reads(&of(7), &[0, 1, 2, 3]) && !reads(&of(7), &[0, 1, 2]));
+        // Fewer count: every member has to have answered, and one to count.
+        for n in [1usize, 2, 3, 5] {
+            let all: Vec<usize> = (0..n).collect();
+            for one in 0..n {
+                assert!(reads_with(&of(n), &[one], &all), "{n}: member {one} counts");
+                // One member that did not answer, and those that count are no
+                // majority: not readable, whoever it is.
+                for silent in (0..n).filter(|silent| *silent != one) {
+                    let rest: Vec<usize> = (0..n).filter(|i| *i != silent).collect();
+                    let enough = 1 > n / 2;
+                    assert_eq!(
+                        reads_with(&of(n), &[one], &rest),
+                        enough,
+                        "{n}: {silent} silent"
+                    );
+                }
+            }
+            // Nobody counts: never, though all answered.
+            assert!(!reads_with(&of(n), &[], &all), "{n}: nobody counts");
+        }
+        // A member without a name cannot have answered: only the majority is left.
+        let mut unnamed = of(3);
+        unnamed.set[2] = None;
+        assert!(!reads_with(&unnamed, &[0], &[0, 1, 2]));
+        assert!(reads_with(&unnamed, &[0, 1], &[0, 1]));
+    }
+
+    /// Read from all with one that counts, every member is chosen: those that do not
+    /// count too, in the entry's order. With a majority that counts it is as before,
+    /// the fewest that are enough.
+    #[test]
+    fn under_the_second_half_every_member_is_chosen() {
+        let pick = |n: usize, who: &[usize], answered: &[usize]| {
+            let among = |list: &[usize], c: &NodeId| list.iter().any(|i| node(*i) == *c);
+            let entry = entry(Kind::Legacy, n);
+            chosen(
+                &entry,
+                &node(1),
+                &[node(1)],
+                |c| among(who, c),
+                |c| among(answered, c),
+            )
+            .map(|nodes| nodes.iter().map(|n| n.0.clone()).collect::<Vec<_>>())
+        };
+        let names = |list: &[usize]| Some(list.iter().map(|i| format!("n{i}")).collect::<Vec<_>>());
+        assert_eq!(pick(2, &[0], &[0, 1]), names(&[0, 1]));
+        assert_eq!(pick(3, &[2], &[0, 1, 2]), names(&[0, 1, 2]));
+        assert_eq!(pick(5, &[0, 4], &[0, 1, 2, 3, 4]), names(&[0, 1, 2, 3, 4]));
+        // A majority counts: this node first, and no more than it takes, though all
+        // answered.
+        assert_eq!(pick(3, &[0, 1], &[0, 1, 2]), names(&[1, 0]));
+        assert_eq!(pick(3, &[0, 1, 2], &[0, 1, 2]), names(&[1, 0]));
+        // One did not answer and one counts: nothing.
+        assert_eq!(pick(3, &[2], &[0, 2]), None);
+        assert_eq!(pick(2, &[], &[0, 1]), None);
+    }
+
+    /// What is merged for the entry from before the arming is safe, for every set of
+    /// up to seven, whoever counts and whoever answered: the members chosen all
+    /// answered, so each has a read to merge, and they share a member with every
+    /// majority, so whatever that time acknowledged is on one of them. Under the
+    /// second way that holds only because every member is chosen, not those that
+    /// count.
+    #[test]
+    fn what_is_chosen_for_the_entry_from_before_meets_every_acknowledgement() {
+        for n in 1..=7 {
+            let entry = entry(Kind::Legacy, n);
+            let majorities: Vec<Vec<usize>> = (subsets(n).into_iter())
+                .filter(|acks| acks.len() > n / 2)
+                .collect();
+            let (mut by_majority, mut by_all) = (0, 0);
+            for answered in subsets(n) {
+                for counts in subsets(n) {
+                    if !counts.iter().all(|member| answered.contains(member)) {
+                        continue;
+                    }
+                    let among = |list: &[usize], c: &NodeId| list.iter().any(|i| node(*i) == *c);
+                    let picked = chosen(
+                        &entry,
+                        &node(0),
+                        &[],
+                        |c| among(&counts, c),
+                        |c| among(&answered, c),
+                    );
+                    let Some(picked) = picked else {
+                        // Refused: those that count are no majority, and somebody
+                        // did not answer or nobody counts.
+                        assert!(counts.len() <= n / 2, "{n}: {counts:?} refused");
+                        assert!(counts.is_empty() || answered.len() < n);
+                        continue;
+                    };
+                    let picked: Vec<usize> =
+                        (0..n).filter(|i| picked.contains(&node(*i))).collect();
+                    if counts.len() > n / 2 {
+                        by_majority += 1;
+                    } else {
+                        by_all += 1;
+                        assert_eq!(picked.len(), n, "{n}: {counts:?} of {answered:?}");
+                    }
+                    for member in &picked {
+                        assert!(answered.contains(member), "{n}: {member} did not answer");
+                    }
+                    for acks in &majorities {
+                        assert!(
+                            acks.iter().any(|member| picked.contains(member)),
+                            "{n}: {picked:?} miss what {acks:?} acknowledged"
+                        );
+                    }
+                }
+            }
+            assert!(by_majority > 0, "{n}: no majority read it");
+            assert_eq!(by_all > 0, n > 1, "{n}: the second way");
+        }
     }
 
     /// Every subset of the first `n` members, as lists of their numbers.
@@ -265,7 +420,8 @@ mod tests {
     /// rule admits shares a member with. An agreed epoch and the own epoch
     /// acknowledge with the holder and a majority, which is what a log over an
     /// agreed set counts by (`ClusterLog::with_holder_copy`); the epoch from before
-    /// the arming with any majority.
+    /// the arming with any majority. Here the readers are the members that count and
+    /// nobody else answered; what is chosen when others answered too is the next test.
     #[test]
     fn the_read_rule_meets_every_acknowledgement() {
         for kind in [Kind::Agreed, Kind::Own, Kind::Legacy] {
@@ -342,7 +498,7 @@ mod tests {
         let pick = |entry: &ReadEntry, local: usize, present: &[usize], who: &[usize]| {
             let present: Vec<NodeId> = present.iter().map(|i| node(*i)).collect();
             let counts = |candidate: &NodeId| who.iter().any(|i| node(*i) == *candidate);
-            chosen(entry, &node(local), &present, counts)
+            chosen(entry, &node(local), &present, counts, counts)
                 .map(|nodes| nodes.iter().map(|n| n.0.clone()).collect::<Vec<_>>())
         };
         let agreed = entry(Kind::Agreed, 5);

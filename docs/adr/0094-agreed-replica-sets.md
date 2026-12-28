@@ -224,13 +224,22 @@ Before a holder at epoch `e` serves anything in a group:
 
    The entry that arming put on the chain is not an agreed one (D1). Its holder alone
    does not vouch for it, because its copy was only counted. It is read from a majority
-   of the set the chain names, each copy gap-free, and no copy of the group is deleted
-   before it is sealed.
+   of the set the chain names, each copy vouching. Or, when those that vouch are no
+   majority, from every member of that set, once every one of them has answered after
+   its fence and at least one vouches: then all of them are merged, entries and
+   truncation mark alike, also the copies that do not vouch. That is the recovery
+   rule from before the arming with its wait for every member made strict, and it is
+   what lets a group of two go on when one member was hollow or unstamped at the
+   arming: that member never makes up a majority, and nothing heals it while the
+   group is refused. A member that does not answer still holds the group, and a set
+   in which no copy vouches is refused. No copy of the group is deleted before it is
+   sealed.
 3. **If they do not answer, the group is refused.** Never an empty log. The error is
    the one a recovery without a quorum gives, not the one for a group another node
    holds, which a scan takes for a clean skip.
-4. **Per key, on first touch:** one witness for each entry is chosen among the members
-   that count, their copies are merged and no other copy is, and the result is
+4. **Per key, on first touch:** the witnesses of each entry are chosen among the members
+   that count (for the entry from before the arming read by its second way, above:
+   every member of its set), their copies are merged and no other copy is, and the result is
    re-committed at `e` to the holder's copy and a majority of the new set: first the
    key's truncation mark, then the entries, numbered above every tag of `e` that any
    copy read holds. Then the key is served.
@@ -490,8 +499,10 @@ leader's reading, and an acknowledgement at it needed a majority of whatever set
 holder had formed, the holder's copy counted like any other. Steps 1 to 3 do not hold
 for it. The new epoch's holder reads it by a quorum of vouching copies of the set the
 chain names, which is today's rule: if that set is not the one the holder counted over,
-an acknowledged append can be missed, once, as today. That window closes with the
-group's first seal.
+an acknowledged append can be missed, once, as today. Read from every member with one
+that vouches (D4), it has today's other limit as well: a truncation mark from an earlier
+life of a key that was begun again, on any copy read, can hide the new life. That
+window closes with the group's first seal.
 
 ## What it costs
 
