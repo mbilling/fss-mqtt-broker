@@ -489,9 +489,10 @@ async fn nothing_acknowledged_is_missing_across_seeded_schedules() {
     );
     // The schedules do what they are meant to: holders are acknowledged and refused,
     // the group moves and is sealed, nodes restart and stores are lost. Per seed, so
-    // that a wider or a narrower sweep is held to the same; a handful of seeds says
-    // nothing about it.
+    // that a wider or a narrower sweep is held to the same. A handful of seeds is
+    // held only to having moved the group and acknowledged something.
     let n = seeds.len();
+    assert!(total.moves > 0 && total.acknowledged > 0, "{total:?}");
     if n >= 100 {
         assert!(
             total.acknowledged > 12 * n && total.refused > 10 * n,

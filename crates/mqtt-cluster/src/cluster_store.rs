@@ -243,6 +243,11 @@ struct GroupEntry<T: ReplicaTransport> {
 /// replica neither answers nor drops is refused after it.
 const REPLACED_LOG_SETTLES: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How many removals a store has on their way to the members of groups' earlier sets
+/// at once (ADR 0094 D4). Each is sent from a task of its own and nobody reads its
+/// answer; with a member gone it lives for the link's timeout.
+const EARLIER_REMOVALS_AT_ONCE: usize = 64;
+
 /// Lock `m`, also after a thread panicked while holding it.
 fn lock_or_recover<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -326,6 +331,9 @@ pub struct GroupRoutedLog<S: LeaseSource, T: ReplicaTransport + Clone + 'static>
     /// over the set its lease grants. Without it a grant that carries a set is
     /// refused.
     agreed_sets: bool,
+    /// How many removals may be on their way to members of earlier sets at once
+    /// ([`EARLIER_REMOVALS_AT_ONCE`]).
+    earlier_removals: Arc<tokio::sync::Semaphore>,
     /// When each `(group, refusal)` was last warned about (issue #1049), so a key
     /// whose recovery keeps refusing is named at WARN once a minute, not on every
     /// retry.
@@ -476,6 +484,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             owner_writer: None,
             top_alone: false,
             agreed_sets: false,
+            earlier_removals: Arc::new(tokio::sync::Semaphore::new(EARLIER_REMOVALS_AT_ONCE)),
             refusals_warned: Mutex::new(HashMap::new()),
             floor_turns: (0..NUM_GROUPS)
                 .map(|_| tokio::sync::Mutex::default())
@@ -1447,10 +1456,21 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
             // D4). Their answers are not judged, as a follower's are not.
             // In a task of its own: a member that is gone would cost every removal of
             // the group its link's timeout, for an answer nobody reads.
+            // No more than a few at once: with a member gone each one lives for the
+            // link's timeout, and a clear of many topics would pile them up. One that
+            // finds no place is not sent, which leaves that member what a lost frame
+            // leaves it.
             let earlier = self.chain_members(group_of_key(key)).await;
             if !earlier.is_empty() {
-                let (log, key) = (log.clone(), key.clone());
-                tokio::spawn(async move { log.remove_on(&earlier, &key).await });
+                if let Ok(place) = self.earlier_removals.clone().try_acquire_owned() {
+                    let (log, key) = (log.clone(), key.clone());
+                    tokio::spawn(async move {
+                        log.remove_on(&earlier, &key).await;
+                        drop(place);
+                    });
+                } else {
+                    tracing::debug!(key, "a removal was not sent to the group's earlier sets");
+                }
             }
             if !log.is_closed() {
                 return removed;

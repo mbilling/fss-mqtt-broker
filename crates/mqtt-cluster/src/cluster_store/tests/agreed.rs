@@ -402,6 +402,22 @@ impl Rig {
         tokio::spawn(follow(self.transport.clone(), parts, gate, rx));
     }
 
+    /// Let the tasks run until `done`, and no longer than a task could need.
+    async fn until(&self, done: impl Fn() -> bool) {
+        for _ in 0..10_000 {
+            if done() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// How many removals `follower` was sent.
+    fn removals(&self, follower: &str) -> usize {
+        let sent = self.sent(follower);
+        sent.iter().filter(|frame| frame.contains("Remove")).count()
+    }
+
     /// How many times `follower` was sent the fence at `epoch`.
     fn fences(&self, follower: &str, epoch: Epoch) -> usize {
         let fence = self.fence_frame(epoch);
@@ -1716,10 +1732,9 @@ async fn a_removal_reaches_the_members_of_earlier_sets() {
     let epoch = rig.place(&["owner", "f2"]);
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
     rig.log.remove(&rig.key).await.unwrap();
-    // The earlier members are sent it from a task of its own.
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
+    // The earlier member is sent it from a task of its own.
+    rig.until(|| rig.removals("f1") == 1 && rig.held("f1").is_empty())
+        .await;
     let removal = ReplOp::Remove {
         key: rig.key.clone(),
     };
@@ -1736,6 +1751,9 @@ async fn a_removal_reaches_the_members_of_earlier_sets() {
     });
     let before = rig.sent("f1").len();
     rig.log.remove(&rig.key).await.unwrap();
+    // The member of the present set has it when the removal returns; a task for the
+    // earlier one, had there been one, has had its turns by then too.
+    rig.until(|| rig.removals("f2") == 2).await;
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }
@@ -1757,6 +1775,50 @@ async fn a_removal_does_not_wait_for_an_earlier_member_that_is_gone() {
         started.elapsed(),
         Duration::ZERO,
         "it waited for the earlier members"
+    );
+}
+
+/// No more than a few removals are on their way to earlier sets at once. With an
+/// earlier member gone, each lives for the link's timeout, and a clear of many keys
+/// would pile them up: the ones that find no place are not sent. When the first have
+/// ended, a removal is sent again.
+#[tokio::test(start_paused = true)]
+async fn removals_to_earlier_sets_do_not_pile_up() {
+    let rig = Rig::start(slow_links());
+    // This node held the group before, so it reads the earlier set from its own copy.
+    assert_eq!(rig.place(&["owner", "f1"]), 1);
+    rig.place(&["owner", "f2"]);
+    rig.set_silent("f1", true);
+    let keys: Vec<String> = (0..1_000_000)
+        .map(|i| format!("q/gone-{i}"))
+        .filter(|key| super::super::group_of_key(key) == rig.group)
+        .take(super::super::EARLIER_REMOVALS_AT_ONCE + 20)
+        .collect();
+    let started = tokio::time::Instant::now();
+    for key in &keys {
+        rig.log.remove(key).await.unwrap();
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    rig.until(|| rig.removals("f1") >= super::super::EARLIER_REMOVALS_AT_ONCE)
+        .await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.removals("f1"), super::super::EARLIER_REMOVALS_AT_ONCE);
+    assert_eq!(
+        rig.removals("f2"),
+        keys.len(),
+        "the present set gets every one"
+    );
+
+    // The link has given the first ones up: there is room again.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    rig.log.remove(&keys[0]).await.unwrap();
+    rig.until(|| rig.removals("f1") > super::super::EARLIER_REMOVALS_AT_ONCE)
+        .await;
+    assert_eq!(
+        rig.removals("f1"),
+        super::super::EARLIER_REMOVALS_AT_ONCE + 1
     );
 }
 

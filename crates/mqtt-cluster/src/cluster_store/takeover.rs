@@ -176,9 +176,13 @@ impl Round {
     ) {
         let mut asking = lock_or_recover(&self.asking);
         while let Some(ended) = asking.try_join_next() {
-            if let Err(e) = ended {
+            match ended {
+                Ok(()) => {}
                 // Its guard has reported a no for it.
-                tracing::warn!(error = %e, "a delivery of the fence ended without an answer");
+                Err(e) if e.is_panic() => {
+                    tracing::warn!(error = %e, "a delivery of the fence panicked");
+                }
+                Err(e) => tracing::debug!(error = %e, "a delivery of the fence was stopped"),
             }
         }
         let mut answers = lock_or_recover(&self.members.answers);
