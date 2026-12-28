@@ -483,7 +483,7 @@ struct Swept {
     /// Groups still unstamped (0 = swept clean).
     pending: usize,
     /// Of those, the ones that wait for this node's view of the membership or for a
-    /// member's answer, rather than for a copy to heal.
+    /// member's answer. One that also has a copy to heal is among them.
     held: usize,
     /// What they wait for; `None` when there are none.
     waits_for: Option<ViewHold>,
@@ -753,8 +753,8 @@ impl CatchUp {
             }
             pending += 1;
             marks_below += hollow.below_a_member;
-            if hollow.heal.is_empty() {
-                // Nothing to heal: the group waits for a member's answer.
+            if hollow.unsure {
+                // The group waits for a member's answer, whatever else it waits for.
                 held += 1;
             }
             self.heal(&owner, hollow.heal).await;
@@ -1256,7 +1256,8 @@ async fn run_driver(
                     rounds = CATCH_UP_SWEEP_BUDGET,
                     "catch-up sweep still holds groups unstamped: this node cannot name every \
                      member of the lease group, or is not in it yet, or the members named here \
-                     do not answer key discovery. Its copies of those groups vouch for nothing \
+                     do not answer key discovery, or do not say what they hold of a key above \
+                     this node's truncation mark. Its copies of those groups vouch for nothing \
                      until that changes, and durable operations on a group are refused where no \
                      other member's copy vouches for it. It goes on asking about once a minute \
                      (issue #1218)"
@@ -2808,13 +2809,15 @@ mod tests {
         );
     }
 
-    /// A node back with an empty store, its set-mate, and two queues: of each the
+    /// A node back with an empty store, its set-mate, and two queues of one group: of each the
     /// mate holds `held` at offsets 1.. and has dropped them up to `mate_mark`, and
     /// this node's copy holds a truncation mark of `own_mark` and no entry.
     struct MarkOnly {
         sweep: super::CatchUp,
         placement: Arc<RwLock<Placement>>,
         replicas: Arc<std::sync::Mutex<crate::cluster_log::ReplicaState>>,
+        /// The mate's copy.
+        mate: Arc<std::sync::Mutex<crate::cluster_log::ReplicaState>>,
         keys: [String; 2],
         /// The frames the mate was sent.
         asked: Arc<std::sync::Mutex<Vec<String>>>,
@@ -2823,6 +2826,16 @@ mod tests {
     impl MarkOnly {
         fn start(held: u64, mate_mark: u64, own_mark: u64, answers_reads: bool) -> Self {
             Self::start_with(held, mate_mark, own_mark, answers_reads, false)
+        }
+
+        fn two_keys_of_one_group() -> [String; 2] {
+            let first = "q/read-in-part".to_string();
+            let group = crate::placement::group_of_key(&first);
+            let second = (0..100_000)
+                .map(|i| format!("q/another-{i}"))
+                .find(|key| crate::placement::group_of_key(key) == group)
+                .expect("a second key of the group");
+            [first, second]
         }
 
         /// As [`start`](Self::start); with `third`, a third member "also" that holds
@@ -2853,7 +2866,7 @@ mod tests {
             }
             p.set_durable_roster(roster, 0);
             let placement = Arc::new(RwLock::new(p));
-            let keys = ["q/read-in-part".to_string(), "q/another".to_string()];
+            let keys = Self::two_keys_of_one_group();
             let mate_state = Arc::new(Mutex::new(ReplicaState::new()));
             let replicas = Arc::new(Mutex::new(ReplicaState::new()));
             for key in &keys {
@@ -2895,6 +2908,7 @@ mod tests {
                 answer_keys(transport.clone(), mate_state.clone(), rx);
             }
             let asked = Arc::new(Mutex::new(Vec::new()));
+            let mate_copy = mate_state.clone();
             let (frames, links) = (asked.clone(), transport.clone());
             tokio::spawn(async move {
                 while let Some(msg) = rx.recv().await {
@@ -2929,6 +2943,7 @@ mod tests {
                 sweep,
                 placement,
                 replicas,
+                mate: mate_copy,
                 keys,
                 asked,
             }
@@ -3052,6 +3067,30 @@ mod tests {
         // The mate was asked, about each key, and said it holds nothing above.
         assert_eq!(t.asked("read"), [1, 1]);
         assert_eq!(t.asked("catch up"), [0, 0]);
+    }
+
+    /// A group with a key to heal and a key whose verdict is out waits for both. It
+    /// counts as waiting for a member's answer, so the sweep names the member and does
+    /// not spend a healing round on it; and the key that is known hollow is healed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_with_a_key_to_heal_and_a_verdict_that_is_out_waits_for_the_member() {
+        use crate::cluster_log::ReplOp;
+        // The third member says nothing of either key. Of the first, the mate holds
+        // an entry above the mark; of the second, nothing above.
+        let t = MarkOnly::start_with(3, 0, 3, true, true);
+        let above = ReplOp::Append {
+            key: t.keys[0].clone(),
+            offset: 4,
+            seq: 4,
+            record: b"message".to_vec(),
+        };
+        assert!(t.mate.lock().unwrap().apply(3, &above));
+        let swept = t.sweep.sweep(&t.placement).await;
+        assert_eq!((swept.pending, swept.held), (1, 1), "{swept:?}");
+        let also = [NodeId("also".into())].into_iter().collect();
+        assert_eq!(swept.waits_for, Some(super::ViewHold::Silent(also)));
+        assert_eq!(t.asked("catch up"), [1, 0]);
+        assert_eq!(t.stamped(), [false; 2]);
     }
 
     fn basis(members: &[u64], replicas: u8, named: &[&str], unnamed: usize) -> super::SweepBasis {

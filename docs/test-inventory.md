@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 641 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 642 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -555,6 +555,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_first_stamp_finds_the_history_once_the_buried_member_answers`
 - `durable_node::tests::a_first_stamp_waits_for_every_committed_member_not_only_the_live_ones`
 - `durable_node::tests::a_founded_factor_is_adopted_and_outlives_a_different_setting`
+- `durable_node::tests::a_group_with_a_key_to_heal_and_a_verdict_that_is_out_waits_for_the_member`
 - `durable_node::tests::a_guarded_node_opens_by_itself_and_is_not_barred_after_a_restart`
 - `durable_node::tests::a_held_sweep_goes_on_past_its_budget_and_says_so_once`
 - `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`

@@ -241,6 +241,13 @@ Before a holder at epoch `e` serves anything in a group:
    is left out; what a node holds from an earlier time it was named is, and with it a
    key that was removed while the node was named nowhere.
 
+   A truncation mark carries no epoch and is taken from a witness whenever it is from.
+   A mark from an earlier time the node was named can so stand above a key that was
+   removed and begun again meanwhile, and hide its entries. That is not closed yet. It
+   is closed by a copy that is named again after a gap taking no write before it is
+   emptied, and by a removal under an unsealed chain leaving a mark the key's next
+   life starts above (task T8, both among its open choices).
+
    When there is nothing to read (the group's first lease, or a sealed chain), the key
    goes on above the truncation mark the holder's own copy holds for it, and takes no
    entry from that copy. A queue that was read to its end is a mark and no entry, and

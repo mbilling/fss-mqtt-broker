@@ -473,7 +473,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // queue that was read to its end is carried as a mark and no entry;
             // numbered from 1 again, its next record would sit below that mark on
             // every copy that holds it. No entry of the copy is taken: nothing that
-            // was read vouches for one, and a mark can only move the offsets up.
+            // was read vouches for one. The mark is, also from a copy that vouches for
+            // nothing, which a merge does not do: there a mark hides the entries below
+            // it, and here there are none, so it can only number the next record higher.
             let mark = lock_or_recover(&self.local_replicas).watermark(key);
             return Ok((Vec::new(), mark, None));
         }
@@ -544,6 +546,13 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
 /// earlier time it was named: the entry's epoch never vouched for it, and whatever
 /// became of it while the node was named nowhere, a removal for one, is not on it.
 ///
+/// A truncation mark carries no epoch, so a witness's mark is taken whenever it is
+/// from. One left from an earlier time the node was named can stand above a key that
+/// was removed and begun again meanwhile, and hide that key's entries here. Nothing
+/// in this module prevents it. What does is not built yet (task T8): a copy that is
+/// named again after a gap takes no write before it is emptied, and a key removed
+/// under an unsealed chain keeps a mark so that it does not begin again below one.
+///
 /// A mark on a copy that is no witness is left out with the copy. A truncation that
 /// was counted is on a witness of its epoch, as every counted write is. One that was
 /// not counted, the kind an acknowledgement sends along without waiting, can be on
@@ -555,6 +564,7 @@ fn merge_witnesses(
     required: &[ReadEntry],
     chosen: &[Vec<NodeId>],
 ) -> Recovered {
+    debug_assert_eq!(required.len(), chosen.len(), "one witness set an entry");
     let read: Vec<ReplicaRead> = reads.values().cloned().collect();
     let reads_high = highest_tag(&read);
     // For each witness, the earliest epoch it is a witness of.
