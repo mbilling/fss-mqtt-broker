@@ -39,7 +39,7 @@ caller changes this file and the gate fails until it is regenerated and re-read.
 | `crates/mqtt-bridge/tests/engine.rs` | `a_local_session_found_gone_on_reconnect_is_counted` | `bridge-session-expiry` | 3s | in the test itself |
 | `crates/mqtt-cluster/src/cluster_log.rs` | `a_fence_raised_while_a_batch_is_written_does_not_fall` | `fence-raise-waits` | 200ms | in the test itself |
 | `crates/mqtt-cluster/src/cluster_log.rs` | `a_copy_deleted_while_a_batch_is_written_stays_deleted_or_whole` | `copy-delete-waits` | 200ms | in the test itself |
-| `crates/mqtt-cluster/src/cluster_log.rs` | `deliver` | `local-tier-slow-followers` | 400ms | helper, 30 call site(s) |
+| `crates/mqtt-cluster/src/cluster_log.rs` | `deliver` | `local-tier-slow-followers` | 400ms | helper, 34 call site(s) |
 | `crates/mqtt-cluster/src/cluster_log.rs` | `pipelined_appends_overlap_and_commit_in_offset_order` | `pipelined-commit-holdback` | 100ms | in the test itself |
 | `crates/mqtt-cluster/src/cluster_log.rs` | `overlap_starts_the_fan_out_before_the_local_write_is_durable` | `serial-fan-out` | 100ms | in the test itself |
 | `crates/mqtt-cluster/src/cluster_store/tests/retire.rs` | `a_replica_set_that_changes_during_a_first_write_does_not_repeat_a_token` | `first-write-at-the-turn` | 100ms | in the test itself |
@@ -61,7 +61,7 @@ caller changes this file and the gate fails until it is regenerated and re-read.
 | `crates/mqttd/src/hub/tests/elision_late_ack.rs` | `pub_ack_after` | `elision-late-puback` | ? | helper, 1 call site(s) |
 | `crates/mqttd/src/hub/tests/elision_late_ack.rs` | `late_pubacks_into_a_shared_group_lose_nothing_a_publisher_was_acked_for` | `elision-late-ack-pacing` | 1ms | in the test itself |
 | `crates/mqttd/src/hub/tests/retained_reap.rs` | `pass` | `retained-reap-ticks` | SESSION_SWEEP_INTERVAL | helper, 87 call site(s) |
-| `crates/mqttd/src/hub/tests/retained_warm.rs` | `get` | `retained-log-read` | READ | helper, 319 call site(s) |
+| `crates/mqttd/src/hub/tests/retained_warm.rs` | `get` | `retained-log-read` | READ | helper, 321 call site(s) |
 | `crates/mqttd/src/peer.rs` | `wait_ns` | `peer-write-wait-hold` | ? | helper, 2 call site(s) |
 | `crates/mqttd/src/reload.rs` | `committed_config_never_returns_a_rejected_candidate` | `committed-config-reader-blocks` | 50ms | in the test itself |
 | `crates/mqttd/tests/backup_restore.rs` | `sigusr2_on_a_node_with_no_backup_dir_is_a_no_op_not_a_death` | `sigusr2-default-disposition-is-death` | 600ms | in the test itself |
