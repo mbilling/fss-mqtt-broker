@@ -2149,6 +2149,14 @@ pub trait ReplicaTransport: Send + Sync {
         true
     }
 
+    /// Read `replica`'s copy of `key` with what the copy is ([`VouchedRead`]): for a
+    /// reader that judges copies by their facts (ADR 0094 D4). `None` if the replica
+    /// is unreachable, or cannot be asked: the frames are of a protocol version the
+    /// link has to have. The default asks nobody.
+    async fn read_vouched(&self, _replica: &NodeId, _key: &str) -> Option<VouchedRead> {
+        None
+    }
+
     /// Read `replica`'s stored log for `key` (with its truncation low-water), for a new
     /// owner to rebuild the committed log on takeover (workstream F). Returns `None` if
     /// the replica is unreachable. The default supports no recovery-reads (single-node
@@ -2177,6 +2185,10 @@ impl<T: ReplicaTransport + ?Sized> ReplicaTransport for std::sync::Arc<T> {
 
     fn linked(&self, replica: &NodeId) -> bool {
         (**self).linked(replica)
+    }
+
+    async fn read_vouched(&self, replica: &NodeId, key: &str) -> Option<VouchedRead> {
+        (**self).read_vouched(replica, key).await
     }
 
     async fn read_replica(&self, replica: &NodeId, key: &str) -> Option<ReplicaRead> {
@@ -3517,6 +3529,18 @@ pub struct ReplicaRead {
     pub complete: bool,
     /// The replica's stored entries for the key, in offset order, with tags.
     pub entries: Vec<EpochEntry>,
+}
+
+/// A copy's read with what the copy is ([`ReplicaTransport::read_vouched`]): the reader
+/// judges the copy by its facts, entry by entry (ADR 0094 D4).
+#[derive(Debug, Clone, Default)]
+pub struct VouchedRead {
+    /// The read. Its `complete` says that the key is gap-free on the copy, and
+    /// nothing else: no stamp and no set went into it.
+    pub read: ReplicaRead,
+    /// What the copy of the key's group is, read under the lock the entries were
+    /// read under.
+    pub facts: CopyFacts,
 }
 
 /// Merge per-replica reads of one key's log into its recovered committed log: drop any

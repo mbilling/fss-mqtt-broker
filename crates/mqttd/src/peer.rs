@@ -1742,6 +1742,30 @@ fn peer_credit(
 
 /// Translate an inbound peer message into a hub command.
 // One arm per wire variant — a flat dispatch table, not a refactor smell.
+/// The frames of the durable plane (ADR 0006/0007): consensus RPCs and the session
+/// log's replication. One list for the two places below that route them: the one that
+/// hands a frame to the plane directly and the one that sends it through the hub. The
+/// second match has no catch-all, so a frame that is in neither does not compile, and
+/// one that is here is in both.
+macro_rules! durable_plane_frame {
+    () => {
+        PeerMessage::Replicate { .. }
+            | PeerMessage::ReplicateAck { .. }
+            | PeerMessage::RaftRpc { .. }
+            | PeerMessage::RaftRpcReply { .. }
+            | PeerMessage::ReplicaRead { .. }
+            | PeerMessage::ReplicaReadReply { .. }
+            | PeerMessage::ReplicaReadFrom { .. }
+            | PeerMessage::ReplicaReadChunk { .. }
+            | PeerMessage::ReplicaCatchUp { .. }
+            | PeerMessage::ReplicaCatchUpTo { .. }
+            | PeerMessage::ReplicaKeys { .. }
+            | PeerMessage::ReplicaKeysReply { .. }
+            | PeerMessage::ReplicaReadVouched { .. }
+            | PeerMessage::ReplicaReadVouchedChunk { .. }
+    };
+}
+
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)] // the link's handles, as `pump` holds them
 fn forward_inbound(
@@ -1803,20 +1827,7 @@ fn forward_inbound(
         // handles frames without touching hub state, so nothing here needs the
         // loop; replies ride back on the link's lanes directly — consensus
         // replies and acks on the control lane, data-bearing replies on bulk.
-        frame @ (PeerMessage::Replicate { .. }
-        | PeerMessage::ReplicateAck { .. }
-        | PeerMessage::RaftRpc { .. }
-        | PeerMessage::RaftRpcReply { .. }
-        | PeerMessage::ReplicaRead { .. }
-        | PeerMessage::ReplicaReadReply { .. }
-        | PeerMessage::ReplicaReadFrom { .. }
-        | PeerMessage::ReplicaReadChunk { .. }
-        | PeerMessage::ReplicaCatchUp { .. }
-        | PeerMessage::ReplicaCatchUpTo { .. }
-        | PeerMessage::ReplicaKeys { .. }
-        | PeerMessage::ReplicaKeysReply { .. })
-            if plane.is_some() =>
-        {
+        frame @ durable_plane_frame!() if plane.is_some() => {
             if let Some(plane) = plane {
                 let plane = plane.clone();
                 let ctl = reply_ctl.clone();
@@ -2102,18 +2113,7 @@ fn forward_inbound(
             // connection (ADR 0005), handled at accept time — never mid-link.
             warn!("unexpected ProxyHello on established peer link");
         }
-        frame @ (PeerMessage::Replicate { .. }
-        | PeerMessage::ReplicateAck { .. }
-        | PeerMessage::RaftRpc { .. }
-        | PeerMessage::RaftRpcReply { .. }
-        | PeerMessage::ReplicaRead { .. }
-        | PeerMessage::ReplicaReadReply { .. }
-        | PeerMessage::ReplicaReadFrom { .. }
-        | PeerMessage::ReplicaReadChunk { .. }
-        | PeerMessage::ReplicaCatchUp { .. }
-        | PeerMessage::ReplicaCatchUpTo { .. }
-        | PeerMessage::ReplicaKeys { .. }
-        | PeerMessage::ReplicaKeysReply { .. }) => {
+        frame @ durable_plane_frame!() => {
             // Durable-plane frames (ADR 0006/0007): consensus RPCs and session-log
             // replication. Routed to the hub, which dispatches them to the
             // `DurablePlane` (a no-op until durable sessions are enabled, step 4f).

@@ -1014,6 +1014,62 @@ impl DurablePlane {
                     .complete_read_chunk(req_id, watermark, complete, entries, more);
                 None
             }
+            // A read that says what the copy is (ADR 0094 D4). Everything in the
+            // answer is read under ONE lock of the copy: the page, whether the key is
+            // gap-free, and the copy's facts. No placement and no lease state goes
+            // into it: the reader judges.
+            PeerMessage::ReplicaReadVouched {
+                req_id,
+                key,
+                after,
+                max_bytes,
+            } => {
+                let r = self.lock_replicas();
+                let watermark = r.watermark(&key);
+                let budget = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+                let (page, more) = r.epoch_entries_page(&key, after.max(watermark), budget);
+                let facts = r.facts(group_of_key(&key));
+                Some(PeerMessage::ReplicaReadVouchedChunk {
+                    req_id,
+                    watermark,
+                    gap_free: r.complete(&key),
+                    entries: page
+                        .into_iter()
+                        .map(|e| crate::peer::ReplicaEntryWire {
+                            offset: e.offset,
+                            epoch: e.epoch,
+                            seq: e.seq,
+                            record: e.record,
+                        })
+                        .collect(),
+                    more,
+                    filled: facts.filled,
+                    start: facts.start,
+                    stamp: facts.stamp.into_iter().map(|node| node.0).collect(),
+                })
+            }
+            PeerMessage::ReplicaReadVouchedChunk {
+                req_id,
+                watermark,
+                gap_free,
+                entries,
+                more,
+                filled,
+                start,
+                stamp,
+            } => {
+                let page = crate::repl_net::VouchedPage {
+                    watermark,
+                    gap_free,
+                    entries,
+                    more,
+                    filled,
+                    start,
+                    stamp,
+                };
+                self.transport.complete_read_vouched(req_id, page);
+                None
+            }
             // Catch-up request (ADR 0043 P1): a replica that entered `key`'s
             // group mid-history asks us — the owner — to re-commit the key's
             // committed log to the current replica set, back-filling its copy.
@@ -1457,6 +1513,18 @@ mod tests {
         spawn_link(p2.clone(), io2, out2_tx, out2_rx);
     }
 
+    /// [`link`], with the protocol version the link is to have negotiated on both
+    /// sides.
+    fn link_at(p1: &DurablePlane, p2: &DurablePlane, proto: u32) {
+        let (io1, io2) = tokio::io::duplex(256 * 1024);
+        let (out1_tx, out1_rx) = mpsc::unbounded_channel();
+        let (out2_tx, out2_rx) = mpsc::unbounded_channel();
+        p1.register_with_proto(&n("node-2"), out1_tx.clone(), out1_tx.clone(), proto);
+        p2.register_with_proto(&n("node-1"), out2_tx.clone(), out2_tx.clone(), proto);
+        spawn_link(p1.clone(), io1, out1_tx, out1_rx);
+        spawn_link(p2.clone(), io2, out2_tx, out2_rx);
+    }
+
     /// An append of one record to a key of `group`.
     fn append_in(group: GroupId) -> ReplOp {
         let key = (0..100_000)
@@ -1852,6 +1920,170 @@ mod tests {
 
         p1.raft().shutdown().await.unwrap();
         again.raft().shutdown().await.unwrap();
+    }
+
+    /// The read that carries a copy's facts gives what the copy is: its entries and
+    /// mark, whether the key is gap-free there, whether the store is filled, the
+    /// group's start and the set its stamp names. Nothing of the answering node's
+    /// gossip or lease state goes into it. And a copy that has let go of a key of the
+    /// group says so: its start is at its fence, and it has no stamp.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_vouched_read_gives_the_copys_facts_under_the_lock_of_its_entries() {
+        let (p1, p2) = (node("node-1").await, node("node-2").await);
+        link_at(&p1, &p2, peer::PROTO_AGREED_SETS);
+        let first = append_in(3);
+        let key = crate::cluster_log::op_key(&first).to_string();
+        let other = (0..100_000)
+            .map(|i| format!("q/o{i}"))
+            .find(|k| group_of_key(k) == 3 && *k != key)
+            .unwrap();
+        let set = vec![n("node-1"), n("node-2")];
+        {
+            let mut copy = p2.replicas.lock().unwrap();
+            assert!(copy.fill_fences(|_| 2));
+            assert!(copy.apply(4, &first));
+            let gap = ReplOp::Append {
+                key: other.clone(),
+                offset: 2,
+                seq: 2,
+                record: b"m".to_vec(),
+            };
+            assert!(copy.apply(4, &gap));
+            copy.mark_groups_current(&[(3, set.clone())]);
+        }
+        let read = |key: &str| {
+            let (p1, key) = (p1.clone(), key.to_owned());
+            async move { p1.transport().read_vouched(&n("node-2"), &key).await }
+        };
+        let got = read(&key).await.expect("a read");
+        assert_eq!(got.read.entries.len(), 1);
+        assert_eq!((got.read.watermark, got.read.complete), (0, true));
+        assert_eq!((got.facts.filled, got.facts.start), (true, 2));
+        assert_eq!(got.facts.stamp, set.iter().cloned().collect());
+        // A key with a hole: not gap-free, and the copy's facts are what they were.
+        let hollow = read(&other).await.expect("a read");
+        assert!(!hollow.read.complete);
+        assert_eq!((hollow.facts.filled, hollow.facts.start), (true, 2));
+
+        // The copy lets go of a key of the group.
+        assert!(p2.replicas.lock().unwrap().forget(&other));
+        let after = read(&key).await.expect("a read");
+        assert_eq!((after.facts.filled, after.facts.start), (true, 4));
+        assert!(after.facts.stamp.is_empty(), "{:?}", after.facts.stamp);
+        assert_eq!(after.read.entries.len(), 1);
+        // A copy that was never filled says that too.
+        let unfilled = {
+            let (p2, key) = (p2.clone(), key.clone());
+            p2.transport()
+                .read_vouched(&n("node-1"), &key)
+                .await
+                .expect("a read")
+        };
+        assert!(!unfilled.facts.filled && unfilled.read.entries.is_empty());
+    }
+
+    /// A plane whose lease state is armed answers the read frames from before agreed
+    /// sets as an unarmed one does: `complete` is the key gap-free and the copy
+    /// stamped for the set this node's gossip gives. A reader that is not armed trusts
+    /// that verdict by today's rules, so nothing armed goes into it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_armed_plane_answers_the_old_read_frames_as_before() {
+        let ids = (raft_id(&n("node-1")), raft_id(&n("node-2")));
+        for armed in [false, true] {
+            for proto in [None, Some(peer::PROTO_MAX)] {
+                let leases = LeaseStore::new();
+                leases.apply(&LeaseRequest::Assign {
+                    group: 3,
+                    node: ids.1,
+                });
+                if armed {
+                    leases.apply(&LeaseRequest::Arm {
+                        at: 1,
+                        names: vec![(ids.0, "node-1".into()), (ids.1, "node-2".into())],
+                        sets: vec![(3, vec![ids.1, ids.0])],
+                    });
+                }
+                assert_eq!(leases.is_armed(), armed);
+                let (p1, p2) = (node("node-1").await, node_over("node-2", leases).await);
+                match proto {
+                    None => link(&p1, &p2),
+                    Some(proto) => link_at(&p1, &p2, proto),
+                }
+                let first = append_in(3);
+                let key = crate::cluster_log::op_key(&first).to_string();
+                {
+                    let mut copy = p2.replicas.lock().unwrap();
+                    assert!(copy.fill_fences(|_| 0));
+                    assert!(copy.apply(2, &first));
+                }
+                let which = format!("armed {armed}, proto {proto:?}");
+                let read = p1.transport().read_replica(&n("node-2"), &key).await;
+                let read = read.expect("a read");
+                assert_eq!(read.entries.len(), 1, "{which}");
+                assert!(!read.complete, "{which}: complete without a stamp");
+                // Stamped for the set this node's own gossip gives: itself.
+                let gossip = p2.placement.read().unwrap().group_replica_set(3);
+                assert_eq!(gossip, [n("node-2")]);
+                (p2.replicas.lock().unwrap()).mark_groups_current(&[(3, gossip)]);
+                let read = p1.transport().read_replica(&n("node-2"), &key).await;
+                assert!(read.expect("a read").complete, "{which}");
+            }
+        }
+    }
+
+    /// A holder whose own lease state has not applied the arming reads by the rules
+    /// from before it, over the read frames from before it. A peer that is armed, and
+    /// whose copy of the key is empty and filled, would vouch for the epoch by its
+    /// facts. By the old frames it does not: it has no stamp. So the holder does not
+    /// take an empty copy for the key's history and start the key over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_holder_that_has_not_applied_the_arming_does_not_start_a_key_over() {
+        use crate::cluster_store::{GroupRoutedLog, LocalLeaseSource};
+        use crate::placement::Placement;
+        use crate::swim::MemberState;
+        use mqtt_storage::repl::{ReplError, ReplicatedLog};
+        let ids = (raft_id(&n("node-1")), raft_id(&n("node-2")));
+        let mut view = Placement::new(n("node-1"), 2);
+        view.observe(&n("node-2"), MemberState::Alive, "node-2:7000", None);
+        let key = (0..100_000)
+            .map(|i| format!("q/k{i}"))
+            .find(|key| view.group_owner(group_of_key(key)) == n("node-1"))
+            .unwrap();
+        let group = group_of_key(&key);
+        let assign = LeaseRequest::Assign { group, node: ids.0 };
+        // The reader has the lease and not the arming; the peer has both.
+        let (behind, current) = (LeaseStore::new(), LeaseStore::new());
+        behind.apply(&assign);
+        current.apply(&assign);
+        current.apply(&LeaseRequest::Arm {
+            at: 1,
+            names: vec![(ids.0, "node-1".into()), (ids.1, "node-2".into())],
+            sets: vec![(group, vec![ids.0, ids.1])],
+        });
+        let (p1, p2) = (
+            node_over("node-1", behind.clone()).await,
+            node_over("node-2", current.clone()).await,
+        );
+        link_at(&p1, &p2, peer::PROTO_MAX);
+        assert!(p2.replicas.lock().unwrap().fill_fences(|_| 0));
+        let epoch = current.current_lease(group).expect("a lease").epoch;
+        let facts = p2.replicas.lock().unwrap().facts(group);
+        assert!(
+            crate::custody::vouches_for(&facts, epoch),
+            "{facts:?} at {epoch}"
+        );
+
+        let log = GroupRoutedLog::new(
+            n("node-1"),
+            Arc::new(std::sync::RwLock::new(view)),
+            p1.transport().clone(),
+            LocalLeaseSource::new(behind, ids.0),
+            p1.replicas.clone(),
+        );
+        let read = log.read(&key, 0, 10).await;
+        assert!(matches!(read, Err(ReplError::NoQuorum)), "{read:?}");
+        let appended = log.append(&key, b"over".to_vec()).await;
+        assert!(matches!(appended, Err(ReplError::NoQuorum)), "{appended:?}");
     }
 
     /// A fence for every group does not open a store. The fence raise of a factor

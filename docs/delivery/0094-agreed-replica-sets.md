@@ -187,3 +187,6 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
 - **2026-12-28** — T8, the rules: the lease state says at which epochs it names a node,
   and what a copy may take, keep and vouch for is written as functions of that and of
   what the copy is, with a table for every line. No caller yet.
+- **2026-12-28** — T8, the read that carries a copy's facts: two frames appended under
+  peer protocol 17, which no build offers; the plane answers from the copy alone, under
+  one lock; the read frames from before are answered as before on an armed node.

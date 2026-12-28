@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 669 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 678 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -607,13 +607,16 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent`
 - `durable_plane::tests::a_copy_takes_a_write_from_the_start_of_the_tenure_and_none_below_it`
 - `durable_plane::tests::a_fence_raise_does_not_open_a_store_that_came_up_without_its_fences`
+- `durable_plane::tests::a_holder_that_has_not_applied_the_arming_does_not_start_a_key_over`
 - `durable_plane::tests::a_learner_is_ready_under_the_scale_out_capability`
 - `durable_plane::tests::a_node_behind_its_barrier_is_not_ready`
 - `durable_plane::tests::a_restarted_follower_opens_with_its_fences_at_the_leases_epochs`
 - `durable_plane::tests::a_restarted_node_that_hears_no_leader_stays_barred`
 - `durable_plane::tests::a_store_behind_its_barrier_refuses_a_fence`
 - `durable_plane::tests::a_store_without_its_fences_takes_nothing_until_its_lease_state_is_current`
+- `durable_plane::tests::a_vouched_read_gives_the_copys_facts_under_the_lock_of_its_entries`
 - `durable_plane::tests::admission_is_off_until_armed_then_bars_and_then_floors`
+- `durable_plane::tests::an_armed_plane_answers_the_old_read_frames_as_before`
 - `durable_plane::tests::deliver_to_unregistered_peer_is_unreachable`
 - `durable_plane::tests::lease_group_ready_tracks_leadership_and_voter_membership`
 - `durable_plane::tests::lease_group_ready_waits_for_the_first_lease`
@@ -745,6 +748,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::incomplete_interest_is_appended_at_index_35_under_proto_16`
 - `peer::tests::paged_replica_read_frames_roundtrip_at_appended_indices`
 - `peer::tests::partial_frame_returns_none`
+- `peer::tests::proto_17_is_not_offered_yet`
 - `peer::tests::proto_negotiation_picks_the_newest_common_version_or_rejects`
 - `peer::tests::publish_verdict_and_shared_deliver_acked_roundtrip_at_stable_variant_indices`
 - `peer::tests::queued_sampling_stamps_the_first_then_about_one_in_16_without_a_stride`
@@ -755,6 +759,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::the_reached_verdict_is_appended_and_announced_at_proto_11`
 - `peer::tests::the_rule_state_frames_are_appended_and_announced_at_proto_14`
 - `peer::tests::the_tagged_forward_is_appended_and_announced_at_proto_12`
+- `peer::tests::the_vouched_read_is_appended_at_36_and_37`
 - `peer::tests::trailing_bytes_after_a_postcard_body_are_rejected`
 - `peer::tests::two_frames_in_one_buffer`
 - `placement::tests::a_cloned_ring_keeps_a_correct_memo`
@@ -806,8 +811,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `raft_mesh::tests::a_prev_log_id_newer_than_the_applied_entry_at_or_below_its_index_contradicts`
 - `raft_mesh::tests::the_raft_rpcs_keep_the_1_3_wire`
 - `raft_mesh::tests::two_nodes_elect_and_replicate_over_the_wire`
+- `repl_net::tests::a_link_below_17_is_never_sent_a_vouched_read`
 - `repl_net::tests::a_log_larger_than_a_frame_is_read_in_pages`
 - `repl_net::tests::a_paged_read_that_stops_short_fails_whole`
+- `repl_net::tests::a_vouched_read_fails_with_its_link`
+- `repl_net::tests::a_vouched_read_takes_what_its_pages_say_of_the_copy_at_its_least`
+- `repl_net::tests::a_vouched_read_whose_link_came_back_below_17_stops`
 - `repl_net::tests::catch_up_requests_reach_the_owner_link`
 - `repl_net::tests::deliver_round_trips_and_applies_on_the_follower`
 - `repl_net::tests::deliver_times_out_on_a_wedged_replica`
