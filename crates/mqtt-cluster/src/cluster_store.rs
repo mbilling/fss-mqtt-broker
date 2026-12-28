@@ -179,6 +179,7 @@ impl LeaseSource for LocalLeaseSource {
             kept_grant.is_some()
         });
         let Some(view) = view else {
+            // No view comes back only where the closure found a kept grant.
             return kept_grant.ok_or(ReplError::NoQuorum);
         };
         let grant = grant_from_view(&view, self.local);
@@ -709,12 +710,15 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             ));
         }
         // A log is built over a set its holder leads, and this node is the holder.
+        // The lease state holds no other; a source that hands one out is not counted
+        // over, since a node named twice would be counted twice.
         if let Some(agreed) = grant.agreed.as_deref() {
-            if agreed.set.first() != Some(&self.local) {
+            let distinct: BTreeSet<&NodeId> = agreed.set.iter().collect();
+            if agreed.set.first() != Some(&self.local) || distinct.len() != agreed.set.len() {
                 return Err(self.refuse(
                     key,
                     RecoveryRefusal::SetUnusable,
-                    "the agreed set does not begin with this node",
+                    "the agreed set does not begin with this node, or names a node twice",
                 ));
             }
         }
@@ -1000,8 +1004,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         if !self.agreed_sets {
             return Vec::new();
         }
-        let Ok(grant) = self.leases.grant_for(group).await else {
-            return Vec::new();
+        let grant = match self.leases.grant_for(group).await {
+            Ok(grant) => grant,
+            Err(e) => {
+                // The lease moved, or could not be read, since the caller got its
+                // log: the members of earlier sets are not reached by this call.
+                tracing::debug!(group, error = ?e, "no lease to name the group's earlier sets by");
+                return Vec::new();
+            }
         };
         let Some(agreed) = grant.agreed.as_deref() else {
             return Vec::new();
@@ -1435,9 +1445,12 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
             // The members of the group's earlier sets hold the key too, until the
             // group is carried and sealed, and a later takeover reads them (ADR 0094
             // D4). Their answers are not judged, as a follower's are not.
+            // In a task of its own: a member that is gone would cost every removal of
+            // the group its link's timeout, for an answer nobody reads.
             let earlier = self.chain_members(group_of_key(key)).await;
             if !earlier.is_empty() {
-                log.remove_on(&earlier, key).await;
+                let (log, key) = (log.clone(), key.clone());
+                tokio::spawn(async move { log.remove_on(&earlier, &key).await });
             }
             if !log.is_closed() {
                 return removed;

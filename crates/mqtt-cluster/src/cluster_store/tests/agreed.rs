@@ -1716,6 +1716,10 @@ async fn a_removal_reaches_the_members_of_earlier_sets() {
     let epoch = rig.place(&["owner", "f2"]);
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
     rig.log.remove(&rig.key).await.unwrap();
+    // The earlier members are sent it from a task of its own.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
     let removal = ReplOp::Remove {
         key: rig.key.clone(),
     };
@@ -1732,7 +1736,70 @@ async fn a_removal_reaches_the_members_of_earlier_sets() {
     });
     let before = rig.sent("f1").len();
     rig.log.remove(&rig.key).await.unwrap();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(rig.sent("f1").len(), before);
+}
+
+/// A removal does not wait for a member of an earlier set that does not answer: it is
+/// sent the removal from a task of its own, and nobody reads its answer.
+#[tokio::test(start_paused = true)]
+async fn a_removal_does_not_wait_for_an_earlier_member_that_is_gone() {
+    let rig = Rig::start(slow_links());
+    rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    let started = tokio::time::Instant::now();
+    rig.log.remove(&rig.key).await.unwrap();
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "it waited for the earlier members"
+    );
+}
+
+/// A set that names a node twice is refused like one that begins with another node:
+/// the node would be counted twice. The lease state holds no such set.
+#[tokio::test]
+async fn a_set_that_names_a_node_twice_is_refused() {
+    struct NamedTwice;
+    #[async_trait]
+    impl LeaseSource for NamedTwice {
+        async fn epoch_for(&self, _group: GroupId) -> Result<Epoch, ReplError> {
+            Ok(2)
+        }
+
+        async fn grant_for(&self, _group: GroupId) -> Result<LeaseGrant, ReplError> {
+            Ok(LeaseGrant {
+                epoch: 2,
+                replication: None,
+                agreed: Some(Arc::new(AgreedGrant {
+                    set: vec![nid("owner"), nid("f1"), nid("f1")],
+                    chain: Vec::new(),
+                })),
+            })
+        }
+    }
+    let mut p = Placement::new(nid("owner"), DEFAULT_REPLICAS);
+    p.observe(&nid("f1"), MemberState::Alive, "f1:7000", None);
+    let (group, client) = owned_group_and_client(&p);
+    let key = format!("q/{}", client.0);
+    let log = GroupRoutedLog::new(
+        nid("owner"),
+        Arc::new(RwLock::new(p)),
+        Arc::new(PeerReplicaTransport::new()),
+        NamedTwice,
+        Arc::new(Mutex::new(ReplicaState::new())),
+    )
+    .with_agreed_sets(true);
+    assert!(matches!(
+        log.append(&key, b"m".to_vec()).await,
+        Err(ReplError::NoQuorum)
+    ));
+    assert_eq!(refusals(&log), vec![(group, RecoveryRefusal::SetUnusable)]);
+    assert!(log.groups.lock().unwrap().is_empty());
 }
 
 /// Letting go of a key's last record waits for the members of the group's earlier

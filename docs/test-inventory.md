@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 621 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 623 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -459,11 +459,13 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_member_with_no_link_is_asked_again_at_once`
 - `cluster_store::tests::agreed::a_read_that_is_not_needed_is_not_waited_for`
 - `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
+- `cluster_store::tests::agreed::a_removal_does_not_wait_for_an_earlier_member_that_is_gone`
 - `cluster_store::tests::agreed::a_removal_reaches_the_members_of_earlier_sets`
 - `cluster_store::tests::agreed::a_retirement_waits_for_the_members_of_earlier_sets`
 - `cluster_store::tests::agreed::a_seal_keeps_the_log`
 - `cluster_store::tests::agreed::a_seal_shortens_what_the_next_key_reads`
 - `cluster_store::tests::agreed::a_set_that_does_not_begin_with_this_node_is_refused`
+- `cluster_store::tests::agreed::a_set_that_names_a_node_twice_is_refused`
 - `cluster_store::tests::agreed::a_store_that_lost_its_rows_reads_its_own_epoch_once_it_has_its_fences`
 - `cluster_store::tests::agreed::a_takeover_goes_on_above_every_tag_it_read`
 - `cluster_store::tests::agreed::a_takeover_reads_the_old_holder_and_carries_what_it_acknowledged`

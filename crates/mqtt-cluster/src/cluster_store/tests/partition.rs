@@ -30,7 +30,13 @@ use std::time::Duration;
 /// What the lease group has committed, and the lease state as of each epoch.
 pub(super) struct LeaseGroup {
     pub(super) state: LeaseMap,
+    /// The states a node can have applied, by the number its cell holds. The tests
+    /// here number them by the lease's epoch.
     pub(super) at: BTreeMap<Epoch, LeaseMap>,
+    /// Whether a node whose cell is ahead of the lease is given the group there and
+    /// then, over the set its gossip gives. Off for a test that commits every state
+    /// itself.
+    pub(super) gives_on_demand: bool,
 }
 
 impl LeaseGroup {
@@ -46,6 +52,7 @@ impl LeaseGroup {
         Self {
             state,
             at: BTreeMap::new(),
+            gives_on_demand: true,
         }
     }
 }
@@ -71,7 +78,7 @@ impl LeaseSource for AppliedLease {
         };
         let mut leases = self.leases.lock().unwrap();
         let present = leases.state.get(group).map_or(0, |lease| lease.epoch);
-        if applied > present {
+        if leases.gives_on_demand && applied > present {
             // The lease group gives the group to this node, over the set this node's
             // gossip gives: one set change, which mints the epoch the test named.
             let set = self.placement.read().unwrap().group_replica_set(group);

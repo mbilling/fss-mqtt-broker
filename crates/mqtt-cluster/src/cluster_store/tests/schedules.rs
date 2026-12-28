@@ -1,9 +1,10 @@
 //! Seeded schedules over five real stores that read agreed replica sets (ADR 0094).
 //!
 //! Each seed draws a schedule of steps: the lease group gives the group to a node over
-//! a set, also one no planner would propose; a node applies the lease state as far as
-//! it has got; a node appends or reads; a link is cut, stalled after a few frames, or
-//! joined; a node restarts, with its store or, once, without it. The lease group here
+//! a set, also one no planner would propose, or seals it; a node applies the lease
+//! state as far as the lease group has got, and until then is behind on a move or on
+//! a seal alike; a node appends or reads; a link is cut, stalled after a few frames,
+//! or joined; a node restarts, with its store or, once, without it. The lease group here
 //! does not hold a group back while its old set cannot be read, as a real leader
 //! would (D3): the store is what has to refuse.
 //!
@@ -68,11 +69,15 @@ struct World {
     may_lose_a_store: bool,
     counts: Counts,
     appends: u64,
+    /// How many states the lease group has committed: a node's cell holds the number
+    /// of the one it has applied.
+    committed: u64,
 }
 
 impl World {
     fn start(seed: u64) -> Self {
         let cluster = Cluster::start(3);
+        cluster.leases.lock().unwrap().gives_on_demand = false;
         let stores = cluster
             .members
             .iter()
@@ -87,6 +92,7 @@ impl World {
             may_lose_a_store: seed.is_multiple_of(3),
             counts: Counts::default(),
             appends: 0,
+            committed: 0,
         };
         for from in 0..NAMES.len() {
             for to in 0..NAMES.len() {
@@ -144,9 +150,10 @@ impl World {
                 set: set.iter().map(|n| raft_id(&nid(NAMES[*n]))).collect(),
             }],
         });
-        if let Some(lease) = placed.filter(|lease| lease.epoch > expect) {
+        if placed.is_some_and(|lease| lease.epoch > expect) {
+            self.committed += 1;
             let state = leases.state.clone();
-            leases.at.insert(lease.epoch, state);
+            leases.at.insert(self.committed, state);
             self.counts.moves += 1;
         }
     }
@@ -159,8 +166,9 @@ impl World {
             seals: vec![(self.cluster.group, epoch)],
         });
         if leases.state != before {
+            self.committed += 1;
             let state = leases.state.clone();
-            leases.at.insert(epoch, state);
+            leases.at.insert(self.committed, state);
             self.counts.seals += 1;
         }
     }
@@ -168,21 +176,26 @@ impl World {
     /// `node` applies the lease state as far as the lease group has got, and its
     /// placement is told the holder, as the node's driver tells it.
     fn apply(&self, node: usize) {
-        let Some((holder, epoch)) = self.lease() else {
+        let Some((holder, _)) = self.lease() else {
             return;
         };
         let member = &self.cluster.members[node];
-        *member.lease.lock().unwrap() = Some(epoch);
+        *member.lease.lock().unwrap() = Some(self.committed);
         let owners = BTreeMap::from([(self.cluster.group, nid(NAMES[holder]))]);
         member.placement.write().unwrap().set_lease_owners(owners);
     }
 
-    /// Whether `node` has applied the lease state's present epoch and holds the group
-    /// at it.
+    /// Whether `node` holds the group at the lease's present epoch by the state it
+    /// has applied. It may be behind on a seal.
     fn is_the_present_holder(&self, node: usize) -> bool {
-        let applied = *self.cluster.members[node].lease.lock().unwrap();
-        self.lease()
-            .is_some_and(|(holder, epoch)| holder == node && applied == Some(epoch))
+        let Some(applied) = *self.cluster.members[node].lease.lock().unwrap() else {
+            return false;
+        };
+        let leases = self.cluster.leases.lock().unwrap();
+        let group = self.cluster.group;
+        let seen = leases.at.get(&applied).and_then(|state| state.get(group));
+        let holds = seen.is_some_and(|lease| lease.holder == raft_id(&nid(NAMES[node])));
+        holds && seen == leases.state.get(group)
     }
 
     async fn append(&mut self, node: usize) {
@@ -332,11 +345,27 @@ impl World {
             return false;
         };
         for _ in 0..3 {
+            // Past the moment a member that was slow to answer is left alone for.
+            tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
             if self.read(holder).await {
                 return true;
             }
         }
         false
+    }
+
+    /// Why the holder does not serve, by the refusals its store has recorded.
+    fn why_not_served(&self) -> String {
+        let Some((holder, epoch)) = self.lease() else {
+            return "no lease".to_owned();
+        };
+        let why: Vec<&str> = (refusals(&self.stores[holder]).iter())
+            .map(|(_, why)| why.as_str())
+            .collect();
+        format!(
+            "{} at epoch {epoch}: {why:?}, stores lost {}",
+            NAMES[holder], self.counts.stores_lost
+        )
     }
 }
 
@@ -402,6 +431,12 @@ async fn run(seed: u64, steps: usize) -> (Counts, bool) {
         world.step(&mut rng).await;
     }
     let served = world.heal_and_read().await;
+    if !served {
+        println!(
+            "seed {seed} not served at the end: {}",
+            world.why_not_served()
+        );
+    }
     (world.counts, served)
 }
 
@@ -453,17 +488,28 @@ async fn nothing_acknowledged_is_missing_across_seeded_schedules() {
         seeds.len()
     );
     // The schedules do what they are meant to: holders are acknowledged and refused,
-    // the group moves and is sealed, nodes restart and stores are lost.
-    assert!(total.acknowledged > 5_000, "{total:?}");
-    assert!(total.refused > 4_000, "{total:?}");
-    assert!(total.served_by_the_present_holder > 700, "{total:?}");
-    assert!(total.moves > 2_500 && total.seals > 500, "{total:?}");
-    assert!(
-        total.restarts > 1_300 && total.stores_lost > 80,
-        "{total:?}"
-    );
-    assert!(
-        served_at_the_end * 10 > seeds.len() * 9,
-        "{served_at_the_end} served at the end"
-    );
+    // the group moves and is sealed, nodes restart and stores are lost. Per seed, so
+    // that a wider or a narrower sweep is held to the same; a handful of seeds says
+    // nothing about it.
+    let n = seeds.len();
+    if n >= 100 {
+        assert!(
+            total.acknowledged > 12 * n && total.refused > 10 * n,
+            "{total:?}"
+        );
+        assert!(2 * total.served_by_the_present_holder > 3 * n, "{total:?}");
+        assert!(total.moves > 5 * n && total.seals > n, "{total:?}");
+        assert!(
+            total.restarts > 3 * n && 5 * total.stores_lost > n,
+            "{total:?}"
+        );
+        // With every link joined the holder serves, but for a run that ends with a
+        // copy only a catch-up could mend, which these nodes do not run: a copy with a
+        // hole from a re-commit that stalled, where an earlier set was that node
+        // alone; or a store that was lost. Each is printed with its reason above.
+        assert!(
+            served_at_the_end * 100 >= n * 97,
+            "{served_at_the_end} of {n} served at the end"
+        );
+    }
 }

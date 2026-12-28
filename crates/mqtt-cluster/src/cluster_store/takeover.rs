@@ -175,7 +175,12 @@ impl Round {
         targets: &BTreeSet<NodeId>,
     ) {
         let mut asking = lock_or_recover(&self.asking);
-        while asking.try_join_next().is_some() {}
+        while let Some(ended) = asking.try_join_next() {
+            if let Err(e) = ended {
+                // Its guard has reported a no for it.
+                tracing::warn!(error = %e, "a delivery of the fence ended without an answer");
+            }
+        }
         let mut answers = lock_or_recover(&self.members.answers);
         let now = Instant::now();
         answers

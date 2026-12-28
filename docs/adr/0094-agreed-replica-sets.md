@@ -256,8 +256,12 @@ answer is asked once and then left alone for a second. A removal reaches the
 members of the earlier sets, which hold the key until the seal. Seeded schedules over
 five real stores (lease moves to any set, cuts, stalled links, restarts, a lost store)
 find no offset acknowledged twice and no acknowledged append missing from what the
-present holder serves, and find one or the other when a rule above is taken out. Not
-built: step 5, and the leader's side (D3).
+present holder serves. They find one or the other when one of six rules is taken out:
+the fence to the members, the own epoch, the number of others that read an epoch, the
+two ways a copy vouches, and the holder's copy first. Two rules they cannot show,
+because their steps run one after the other: the fence on the holder's own copy, and
+reading a member only after its answer. Tests of the takeover hold those. Not built:
+step 5, and the leader's side (D3).
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
@@ -446,6 +450,10 @@ group's first seal.
 - Until the stamp rules change (D4, "As built"), a member that the lease state names
   and that its own gossip leaves out of the set does not vouch, and a takeover that
   needs it is refused.
+- Until a group is sealed, letting go of a retained topic's last record waits for the
+  members of the group's earlier sets, also one that is dead: the record stays, as a
+  cleared topic's record, and is let go after the seal. A removal is sent to them
+  without waiting.
 - Every set change needs a lease leader. A replica's death at factor 2 pauses its groups
   until the leader has committed a new set.
 - With D2 rule 3, a slow or failing disk on a holder stalls its groups at factor 3.
