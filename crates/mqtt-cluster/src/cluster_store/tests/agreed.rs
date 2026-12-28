@@ -1170,8 +1170,9 @@ async fn two_members_with_a_hole_each_read_an_agreed_entry_whole() {
 }
 
 /// A member whose link does not carry the read with a copy's facts gives no read, and
-/// does not count. It is sent nothing, the fence neither: a fence there would stop
-/// the old holder on a copy this node can never read, at every touch.
+/// does not count. It is sent the fence once, which every link carries and which
+/// stops its old holder there, and no read: asked for one it would be taken off the
+/// fenced members and fenced again at every touch.
 #[tokio::test(start_paused = true)]
 async fn a_member_on_a_link_without_the_facts_does_not_count() {
     let rig = Rig::armed();
@@ -1190,13 +1191,20 @@ async fn a_member_on_a_link_without_the_facts_does_not_count() {
             rx,
         ));
     }
+    let started = tokio::time::Instant::now();
     for _ in 0..3 {
         assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
     }
+    assert_eq!(started.elapsed(), Duration::ZERO, "it was waited for");
+    // The fence is on its way while the touch is refused: nobody waits for it.
+    rig.until(|| !rig.sent("f1").is_empty() && !rig.sent("f2").is_empty())
+        .await;
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
     for old in ["f1", "f2"] {
-        assert_eq!(rig.sent(old), Vec::<String>::new(), "{old}");
+        assert_eq!(rig.sent(old), [rig.fence_frame(epoch)], "{old}");
     }
-    // On a link that carries it, the old holder is fenced and read at the next touch.
+    // On a link that carries it, the old holder is read at the next touch. It took
+    // the fence already, and its copy holds that.
     rig.unlink("f1");
     rig.relink("f1");
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
@@ -1204,12 +1212,12 @@ async fn a_member_on_a_link_without_the_facts_does_not_count() {
         rig.sent("f1")[..2],
         [rig.fence_frame(epoch), facts_read(&rig.key)]
     );
-    assert_eq!(rig.sent("f2"), Vec::<String>::new());
+    assert_eq!(rig.sent("f2"), [rig.fence_frame(epoch)]);
 }
 
 /// A member that took the fence over a link that carried the read, and whose link
-/// came back at a version that does not, is not fenced again: it gives no read, and
-/// from then on it is sent nothing.
+/// came back at a version that does not, is not fenced again: it is asked for no
+/// read, so it stays fenced, and from then on it is sent nothing.
 #[tokio::test(start_paused = true)]
 async fn a_member_whose_link_came_back_without_the_facts_is_not_fenced_again() {
     let rig = Rig::armed();
@@ -1548,6 +1556,82 @@ async fn at_factor_3_one_copy_that_vouches_and_two_that_answer_merge_all_three()
     }
     assert_eq!(rig.place(&["owner", "f1"]), 3);
     assert_eq!(rig.records().await.unwrap(), ["a", "b", "c"]);
+}
+
+/// Read from every member, the copies that stand from before the arming have to
+/// meet every majority of the set: at factor 3, two of them. A copy that was filled
+/// at the first agreed epoch or later lost its store after the arming, and holds
+/// nothing it was acknowledged for before. With two such copies and one that
+/// vouches, an append only those two took is gone, and nothing says it was not
+/// there: the key is refused. With one such copy the two others meet every majority.
+/// At factor 2 the copy that vouches holds every acknowledgement by itself.
+#[tokio::test(start_paused = true)]
+async fn read_from_all_the_copies_that_stand_from_before_meet_every_majority() {
+    for (lost, served) in [
+        (&["f2", "f3"][..], false),
+        (&["f3"][..], true),
+        (&[][..], true),
+    ] {
+        let rig = armed_at_one("f1", &["f1", "f2", "f3"], true);
+        rig.holds("f1", 1, &["a", "b"]);
+        rig.stamped_for("f1", &["f1", "f2", "f3"]);
+        for member in ["f2", "f3"] {
+            if lost.contains(&member) {
+                // Lost after the arming, and filled when the group stood at 2.
+                rig.lost(member, 2);
+            } else {
+                rig.holds(member, 1, &["a", "b"]);
+            }
+        }
+        assert_eq!(rig.place(&["owner", "f1"]), 3);
+        let read = rig.records().await;
+        assert_eq!(read.is_ok(), served, "lost {lost:?}: {read:?}");
+        if !served {
+            assert_eq!(
+                refusals(&rig.log),
+                vec![(rig.group, RecoveryRefusal::ChainUnread)]
+            );
+        }
+    }
+    // Factor 2: the follower lost its store after the arming, the holder vouches.
+    let rig = armed_at_one("owner", &["owner", "f1"], true);
+    rig.holds("owner", 1, &["a", "b"]);
+    rig.stamped_for("owner", &["owner", "f1"]);
+    rig.lost("f1", 2);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+}
+
+/// A touch waits for a member that may still turn out to stand from before the
+/// arming. Of four members this node's copy vouches and two lost their stores after
+/// the arming: two copies have to stand, so everything turns on the fourth, whose
+/// answer to the fence is out. The touch waits for it, and serves when it has
+/// answered with a copy that stands, though it has no stamp.
+#[tokio::test(start_paused = true)]
+async fn a_touch_waits_for_a_member_that_may_stand_from_before_the_arming() {
+    let all = ["owner", "f1", "f2", "f3"];
+    let rig = Arc::new(armed_at_one("owner", &all, true));
+    rig.holds("owner", 1, &["a", "b"]);
+    rig.stamped_for("owner", &all);
+    rig.lost("f1", 2);
+    rig.lost("f2", 2);
+    rig.holds("f3", 1, &["a", "b"]);
+    rig.followers["f3"].hold.send(true).unwrap();
+    let touch = {
+        let rig = rig.clone();
+        tokio::spawn(async move { rig.records().await })
+    };
+    let read = facts_read(&rig.key);
+    let reads = |node: &str| rig.sent(node).iter().filter(|f| **f == read).count();
+    rig.until(|| reads("f1") == 1 && reads("f2") == 1).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !touch.is_finished(),
+        "it did not wait for the fourth member"
+    );
+    rig.followers["f3"].hold.send(false).unwrap();
+    assert_eq!(touch.await.unwrap().unwrap(), ["a", "b"]);
 }
 
 /// A truncation the vouching copy missed is honoured. The vouching copy holds 1 to

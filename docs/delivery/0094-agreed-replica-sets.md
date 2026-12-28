@@ -207,3 +207,8 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
 - **2026-12-28** — T8, a member that refuses the fence at once is asked again after
   half a second, the lease group's heartbeat; one that was slow to say no after a
   second, as before.
+- **2026-12-28** — T8, from the review: read from all of its members, the entry from
+  before the arming asks that the copies standing from before the arming meet every
+  majority (a copy lost after the arming is not one); a member whose link cannot
+  carry the read is fenced once and not read; the chain-shape bound fails closed in
+  a release build too.

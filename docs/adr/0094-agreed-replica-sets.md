@@ -226,14 +226,20 @@ Before a holder at epoch `e` serves anything in a group:
    does not vouch for it, because its copy was only counted. It is read from a majority
    of the set the chain names, each copy vouching. Or, when those that vouch are no
    majority, from every member of that set, once every one of them has answered after
-   its fence and at least one vouches: then all of them are merged, entries and
-   truncation mark alike, also the copies that do not vouch. That is the recovery
-   rule from before the arming with its wait for every member made strict, and it is
-   what lets a group of two go on when one member was hollow or unstamped at the
-   arming: that member never makes up a majority, and nothing heals it while the
-   group is refused. A member that does not answer still holds the group, and a set
-   in which no copy vouches is refused. No copy of the group is deleted before it is
-   sealed.
+   its fence, at least one vouches, and the copies that stand from before the arming
+   (a filled store with a start below the first agreed epoch, stamped or not) meet
+   every majority of the set: one of two, two of three, three of five. Then all of
+   them are merged, entries and truncation mark alike, also the copies that do not
+   vouch. That is the recovery rule from before the arming with its wait for every
+   member made strict, and it is what lets a group of two go on when one member was
+   hollow or unstamped at the arming: that member never makes up a majority, and
+   nothing heals it while the group is refused. A copy that lost its store after the
+   arming answers, and brings its mark, and is not one an acknowledgement is looked
+   for on: at factor 3, two such copies beside one that vouches are refused, because
+   an append only those two took is gone and nothing would say so. A member that
+   does not answer still holds the group, one the lease state has no name for
+   leaves only the majority, and a set in which no copy vouches is refused. No copy
+   of the group is deleted before it is sealed.
 3. **If they do not answer, the group is refused.** Never an empty log. The error is
    the one a recovery without a quorum gives, not the one for a group another node
    holds, which a scan takes for a clean skip.
@@ -294,9 +300,10 @@ For the entry from before the arming that holds for a store lost after the armin
 One lost and stamped again before it still vouches, as under today's rule, until the
 group's first seal ("What it does not fix"); and its stamp is still laid, shrunk and
 cleared by the sweep, which goes by gossip until T8 turns it to the agreed sets. A member on a
-link below 17 gives no such read and does not count, and is sent nothing, its fence
-neither: fenced, its old holder would be stopped there for a copy this node cannot
-read. The read frames from before are
+link below 17 gives no such read and does not count. It is sent the fence once, which
+stops its old holder there as on any member, and is asked for no read: a read that
+fails takes a member off the fenced ones, and it would be fenced again at every
+touch. The read frames from before are
 answered as before, also by an armed node, for a reader that is not armed trusts their
 verdict by the rules from before. A touch waits for a member only as long as its answer can
 change the outcome, the keys of a group wait together, and a member whose link is up
@@ -526,6 +533,11 @@ window closes with the group's first seal.
 - A member on a link that does not carry the read with a copy's facts (peer protocol
   17) does not count, and a takeover that needs it is refused. The gate (D7) arms only
   once every link carries it.
+- Before a group's first seal, at factor 3 and up: when as many members lost their
+  stores after the arming as a majority has, the entry from before the arming is
+  refused though every member answers and one vouches, until the operator accepts
+  the loss (D6). At factor 2 one lost follower does not hold the group: the holder's
+  copy held every acknowledgement.
 - The entry from before the arming asks for a stamp that covers its set, and until
   the sweep goes by the agreed sets (task T8) gossip still shrinks that stamp: when
   one member of three dies before the group's first seal, the two that are left are
@@ -649,7 +661,11 @@ maintainer took the recommended one in all twelve.
    covers its set, a gap-free key, and a start below the first agreed epoch. It is read
    from more than half of its set, each vouching; or, when every member answered after
    the fence and at least one vouches, from all of them, every mark taken, as today's
-   recovery does. A member that does not answer still holds the group.
+   recovery does. A member that does not answer still holds the group. As built it
+   asks one thing more of the second way, which the review of the build found: the
+   copies that stand from before the arming have to meet every majority of the set
+   (D4). A copy's start says when its store was lost after the arming, which today's
+   recovery cannot know.
 4. **A holder gossip has buried.** Armed, the lease state's holder is the owner whatever
    gossip says, and no node takes itself for the owner by the fallback.
 5. **A held group and publishes that match no session the node knows.** The task leaves

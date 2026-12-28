@@ -59,7 +59,7 @@
 //! [`ClusterLog::quiesce`]: crate::cluster_log::ClusterLog::quiesce
 //! [`ClusterLog::with_holder_copy`]: crate::cluster_log::ClusterLog::with_holder_copy
 
-use super::agreed::{self, Kind, ReadEntry};
+use super::agreed::{self, Answer, Kind, ReadEntry};
 use super::{
     floor_key, highest_tag, lock_or_recover, AgreedGrant, GroupEntry, GroupRoutedLog, LeaseSource,
     RecoveryRefusal, REPLACED_LOG_SETTLES,
@@ -203,11 +203,10 @@ impl Round {
     /// Send `fence` to every one of `targets` that has not taken it, is not being
     /// asked, and was not left alone a moment ago.
     ///
-    /// A target whose link cannot carry the read with a copy's facts is sent nothing.
-    /// It would take the fence and give no read, at every touch that needs it: its
-    /// old holder is stopped there, its fence raised, and this node no nearer to
-    /// reading it. It is asked again by the first touch after its link carries the
-    /// read.
+    /// A target whose link cannot carry the read with a copy's facts is sent the
+    /// fence like any other, once: its old holder is stopped there too. It is asked
+    /// for no read ([`read_members`](GroupRoutedLog::read_members)), so it stays
+    /// fenced, and is read by the first touch after its link carries the read.
     fn ask<T: ReplicaTransport + Clone + 'static>(
         &self,
         transport: &T,
@@ -230,9 +229,7 @@ impl Round {
         let now = Instant::now();
         answers.slow.retain(|_, until| now < *until);
         for node in targets {
-            let skip = answers.fenced.contains(node)
-                || answers.slow.contains_key(node)
-                || !transport.reads_facts(node);
+            let skip = answers.fenced.contains(node) || answers.slow.contains_key(node);
             if skip || !answers.out.insert(node.clone()) {
                 continue;
             }
@@ -345,23 +342,49 @@ impl Reading<'_> {
                 live(node)
             }
         };
-        let may_answer = |node: &NodeId| node == self.local || live(node);
-        (self.required.iter())
-            .all(|entry| agreed::readable(entry, |node| may_count(entry, node), may_answer))
+        // What a member's answer is, or would be at best: one that was not read
+        // yet may turn out to stand from before the arming.
+        let may_answer = |entry: &ReadEntry, node: &NodeId| {
+            if node != self.local && !live(node) {
+                Answer::None
+            } else if self.reads.contains_key(node) {
+                self.stands(entry, node)
+            } else {
+                Answer::Stands
+            }
+        };
+        (self.required.iter()).all(|entry| {
+            let counts = |node: &NodeId| may_count(entry, node);
+            agreed::readable(entry, counts, |node| may_answer(entry, node))
+        })
     }
 
-    /// Whether `node` answered: it is this node, whose copy was fenced when the round
-    /// began and is read; or it took the fence and was read after it, whatever its
-    /// copy is.
-    fn answered(&self, fenced: &BTreeSet<NodeId>, node: &NodeId) -> bool {
-        (node == self.local || fenced.contains(node)) && self.reads.contains_key(node)
+    /// What the copy of `node`, which was read, is for the entry from before the
+    /// arming: one that stands from before the first agreed epoch, or one that lost
+    /// its rows since.
+    fn stands(&self, entry: &ReadEntry, node: &NodeId) -> Answer {
+        match self.facts.get(node) {
+            Some(facts) if custody::vouches_for(facts, entry.below) => Answer::Stands,
+            _ => Answer::Lost,
+        }
+    }
+
+    /// What `node` answered. It did if it is this node, whose copy was fenced when
+    /// the round began and is read, or if it took the fence and was read after it,
+    /// whatever its copy is.
+    fn answered(&self, entry: &ReadEntry, fenced: &BTreeSet<NodeId>, node: &NodeId) -> Answer {
+        if (node == self.local || fenced.contains(node)) && self.reads.contains_key(node) {
+            self.stands(entry, node)
+        } else {
+            Answer::None
+        }
     }
 
     /// A witness for every entry, or the first entry that has none.
     fn witnesses(&self, fenced: &BTreeSet<NodeId>) -> Result<Vec<Vec<NodeId>>, Unread> {
         let chosen = |entry: &ReadEntry| {
             let counts = |node: &NodeId| self.counts(entry, fenced, node);
-            let answered = |node: &NodeId| self.answered(fenced, node);
+            let answered = |node: &NodeId| self.answered(entry, fenced, node);
             agreed::chosen(entry, self.local, self.present, counts, answered).ok_or_else(|| {
                 let missing: Vec<&str> = (entry.set.iter().flatten())
                     .filter(|node| !counts(node))
@@ -455,6 +478,15 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         };
         let round = &entry.round;
         round.ask(&self.transport, entry.log.epoch(), &fence, &targets);
+        // A member whose link cannot carry the read with a copy's facts gives none
+        // in this touch, and is not asked for one: a read that fails takes a member
+        // off the fenced ones, and it would be fenced again at every touch. Fenced
+        // once, it stays so, and counts for nothing until its link carries the read.
+        for node in &targets {
+            if !self.transport.reads_facts(node) {
+                reading.silent.insert(node.clone());
+            }
+        }
         let nobody = BTreeSet::new();
         loop {
             // Until the members that took the fence could be read from, or those

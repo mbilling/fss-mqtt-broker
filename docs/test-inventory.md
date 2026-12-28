@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 704 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 707 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -441,6 +441,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::agreed::tests::an_agreed_entry_is_not_read_from_more_than_it_takes`
 - `cluster_store::agreed::tests::an_agreed_entry_is_read_from_its_holder_or_enough_of_the_others`
 - `cluster_store::agreed::tests::an_entry_from_before_the_arming_further_up_a_chain_is_not_read`
+- `cluster_store::agreed::tests::the_entry_from_before_the_arming_is_held_to_the_next_epoch_only_as_the_oldest`
 - `cluster_store::agreed::tests::the_entry_from_before_the_arming_is_read_from_a_majority_that_vouches_or_from_all_with_one`
 - `cluster_store::agreed::tests::the_own_epoch_is_read_from_the_own_copy_or_every_other_member`
 - `cluster_store::agreed::tests::the_own_epoch_is_read_only_when_the_own_fence_was_already_there`
@@ -512,6 +513,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_takeover_writes_the_mark_it_read_to_the_new_set`
 - `cluster_store::tests::agreed::a_touch_that_cannot_be_served_does_not_wait_for_what_cannot_help`
 - `cluster_store::tests::agreed::a_touch_that_waited_for_another_keys_renewed_fence_counts_the_read_it_holds`
+- `cluster_store::tests::agreed::a_touch_waits_for_a_member_that_may_stand_from_before_the_arming`
 - `cluster_store::tests::agreed::a_truncation_the_vouching_copy_missed_is_honoured`
 - `cluster_store::tests::agreed::a_write_of_the_replaced_log_after_the_new_fence_reaches_nobody`
 - `cluster_store::tests::agreed::alone_on_the_chain_the_entry_from_before_asks_for_a_start_below_the_logs_epoch`
@@ -528,6 +530,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::an_unarmed_store_built_for_agreed_sets_sends_what_it_sent_before`
 - `cluster_store::tests::agreed::at_factor_3_one_copy_that_vouches_and_two_that_answer_merge_all_three`
 - `cluster_store::tests::agreed::only_the_witness_is_merged`
+- `cluster_store::tests::agreed::read_from_all_the_copies_that_stand_from_before_meet_every_majority`
 - `cluster_store::tests::agreed::removals_to_an_earlier_member_do_not_pile_up`
 - `cluster_store::tests::agreed::the_entry_from_before_the_arming_asks_for_a_stamp_that_covers_its_set`
 - `cluster_store::tests::agreed::the_keys_of_a_group_wait_for_a_silent_member_once`
