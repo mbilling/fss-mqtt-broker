@@ -1514,6 +1514,50 @@ async fn a_first_touch_after_a_failed_try_and_a_seal_numbers_above_that_try() {
     );
 }
 
+/// An earlier try that put only the top of its re-commit on this node's own copy
+/// left the top of the key and not the key: a re-commit goes onto the copy one entry
+/// after the other, from the top down, and stops where the copy refuses a write. With
+/// nothing left to read the rest from, the key is refused. Served from its top it
+/// would have lost what lay below, and nobody would have seen it go.
+#[tokio::test(start_paused = true)]
+async fn the_top_of_an_earlier_try_alone_is_not_taken_for_the_key() {
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    let epoch = rig.place(&["owner", "f2", "f3"]);
+    // Another key's touch has fenced this node's copy for the log.
+    assert_eq!(
+        rig.log.read(&rig.other_key(), 0, 10).await.unwrap().len(),
+        0
+    );
+    // Of a re-commit of three entries the copy took the third and no more.
+    let top = ReplOp::Append {
+        key: rig.key.clone(),
+        offset: 3,
+        seq: 3,
+        record: b"c".to_vec(),
+    };
+    assert!(rig.own.lock().unwrap().apply(epoch, &top));
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, epoch)],
+    });
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    assert_eq!(
+        refusals(&rig.log),
+        vec![(rig.group, RecoveryRefusal::OwnEpochUnread)]
+    );
+    // The whole of it, from above the mark, is taken.
+    for (offset, record) in [(2, "b"), (1, "a")] {
+        let lower = ReplOp::Append {
+            key: rig.key.clone(),
+            offset,
+            seq: offset,
+            record: record.as_bytes().to_vec(),
+        };
+        assert!(rig.own.lock().unwrap().apply(epoch, &lower));
+    }
+    assert_eq!(rig.records().await.unwrap(), ["a", "b", "c"]);
+}
+
 /// The chain a touch reads is the one of its own grant. After a seal, which says
 /// every key of the earlier epochs is carried, the next key's first touch reads no
 /// earlier set.

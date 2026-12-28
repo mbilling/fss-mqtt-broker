@@ -488,6 +488,19 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             let epoch = entry.log.epoch();
             let (mut own, _) = self.read_own_copy(key, group);
             own.entries.retain(|held| held.epoch == epoch);
+            // A re-commit goes onto this copy one entry after the other, from the top
+            // down, and stops at a write the copy refuses. What it left is then the top
+            // of the key and not the key, and what lay below can no longer be read. The
+            // key is refused: served from its top, it would have lost the rest unseen.
+            let lowest = own.entries.first().map(|held| held.offset);
+            if lowest.is_some_and(|lowest| lowest != own.watermark + 1) {
+                return Err(self.refuse(
+                    key,
+                    RecoveryRefusal::OwnEpochUnread,
+                    "an earlier touch of the key left only the top of its re-commit on this \
+                     node's own copy, and nothing is left to read the rest from",
+                ));
+            }
             let high = highest_tag(std::slice::from_ref(&own));
             let mark = own.watermark;
             let earlier_try = merge_replica_logs_tagged(std::slice::from_ref(&own));
