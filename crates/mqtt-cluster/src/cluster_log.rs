@@ -383,15 +383,6 @@ fn r_decode_key(bytes: &[u8]) -> (String, Offset) {
     (key, Offset::from_be_bytes(o))
 }
 
-/// The follower side of replication: a replica's stored copy plus its fence epochs.
-///
-/// [`apply`](ReplicaState::apply) is the entire follower protocol. The in-memory `logs`
-/// map and `fences` are the source of truth for reads; when opened with
-/// [`open`](ReplicaState::open) (ADR 0018 phase 3) every accepted `apply` is also
-/// **write-through fsync'd** to a `redb` database (persist-before-mutate), so the
-/// follower's committed copy survives a restart — what a clustered durable session needs
-/// to survive a *full-cluster* restart, not only a single-node failure.
-///
 /// One page of a group's keys on a copy ([`ReplicaState::group_keys_page`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeysPage {
@@ -402,6 +393,15 @@ pub struct KeysPage {
     pub next: Option<String>,
 }
 
+/// The follower side of replication: a replica's stored copy plus its fence epochs.
+///
+/// [`apply`](ReplicaState::apply) is the entire follower protocol. The in-memory `logs`
+/// map and `fences` are the source of truth for reads; when opened with
+/// [`open`](ReplicaState::open) (ADR 0018 phase 3) every accepted `apply` is also
+/// **write-through fsync'd** to a `redb` database (persist-before-mutate), so the
+/// follower's committed copy survives a restart — what a clustered durable session needs
+/// to survive a *full-cluster* restart, not only a single-node failure.
+///
 /// The fence is **per placement group** (the group derived from the op's key): an
 /// epoch is a *group's* leadership term, and terms from one shared, globally-monotonic
 /// counter mean two healthy groups always hold different epochs — fencing across
@@ -1882,6 +1882,11 @@ impl ReplicaState {
     /// could push a page of small entries plus one large message past the peer
     /// frame limit, and that page could then never be sent. Walks the log from
     /// `after`, so paging a long log costs its size once, not once per page.
+    ///
+    /// A page holds an entry whenever one remains above `after`, whatever its budget.
+    /// The catch-up sweep counts on that: it asks for a page of one byte to learn
+    /// whether a copy holds anything above an offset
+    /// ([`PeerReplicaTransport::holds_above`](crate::repl_net::PeerReplicaTransport::holds_above)).
     #[must_use]
     pub fn epoch_entries_page(
         &self,
@@ -2019,9 +2024,10 @@ pub trait ReplicaTransport: Send + Sync {
     /// afterwards; it counts on both.
     async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool;
 
-    /// Whether there is a link to `replica` now. A delivery that came back with a no
-    /// over a link that is up was refused, or not answered; one over no link was not
-    /// sent. A transport that cannot tell says yes.
+    /// Whether a link to `replica` is registered. A delivery that came back with a no
+    /// over one was refused, or not answered; one over none was not sent. A link that
+    /// has died and was not taken down yet still counts. A transport that cannot tell
+    /// says yes.
     fn linked(&self, _replica: &NodeId) -> bool {
         true
     }

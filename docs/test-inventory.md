@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 640 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 641 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -559,6 +559,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_held_sweep_goes_on_past_its_budget_and_says_so_once`
 - `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`
 - `durable_node::tests::a_member_that_does_not_say_what_it_holds_above_the_mark_holds_the_stamp`
+- `durable_node::tests::a_member_that_holds_nothing_above_does_not_answer_for_one_that_did_not_say`
 - `durable_node::tests::a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going`
 - `durable_node::tests::a_members_entries_below_this_copys_mark_hold_no_stamp_back`
 - `durable_node::tests::a_newcomer_with_a_partial_view_refuses_a_resume_it_cannot_vouch_for`

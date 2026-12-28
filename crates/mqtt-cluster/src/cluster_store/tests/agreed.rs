@@ -1820,16 +1820,17 @@ async fn a_touch_that_waited_for_another_keys_renewed_fence_counts_the_read_it_h
 
     // What the first touch waited for comes in while the old holder's fence is out.
     rig.followers["f3"].hold.send(false).unwrap();
-    for _ in 0..200 {
-        tokio::task::yield_now().await;
-    }
+    // On a paused clock a sleep ends only once no task can run any further: every
+    // touch has then seen that answer.
+    let moment = Duration::from_millis(1);
+    tokio::time::sleep(moment).await;
     assert!(!first.is_finished(), "the touch did not wait for the fence");
     rig.followers["f1"].hold.send(false).unwrap();
     assert_eq!(first.await.unwrap().unwrap(), ["a", "b"]);
     assert_eq!(third.await.unwrap().unwrap().len(), 0);
     // The key was read from the old holder once, before its second fence.
     assert_eq!(reads("f1"), 1);
-    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(started.elapsed(), moment);
 }
 
 /// A member with no link says so at once, and is asked again by the very next touch:
@@ -2157,11 +2158,16 @@ async fn a_retirement_waits_for_the_members_of_earlier_sets() {
 struct PanicsFor {
     node: NodeId,
     links: Arc<PeerReplicaTransport>,
+    /// How many deliveries to that node were tried.
+    tried: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[async_trait]
 impl ReplicaTransport for PanicsFor {
     async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+        if *replica == self.node {
+            self.tried.fetch_add(1, Ordering::SeqCst);
+        }
         assert!(*replica != self.node, "the delivery to {replica:?} fails");
         self.links.deliver(replica, epoch, op).await
     }
@@ -2177,18 +2183,21 @@ impl ReplicaTransport for PanicsFor {
 
 /// A delivery of the fence that ends without an answer counts as a no. The member is
 /// not left as one that is being asked, which nobody would ask again and every touch
-/// that needs it would wait for: the touch is refused, and the next one is too.
+/// that needs it would wait for: the touch is refused, and the next one is too. It
+/// counts as a no over no link, so the next touch asks the member again at once.
 #[tokio::test(start_paused = true)]
 async fn a_delivery_that_dies_counts_as_a_no() {
     let rig = Rig::armed();
     rig.taken_from_f1();
     rig.set_silent("f2", true);
+    let tried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let store = GroupRoutedLog::new(
         nid("owner"),
         rig.placement.clone(),
         PanicsFor {
             node: nid("f1"),
             links: rig.transport.clone(),
+            tried: tried.clone(),
         },
         StateLease {
             state: rig.state.clone(),
@@ -2205,6 +2214,11 @@ async fn a_delivery_that_dies_counts_as_a_no() {
             .expect("the touch waited for an answer that cannot come");
         assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
     }
+    assert_eq!(
+        tried.load(Ordering::SeqCst),
+        2,
+        "each touch asked the member"
+    );
 }
 
 /// What the log this one replaced still has under way gets its wait before the new

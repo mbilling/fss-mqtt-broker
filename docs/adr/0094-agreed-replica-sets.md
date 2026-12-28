@@ -459,6 +459,10 @@ group's first seal.
   holder needed one of them, it is stopped too, and nobody serves the group until the
   copies answer. The leader's hold (D3) is what keeps such a takeover from being
   proposed; the store does not rely on it.
+- A member that does not take the fence is asked again a second later, not by the
+  next touch. One that refuses because it stands behind its barrier (D5), or because
+  it is a moment behind, costs the touches that need it up to that second of refusals
+  even when it could have answered sooner. That adds to the time a takeover takes.
 - Until the stamp rules change (D4, "As built"), a member that the lease state names
   and that its own gossip leaves out of the set does not vouch, and a takeover that
   needs it is refused.

@@ -451,16 +451,30 @@ struct Coverage {
 }
 
 impl Coverage {
-    /// What holds the stamps of a round that left groups waiting for it.
-    fn hold(&self) -> ViewHold {
+    /// What holds the stamps of a round that left groups waiting for it: the view,
+    /// or the members that did not answer key discovery together with `unanswered`,
+    /// those that did not say what they hold of a key.
+    fn hold(&self, unanswered: BTreeSet<NodeId>) -> ViewHold {
         if !self.whole_roster {
             return ViewHold::RosterNotWhole {
                 unnamed: self.unnamed,
             };
         }
         let silent = self.silent_live.iter().chain(&self.silent_roster);
-        ViewHold::Silent(silent.cloned().collect())
+        ViewHold::Silent(silent.cloned().chain(unanswered).collect())
     }
+}
+
+/// What one group's discovered keys come to in a sweep ([`CatchUp::hollow_keys`]).
+struct Hollow {
+    /// The keys this node's copy is hollow for: to be healed.
+    heal: Vec<String>,
+    /// Of those, the ones the copy holds a truncation mark of and no entry, below
+    /// what a member holds.
+    below_a_member: usize,
+    /// Whether a key's verdict is out: a member that listed it did not say what it
+    /// holds above this copy's mark.
+    unsure: bool,
 }
 
 /// What one catch-up sweep left behind.
@@ -543,15 +557,18 @@ impl CatchUp {
     /// A member lists the keys it holds entries of, not how far they go, so each one
     /// that listed such a key is asked for one entry above the mark. Entries at or
     /// below the mark are what a member has not dropped yet, and hold nothing back.
-    /// A member that does not answer counts as one that holds something, and is not
-    /// asked again in this sweep (`unanswered`): its answer is out for every key.
+    /// A member that does not answer leaves the key's verdict out: the group is not
+    /// stamped, and nothing is asked of the owner for the key either, since one slow
+    /// answer would then have every such key re-committed. The member is not asked
+    /// again in this sweep (`unanswered`): its answer is out for every key, and each
+    /// wait is as long as the first.
     async fn hollow_keys(
         &self,
         keys: Option<&BTreeSet<String>>,
         responses: &BTreeMap<NodeId, Vec<String>>,
         unanswered: &mut BTreeSet<NodeId>,
-    ) -> Vec<String> {
-        let (mut hollow, marked) = {
+    ) -> Hollow {
+        let (mut heal, marked) = {
             let r = self.lock_replicas();
             let (mut hollow, mut marked) = (Vec::new(), Vec::new());
             for key in keys.into_iter().flatten() {
@@ -564,31 +581,46 @@ impl CatchUp {
             }
             (hollow, marked)
         };
+        let (mut below_a_member, mut unsure) = (0, false);
         for (key, mark) in marked {
             let listed = (responses.iter())
                 .filter(|(_, keys)| keys.binary_search(&key).is_ok())
                 .map(|(peer, _)| peer);
-            let mut above = false;
+            // Whether a member holds an entry above the mark; `None` while one that
+            // listed the key has not said and none has said yes.
+            let mut above = Some(false);
             for peer in listed {
                 let answer = if unanswered.contains(peer) {
                     None
                 } else {
                     self.transport.holds_above(peer, &key, mark).await
                 };
-                if answer.is_none() {
-                    unanswered.insert(peer.clone());
-                }
-                // No answer counts as an entry above the mark.
-                if answer.unwrap_or(true) {
-                    above = true;
-                    break;
+                match answer {
+                    Some(true) => {
+                        above = Some(true);
+                        break;
+                    }
+                    Some(false) => {}
+                    None => {
+                        unanswered.insert(peer.clone());
+                        above = None;
+                    }
                 }
             }
-            if above {
-                hollow.push(key);
+            match above {
+                Some(true) => {
+                    below_a_member += 1;
+                    heal.push(key);
+                }
+                Some(false) => {}
+                None => unsure = true,
             }
         }
-        hollow
+        Hollow {
+            heal,
+            below_a_member,
+            unsure,
+        }
     }
 
     /// What a full catch-up may conclude from one round of key discovery; see
@@ -622,6 +654,20 @@ impl CatchUp {
         }
     }
 
+    /// Ask the group's owner to re-commit `keys`, which this node's copy is hollow
+    /// for; when this node is the owner, do it here.
+    async fn heal(&self, owner: &NodeId, keys: Vec<String>) {
+        for key in keys {
+            if *owner == self.node {
+                // We own the group: recover + re-commit locally (the same
+                // path an inbound ReplicaCatchUp drives).
+                self.source.catch_up_key(&key).await;
+            } else {
+                self.transport.request_catch_up(owner, &key);
+            }
+        }
+    }
+
     /// One sweep over every group this node replicates, driving each toward its
     /// durable **caught-up stamp** (the watermark recovery reads trust):
     ///
@@ -647,8 +693,10 @@ impl CatchUp {
         // Of those, the ones that wait for the view or for an answer.
         let mut held = 0;
         let mut stamps: Vec<(GroupId, Vec<NodeId>)> = Vec::new();
-        // The members that did not say what they hold above a mark in this sweep.
+        // The members that did not say what they hold above a mark in this sweep, and
+        // the keys this copy holds only a mark of, below a member's entries.
         let mut unanswered = BTreeSet::new();
+        let mut marks_below = 0;
         for group in 0..NUM_GROUPS {
             let (set, owner) = {
                 let p = placement
@@ -694,26 +742,32 @@ impl CatchUp {
                 held += 1;
                 continue;
             }
-            // Heal every hollow key of the group; stamp only when none is left.
-            let hollow_keys = self
+            // Heal every hollow key of the group; stamp only when none is left and
+            // no key's verdict is out.
+            let hollow = self
                 .hollow_keys(group_keys.get(&group), &responses, &mut unanswered)
                 .await;
-            if hollow_keys.is_empty() {
+            if hollow.heal.is_empty() && !hollow.unsure {
                 stamps.push((group, set));
                 continue;
             }
             pending += 1;
-            for key in hollow_keys {
-                if owner == self.node {
-                    // We own the group: recover + re-commit locally (the same
-                    // path an inbound ReplicaCatchUp drives).
-                    self.source.catch_up_key(&key).await;
-                } else {
-                    self.transport.request_catch_up(&owner, &key);
-                }
+            marks_below += hollow.below_a_member;
+            if hollow.heal.is_empty() {
+                // Nothing to heal: the group waits for a member's answer.
+                held += 1;
             }
+            self.heal(&owner, hollow.heal).await;
         }
-        let waits_for = (held > 0).then(|| coverage.hold());
+        if marks_below > 0 {
+            debug!(
+                keys = marks_below,
+                "catch-up sweep: this node's copy holds a truncation mark and no entry for \
+                 keys of which a member holds entries above the mark; their groups stay \
+                 unstamped until the owner's re-commit brings them"
+            );
+        }
+        let waits_for = (held > 0).then(|| coverage.hold(unanswered));
         if let Some(waits_for) = &waits_for {
             debug!(
                 held,
@@ -757,7 +811,8 @@ enum ViewHold {
     /// The committed roster has not been pushed, does not name this node, or
     /// counts `unnamed` members this process has never observed.
     RosterNotWhole { unnamed: usize },
-    /// These members did not answer key discovery, for want of a link or in time.
+    /// These members did not answer key discovery, or did not say what they hold of
+    /// a key above this copy's truncation mark, for want of a link or in time.
     Silent(BTreeSet<NodeId>),
 }
 
@@ -2767,6 +2822,18 @@ mod tests {
 
     impl MarkOnly {
         fn start(held: u64, mate_mark: u64, own_mark: u64, answers_reads: bool) -> Self {
+            Self::start_with(held, mate_mark, own_mark, answers_reads, false)
+        }
+
+        /// As [`start`](Self::start); with `third`, a third member "also" that holds
+        /// what the mate holds, lists it, and never says what it holds of a key.
+        fn start_with(
+            held: u64,
+            mate_mark: u64,
+            own_mark: u64,
+            answers_reads: bool,
+            third: bool,
+        ) -> Self {
             use crate::cluster_log::{ReplOp, ReplicaState};
             use crate::peer::PeerMessage;
             use crate::repl_net::PeerReplicaTransport;
@@ -2776,9 +2843,15 @@ mod tests {
             use tokio::sync::mpsc;
 
             let (back, mate) = (NodeId("back".into()), NodeId("mate".into()));
-            let mut p = Placement::new(back.clone(), 2);
+            let also = NodeId("also".into());
+            let mut p = Placement::new(back.clone(), if third { 3 } else { 2 });
             p.observe(&mate, MemberState::Alive, "mate:7000", None);
-            p.set_durable_roster([&back, &mate].into_iter().cloned().collect(), 0);
+            let mut roster: BTreeSet<NodeId> = [&back, &mate].into_iter().cloned().collect();
+            if third {
+                p.observe(&also, MemberState::Alive, "also:7000", None);
+                roster.insert(also.clone());
+            }
+            p.set_durable_roster(roster, 0);
             let placement = Arc::new(RwLock::new(p));
             let keys = ["q/read-in-part".to_string(), "q/another".to_string()];
             let mate_state = Arc::new(Mutex::new(ReplicaState::new()));
@@ -2815,6 +2888,12 @@ mod tests {
                 served_rx,
                 placement.clone(),
             );
+            if third {
+                // It answers key discovery with what the mate holds, and nothing else.
+                let (tx, rx) = mpsc::unbounded_channel();
+                transport.register(also, tx);
+                answer_keys(transport.clone(), mate_state.clone(), rx);
+            }
             let asked = Arc::new(Mutex::new(Vec::new()));
             let (frames, links) = (asked.clone(), transport.clone());
             tokio::spawn(async move {
@@ -2934,16 +3013,45 @@ mod tests {
     }
 
     /// A member that listed the key and does not say what it holds above the mark
-    /// counts as one that holds something: the copy is not stamped on a guess. It is
+    /// leaves the key's verdict out: the copy is not stamped on a guess, and the owner
+    /// is not asked to re-commit on one either. The sweep waits for the member, as it
+    /// waits for one that does not answer key discovery, and says which. The member is
     /// asked about one key and no more in that sweep, since its answer is out for
     /// every key and each wait is as long as the first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_member_that_does_not_say_what_it_holds_above_the_mark_holds_the_stamp() {
         let t = MarkOnly::start(3, 0, 3, false);
-        assert!(t.sweep.sweep(&t.placement).await.pending > 0);
+        let swept = t.sweep.sweep(&t.placement).await;
+        let groups: BTreeSet<_> = t
+            .keys
+            .iter()
+            .map(|key| crate::placement::group_of_key(key))
+            .collect();
+        assert_eq!((swept.pending, swept.held), (groups.len(), groups.len()));
+        let mate = [NodeId("mate".into())].into_iter().collect();
+        assert_eq!(swept.waits_for, Some(super::ViewHold::Silent(mate)));
         assert_eq!(t.stamped(), [false; 2]);
         assert_eq!(t.asked("read").iter().sum::<usize>(), 1);
-        assert_eq!(t.asked("catch up"), [1, 1]);
+        assert_eq!(t.asked("catch up"), [0, 0]);
+    }
+
+    /// One member's "nothing above the mark" does not end another's silence: the
+    /// member that has not said may be the one that holds the entries. Here the member
+    /// asked first does not say, and the one asked after it holds nothing above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_that_holds_nothing_above_does_not_answer_for_one_that_did_not_say() {
+        let t = MarkOnly::start_with(3, 0, 3, true, true);
+        let swept = t.sweep.sweep(&t.placement).await;
+        assert!(
+            swept.pending > 0 && swept.held == swept.pending,
+            "{swept:?}"
+        );
+        let also = [NodeId("also".into())].into_iter().collect();
+        assert_eq!(swept.waits_for, Some(super::ViewHold::Silent(also)));
+        assert_eq!(t.stamped(), [false; 2]);
+        // The mate was asked, about each key, and said it holds nothing above.
+        assert_eq!(t.asked("read"), [1, 1]);
+        assert_eq!(t.asked("catch up"), [0, 0]);
     }
 
     fn basis(members: &[u64], replicas: u8, named: &[&str], unnamed: usize) -> super::SweepBasis {

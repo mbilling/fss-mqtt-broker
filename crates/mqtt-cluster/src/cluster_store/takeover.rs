@@ -278,6 +278,14 @@ impl Reading<'_> {
     /// vouched: one that took the fence, or one whose answer is `pending`. A member
     /// that was read and vouches counts as well while its answer is `pending`:
     /// another key's touch found it without a read and is fencing it again.
+    ///
+    /// The read such a touch holds is from before the renewed fence, and stands. The
+    /// member took the first fence before it was read, and a copy has a fence on disk
+    /// before it answers for it, so a restart with its store does not lower it. A
+    /// member back without its store takes no write before its fences are filled from
+    /// a lease state that is current (ADR 0094 D5), and that state names this epoch:
+    /// it was committed before the first fence was sent. So no write of an earlier
+    /// epoch reaches the member between the read and the second fence.
     fn readable_with(&self, fenced: &BTreeSet<NodeId>, pending: &BTreeSet<NodeId>) -> bool {
         let may_count = |entry: &ReadEntry, node: &NodeId| {
             if node == self.local {
