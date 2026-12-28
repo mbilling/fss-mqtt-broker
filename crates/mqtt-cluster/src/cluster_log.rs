@@ -2189,6 +2189,15 @@ pub trait ReplicaTransport: Send + Sync {
         None
     }
 
+    /// Whether [`read_vouched`](Self::read_vouched) can be asked of `replica` over its
+    /// link as it stands: no when a link to it is up at a protocol version that does
+    /// not know the frames. A reader then leaves the replica alone, its fence too: a
+    /// copy it can never read never counts. A replica with no link is not ruled out
+    /// by this, and a transport that cannot tell says yes.
+    fn reads_facts(&self, _replica: &NodeId) -> bool {
+        true
+    }
+
     /// Read `replica`'s stored log for `key` (with its truncation low-water), for a new
     /// owner to rebuild the committed log on takeover (workstream F). Returns `None` if
     /// the replica is unreachable. The default supports no recovery-reads (single-node
@@ -2221,6 +2230,10 @@ impl<T: ReplicaTransport + ?Sized> ReplicaTransport for std::sync::Arc<T> {
 
     async fn read_vouched(&self, replica: &NodeId, key: &str) -> Option<VouchedRead> {
         (**self).read_vouched(replica, key).await
+    }
+
+    fn reads_facts(&self, replica: &NodeId) -> bool {
+        (**self).reads_facts(replica)
     }
 
     async fn read_replica(&self, replica: &NodeId, key: &str) -> Option<ReplicaRead> {

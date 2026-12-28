@@ -62,6 +62,16 @@ pub(super) struct ReadEntry {
 /// its own copy before it sends anything at its epoch, so a copy that was not yet
 /// fenced there shows that no earlier life of this holder sent anything either.
 pub(super) fn required(agreed: &AgreedGrant, epoch: Epoch, own_before: Epoch) -> Vec<ReadEntry> {
+    // The entry from before the arming is the oldest of its chain, and the link
+    // after it, or this log, is at the epoch the arming minted: an arming puts that
+    // one entry on a chain and mints, a set change appends the epoch it replaces, and
+    // a seal cuts from the old end. `below` for that entry rests on it. Further up a
+    // chain the next epoch would be a later one, and a copy filled after the arming
+    // would vouch for the time before it.
+    debug_assert!(
+        (agreed.chain.iter().skip(1)).all(|link| link.counted == Counted::Agreed),
+        "an entry from before the arming that is not the oldest of its chain"
+    );
     // The epoch after a chain link: the next link's, or this log's after the last.
     let next = |i: usize| agreed.chain.get(i + 1).map_or(epoch, |link| link.epoch);
     let mut entries: Vec<ReadEntry> = (agreed.chain.iter().enumerate())
@@ -531,6 +541,25 @@ mod tests {
             Some(vec!["n1".into(), "n2".into()])
         );
         assert_eq!(pick(&own, 0, &[0, 1, 2], &[0, 1]), Some(vec!["n0".into()]));
+    }
+
+    /// The entry from before the arming is the oldest of its chain. One further up
+    /// is no chain a lease state builds, and is not read as if it were: the bound a
+    /// copy's start is held to would then be a later epoch than the arming's.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "not the oldest of its chain")]
+    fn an_entry_from_before_the_arming_further_up_a_chain_is_not_read() {
+        let link = |epoch, counted| ChainSet {
+            epoch,
+            set: vec![Some(node(0))],
+            counted,
+        };
+        let agreed = AgreedGrant {
+            set: vec![node(0)],
+            chain: vec![link(3, Counted::Agreed), link(7, Counted::Legacy)],
+        };
+        let _ = required(&agreed, 9, 0);
     }
 
     /// What has to be read is the chain, and the own epoch only when the own copy

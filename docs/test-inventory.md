@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 699 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 702 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -440,6 +440,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::agreed::tests::a_member_without_a_name_never_counts`
 - `cluster_store::agreed::tests::an_agreed_entry_is_not_read_from_more_than_it_takes`
 - `cluster_store::agreed::tests::an_agreed_entry_is_read_from_its_holder_or_enough_of_the_others`
+- `cluster_store::agreed::tests::an_entry_from_before_the_arming_further_up_a_chain_is_not_read`
 - `cluster_store::agreed::tests::the_entry_from_before_the_arming_is_read_from_a_majority_that_vouches_or_from_all_with_one`
 - `cluster_store::agreed::tests::the_own_epoch_is_read_from_the_own_copy_or_every_other_member`
 - `cluster_store::agreed::tests::the_own_epoch_is_read_only_when_the_own_fence_was_already_there`
@@ -486,6 +487,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_member_that_is_no_longer_fenced_has_not_answered_for_the_entry_from_before`
 - `cluster_store::tests::agreed::a_member_that_is_not_needed_is_not_waited_for`
 - `cluster_store::tests::agreed::a_member_that_refuses_the_fence_at_once_is_asked_once_a_moment`
+- `cluster_store::tests::agreed::a_member_whose_link_came_back_without_the_facts_is_not_fenced_again`
 - `cluster_store::tests::agreed::a_member_whose_start_lies_between_two_entries_counts_for_the_later_one`
 - `cluster_store::tests::agreed::a_member_with_no_link_is_asked_again_at_once`
 - `cluster_store::tests::agreed::a_read_from_a_member_that_is_no_longer_fenced_does_not_count`
@@ -832,6 +834,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `raft_mesh::tests::a_prev_log_id_newer_than_the_applied_entry_at_or_below_its_index_contradicts`
 - `raft_mesh::tests::the_raft_rpcs_keep_the_1_3_wire`
 - `raft_mesh::tests::two_nodes_elect_and_replicate_over_the_wire`
+- `repl_net::tests::a_link_below_17_cannot_be_asked_for_the_facts`
 - `repl_net::tests::a_link_below_17_is_never_sent_a_vouched_read`
 - `repl_net::tests::a_log_larger_than_a_frame_is_read_in_pages`
 - `repl_net::tests::a_paged_read_that_stops_short_fails_whole`

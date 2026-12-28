@@ -538,6 +538,15 @@ impl ReplicaTransport for PeerReplicaTransport {
         self.lock().followers.contains_key(replica)
     }
 
+    /// No for a replica whose link is up below the version that carries the read
+    /// with facts ([`read_vouched_page`](Self::read_vouched_page) sends it nothing).
+    fn reads_facts(&self, replica: &NodeId) -> bool {
+        let inner = self.lock();
+        let below =
+            (inner.protos.get(replica)).is_none_or(|proto| *proto < crate::peer::PROTO_AGREED_SETS);
+        !(inner.followers.contains_key(replica) && below)
+    }
+
     /// A read with the copy's facts, assembled from pages as a paged recovery read
     /// is ([`read_replica_paged`](Self::read_replica_paged)): all or nothing. What
     /// the pages say of the copy is taken at its least: filled and gap-free only if
@@ -1230,6 +1239,28 @@ mod tests {
             );
             assert!(rx.try_recv().is_err(), "{proto:?}: a frame went out");
         }
+    }
+
+    /// Whether a read with facts can be asked of a replica goes by its link as it
+    /// stands: no for a link below 17, also one registered without a version; yes for
+    /// one at 17; and a replica with no link is not ruled out, before or after one.
+    #[tokio::test]
+    async fn a_link_below_17_cannot_be_asked_for_the_facts() {
+        let transport = PeerReplicaTransport::with_timeout(Duration::from_secs(1));
+        let b = n("b");
+        assert!(transport.reads_facts(&b), "no link yet");
+        let below = crate::peer::PROTO_AGREED_SETS - 1;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, below);
+        assert!(!transport.reads_facts(&b), "a link at {below}");
+        let (tx, _rx_at) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        assert!(transport.reads_facts(&b), "a link at 17");
+        let (tx, _rx_plain) = mpsc::unbounded_channel();
+        transport.register(b.clone(), tx);
+        assert!(!transport.reads_facts(&b), "a link without a version");
+        transport.fail_node(&b);
+        assert!(transport.reads_facts(&b), "the link is gone");
     }
 
     /// The link's version is looked at for every page, with the sender it is sent

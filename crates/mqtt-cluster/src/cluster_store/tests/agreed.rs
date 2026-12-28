@@ -1170,7 +1170,8 @@ async fn two_members_with_a_hole_each_read_an_agreed_entry_whole() {
 }
 
 /// A member whose link does not carry the read with a copy's facts gives no read, and
-/// does not count. It is sent the fence, which every link carries, and no read.
+/// does not count. It is sent nothing, the fence neither: a fence there would stop
+/// the old holder on a copy this node can never read, at every touch.
 #[tokio::test(start_paused = true)]
 async fn a_member_on_a_link_without_the_facts_does_not_count() {
     let rig = Rig::armed();
@@ -1189,15 +1190,53 @@ async fn a_member_on_a_link_without_the_facts_does_not_count() {
             rx,
         ));
     }
-    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
-    for old in ["f1", "f2"] {
-        assert_eq!(rig.sent(old), [rig.fence_frame(epoch)], "{old}");
+    for _ in 0..3 {
+        assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
     }
-    // On a link that carries it, the old holder is read.
+    for old in ["f1", "f2"] {
+        assert_eq!(rig.sent(old), Vec::<String>::new(), "{old}");
+    }
+    // On a link that carries it, the old holder is fenced and read at the next touch.
     rig.unlink("f1");
     rig.relink("f1");
-    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    assert_eq!(
+        rig.sent("f1")[..2],
+        [rig.fence_frame(epoch), facts_read(&rig.key)]
+    );
+    assert_eq!(rig.sent("f2"), Vec::<String>::new());
+}
+
+/// A member that took the fence over a link that carried the read, and whose link
+/// came back at a version that does not, is not fenced again: it gives no read, and
+/// from then on it is sent nothing.
+#[tokio::test(start_paused = true)]
+async fn a_member_whose_link_came_back_without_the_facts_is_not_fenced_again() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    // The old holder does not vouch: the first touch fences both and reads both.
+    rig.set_hollow("f1");
+    rig.set_hollow("f2");
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    let before = rig.sent("f1");
+    assert_eq!(before, [rig.fence_frame(epoch), facts_read(&rig.key)]);
+    // Its link comes back at the version from before.
+    rig.unlink("f1");
+    let (tx, rx) = mpsc::unbounded_channel();
+    link_to(&rig.transport, "f1", tx, false);
+    let known = &rig.followers["f1"];
+    let parts = (known.copy.clone(), known.frames.clone(), known.ways.clone());
+    tokio::spawn(follow(
+        rig.transport.clone(),
+        parts,
+        known.hold.subscribe(),
+        rx,
+    ));
+    for _ in 0..3 {
+        let refused = rig.log.read(&rig.other_key(), 0, 10).await;
+        assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+    }
+    assert_eq!(rig.sent("f1"), before, "the member was sent something more");
 }
 
 /// The old holder answers the fence first and does not vouch. That is no reason to
@@ -3020,6 +3059,10 @@ impl ReplicaTransport for PanicsFor {
 
     fn linked(&self, replica: &NodeId) -> bool {
         self.links.linked(replica)
+    }
+
+    fn reads_facts(&self, replica: &NodeId) -> bool {
+        self.links.reads_facts(replica)
     }
 }
 

@@ -294,7 +294,9 @@ For the entry from before the arming that holds for a store lost after the armin
 One lost and stamped again before it still vouches, as under today's rule, until the
 group's first seal ("What it does not fix"); and its stamp is still laid, shrunk and
 cleared by the sweep, which goes by gossip until T8 turns it to the agreed sets. A member on a
-link below 17 gives no such read and does not count. The read frames from before are
+link below 17 gives no such read and does not count, and is sent nothing, its fence
+neither: fenced, its old holder would be stopped there for a copy this node cannot
+read. The read frames from before are
 answered as before, also by an armed node, for a reader that is not armed trusts their
 verdict by the rules from before. A touch waits for a member only as long as its answer can
 change the outcome, the keys of a group wait together, and a member whose link is up

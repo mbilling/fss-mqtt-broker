@@ -180,6 +180,12 @@ impl Drop for Asking {
 impl Round {
     /// Send `fence` to every one of `targets` that has not taken it, is not being
     /// asked, and was not left alone a moment ago.
+    ///
+    /// A target whose link cannot carry the read with a copy's facts is sent nothing.
+    /// It would take the fence and give no read, at every touch that needs it: its
+    /// old holder is stopped there, its fence raised, and this node no nearer to
+    /// reading it. It is asked again by the first touch after its link carries the
+    /// read.
     fn ask<T: ReplicaTransport + Clone + 'static>(
         &self,
         transport: &T,
@@ -204,7 +210,9 @@ impl Round {
             .slow
             .retain(|_, since| now.duration_since(*since) < FENCE_RETRY);
         for node in targets {
-            let skip = answers.fenced.contains(node) || answers.slow.contains_key(node);
+            let skip = answers.fenced.contains(node)
+                || answers.slow.contains_key(node)
+                || !transport.reads_facts(node);
             if skip || !answers.out.insert(node.clone()) {
                 continue;
             }
