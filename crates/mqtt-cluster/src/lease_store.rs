@@ -1385,6 +1385,19 @@ mod tests {
         );
         store.blocking_append(entries.clone()).await?;
 
+        // What the store measures an entry by is the size the entry is sent at. The
+        // measure is from a part of postcard that its version promise does not cover.
+        let small = Entry {
+            log_id: log_id(3, 1, 301),
+            payload: EntryPayload::Blank,
+        };
+        for entry in [&entries[0], &small] {
+            assert_eq!(
+                postcard::experimental::serialized_size(entry).unwrap(),
+                postcard::to_allocvec(entry).unwrap().len()
+            );
+        }
+
         let mut next = 1;
         let mut read = Vec::new();
         while next <= 300 {
