@@ -1,7 +1,8 @@
 //! What a node's copy of a group may take, keep and vouch for under agreed replica
 //! sets (ADR 0094 D4 and D5): the rules, as functions of what the node's own lease
-//! state says ([`Naming`]) and of what the copy is ([`CopyFacts`]). No lock, no I/O,
-//! and no caller yet.
+//! state says ([`Naming`]) and of what the copy is ([`CopyFacts`]). No lock, no I/O.
+//! The two rules of what a copy vouches for are what a takeover counts copies by
+//! (`cluster_store/takeover.rs`); [`judge`] and [`unwanted`] have no caller yet.
 //!
 //! A copy has custody of a group at the epochs whose sets name its node. Between two
 //! such epochs the node may have been named nowhere, and what became of the group

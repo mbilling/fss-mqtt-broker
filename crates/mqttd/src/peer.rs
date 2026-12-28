@@ -1740,8 +1740,6 @@ fn peer_credit(
     Ok(permit)
 }
 
-/// Translate an inbound peer message into a hub command.
-// One arm per wire variant — a flat dispatch table, not a refactor smell.
 /// The frames of the durable plane (ADR 0006/0007): consensus RPCs and the session
 /// log's replication. One list for the two places below that route them: the one that
 /// hands a frame to the plane directly and the one that sends it through the hub. The
@@ -1766,6 +1764,8 @@ macro_rules! durable_plane_frame {
     };
 }
 
+/// Translate an inbound peer message into a hub command.
+// One arm per wire variant — a flat dispatch table, not a refactor smell.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)] // the link's handles, as `pump` holds them
 fn forward_inbound(

@@ -59,8 +59,9 @@ use super::{
     RecoveryRefusal, REPLACED_LOG_SETTLES,
 };
 use crate::cluster_log::{
-    merge_replica_logs_tagged, EpochEntry, ReplOp, ReplicaRead, ReplicaTransport,
+    merge_replica_logs_tagged, CopyFacts, EpochEntry, ReplOp, ReplicaRead, ReplicaTransport,
 };
+use crate::custody;
 use crate::lease::Epoch;
 use crate::lease_raft::GroupId;
 use crate::NodeId;
@@ -246,32 +247,41 @@ struct Reading<'a> {
     /// The present set, which says whom to prefer among the members that count.
     present: &'a [NodeId],
     required: &'a [ReadEntry],
-    /// Whether this node's own copy carries a caught-up stamp for the group.
-    stamped: bool,
-    /// Whether this node's own copy of the key is gap-free.
-    own_whole: bool,
     /// The copies read, this node's own among them.
     reads: BTreeMap<NodeId, ReplicaRead>,
+    /// What each copy read is ([`CopyFacts`]), as it said with its read.
+    facts: BTreeMap<NodeId, CopyFacts>,
     /// The fenced members that gave no read in this touch. It reads a member once,
     /// also when another key's touch has the member fenced again meanwhile.
     silent: BTreeSet<NodeId>,
 }
 
 impl Reading<'_> {
-    /// This node's own copy vouches when it is stamped caught up for the group. For
-    /// the entry from before the arming its copy is one vote among the others, so it
-    /// has to be gap-free too, as today's rule asks.
-    fn own_counts(&self, entry: &ReadEntry) -> bool {
-        self.stamped && (entry.kind != Kind::Legacy || self.own_whole)
+    /// Whether the copy of `node`, as read, vouches for `entry`: one rule for this
+    /// node's own copy and for a member's, by what the copy is.
+    ///
+    /// For an agreed entry, and for the holder's own epoch, the store is filled and
+    /// the copy stands from before the entry's epoch: it took what that epoch sent
+    /// it. A hole in the key does not count against it there; what an epoch
+    /// acknowledged lies on its witnesses between them. For the entry from before
+    /// the arming, whose copies were only counted: a caught-up stamp that covers the
+    /// entry's set, a copy that stands from before the first agreed epoch, and the
+    /// key gap-free, as today's rule asks.
+    fn vouches(&self, entry: &ReadEntry, node: &NodeId) -> bool {
+        let (Some(read), Some(facts)) = (self.reads.get(node), self.facts.get(node)) else {
+            return false;
+        };
+        match entry.kind {
+            Kind::Agreed | Kind::Own => custody::vouches_for(facts, entry.below),
+            Kind::Legacy => custody::vouches_legacy(facts, &entry.set, entry.below, read.complete),
+        }
     }
 
-    /// Whether `node` counts for `entry`: it took the fence, was read after it, and
-    /// vouches for its copy.
+    /// Whether `node` counts for `entry`: it is this node, whose copy was fenced when
+    /// the round began, or it took the fence and was read after it; and its copy
+    /// vouches.
     fn counts(&self, entry: &ReadEntry, fenced: &BTreeSet<NodeId>, node: &NodeId) -> bool {
-        if node == self.local {
-            return self.own_counts(entry);
-        }
-        fenced.contains(node) && self.reads.get(node).is_some_and(|read| read.complete)
+        (node == self.local || fenced.contains(node)) && self.vouches(entry, node)
     }
 
     /// Whether every entry could be read if each member that has not been read yet
@@ -289,9 +299,9 @@ impl Reading<'_> {
     fn readable_with(&self, fenced: &BTreeSet<NodeId>, pending: &BTreeSet<NodeId>) -> bool {
         let may_count = |entry: &ReadEntry, node: &NodeId| {
             if node == self.local {
-                self.own_counts(entry)
-            } else if let Some(read) = self.reads.get(node) {
-                read.complete && (fenced.contains(node) || pending.contains(node))
+                self.vouches(entry, node)
+            } else if self.reads.contains_key(node) {
+                self.vouches(entry, node) && (fenced.contains(node) || pending.contains(node))
             } else {
                 !self.silent.contains(node) && (fenced.contains(node) || pending.contains(node))
             }
@@ -418,7 +428,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                     (self.transport.clone(), key.to_string(), node.clone());
                 out.spawn(async move {
                     let sent = Instant::now();
-                    let read = transport.read_replica(&node, &key).await;
+                    // With what the copy is. A member whose link does not carry
+                    // that gives no read, and does not count.
+                    let read = transport.read_vouched(&node, &key).await;
                     (node, read, sent.elapsed())
                 });
             }
@@ -427,8 +439,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // and it took every write of this epoch before any other copy did.
             while let Some(done) = out.join_next().await {
                 match done {
-                    Ok((node, Some(read), _)) => {
-                        reading.reads.insert(node, read);
+                    Ok((node, Some(vouched), _)) => {
+                        reading.facts.insert(node.clone(), vouched.facts);
+                        reading.reads.insert(node, vouched.read);
                     }
                     Ok((node, None, after)) => {
                         round.members.gave_no_read(&node, after);
@@ -511,14 +524,13 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
 
         // This node's own copy. It was fenced in `begin_round`, so it is read after
         // its fence like any other.
-        let (own, stamped) = self.read_own_copy(key, group);
+        let (own, facts) = self.read_own_copy(key, group);
         let mut reading = Reading {
             local: &self.local,
             present: &agreed.set,
             required: &required,
-            stamped,
-            own_whole: own.complete,
             reads: BTreeMap::from([(self.local.clone(), own)]),
+            facts: BTreeMap::from([(self.local.clone(), facts)]),
             silent: BTreeSet::new(),
         };
         // With this node's own copy a witness of every entry, no member is asked.
@@ -548,17 +560,16 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         }
     }
 
-    /// This node's own copy of `key` as a read, and whether the copy carries a
-    /// caught-up stamp for the group: whether it vouches.
-    fn read_own_copy(&self, key: &str, group: GroupId) -> (ReplicaRead, bool) {
+    /// This node's own copy of `key` as a read, and what the copy of its group is,
+    /// both under one lock: what a member gives with a read that carries its facts.
+    fn read_own_copy(&self, key: &str, group: GroupId) -> (ReplicaRead, CopyFacts) {
         let copy = lock_or_recover(&self.local_replicas);
         let read = ReplicaRead {
             watermark: copy.watermark(key),
             complete: copy.complete(key),
             entries: copy.epoch_entries(key),
         };
-        let stamped = copy.caught_up_set(group).is_some_and(|set| !set.is_empty());
-        (read, stamped)
+        (read, copy.facts(group))
     }
 }
 

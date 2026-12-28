@@ -56,7 +56,7 @@ struct Follower {
 /// The ways a follower can be told to behave.
 #[derive(Default)]
 struct Ways {
-    /// It answers reads as a copy that does not vouch.
+    /// It answers reads as a copy that does not vouch: one whose store is not filled.
     hollow: AtomicBool,
     /// It takes frames off the link and does nothing with them.
     silent: AtomicBool,
@@ -90,8 +90,12 @@ struct Setup {
     state: LeaseMap,
     agreed_sets: bool,
     floor: usize,
-    /// Whether the owner's own copy carries a caught-up stamp.
+    /// Whether the owner's own copy carries a caught-up stamp, for the set gossip
+    /// gives. Only the entry from before the arming asks for one.
     stamped: bool,
+    /// The epoch the owner's own copy stands from: 0, from the beginning; [`LOST`],
+    /// a copy that vouches for nothing a test mints.
+    own_start: Epoch,
     /// Whether the owner's own copy has its fences from the lease state (ADR 0094
     /// D5): a node's store has, once it is open.
     filled: bool,
@@ -117,6 +121,7 @@ impl Setup {
             agreed_sets: true,
             floor: 1,
             stamped: true,
+            own_start: 0,
             filled: true,
             // Short: such a member is given up soon, and asked again by the next touch.
             gives_up: Duration::from_millis(200),
@@ -160,7 +165,10 @@ async fn follow(
     while let Some(frame) = rx.recv().await {
         let line = match &frame {
             PeerMessage::Replicate { epoch, op, .. } => format!("{epoch} {op:?}"),
-            PeerMessage::ReplicaRead { key, .. } => format!("read {key}"),
+            PeerMessage::ReplicaRead { key, .. } | PeerMessage::ReplicaReadFrom { key, .. } => {
+                format!("read {key}")
+            }
+            PeerMessage::ReplicaReadVouched { key, .. } => facts_read(key),
             _ => "other".to_owned(),
         };
         frames.lock().unwrap().push(line);
@@ -190,10 +198,57 @@ async fn follow(
                 };
                 transport.complete_read(req_id, watermark, complete, entries);
             }
+            // The read from before agreed sets on a link that pages reads: what a
+            // store that is no longer armed asks, with the verdict it trusts.
+            PeerMessage::ReplicaReadFrom {
+                req_id, key, after, ..
+            } => {
+                let page = vouched_page(&copy.lock().unwrap(), &key, after);
+                let complete = page.gap_free && !ways.hollow.load(Ordering::SeqCst);
+                transport.complete_read_chunk(
+                    req_id,
+                    page.watermark,
+                    complete,
+                    page.entries,
+                    false,
+                );
+            }
+            PeerMessage::ReplicaReadVouched {
+                req_id, key, after, ..
+            } => {
+                let mut page = vouched_page(&copy.lock().unwrap(), &key, after);
+                page.filled &= !ways.hollow.load(Ordering::SeqCst);
+                transport.complete_read_vouched(req_id, page);
+            }
             _ => {}
         }
     }
 }
+
+/// How a follower's trace names the read that carries its copy's facts: the one an
+/// armed log sends, and only over a link at the version that knows it.
+fn facts_read(key: &str) -> String {
+    format!("read with facts {key}")
+}
+
+/// Register the link to `follower`: at the protocol version that carries the read
+/// with a copy's facts when the cluster is `armed`, and as it always was when not.
+fn link_to(
+    transport: &PeerReplicaTransport,
+    follower: &str,
+    tx: mpsc::UnboundedSender<PeerMessage>,
+    armed: bool,
+) {
+    if armed {
+        transport.register_with_proto(nid(follower), tx, crate::peer::PROTO_AGREED_SETS);
+    } else {
+        transport.register(nid(follower), tx);
+    }
+}
+
+/// The start of a copy that does not vouch: above every epoch a test mints. As a
+/// store that lost its rows and was filled again later.
+const LOST: Epoch = 99;
 
 impl Rig {
     fn start(setup: Setup) -> Self {
@@ -209,12 +264,17 @@ impl Rig {
         let (group, client) = owned_group_and_client(&p);
         let key = format!("q/{}", client.0);
         let transport = Arc::new(PeerReplicaTransport::with_timeout(setup.gives_up));
+        // The links of an armed cluster carry the read that says what a copy is; a
+        // cluster that is not armed has the links it had.
+        let armed = setup.state.is_armed();
         let mut followers = BTreeMap::new();
         for name in FOLLOWERS {
             let copy = Arc::new(Mutex::new(ReplicaState::new()));
             stamp_current(&copy, &p);
+            // A node's store is filled once it is open, and stands from then.
+            assert!(copy.lock().unwrap().fill_fences(|_| 0));
             let (tx, rx) = mpsc::unbounded_channel();
-            transport.register(nid(name), tx);
+            link_to(&transport, name, tx, armed);
             let (hold, gate) = watch::channel(false);
             let follower = Follower {
                 copy,
@@ -235,7 +295,13 @@ impl Rig {
             stamp_current(&own, &p);
         }
         if setup.filled {
-            assert!(own.lock().unwrap().fill_fences(|_| 0));
+            let mut own = own.lock().unwrap();
+            assert!(own.fill_fences(|_| 0) && own.start_from(setup.own_start));
+        } else {
+            assert_eq!(
+                setup.own_start, 0,
+                "a store that is not filled has no start"
+            );
         }
         let (own_hold, mut own_gate) = watch::channel(false);
         let own_refuses = Arc::new(AtomicBool::new(false));
@@ -351,6 +417,30 @@ impl Rig {
         self.followers[follower].frames.lock().unwrap().clone()
     }
 
+    /// The store of `node` (a follower, or the owner) is gone. The one in its place
+    /// holds nothing, and got its fences when every lease stood at `epoch`: its
+    /// copies stand from there.
+    fn lost(&self, node: &str, epoch: Epoch) {
+        let copy = match node {
+            "owner" => &self.own,
+            follower => &self.followers[follower].copy,
+        };
+        let mut fresh = ReplicaState::new();
+        assert!(fresh.fill_fences(|_| epoch));
+        *copy.lock().unwrap() = fresh;
+    }
+
+    /// The copy of `node` (a follower, or the owner) carries a caught-up stamp for
+    /// `set` in the rig's group, as the sweep leaves one.
+    fn stamped_for(&self, node: &str, set: &[&str]) {
+        let copy = match node {
+            "owner" => &self.own,
+            follower => &self.followers[follower].copy,
+        };
+        let set: Vec<NodeId> = set.iter().map(|name| nid(name)).collect();
+        (copy.lock().unwrap()).mark_groups_current(&[(self.group, set)]);
+    }
+
     /// The copy of `node` (a follower, or the owner) holds `records` of the rig's key
     /// at offsets 1.., as `epoch` wrote them.
     fn holds(&self, node: &str, epoch: Epoch, records: &[&str]) {
@@ -395,7 +485,8 @@ impl Rig {
     /// The link to `follower` is back, to the copy it had.
     fn relink(&self, follower: &'static str) {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.transport.register(nid(follower), tx);
+        let armed = self.state.lock().unwrap().is_armed();
+        link_to(&self.transport, follower, tx, armed);
         let known = &self.followers[follower];
         let parts = (known.copy.clone(), known.frames.clone(), known.ways.clone());
         let gate = known.hold.subscribe();
@@ -784,10 +875,16 @@ async fn a_takeover_reads_the_old_holder_and_carries_what_it_acknowledged() {
         .epoch_entries(&rig.key);
     let tags: Vec<_> = carried.iter().map(|e| (e.offset, e.epoch)).collect();
     assert_eq!(tags, [(1, epoch), (2, epoch), (3, epoch)]);
-    // Only writes and reads went out: nothing an older peer does not know.
+    // Only writes and reads went out. The reads are the ones that carry a copy's
+    // facts, which these links know; a link that does not is sent none
+    // (`a_member_on_a_link_without_the_facts_does_not_count`).
     for follower in FOLLOWERS {
-        assert!(!rig.sent(follower).iter().any(|frame| frame == "other"));
+        let sent = rig.sent(follower);
+        assert!(!sent
+            .iter()
+            .any(|frame| frame == "other" || frame.starts_with("read q/")));
     }
+    assert!(rig.sent("f1").contains(&facts_read(&rig.key)));
 }
 
 /// This node's own copy is fenced first, through its own writer, and no frame at the
@@ -891,7 +988,7 @@ async fn a_member_is_read_only_after_its_fence_was_answered() {
     }
     // The old holder has been read by now. This member's fence is queued behind the
     // write, and no read has been sent to it.
-    let read = format!("read {}", rig.key);
+    let read = facts_read(&rig.key);
     assert!(
         rig.sent("f1").contains(&read),
         "the old holder was not read"
@@ -910,8 +1007,10 @@ async fn a_member_is_read_only_after_its_fence_was_answered() {
     assert_eq!(rig.sent("f2")[1..3], [rig.fence_frame(epoch), read]);
 }
 
-/// A copy that does not vouch does not count: a member whose read says its copy is
-/// not whole, and this node's own copy without a caught-up stamp.
+/// A copy that does not vouch does not count: a member whose store is not filled,
+/// and this node's own copy when it was filled at the entry's epoch or later. A
+/// stamp is not asked for: an own copy that stands from before the epoch counts with
+/// any stamp and with none.
 #[tokio::test(start_paused = true)]
 async fn a_copy_that_does_not_vouch_does_not_count() {
     // The old holder does not vouch; the other member of the old set does, and one
@@ -932,13 +1031,20 @@ async fn a_copy_that_does_not_vouch_does_not_count() {
         vec![(rig.group, RecoveryRefusal::ChainUnread)]
     );
 
-    // This node was the other member of the old set. Stamped, its own copy is
-    // enough when the old holder is gone. Without a stamp it is not, and not with
-    // the empty stamp a node is left with for a set it is no longer in.
-    for (stamp, served) in [("whole", true), ("none", false), ("empty", false)] {
-        let stamped = stamp == "whole";
+    // This node was the other member of the old set. Its own copy is enough, with
+    // the old holder gone, when it stands from before that epoch: with a stamp, with
+    // none, and with the empty one a node is left with for a set it is no longer in.
+    // A copy that was filled at that epoch or later lost what it held, and is not.
+    for (start, stamp, served) in [
+        (0, "whole", true),
+        (0, "none", true),
+        (0, "empty", true),
+        (1, "whole", false),
+        (LOST, "none", false),
+    ] {
         let rig = Rig::start(Setup {
-            stamped,
+            stamped: stamp == "whole",
+            own_start: start,
             ..Setup::armed()
         });
         if stamp == "empty" {
@@ -954,8 +1060,124 @@ async fn a_copy_that_does_not_vouch_does_not_count() {
         rig.place(&["owner", "f3"]);
         rig.set_silent("f1", true);
         let read = rig.records().await;
-        assert_eq!(read.is_ok(), served, "stamp {stamp}: {read:?}");
+        assert_eq!(
+            read.is_ok(),
+            served,
+            "start {start}, stamp {stamp}: {read:?}"
+        );
     }
+}
+
+/// A member counts by what its copy is, not by a stamp: for an agreed entry a copy
+/// with no stamp, or one for a set that leaves its own node out, vouches as any other
+/// that stands from before the entry's epoch. A node the lease state names and its
+/// own gossip does not is such a member.
+#[tokio::test(start_paused = true)]
+async fn a_member_its_own_gossip_leaves_out_still_counts() {
+    for stamp in [None, Some(&["f2", "f3"][..]), Some(&[][..])] {
+        let rig = Rig::armed();
+        rig.taken_from_f1();
+        if let Some(stamp) = stamp {
+            rig.stamped_for("f1", stamp);
+        } else {
+            // A copy with no stamp at all, which stands from the beginning.
+            rig.lost("f1", 0);
+            rig.holds("f1", 1, &["a", "b"]);
+        }
+        rig.set_silent("f2", true);
+        assert_eq!(rig.records().await.unwrap(), ["a", "b"], "{stamp:?}");
+    }
+}
+
+/// Each entry is judged by itself. A member whose copy was filled at the first of
+/// two epochs holds nothing of that one and everything of the next, which it held the
+/// group at: it counts for the later entry and not for the earlier. One verdict a
+/// member would refuse both, and the group with them.
+#[tokio::test(start_paused = true)]
+async fn a_member_whose_start_lies_between_two_entries_counts_for_the_later_one() {
+    for (old_holder_answers, served) in [(true, true), (false, false)] {
+        let rig = Rig::armed();
+        assert_eq!(rig.place(&["f1", "f2"]), 1);
+        rig.holds("f1", 1, &["a", "b"]);
+        // The other member lost its store at that epoch, took the group over at the
+        // next, read the first from its holder, and appended.
+        rig.lost("f2", 1);
+        assert_eq!(rig.place(&["f2", "f3"]), 2);
+        rig.holds("f2", 2, &["a", "b", "c"]);
+        rig.holds("f3", 2, &["a", "b", "c"]);
+        assert_eq!(rig.place(&["owner", "f1"]), 3);
+        rig.set_silent("f3", true);
+        rig.set_silent("f1", !old_holder_answers);
+        let read = rig.records().await;
+        if served {
+            assert_eq!(read.unwrap(), ["a", "b", "c"]);
+        } else {
+            // It answers, and vouches for the second epoch: the first is unread.
+            assert!(matches!(read, Err(ReplError::NoQuorum)), "{read:?}");
+            assert_eq!(
+                refusals(&rig.log),
+                vec![(rig.group, RecoveryRefusal::ChainUnread)]
+            );
+        }
+    }
+}
+
+/// Two members that each lack a record read an agreed entry whole between them. What
+/// the epoch acknowledged is on its holder and on one of them, each record on its
+/// own one; a hole in a copy is no reason not to count it there. With the holder gone
+/// both others are read, and the merge has every record.
+#[tokio::test(start_paused = true)]
+async fn two_members_with_a_hole_each_read_an_agreed_entry_whole() {
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "f2", "f3"]), 1);
+    rig.holds("f1", 1, &["a", "b", "c"]);
+    let record = |offset: u64, record: &str| ReplOp::Append {
+        key: rig.key.clone(),
+        offset,
+        seq: offset,
+        record: record.as_bytes().to_vec(),
+    };
+    for (member, held) in [("f2", [(1, "a"), (3, "c")]), ("f3", [(1, "a"), (2, "b")])] {
+        let mut copy = rig.followers[member].copy.lock().unwrap();
+        for (offset, text) in held {
+            assert!(copy.apply(1, &record(offset, text)));
+        }
+    }
+    assert!(!rig.followers["f2"].copy.lock().unwrap().complete(&rig.key));
+    assert_eq!(rig.place(&["owner", "f2"]), 2);
+    rig.set_silent("f1", true);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b", "c"]);
+}
+
+/// A member whose link does not carry the read with a copy's facts gives no read, and
+/// does not count. It is sent the fence, which every link carries, and no read.
+#[tokio::test(start_paused = true)]
+async fn a_member_on_a_link_without_the_facts_does_not_count() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    // Both old members are on links of the version from before.
+    for old in ["f1", "f2"] {
+        rig.unlink(old);
+        let (tx, rx) = mpsc::unbounded_channel();
+        link_to(&rig.transport, old, tx, false);
+        let known = &rig.followers[old];
+        let parts = (known.copy.clone(), known.frames.clone(), known.ways.clone());
+        tokio::spawn(follow(
+            rig.transport.clone(),
+            parts,
+            known.hold.subscribe(),
+            rx,
+        ));
+    }
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    for old in ["f1", "f2"] {
+        assert_eq!(rig.sent(old), [rig.fence_frame(epoch)], "{old}");
+    }
+    // On a link that carries it, the old holder is read.
+    rig.unlink("f1");
+    rig.relink("f1");
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
 }
 
 /// The old holder answers the fence first and does not vouch. That is no reason to
@@ -981,7 +1203,7 @@ async fn an_old_holder_that_does_not_vouch_does_not_block_the_others() {
         tokio::task::yield_now().await;
     }
     // The old holder has been fenced and read by now, and its copy does not count.
-    assert!(rig.sent("f1").contains(&format!("read {}", rig.key)));
+    assert!(rig.sent("f1").contains(&facts_read(&rig.key)));
     assert!(
         !touch.is_finished(),
         "the touch gave up before the others had answered"
@@ -1048,7 +1270,7 @@ async fn only_the_witness_is_merged() {
     assert!(!touch.is_finished());
     rig.followers["f1"].hold.send(false).unwrap();
     assert_eq!(touch.await.unwrap().unwrap(), ["a", "b"]);
-    let read = format!("read {}", rig.key);
+    let read = facts_read(&rig.key);
     assert!(
         rig.sent("f2").contains(&read),
         "the member with the mark was not read"
@@ -1083,6 +1305,7 @@ async fn an_entry_from_before_the_arming_needs_a_majority() {
         assert_eq!(rig.group, rig_group);
         for member in ["f1", "f2"] {
             rig.holds(member, 1, &["a", "b"]);
+            rig.stamped_for(member, &["f1", "f2", "f3"]);
         }
         assert_eq!(rig.place(&["owner", "f1"]), 3);
         rig.set_silent("f3", true);
@@ -1127,14 +1350,176 @@ async fn an_entry_from_before_the_arming_gives_what_an_earlier_holder_wrote() {
     });
     for member in ["f1", "f2"] {
         rig.holds(member, 1, &["a", "b"]);
+        rig.stamped_for(member, &["f1", "f2", "f3"]);
     }
     assert_eq!(rig.place(&["owner", "f1"]), 4);
     rig.set_silent("f3", true);
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
 }
 
-/// For the entry from before the arming this node's own copy is one vote, and it has
-/// to be gap-free as that vote was: a copy with a hole does not make up the majority.
+/// A rig whose group ran unarmed under `f1` at epoch 1, was armed over
+/// `[f1, f2, f3]`, which mints epoch 2, and whose two first members hold "a" and "b"
+/// from before the arming, each with a caught-up stamp for that set.
+fn armed_over_three() -> Rig {
+    let group = Rig::armed().group;
+    let mut state = LeaseMap::new();
+    state.apply(&LeaseRequest::Assign {
+        group,
+        node: id("f1"),
+    });
+    let all = ["owner", "f1", "f2", "f3"];
+    state.apply(&LeaseRequest::Arm {
+        at: 1,
+        names: all.iter().map(|n| (id(n), (*n).to_owned())).collect(),
+        sets: vec![(group, vec![id("f1"), id("f2"), id("f3")])],
+    });
+    let rig = Rig::start(Setup {
+        state,
+        ..Setup::armed()
+    });
+    for member in ["f1", "f2"] {
+        rig.holds(member, 1, &["a", "b"]);
+        rig.stamped_for(member, &["f1", "f2", "f3"]);
+    }
+    rig
+}
+
+/// A copy that was filled at the first agreed epoch does not count for the entry from
+/// before the arming, stamped again or not: its store was lost after the arming, and
+/// the stamp it has since says nothing of what the unarmed epochs wrote. Here it is
+/// one of the two members that answer, and the entry is not read.
+#[tokio::test(start_paused = true)]
+async fn a_copy_filled_at_the_first_agreed_epoch_does_not_count_for_the_entry_from_before() {
+    // A member.
+    for (lost, served) in [(false, true), (true, false)] {
+        let rig = armed_over_three();
+        if lost {
+            rig.lost("f2", 2);
+            rig.stamped_for("f2", &["f1", "f2", "f3"]);
+        }
+        assert_eq!(rig.place(&["owner", "f1"]), 3);
+        rig.set_silent("f3", true);
+        let read = rig.records().await;
+        assert_eq!(read.is_ok(), served, "lost {lost}: {read:?}");
+        if !served {
+            assert_eq!(
+                refusals(&rig.log),
+                vec![(rig.group, RecoveryRefusal::ChainUnread)]
+            );
+        }
+    }
+    // This node's own copy, as a member of that set.
+    for (start, served) in [(0, true), (1, true), (2, false)] {
+        let group = Rig::armed().group;
+        let mut state = LeaseMap::new();
+        state.apply(&LeaseRequest::Assign {
+            group,
+            node: id("f1"),
+        });
+        let all = ["owner", "f1", "f2", "f3"];
+        state.apply(&LeaseRequest::Arm {
+            at: 1,
+            names: all.iter().map(|n| (id(n), (*n).to_owned())).collect(),
+            sets: vec![(group, vec![id("f1"), id("owner"), id("f2")])],
+        });
+        let rig = Rig::start(Setup {
+            state,
+            own_start: start,
+            ..Setup::armed()
+        });
+        for member in ["f1", "owner"] {
+            rig.holds(member, 1, &["a", "b"]);
+            rig.stamped_for(member, &["f1", "owner", "f2"]);
+        }
+        assert_eq!(rig.place(&["owner", "f1"]), 3);
+        rig.set_silent("f2", true);
+        let read = rig.records().await;
+        assert_eq!(read.is_ok(), served, "own start {start}: {read:?}");
+    }
+}
+
+/// The entry from before the arming can be the only one on the chain: the group was
+/// armed under this node and its set has not changed since. The first agreed epoch
+/// is then this log's own, and a copy has to stand from before it. One that was
+/// filled at it, this node's or a member's, lost its store after the arming.
+#[tokio::test(start_paused = true)]
+async fn alone_on_the_chain_the_entry_from_before_asks_for_a_start_below_the_logs_epoch() {
+    for (own_start, member_lost, served) in [
+        (0, false, true),
+        (1, false, true),
+        (2, false, false),
+        (1, true, false),
+    ] {
+        let group = Rig::armed().group;
+        let mut state = LeaseMap::new();
+        state.apply(&LeaseRequest::Assign {
+            group,
+            node: id("owner"),
+        });
+        let all = ["owner", "f1", "f2", "f3"];
+        state.apply(&LeaseRequest::Arm {
+            at: 1,
+            names: all.iter().map(|n| (id(n), (*n).to_owned())).collect(),
+            sets: vec![(group, vec![id("owner"), id("f1"), id("f2")])],
+        });
+        let rig = Rig::start(Setup {
+            state,
+            own_start,
+            ..Setup::armed()
+        });
+        assert_eq!(rig.epoch(), 2, "the arming mints the first agreed epoch");
+        for member in ["owner", "f1"] {
+            rig.holds(member, 1, &["a", "b"]);
+            rig.stamped_for(member, &["owner", "f1", "f2"]);
+        }
+        if member_lost {
+            rig.lost("f1", 2);
+            rig.stamped_for("f1", &["owner", "f1", "f2"]);
+        }
+        rig.set_silent("f2", true);
+        let read = rig.records().await;
+        let case = format!("own start {own_start}, member lost {member_lost}");
+        assert_eq!(read.is_ok(), served, "{case}: {read:?}");
+        if !served {
+            assert_eq!(
+                refusals(&rig.log),
+                vec![(rig.group, RecoveryRefusal::ChainUnread)],
+                "{case}"
+            );
+        }
+    }
+}
+
+/// The entry from before the arming asks for a caught-up stamp that covers its set:
+/// a stamp for another set and the empty stamp do not count, and a stamp for a wider
+/// set does. A copy with no stamp at all says the same as one with the empty stamp.
+#[tokio::test(start_paused = true)]
+async fn the_entry_from_before_the_arming_asks_for_a_stamp_that_covers_its_set() {
+    let stamps: [(&[&str], bool); 4] = [
+        (&["f1", "f2", "f3"], true),
+        (&["owner", "f1", "f2", "f3"], true),
+        (&["f2", "f3"], false),
+        (&[], false),
+    ];
+    for (stamp, served) in stamps {
+        let rig = armed_over_three();
+        rig.stamped_for("f2", stamp);
+        assert_eq!(rig.place(&["owner", "f1"]), 3);
+        rig.set_silent("f3", true);
+        let read = rig.records().await;
+        assert_eq!(read.is_ok(), served, "stamped for {stamp:?}: {read:?}");
+        if !served {
+            assert_eq!(
+                refusals(&rig.log),
+                vec![(rig.group, RecoveryRefusal::ChainUnread)]
+            );
+        }
+    }
+}
+
+/// For the entry from before the arming a copy is one vote, and it has to be gap-free
+/// as that vote was: a copy with a hole does not make up the majority, this node's
+/// own or a member's.
 #[tokio::test(start_paused = true)]
 async fn a_copy_with_a_hole_is_no_vote_for_the_entry_from_before_the_arming() {
     for (whole, served) in [(true, true), (false, false)] {
@@ -1155,6 +1540,9 @@ async fn a_copy_with_a_hole_is_no_vote_for_the_entry_from_before_the_arming() {
             ..Setup::armed()
         });
         rig.holds("f1", 1, &["a", "b"]);
+        for member in ["f1", "owner"] {
+            rig.stamped_for(member, &["f1", "owner", "f2"]);
+        }
         if whole {
             rig.holds("owner", 1, &["a", "b"]);
         } else {
@@ -1172,18 +1560,42 @@ async fn a_copy_with_a_hole_is_no_vote_for_the_entry_from_before_the_arming() {
         let read = rig.records().await;
         assert_eq!(read.is_ok(), served, "own copy whole {whole}: {read:?}");
     }
+    // The same for a member: its gap comes with its read, beside its facts.
+    let rig = armed_over_three();
+    rig.lost("f2", 0);
+    rig.stamped_for("f2", &["f1", "f2", "f3"]);
+    for (offset, record) in [(1, "a"), (3, "c")] {
+        let op = ReplOp::Append {
+            key: rig.key.clone(),
+            offset,
+            seq: offset,
+            record: record.as_bytes().to_vec(),
+        };
+        assert!(rig.followers["f2"].copy.lock().unwrap().apply(1, &op));
+    }
+    assert_eq!(rig.place(&["owner", "f1"]), 3);
+    rig.set_silent("f3", true);
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    assert_eq!(
+        refusals(&rig.log),
+        vec![(rig.group, RecoveryRefusal::ChainUnread)]
+    );
 }
 
 /// A holder that restarts at its epoch finds its own copy fenced at that epoch
 /// already: an earlier life of it may have acknowledged there, and it reads its own
-/// epoch too. Its own copy is enough when it vouches. A copy without a stamp, one
-/// that lost its rows, is not, and then every other member of its set has to answer.
+/// epoch too. Its own copy is enough when it stands from before the epoch, with a
+/// stamp or without one. A holder that lost its store has a copy that was filled at
+/// the epoch and holds nothing of it. Stamped again or not, that copy reads nothing:
+/// every other member of the set has to answer, or the key is refused.
 #[tokio::test(start_paused = true)]
-async fn a_holder_that_restarts_at_its_epoch_reads_its_own_epoch() {
-    for (stamped, all_others_answer, served) in [
-        (true, false, true),
-        (false, true, true),
-        (false, false, false),
+async fn a_holder_that_lost_its_store_reads_its_own_epoch_from_every_other_member() {
+    for (lost, stamped, all_others_answer, served) in [
+        (false, true, false, true),
+        (false, false, false, true),
+        (true, true, true, true),
+        (true, true, false, false),
+        (true, false, false, false),
     ] {
         let rig = Rig::start(Setup {
             stamped,
@@ -1194,12 +1606,20 @@ async fn a_holder_that_restarts_at_its_epoch_reads_its_own_epoch() {
         // nothing of its own epoch: its copy was not fenced there yet.
         assert_eq!(rig.log.append(&rig.key, b"a".to_vec()).await.unwrap(), 1);
         assert_eq!(rig.own.lock().unwrap().fence_for_key(&rig.key), epoch);
+        if lost {
+            // The store in its place got its fences when the lease stood at this
+            // epoch, and the sweep may have stamped it since.
+            rig.lost("owner", epoch);
+            if stamped {
+                rig.stamped_for("owner", &["owner", "f1", "f2"]);
+            }
+        }
         let fenced_before = rig.sent("f1").len();
 
         let restarted = rig.store(true);
         rig.set_silent("f1", !all_others_answer);
         let read = restarted.read(&rig.key, 0, 100).await;
-        let case = format!("stamped {stamped}, every other member answers {all_others_answer}");
+        let case = format!("lost {lost}, stamped {stamped}, all others answer {all_others_answer}");
         if served {
             assert_eq!(read.unwrap().len(), 1, "{case}");
         } else {
@@ -1212,7 +1632,7 @@ async fn a_holder_that_restarts_at_its_epoch_reads_its_own_epoch() {
         // With a copy that vouches, the holder fences no member before it reads.
         let after = rig.sent("f1")[fenced_before..].to_vec();
         let asked = after.contains(&rig.fence_frame(epoch));
-        assert_eq!(asked, !stamped, "{case}: {after:?}");
+        assert_eq!(asked, lost, "{case}: {after:?}");
     }
 }
 
@@ -1277,7 +1697,7 @@ async fn an_answer_that_came_after_the_wait_ended_is_kept() {
         .filter(|frame| **frame == rig.fence_frame(epoch))
         .count();
     assert_eq!(fences, 1, "{:?}", rig.sent("f2"));
-    assert!(rig.sent("f2").contains(&format!("read {other}")));
+    assert!(rig.sent("f2").contains(&facts_read(&other)));
 }
 
 /// A member that did not answer the fence, and was given up after a touch had stopped
@@ -1310,8 +1730,10 @@ async fn a_member_given_up_after_the_wait_ended_is_asked_again() {
 /// every key would then need every other member of the present set as well.
 #[tokio::test(start_paused = true)]
 async fn the_own_fence_as_first_found_is_kept_for_the_logs_life() {
+    // The own copy vouches for nothing: were its fence read again, the keys would
+    // need the new member, which is not there for them.
     let rig = Rig::start(Setup {
-        stamped: false,
+        own_start: LOST,
         ..Setup::armed()
     });
     let epoch = rig.taken_from_f1();
@@ -1383,7 +1805,7 @@ async fn a_store_that_lost_its_rows_reads_its_own_epoch_once_it_has_its_fences()
 #[tokio::test(start_paused = true)]
 async fn a_takeover_goes_on_above_every_tag_it_read() {
     let rig = Rig::start(Setup {
-        stamped: false,
+        own_start: LOST,
         ..Setup::armed()
     });
     let epoch = rig.place(&["owner", "f1", "f2"]);
@@ -1414,10 +1836,7 @@ async fn a_takeover_goes_on_above_every_tag_it_read() {
 /// the first try's tag: on a copy that took only the first try, beside another record.
 #[tokio::test(start_paused = true)]
 async fn a_takeover_tried_again_numbers_above_its_first_try() {
-    let rig = Rig::start(Setup {
-        stamped: false,
-        ..Setup::armed()
-    });
+    let rig = Rig::armed();
     assert_eq!(rig.place(&["f1", "f2"]), 1);
     // Two records were acknowledged. At offset 3 the old holder made two attempts
     // that were not: the later one is on its own copy, the earlier on the other.
@@ -1469,10 +1888,7 @@ async fn a_takeover_tried_again_numbers_above_its_first_try() {
 /// it meets.
 #[tokio::test(start_paused = true)]
 async fn a_first_touch_after_a_failed_try_and_a_seal_numbers_above_that_try() {
-    let rig = Rig::start(Setup {
-        stamped: false,
-        ..Setup::armed()
-    });
+    let rig = Rig::armed();
     assert_eq!(rig.place(&["f1", "f2"]), 1);
     rig.holds("f1", 1, &["m1", "m2", "m3"]);
     let epoch = rig.place(&["owner", "f2", "f3"]);
@@ -1570,10 +1986,7 @@ async fn the_top_of_an_earlier_try_alone_is_not_taken_for_the_key() {
 /// earlier set.
 #[tokio::test(start_paused = true)]
 async fn a_seal_shortens_what_the_next_key_reads() {
-    let rig = Rig::start(Setup {
-        stamped: false,
-        ..Setup::armed()
-    });
+    let rig = Rig::armed();
     let epoch = rig.taken_from_f1();
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
     let other = rig.other_key();
@@ -1708,7 +2121,7 @@ async fn an_old_member_takes_no_old_write_once_the_taker_has_read_it() {
         tokio::task::yield_now().await;
     }
     assert!(!touch.is_finished());
-    let read = format!("read {}", rig.key);
+    let read = facts_read(&rig.key);
     assert_eq!(rig.sent("f2"), [rig.fence_frame(epoch), read]);
     // The old holder's next record reaches the member, and is refused.
     let late = ReplOp::Append {
@@ -1902,7 +2315,7 @@ async fn a_touch_that_waited_for_another_keys_renewed_fence_counts_the_read_it_h
         let rig = rig.clone();
         tokio::spawn(async move { rig.records().await })
     };
-    let read = format!("read {}", rig.key);
+    let read = facts_read(&rig.key);
     let reads = |node: &str| rig.sent(node).iter().filter(|f| **f == read).count();
     rig.until(|| reads("f1") == 1 && reads("f2") == 1).await;
     assert_eq!((reads("f1"), reads("f2"), reads("f3")), (1, 1, 0));
@@ -1936,6 +2349,62 @@ async fn a_touch_that_waited_for_another_keys_renewed_fence_counts_the_read_it_h
     // The key was read from the old holder once, before its second fence.
     assert_eq!(reads("f1"), 1);
     assert_eq!(started.elapsed(), moment);
+}
+
+/// A read counts only while its member is fenced. A touch holds the first holder's
+/// read and waits for the second holder's fence. Another key's touch gets no read
+/// from the first holder, which is therefore no longer taken as fenced, and has no
+/// link to be fenced again over. The second holder then answers; its copy stands
+/// from the first epoch, so it vouches for the second entry and not for the first.
+/// The read the first touch holds would complete the chain, and does not count:
+/// whatever stopped the other read may have been the member starting anew.
+#[tokio::test(start_paused = true)]
+async fn a_read_from_a_member_that_is_no_longer_fenced_does_not_count() {
+    let rig = Arc::new(Rig::armed());
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    rig.holds("f1", 1, &["a", "b"]);
+    // The other member lost its store at that epoch, and held the group at the next.
+    rig.lost("f2", 1);
+    assert_eq!(rig.place(&["f2", "f3"]), 2);
+    rig.holds("f2", 2, &["a", "b"]);
+    rig.holds("f3", 2, &["a", "b"]);
+    rig.place(&["owner", "f3"]);
+    // The third member does not vouch, and the second holder's answer is held: the
+    // touch reads the first holder and the third member, and waits for the second.
+    rig.set_hollow("f3");
+    rig.followers["f2"].hold.send(true).unwrap();
+    let first = {
+        let rig = rig.clone();
+        tokio::spawn(async move { rig.records().await })
+    };
+    let read = facts_read(&rig.key);
+    let reads = |node: &str| rig.sent(node).iter().filter(|f| **f == read).count();
+    rig.until(|| reads("f1") == 1 && reads("f3") == 1).await;
+
+    // Another key: the first holder has no link and gives it no read.
+    rig.unlink("f1");
+    let other = rig.other_key();
+    let second = {
+        let (rig, other) = (rig.clone(), other.clone());
+        tokio::spawn(async move { rig.log.read(&other, 0, 10).await })
+    };
+    let read_other = facts_read(&other);
+    rig.until(|| rig.sent("f3").contains(&read_other)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    // The second holder answers. Both touches read it. The first holds a read of
+    // each entry's witness, one of them from a member that is no longer fenced.
+    rig.followers["f2"].hold.send(false).unwrap();
+    let served = first.await.unwrap();
+    assert!(matches!(served, Err(ReplError::NoQuorum)), "{served:?}");
+    let refused = second.await.unwrap();
+    assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+    assert_eq!((reads("f1"), reads("f2")), (1, 1));
+
+    // Fenced again over its link, the first holder is read again, and the key served.
+    rig.relink("f1");
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
 }
 
 /// A member with no link says so at once, and is asked again by the very next touch:
@@ -2002,10 +2471,7 @@ async fn a_member_that_is_not_needed_is_not_waited_for() {
 /// old holder's copy is the witness, and the key is served when it has answered.
 #[tokio::test(start_paused = true)]
 async fn a_read_that_is_not_needed_is_not_waited_for() {
-    let rig = Rig::start(Setup {
-        stamped: false,
-        ..slow_links()
-    });
+    let rig = Rig::start(slow_links());
     let epoch = rig.taken_from_f1();
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
     for _ in 0..100 {
@@ -2037,10 +2503,7 @@ async fn a_read_that_is_not_needed_is_not_waited_for() {
 /// read again: whatever stopped the read may have been the member starting anew.
 #[tokio::test(start_paused = true)]
 async fn a_fenced_member_that_gives_no_read_is_fenced_again() {
-    let rig = Rig::start(Setup {
-        stamped: false,
-        ..Setup::armed()
-    });
+    let rig = Rig::armed();
     let epoch = rig.taken_from_f1();
     rig.set_silent("f2", true);
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
@@ -2284,6 +2747,18 @@ impl ReplicaTransport for PanicsFor {
     ) -> Option<crate::cluster_log::ReplicaRead> {
         self.links.read_replica(replica, key).await
     }
+
+    async fn read_vouched(
+        &self,
+        replica: &NodeId,
+        key: &str,
+    ) -> Option<crate::cluster_log::VouchedRead> {
+        self.links.read_vouched(replica, key).await
+    }
+
+    fn linked(&self, replica: &NodeId) -> bool {
+        self.links.linked(replica)
+    }
 }
 
 /// A delivery of the fence that ends without an answer counts as a no. The member is
@@ -2332,9 +2807,10 @@ async fn a_delivery_that_dies_counts_as_a_no() {
 /// node's copy and asks the old members. Fenced first, they would refuse it.
 #[tokio::test(start_paused = true)]
 async fn an_append_under_way_on_the_replaced_log_is_waited_for() {
-    // The own copy has no stamp, so a takeover has to ask the old member.
+    // The own copy does not vouch, so the takeover has to fence and ask the old
+    // member: the one the append under way is waiting for.
     let rig = Arc::new(Rig::start(Setup {
-        stamped: false,
+        own_start: LOST,
         ..Setup::armed()
     }));
     let first = rig.place(&["owner", "f1"]);

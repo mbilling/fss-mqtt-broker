@@ -269,13 +269,25 @@ A takeover that dies half way acknowledged nothing at its epoch for a key it had
 finished. Its entry stays in the chain, and the next holder reads it too.
 
 **As built, 2026-12-28, off in the broker:** steps 1 to 4, in the store
-(`cluster_store/takeover.rs`, and the rule in `cluster_store/agreed.rs`). What stands
-in for "vouches" until the stamp rules change (task T8): this node's own copy vouches
-when it carries a caught-up stamp for the group, and a peer by the verdict it gives
-today, which asks its copy to be gap-free and stamped for the set its own gossip
-gives. That is stricter than an agreed entry needs, and it is tied to gossip: a member
-the lease state names and its own gossip leaves out answers "not whole", and a taker
-that needs it is refused. A touch waits for a member only as long as its answer can
+(`cluster_store/takeover.rs`, and the rule in `cluster_store/agreed.rs`). What
+"vouches" means, since task T8: a copy is judged by what it is, entry by entry, and
+this node's own copy by the same rule as a member's. A member says what its copy is
+with its read, in frames of their own under peer protocol 17: whether the store has its
+fences from the lease state, the epoch the copy stands from (D5), the set its caught-up
+stamp names, and whether the key is gap-free. For an agreed entry, and for the
+holder's own epoch, a copy vouches when its store is filled and it stands from before
+that epoch; a hole in the key does not count against it, since what an epoch
+acknowledged lies on its witnesses between them. For the entry from before the arming
+it vouches by a stamp that covers the entry's set, a start below the first agreed
+epoch, and a gap-free key. For an agreed entry no gossip goes into it and no stamp: a
+store that was lost and stamped again does not vouch for the epoch it was filled at.
+For the entry from before the arming that holds for a store lost after the arming.
+One lost and stamped again before it still vouches, as under today's rule, until the
+group's first seal ("What it does not fix"); and its stamp is still laid, shrunk and
+cleared by the sweep, which goes by gossip until T8 turns it to the agreed sets. A member on a
+link below 17 gives no such read and does not count. The read frames from before are
+answered as before, also by an armed node, for a reader that is not armed trusts their
+verdict by the rules from before. A touch waits for a member only as long as its answer can
 change the outcome, the keys of a group wait together, and a member whose link is up
 and that does not take the fence, because it refuses it or does not answer, is asked
 once and then left alone for a second. A removal reaches the
@@ -493,9 +505,15 @@ group's first seal.
   next touch. One that refuses because it stands behind its barrier (D5), or because
   it is a moment behind, costs the touches that need it up to that second of refusals
   even when it could have answered sooner. That adds to the time a takeover takes.
-- Until the stamp rules change (D4, "As built"), a member that the lease state names
-  and that its own gossip leaves out of the set does not vouch, and a takeover that
-  needs it is refused.
+- A member on a link that does not carry the read with a copy's facts (peer protocol
+  17) does not count, and a takeover that needs it is refused. The gate (D7) arms only
+  once every link carries it.
+- The entry from before the arming asks for a stamp that covers its set, and until
+  the sweep goes by the agreed sets (task T8) gossip still shrinks that stamp: when
+  one member of three dies before the group's first seal, the two that are left are
+  stamped for the two of them, neither vouches for the entry, and the keys not yet
+  taken over are refused until the member is back and a sweep has ended. The rule
+  from before served them. Nothing arms before that sweep is built.
 - Until a group is sealed, letting go of a retained topic's last record waits for the
   members of the group's earlier sets, also one that is dead: the record stays, as a
   cleared topic's record, and is let go after the seal. A removal is sent to them

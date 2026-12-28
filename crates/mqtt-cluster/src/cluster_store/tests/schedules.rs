@@ -113,11 +113,11 @@ impl World {
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let (sender, receiver) = (&self.cluster.members[from], &self.cluster.members[to]);
-        sender.transport.register(receiver.id.clone(), tx);
+        let proto = crate::peer::PROTO_AGREED_SETS;
+        (sender.transport).register_with_proto(receiver.id.clone(), tx, proto);
         tokio::spawn(carry(
             sender.transport.clone(),
             receiver.copy.clone(),
-            self.cluster.group,
             wire.clone(),
             rx,
         ));
@@ -370,11 +370,10 @@ impl World {
 }
 
 /// One direction of a link: `to`'s copy takes what `from` sends, and answers a read
-/// as a node does, with whether its copy vouches: gap-free, and stamped caught up.
+/// as a node does on a link of an armed cluster: with what its copy is.
 async fn carry(
     from: Arc<PeerReplicaTransport>,
     to: Arc<Mutex<ReplicaState>>,
-    group: GroupId,
     wire: Arc<Wire>,
     mut rx: mpsc::UnboundedReceiver<PeerMessage>,
 ) {
@@ -395,27 +394,11 @@ async fn carry(
                 let accepted = to.lock().unwrap().apply(epoch, &op);
                 from.complete_ack(req_id, accepted);
             }
-            PeerMessage::ReplicaRead { req_id, key } => {
-                let (watermark, complete, entries) = {
-                    let copy = to.lock().unwrap();
-                    let stamped = copy.caught_up_set(group).is_some_and(|set| !set.is_empty());
-                    let wire_entry =
-                        |e: crate::cluster_log::EpochEntry| crate::peer::ReplicaEntryWire {
-                            offset: e.offset,
-                            epoch: e.epoch,
-                            seq: e.seq,
-                            record: e.record,
-                        };
-                    (
-                        copy.watermark(&key),
-                        copy.complete(&key) && stamped,
-                        copy.epoch_entries(&key)
-                            .into_iter()
-                            .map(wire_entry)
-                            .collect(),
-                    )
-                };
-                from.complete_read(req_id, watermark, complete, entries);
+            PeerMessage::ReplicaReadVouched {
+                req_id, key, after, ..
+            } => {
+                let page = vouched_page(&to.lock().unwrap(), &key, after);
+                from.complete_read_vouched(req_id, page);
             }
             _ => {}
         }
@@ -447,7 +430,7 @@ const SEED_SWEEP: u64 = 400;
 /// Seeds whose schedule fails when one rule is taken out, each found by a sweep with
 /// that rule removed. They are run whatever the sweep is: 1, no fence is sent to the
 /// members; 21, the holder's own epoch is not read; 24, one other member is taken for
-/// enough to read an epoch; 33, an own copy without a stamp counts; 228, a peer that
+/// enough to read an epoch; 33, an own copy that does not vouch counts; 228, a peer that
 /// does not vouch counts; 1551, a write that the holder's own copy refused goes to
 /// the followers. A change to the steps a seed draws moves these, and they have to be
 /// found again.

@@ -233,7 +233,9 @@ impl Cluster {
             return;
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        from.transport.register(to.id.clone(), tx);
+        // At the version that carries the read with a copy's facts.
+        let proto = crate::peer::PROTO_AGREED_SETS;
+        (from.transport).register_with_proto(to.id.clone(), tx, proto);
         spawn_follower(from.transport.clone(), to.copy.clone(), rx);
     }
 
@@ -448,6 +450,57 @@ async fn a_side_without_a_copy_does_not_start_the_log_over() {
          acknowledged before the cut, and the group has to wait for a copy (ADR 0094 D6)"
     );
     assert!(!replicas.contains(&taker.id), "the taker holds no copy");
+    assert_eq!(cluster.refused_for(taker), [RecoveryRefusal::ChainUnread]);
+}
+
+/// The second way to the same loss: no cut-off holder that is acknowledged, but a copy
+/// that was lost and counted again. At factor 2 the follower loses its store. The one
+/// in its place has its fences from the lease state, holds nothing, and is stamped
+/// caught up by the sweep on a side that sees nobody to heal from. The holder is cut
+/// off. Whoever takes the group over reads the old epoch from the follower, the one
+/// member left of its set, and that copy does not vouch: it was filled at that epoch.
+/// A stamp alone used to be enough, and the log started over at offset 1.
+#[tokio::test]
+async fn a_lost_store_that_was_stamped_does_not_start_the_log_over() {
+    let cluster = Cluster::start(2);
+    let replicas = cluster.replicas();
+    let (holder, follower) = (cluster.member(&replicas[0]), cluster.member(&replicas[1]));
+    *holder.lease.lock().unwrap() = Some(1);
+    assert!(matches!(cluster.append(holder, b"before").await, Ok(1)));
+    cluster.level(holder);
+    assert_eq!(
+        follower
+            .copy
+            .lock()
+            .unwrap()
+            .epoch_entries(&cluster.key)
+            .len(),
+        1
+    );
+    {
+        let mut fresh = ReplicaState::new();
+        assert!(fresh.fill_fences(|group| u64::from(group == cluster.group)));
+        *follower.copy.lock().unwrap() = fresh;
+    }
+
+    let alone = [holder.id.clone()];
+    cluster.cut(&alone);
+    let others: Vec<NodeId> = (cluster.members.iter())
+        .map(|m| m.id.clone())
+        .filter(|id| *id != holder.id)
+        .collect();
+    // Burying the holder stamps every copy on this side, the empty one among them.
+    cluster.bury_the_rest(&others, &others);
+    let stamped = follower.copy.lock().unwrap().facts(cluster.group);
+    assert!(stamped.filled && !stamped.stamp.is_empty() && stamped.start == 1);
+
+    let taker = cluster.owner_on(&others);
+    *taker.lease.lock().unwrap() = Some(2);
+    let taken_over = cluster.append(taker, b"after").await;
+    assert!(
+        matches!(taken_over, Err(ReplError::NoQuorum)),
+        "a copy that lost its rows was taken for the log's history: {taken_over:?}"
+    );
     assert_eq!(cluster.refused_for(taker), [RecoveryRefusal::ChainUnread]);
 }
 

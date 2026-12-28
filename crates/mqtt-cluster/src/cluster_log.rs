@@ -461,6 +461,11 @@ pub struct ReplicaState {
     /// copy that never lists a group pays one branch an op. One that has pays, an op,
     /// the key's hash and a lookup, and holds every key's text a second time.
     by_group: Option<BTreeMap<GroupId, BTreeSet<String>>>,
+    /// Set once the store was found [filled](Self::filled). A fence row is written
+    /// and never taken away, so a store that is filled stays so for this value's
+    /// life, and the question, which every read that carries the copy's facts asks,
+    /// is 513 lookups only until then.
+    known_filled: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -732,6 +737,7 @@ impl ReplicaState {
                         .collect(),
                     gate: Arc::default(),
                     by_group: None,
+                    known_filled: std::sync::atomic::AtomicBool::new(false),
                 })
             }
         }
@@ -1425,9 +1431,17 @@ impl ReplicaState {
     /// copy stands from the beginning.
     #[must_use]
     pub fn filled(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.known_filled.load(Relaxed) {
+            return true;
+        }
         let row = |row: GroupId| self.fences.contains_key(&row);
-        row(Self::FILLED)
-            && (0..crate::placement::NUM_GROUPS).all(|g| row(g) && row(Self::START_BASE + g))
+        let filled = row(Self::FILLED)
+            && (0..crate::placement::NUM_GROUPS).all(|g| row(g) && row(Self::START_BASE + g));
+        if filled {
+            self.known_filled.store(true, Relaxed);
+        }
+        filled
     }
 
     /// The first of the rows that hold the groups' starts: group `g`'s is the fence
@@ -1517,6 +1531,17 @@ impl ReplicaState {
         self.persisted_fences.extend(missing.clone());
         self.fences.extend(missing);
         true
+    }
+
+    /// Raise every group's start to `epoch`: the copy as one that lost its rows and
+    /// was filled again when the leases stood there, without the fences that fill
+    /// would have found. For tests of what such a copy vouches for.
+    #[cfg(test)]
+    pub(crate) fn start_from(&mut self, epoch: Epoch) -> bool {
+        let starts = (0..crate::placement::NUM_GROUPS)
+            .map(|g| (Self::START_BASE + g, epoch))
+            .collect();
+        self.raise_rows(&starts)
     }
 
     /// What this copy of `group` is, for whoever reads it to judge by (ADR 0094 D4):

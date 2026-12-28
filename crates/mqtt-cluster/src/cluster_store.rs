@@ -1695,10 +1695,42 @@ mod tests {
                         };
                         transport.complete_read(req_id, watermark, complete, entries);
                     }
+                    // The read that carries what the copy is (ADR 0094 D4).
+                    PeerMessage::ReplicaReadVouched {
+                        req_id, key, after, ..
+                    } => {
+                        let page = vouched_page(&state.lock().unwrap(), &key, after);
+                        transport.complete_read_vouched(req_id, page);
+                    }
                     _ => {}
                 }
             }
         });
+    }
+
+    /// What a node answers a read that carries its copy's facts with
+    /// (`DurablePlane::handle`): everything of `key` above `after`, in one page, and
+    /// what the copy is.
+    fn vouched_page(state: &ReplicaState, key: &str, after: u64) -> crate::repl_net::VouchedPage {
+        let facts = state.facts(super::group_of_key(key));
+        let watermark = state.watermark(key);
+        crate::repl_net::VouchedPage {
+            watermark,
+            gap_free: state.complete(key),
+            entries: (state.epoch_entries(key).into_iter())
+                .filter(|e| e.offset > after.max(watermark))
+                .map(|e| crate::peer::ReplicaEntryWire {
+                    offset: e.offset,
+                    epoch: e.epoch,
+                    seq: e.seq,
+                    record: e.record,
+                })
+                .collect(),
+            more: false,
+            filled: facts.filled,
+            start: facts.start,
+            stamp: facts.stamp.into_iter().map(|node| node.0).collect(),
+        }
     }
 
     /// Stamp `replicas` caught-up for every group at its **current** replica set —

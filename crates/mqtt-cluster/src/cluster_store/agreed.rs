@@ -44,6 +44,11 @@ pub(super) struct ReadEntry {
     pub(super) epoch: Epoch,
     pub(super) set: Vec<Option<NodeId>>,
     pub(super) kind: Kind,
+    /// The epoch a copy has to stand from before, to vouch for the entry: the entry's
+    /// own epoch. For the entry from before the arming it is the first agreed epoch,
+    /// the one the arming minted: a copy that stands from before it has been there
+    /// since the unarmed epochs ended.
+    pub(super) below: Epoch,
 }
 
 /// The entries the holder at `epoch` has to read before it serves a key: every entry
@@ -54,16 +59,26 @@ pub(super) struct ReadEntry {
 /// its own copy before it sends anything at its epoch, so a copy that was not yet
 /// fenced there shows that no earlier life of this holder sent anything either.
 pub(super) fn required(agreed: &AgreedGrant, epoch: Epoch, own_before: Epoch) -> Vec<ReadEntry> {
-    let mut entries: Vec<ReadEntry> = agreed
-        .chain
-        .iter()
-        .map(|link| ReadEntry {
-            epoch: link.epoch,
-            set: link.set.clone(),
-            kind: match link.counted {
+    // The epoch after a chain link: the next link's, or this log's after the last.
+    let next = |i: usize| agreed.chain.get(i + 1).map_or(epoch, |link| link.epoch);
+    let mut entries: Vec<ReadEntry> = (agreed.chain.iter().enumerate())
+        .map(|(i, link)| {
+            let kind = match link.counted {
                 Counted::Agreed => Kind::Agreed,
                 Counted::Legacy => Kind::Legacy,
-            },
+            };
+            ReadEntry {
+                epoch: link.epoch,
+                set: link.set.clone(),
+                kind,
+                // The arming gives the entry from before it and the first armed
+                // epoch one set, and that epoch is the next on the chain.
+                below: if kind == Kind::Legacy {
+                    next(i)
+                } else {
+                    link.epoch
+                },
+            }
         })
         .collect();
     if own_before >= epoch {
@@ -71,6 +86,7 @@ pub(super) fn required(agreed: &AgreedGrant, epoch: Epoch, own_before: Epoch) ->
             epoch,
             set: agreed.set.iter().cloned().map(Some).collect(),
             kind: Kind::Own,
+            below: epoch,
         });
     }
     entries
@@ -181,6 +197,7 @@ mod tests {
             epoch: 5,
             set: (0..n).map(|i| Some(node(i))).collect(),
             kind,
+            below: 5,
         }
     }
 
@@ -392,6 +409,18 @@ mod tests {
         );
         let own = required(&agreed, 9, 9).pop().unwrap();
         assert_eq!(own.set, [Some(node(0)), Some(node(1))]);
+        // The epoch a copy has to stand from before: an entry's own, and for the
+        // entry from before the arming the first agreed epoch, the next on the chain.
+        let below =
+            |entries: Vec<ReadEntry>| -> Vec<u64> { entries.iter().map(|e| e.below).collect() };
+        assert_eq!(below(required(&agreed, 9, 9)), [7, 7, 9]);
+        // With nothing after it on the chain, that epoch is the log's own.
+        let armed_only = AgreedGrant {
+            set: vec![node(0), node(1)],
+            chain: agreed.chain[..1].to_vec(),
+        };
+        assert_eq!(below(required(&armed_only, 9, 0)), [9]);
+        assert_eq!(below(required(&armed_only, 9, 9)), [9, 9]);
         // A group's first lease: nothing to read.
         let first = AgreedGrant {
             set: vec![node(0)],
