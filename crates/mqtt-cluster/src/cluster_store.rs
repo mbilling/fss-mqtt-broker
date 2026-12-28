@@ -24,6 +24,9 @@
 //!   without standing up the consensus group; the openraft-backed source is wired in
 //!   at step 4f.
 
+mod grant;
+pub use grant::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
+
 use crate::cluster_log::{
     merge_replica_logs_tagged, ClusterLog, EpochEntry, Quorum, ReplicaState, ReplicaTransport,
 };
@@ -65,6 +68,22 @@ pub trait LeaseSource: Send + Sync {
     ) -> Result<(Epoch, Option<ReplicationRecord>), ReplError> {
         Ok((self.epoch_for(group).await?, None))
     }
+
+    /// The group's lease as the store takes it: what [`lease_for`](Self::lease_for)
+    /// gives, and with it the group's agreed replica set and chain when the lease
+    /// state holds them (ADR 0094 D2 rule 1), all read from ONE lease state. The
+    /// default is a source without agreed sets.
+    ///
+    /// # Errors
+    /// As [`epoch_for`](Self::epoch_for).
+    async fn grant_for(&self, group: GroupId) -> Result<LeaseGrant, ReplError> {
+        let (epoch, replication) = self.lease_for(group).await?;
+        Ok(LeaseGrant {
+            epoch,
+            replication,
+            agreed: None,
+        })
+    }
 }
 
 /// The production [`LeaseSource`]: reads the group's lease epoch from this node's
@@ -101,16 +120,31 @@ impl LeaseSource for LocalLeaseSource {
         &self,
         group: GroupId,
     ) -> Result<(Epoch, Option<ReplicationRecord>), ReplError> {
-        let (current, replication) = self.store.lease_with_replication(group);
-        match &current {
+        // The lease, the record and whether the state is armed, from ONE applied state.
+        let view = self.store.lease_view(group);
+        match &view.lease {
+            // The lease is ours, and its epoch counts over an agreed set (ADR 0094 D2).
+            // A store forms its sets from gossip until it reads agreed ones: it must
+            // not pair this epoch with such a set. `NoQuorum`, not `NotOwner`: a scan
+            // takes the second for a key that another node will show it.
+            Some(rec) if rec.holder == self.local && view.armed_at.is_some() => {
+                tracing::debug!(
+                    group,
+                    local = self.local,
+                    lease_epoch = rec.epoch,
+                    "the group's lease counts over an agreed replica set, which this \
+                     store does not read"
+                );
+                Err(ReplError::NoQuorum)
+            }
             // The lease is assigned to us — return the epoch we hold it at.
-            Some(rec) if rec.holder == self.local => Ok((rec.epoch, Some(replication))),
+            Some(rec) if rec.holder == self.local => Ok((rec.epoch, Some(view.replication))),
             // Assigned to another node, or not yet assigned: we cannot write durably.
             // This path is only reached AFTER `owns_group` passed (the placement ring
             // says this node owns the group), so a refusal here is the ring/lease split
             // (2026-07-20 post-mortem). Expected only transiently during convergence;
             // debug-logs who actually holds it (or that it is unassigned).
-            _ => {
+            current => {
                 tracing::debug!(
                     group,
                     local = self.local,
@@ -121,6 +155,10 @@ impl LeaseSource for LocalLeaseSource {
                 Err(ReplError::NotOwner)
             }
         }
+    }
+
+    async fn grant_for(&self, group: GroupId) -> Result<LeaseGrant, ReplError> {
+        grant_from_view(&self.store.lease_view(group), self.local)
     }
 }
 
@@ -262,6 +300,9 @@ enum RecoveryRefusal {
     UnionGap,
     /// The recovered history could not be re-committed to a write quorum.
     RecommitShort,
+    /// The lease counts over an agreed replica set (ADR 0094), and this store was not
+    /// built to read one.
+    AgreedSetsOff,
 }
 
 impl RecoveryRefusal {
@@ -274,6 +315,7 @@ impl RecoveryRefusal {
             Self::RosterMemberSilent => "all-hollow-roster-member-silent",
             Self::UnionGap => "all-hollow-union-gap",
             Self::RecommitShort => "recommit-short",
+            Self::AgreedSetsOff => "agreed-sets-off",
         }
     }
 }
@@ -562,7 +604,17 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         // (and the group's keys re-recovered) against the new lease. The replication
         // record comes from the same lease state (ADR 0080 §4): the epochs a factor
         // change mints are only ever seen together with its joint rule.
-        let (epoch, replication) = self.lease_of(key, group, &ring_owner).await?;
+        let grant = self.lease_of(key, group, &ring_owner).await?;
+        // ADR 0094: the lease's epoch counts over the set the lease state names. This
+        // store forms a group's set from gossip, so it serves no such lease.
+        if grant.agreed.is_some() {
+            return Err(self.refuse(
+                key,
+                RecoveryRefusal::AgreedSetsOff,
+                "the lease counts over an agreed replica set, which this store does not read",
+            ));
+        }
+        let (epoch, replication) = (grant.epoch, grant.replication);
 
         let (replica_set, joint_prefix) = {
             let placement = self
@@ -763,16 +815,16 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         entry
     }
 
-    /// The group's lease epoch and replication record (see [`LeaseSource::lease_for`]),
-    /// with the ownership-split diagnostic on a refusal.
+    /// The group's lease as its source grants it (see [`LeaseSource::grant_for`]), with
+    /// the ownership-split diagnostic on a refusal.
     async fn lease_of(
         &self,
         key: &str,
         group: GroupId,
         ring_owner: &NodeId,
-    ) -> Result<(Epoch, Option<ReplicationRecord>), ReplError> {
-        match self.leases.lease_for(group).await {
-            Ok(lease) => Ok(lease),
+    ) -> Result<LeaseGrant, ReplError> {
+        match self.leases.grant_for(group).await {
+            Ok(grant) => Ok(grant),
             // This node OWNS the group by the placement ring (it passed `owns_group`
             // above) yet the lease store refuses the epoch — the ring and the
             // lease-assigner disagree about who holds `group`. Steady-state this must not
@@ -1776,6 +1828,167 @@ mod tests {
                 .expect("and keep acking the next one");
             assert!(second > first, "offsets stay monotone: {first} -> {second}");
         }
+    }
+
+    /// A lease state that holds agreed replica sets (ADR 0094), with this node (1)
+    /// holding group 7 over [1, 2] and node 2 holding group 8.
+    fn armed_lease_state() -> crate::lease_raft::LeaseMap {
+        use crate::lease_raft::{LeaseMap, LeaseRequest, SetChange};
+        let mut map = LeaseMap::new();
+        map.apply(&LeaseRequest::Arm {
+            at: 0,
+            names: Vec::new(),
+            sets: Vec::new(),
+        });
+        let change = |group, set: &[u64]| SetChange {
+            group,
+            expect: 0,
+            set: set.to_vec(),
+        };
+        let placed = map.apply(&LeaseRequest::Place {
+            names: vec![(1, "a".to_owned()), (2, "b".to_owned())],
+            changes: vec![change(7, &[1, 2]), change(8, &[2, 1])],
+        });
+        assert_eq!(placed.map(|lease| lease.epoch), Some(2));
+        map
+    }
+
+    /// ADR 0094: an armed lease's epoch counts its acknowledgements over the set the
+    /// lease state names, and this store forms a group's set from gossip. Until it
+    /// reads agreed sets, the lease source refuses an armed lease this node holds. It
+    /// refuses with `NoQuorum` and not as another owner's: a scan takes `NotOwner` for
+    /// a key another node will show it, and no node would.
+    #[tokio::test]
+    async fn the_lease_source_refuses_an_armed_lease_it_holds() {
+        use crate::cluster_store::LocalLeaseSource;
+        use crate::lease_store::LeaseStore;
+        use mqtt_storage::repl::ReplError;
+        let source = LocalLeaseSource::new(LeaseStore::holding(armed_lease_state()), 1);
+        assert!(matches!(
+            source.lease_for(7).await,
+            Err(ReplError::NoQuorum)
+        ));
+        assert!(matches!(
+            source.epoch_for(7).await,
+            Err(ReplError::NoQuorum)
+        ));
+        // Another node's lease, and a group without one, are not this node's as before.
+        assert!(matches!(
+            source.lease_for(8).await,
+            Err(ReplError::NotOwner)
+        ));
+        assert!(matches!(
+            source.lease_for(9).await,
+            Err(ReplError::NotOwner)
+        ));
+    }
+
+    /// A lease source that grants every group to this node at epoch 2, over an agreed
+    /// set, as the lease state does once it is armed.
+    struct ArmedLease(Vec<NodeId>);
+
+    #[async_trait]
+    impl LeaseSource for ArmedLease {
+        async fn epoch_for(&self, _group: GroupId) -> Result<Epoch, mqtt_storage::repl::ReplError> {
+            Ok(2)
+        }
+
+        async fn grant_for(
+            &self,
+            _group: GroupId,
+        ) -> Result<super::LeaseGrant, mqtt_storage::repl::ReplError> {
+            Ok(super::LeaseGrant {
+                epoch: 2,
+                replication: None,
+                agreed: Some(Arc::new(super::AgreedGrant {
+                    set: self.0.clone(),
+                    chain: Vec::new(),
+                })),
+            })
+        }
+    }
+
+    /// ADR 0094: a store that was not built to read agreed sets serves nothing under a
+    /// lease that counts over one. It would count the lease's epoch over the set
+    /// gossip gives it, which is the defect. Every operation answers `NoQuorum`, the
+    /// log says why, and nothing is written or sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_store_not_built_for_agreed_sets_refuses_an_armed_grant() {
+        use mqtt_storage::repl::ReplError;
+        let owner = nid("owner");
+        let mut p = Placement::new(owner.clone(), DEFAULT_REPLICAS);
+        p.observe(&nid("f1"), MemberState::Alive, "f1:7000", None);
+        p.observe(&nid("f2"), MemberState::Alive, "f2:7000", None);
+        let placement = Arc::new(RwLock::new(p));
+        let (_group, client) = owned_group_and_client(&placement.read().unwrap());
+        let qkey = format!("q/{}", client.0);
+
+        let transport = Arc::new(PeerReplicaTransport::new());
+        let mut links = Vec::new();
+        for node in [nid("f1"), nid("f2")] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            transport.register(node, tx);
+            links.push(rx);
+        }
+        let replicas = Arc::new(Mutex::new(ReplicaState::new()));
+        let log = GroupRoutedLog::new(
+            owner.clone(),
+            placement.clone(),
+            transport,
+            ArmedLease(vec![owner, nid("f1"), nid("f2")]),
+            replicas.clone(),
+        );
+
+        assert!(matches!(
+            log.append(&qkey, b"m".to_vec()).await,
+            Err(ReplError::NoQuorum)
+        ));
+        assert!(matches!(
+            log.read(&qkey, 0, 10).await,
+            Err(ReplError::NoQuorum)
+        ));
+        assert!(matches!(log.remove(&qkey).await, Err(ReplError::NoQuorum)));
+        assert!(matches!(
+            log.epoch_for(&qkey).await,
+            Err(ReplError::NoQuorum)
+        ));
+        assert_eq!(
+            refusals(&log),
+            vec![(
+                super::group_of_key(&qkey),
+                super::RecoveryRefusal::AgreedSetsOff
+            )]
+        );
+        assert!(replicas.lock().unwrap().entries(&qkey).is_empty());
+        for link in &mut links {
+            assert!(link.try_recv().is_err(), "a frame went to a follower");
+        }
+    }
+
+    /// A lease state that is not armed reads as it did: the epoch, with the
+    /// replication record of the same state.
+    #[tokio::test]
+    async fn an_unarmed_lease_reads_as_before() {
+        use crate::cluster_store::LocalLeaseSource;
+        use crate::lease_raft::{LeaseMap, LeaseRequest};
+        use crate::lease_store::LeaseStore;
+        use mqtt_storage::repl::ReplError;
+        let mut map = LeaseMap::new();
+        map.apply(&LeaseRequest::SetReplicas { r: 2 });
+        map.apply(&LeaseRequest::Assign { group: 7, node: 1 });
+        map.apply(&LeaseRequest::Assign { group: 8, node: 2 });
+        let record = map.replication();
+        let source = LocalLeaseSource::new(LeaseStore::holding(map), 1);
+        let (epoch, replication) = source.lease_for(7).await.unwrap();
+        assert_eq!((epoch, replication), (1, Some(record)));
+        assert!(matches!(
+            source.lease_for(8).await,
+            Err(ReplError::NotOwner)
+        ));
+        assert!(matches!(
+            source.lease_for(9).await,
+            Err(ReplError::NotOwner)
+        ));
     }
 
     /// `LocalLeaseSource` reads a lease the (leader-driven) consensus group assigned

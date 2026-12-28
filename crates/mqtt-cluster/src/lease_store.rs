@@ -196,6 +196,15 @@ impl LeaseStore {
         Self::default()
     }
 
+    /// An in-memory store whose applied state is `sm`: for a test that needs a lease
+    /// state without a lease group to commit it.
+    #[cfg(test)]
+    pub(crate) fn holding(sm: LeaseMap) -> Self {
+        let store = Self::new();
+        store.lock().sm = sm;
+        store
+    }
+
     /// Inject a shared, runtime-toggleable per-commit delay (ADR 0026 test fault injection),
     /// simulating a slow-fsync durable store. Applies even to the in-memory variant, so a
     /// multi-node lease group can be driven against slow-storage latency deterministically.
