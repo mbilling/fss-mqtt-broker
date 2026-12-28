@@ -218,3 +218,7 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   them.
 - **2026-12-28** — T8, from the review: a member that was fenced over a link without
   the read is fenced once more when its link carries it, before it is read.
+- **2026-12-28** — T8, placement holds a copy of the agreed sets beside the set gossip
+  forms, pushed by the driver with the names the lease state holds. Armed, the owner
+  it gives is the lease state's holder, buried or not; the sets it gives are still
+  gossip's.

@@ -739,8 +739,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // ring owner in the cold diagnostic below. It used to be resolved three times per
             // durable message (`owns_group`, again inside `group_replica_set`, and again as
             // the diagnostic's `ring_owner`), each able to fall back to an O(N) HRW pass.
-            // `owner != *placement.local()` is exactly `!placement.owns_group(group)`, minus
-            // the redundant resolution.
+            // `owner != *placement.local()` was `!placement.owns_group(group)`, minus the
+            // redundant resolution; the owner asked here is the one gossip gives
+            // (`gossip_owner`), which `owns_group` no longer is where placement holds
+            // a copy of the agreed sets.
             //
             // The voter/member snapshots the diagnostic wants are NOT taken here: they are
             // two N-element `Vec<NodeId>` clones read only inside the rare `Err(e)` arm, so
@@ -751,7 +753,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                     .placement
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let ring_owner = placement.group_owner(group);
+                // By the rules from before agreed sets, also where placement holds a
+                // copy of some: this is the path of a lease without one.
+                let ring_owner = placement.gossip_owner(group);
                 if ring_owner != *placement.local() {
                     return Err(ReplError::NotOwner);
                 }
@@ -981,7 +985,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         // Ownership may have moved while the lease was read; the log is only
         // ever built over a set this node leads. Under an agreed set the lease state
         // has said that already, with the set, and gossip's owner is not asked.
-        if grant.agreed.is_none() && placement.group_owner(group) != *placement.local() {
+        if grant.agreed.is_none() && placement.gossip_owner(group) != *placement.local() {
             return Err(ReplError::NotOwner);
         }
         let (replica_set, joint_prefix) = if let Some(agreed) = grant.agreed.as_deref() {

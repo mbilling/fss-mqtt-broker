@@ -1862,11 +1862,15 @@ impl ReplicaState {
     /// older cohort) answers recovery reads as incomplete until its catch-up sweep
     /// completes and re-stamps, so a merge can never anchor on a copy that may
     /// predate history written under another set.
+    ///
+    /// Never for an empty `set`: a stamp that was cleared is the empty set, and
+    /// would be current for it. No set gossip forms is empty, its owner is in it.
     #[must_use]
     pub fn group_current(&self, group: GroupId, set: &[NodeId]) -> bool {
-        self.caught_up.get(&group).is_some_and(|stored| {
-            stored.len() == set.len() && set.iter().all(|n| stored.contains(n))
-        })
+        !set.is_empty()
+            && self.caught_up.get(&group).is_some_and(|stored| {
+                stored.len() == set.len() && set.iter().all(|n| stored.contains(n))
+            })
     }
 
     /// The replica set this node last completed catch-up against for `group`
@@ -4183,6 +4187,29 @@ mod tests {
             }
         ));
         assert!(truncated.complete("q/c"));
+    }
+
+    /// A copy is never current for the empty set: not without a stamp, and not with
+    /// one that was cleared, which is the empty set and would match it. In both
+    /// engines, and after a reopen.
+    #[test]
+    fn an_empty_set_is_never_current() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            let mut r = open();
+            assert!(!r.group_current(7, &[]), "{backend:?}: no stamp");
+            r.mark_groups_current(&[(7, Vec::new()), (9, vec![n("a")])]);
+            assert!(r
+                .caught_up_set(7)
+                .is_some_and(std::collections::BTreeSet::is_empty));
+            assert!(!r.group_current(7, &[]), "{backend:?}: a cleared stamp");
+            assert!(r.group_current(9, &[n("a")]) && !r.group_current(9, &[]));
+            drop(r);
+            let r = open();
+            assert!(!r.group_current(7, &[]), "{backend:?}: after a reopen");
+            assert!(r.group_current(9, &[n("a")]));
+        }
     }
 
     /// ADR 0043 P1: the caught-up watermark gates currency per (group, replica

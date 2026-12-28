@@ -870,6 +870,48 @@ async fn a_set_the_store_cannot_use_is_refused_with_its_reason_whatever_gossip_s
     );
 }
 
+/// The tick after a disarming, placement can still hold a copy of the agreed sets
+/// while the lease state grants a lease without one. The store then goes by the rules
+/// from before, and by the owner gossip gives, not by the copy: no log is built over
+/// an agreed set by the unarmed rule, and nothing is refused for the copy's holder
+/// being another node or its set having a member without a name.
+#[tokio::test(start_paused = true)]
+async fn the_tick_after_a_disarming_builds_no_log_over_an_agreed_set() {
+    use crate::placement::AgreedGroup;
+    let mut state = LeaseMap::new();
+    state.apply(&LeaseRequest::SetReplicas { r: 3 });
+    let rig = Rig::start(Setup {
+        state,
+        ..Setup::armed()
+    });
+    rig.apply(&LeaseRequest::Assign {
+        group: rig.group,
+        node: id("owner"),
+    });
+    // What the driver pushed a tick ago: another holder, and a member it could not
+    // name.
+    let behind = AgreedGroup {
+        epoch: 9,
+        holder: Some(nid("f1")),
+        set: vec![nid("f1")],
+        unnamed: 1,
+        ..AgreedGroup::default()
+    };
+    // The set gossip forms, read before placement holds the copy.
+    let gossip = rig.gossip_set();
+    {
+        let mut placement = rig.placement.write().unwrap();
+        placement.set_agreed(Some(BTreeMap::from([(rig.group, behind)])));
+        assert_eq!(placement.group_owner(rig.group), nid("f1"));
+        assert_eq!(placement.gossip_owner(rig.group), nid("owner"));
+    }
+    assert_eq!(rig.log.append(&rig.key, b"a".to_vec()).await.unwrap(), 1);
+    let (set, armed, _) = rig.entry();
+    assert!(!armed);
+    assert_eq!(set, gossip);
+    assert_eq!(refusals(&rig.log), []);
+}
+
 /// A holder that cannot read its chain reports its sessions unread, whatever gossip
 /// says. Its scan of the sessions is not complete, and names the first of them
 /// (`SessionScan::UNREAD_KEPT`) beside their number. Answering as for a group another

@@ -1015,6 +1015,8 @@ async fn run_driver(
     // by a momentarily-ungossiped voter — the exact skew that split ownership — remains
     // resolvable until the assigner moves it.
     let mut id_map: BTreeMap<RaftNodeId, NodeId> = BTreeMap::new();
+    // The ids the lease state holds a name for that is not theirs: each warned of once.
+    let mut misnamed: BTreeSet<RaftNodeId> = BTreeSet::new();
     // #167: the last-reported under-replication state, so the warning is EDGE-triggered —
     // logged when a group first drops below the configured replication factor and again
     // (at info) when it recovers, never every tick. Silence here was the defect: durable
@@ -1138,7 +1140,7 @@ async fn run_driver(
             }
         }
 
-        push_committed_lease_owners(&placement, &lease_store, &mut id_map);
+        push_committed_lease_owners(&placement, &lease_store, &mut id_map, &mut misnamed);
 
         // A live factor change (ADR 0080 §4): the reload's proposal, the leader's
         // verification and commit, and collecting the copies a shrink dropped.
@@ -1274,7 +1276,9 @@ async fn run_driver(
 /// whose raft id the accumulated `id_map` resolves, and a count of the ones it
 /// does not. The map learns a member when gossip first shows it alive and never
 /// forgets, so a member observed and since buried stays named; one this process
-/// has never observed is only counted.
+/// has never observed is only counted. The names an armed lease state holds do not
+/// go into the map ([`push_committed_lease_owners`]): a member is named here once
+/// this process has observed it, armed or not.
 fn name_roster(
     nodes: &BTreeSet<RaftNodeId>,
     id_map: &BTreeMap<RaftNodeId, NodeId>,
@@ -1567,11 +1571,40 @@ impl ChangeDriver {
 /// (replicated), so ownership stays deterministic across the cluster. `id_map`
 /// accumulates every member's `raft_id → NodeId` across ticks and never forgets, so a
 /// lease held by a momentarily-ungossiped node stays resolvable.
+///
+/// Armed (ADR 0094), the lease state holds the names of the nodes its sets mention,
+/// and its sets go to placement with the owners ([`Placement::set_agreed`]). A name
+/// is checked against its id before it is used. One that passes names a group's
+/// holder where gossip has not, so a holder this process never saw alive is the owner
+/// by name. One that does not is warned of once (`misnamed`) and used for nothing.
+/// The members of the agreed sets are named from the lease state alone, as the store
+/// names them: a member the state has no usable name for is unnamed in the agreed
+/// sets, whatever gossip knows of the node.
+///
+/// The names from the lease state do not go into `id_map`. That map says which
+/// members this process has observed, and the roster built from it holds a node's
+/// catch-up back until gossip has shown every member ([`name_roster`]): a name read
+/// from the lease state is no observation. An unarmed state has no names and pushes
+/// no sets.
 fn push_committed_lease_owners(
     placement: &Arc<RwLock<Placement>>,
     lease_store: &LeaseStore,
     id_map: &mut BTreeMap<RaftNodeId, NodeId>,
+    misnamed: &mut BTreeSet<RaftNodeId>,
 ) {
+    let mut by_lease: BTreeMap<RaftNodeId, NodeId> = BTreeMap::new();
+    for (id, name) in lease_store.node_names() {
+        if let Some(node) = crate::node_registry::named(id, &name) {
+            by_lease.insert(id, node);
+        } else if misnamed.insert(id) {
+            tracing::warn!(
+                id,
+                name = %name,
+                "the lease state holds a name for a node id that is not that name's: \
+                 the name is used for nothing, and the agreed sets it is in are held"
+            );
+        }
+    }
     let members = placement
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1588,16 +1621,55 @@ fn push_committed_lease_owners(
         // to stay: it says the group was given out again (issue #1058).
         if let Some((rec, tenure)) = lease_store.lease_and_tenure(group) {
             epochs.insert(group, tenure);
-            if let Some(nid) = id_map.get(&rec.holder) {
+            if let Some(nid) = by_lease
+                .get(&rec.holder)
+                .or_else(|| id_map.get(&rec.holder))
+            {
                 owners.insert(group, nid.clone());
             }
         }
     }
+    let agreed = lease_store.agreed_groups().map(|groups| {
+        (groups.iter())
+            .map(|(group, lease, agreed)| (*group, agreed_group(lease, agreed)))
+            .collect()
+    });
     let mut placement = placement
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     placement.set_lease_owners(owners);
     placement.set_lease_epochs(epochs);
+    placement.set_agreed(agreed);
+}
+
+/// A group's agreed sets as placement holds them, from what the lease state says of
+/// the group. Every node is named by the name the state holds for it, checked against
+/// its id, and one without a usable name is not named. Such members are counted for
+/// the present set and for the set of the entry from before the arming, the two a
+/// stamp target is made of; an earlier agreed set is only shorter by them.
+fn agreed_group(
+    lease: &crate::lease_raft::LeaseRecord,
+    agreed: &crate::lease_raft::AgreedLease,
+) -> crate::placement::AgreedGroup {
+    let named = |id: &RaftNodeId| crate::node_registry::named(*id, agreed.names.get(id)?);
+    let set: Vec<NodeId> = agreed.set.iter().filter_map(named).collect();
+    let mut group = crate::placement::AgreedGroup {
+        epoch: lease.epoch,
+        holder: named(&lease.holder),
+        unnamed: agreed.set.len() - set.len(),
+        chain: agreed.chain.len(),
+        ..crate::placement::AgreedGroup::default()
+    };
+    for link in &agreed.chain {
+        let members: Vec<NodeId> = link.set.iter().filter_map(named).collect();
+        if link.counted == crate::lease_raft::Counted::Legacy {
+            group.legacy_unnamed = link.set.len() - members.len();
+            group.legacy = Some(members.clone());
+        }
+        (group.earlier).extend(members.into_iter().filter(|node| !set.contains(node)));
+    }
+    group.set = set;
+    group
 }
 
 #[cfg(test)]
@@ -1628,7 +1700,8 @@ mod tests {
         let mut id_map = BTreeMap::new();
         let mut pushed = |state: &LeaseMap| {
             let store = LeaseStore::holding(state.clone());
-            super::push_committed_lease_owners(&placement, &store, &mut id_map);
+            let mut misnamed = std::collections::BTreeSet::new();
+            super::push_committed_lease_owners(&placement, &store, &mut id_map, &mut misnamed);
             let placement = placement.read().unwrap();
             (
                 placement.session_lease_epoch(client),
@@ -1674,6 +1747,277 @@ mod tests {
         // Another holder: the number moves to the epoch its tenure begins at.
         state.apply(&place(4, ["b", "c"]));
         assert_eq!(pushed(&state), (Some(5), node("b")));
+    }
+
+    /// A placement for node `a` that has seen `peers` alive, and a lease state armed
+    /// at once, with the names of `a` to `d`.
+    fn armed_for_a(peers: &[&str]) -> (Arc<RwLock<Placement>>, crate::lease_raft::LeaseMap) {
+        use crate::lease_raft::{LeaseMap, LeaseRequest};
+        let mut p = Placement::new(NodeId("a".into()), DEFAULT_REPLICAS);
+        for other in peers {
+            let peer = NodeId((*other).into());
+            p.observe(&peer, crate::swim::MemberState::Alive, "x:1", None);
+        }
+        let mut state = LeaseMap::new();
+        state.apply(&LeaseRequest::Arm {
+            at: 0,
+            names: Vec::new(),
+            sets: Vec::new(),
+        });
+        (Arc::new(RwLock::new(p)), state)
+    }
+
+    /// One set change of `group` to `set`, with the names of `a` to `d`.
+    fn place_named(group: u64, expect: u64, set: &[&str]) -> crate::lease_raft::LeaseRequest {
+        use crate::node_registry::raft_id;
+        let id = |name: &str| raft_id(&NodeId(name.into()));
+        crate::lease_raft::LeaseRequest::Place {
+            names: ["a", "b", "c", "d"]
+                .iter()
+                .map(|n| (id(n), (*n).to_owned()))
+                .collect(),
+            changes: vec![crate::lease_raft::SetChange {
+                group,
+                expect,
+                set: set.iter().map(|n| id(n)).collect(),
+            }],
+        }
+    }
+
+    /// The driver pushes the sets the lease state names: the present set with its
+    /// holder first, the earlier sets' members, and the chain's length, and they
+    /// follow the state from tick to tick.
+    #[test]
+    fn the_driver_pushes_the_sets_the_lease_state_names() {
+        use crate::lease_store::LeaseStore;
+        let node = |name: &str| NodeId(name.into());
+        let (placement, mut state) = armed_for_a(&["b", "c", "d"]);
+        let (mut id_map, mut misnamed) = (BTreeMap::new(), BTreeSet::new());
+        let mut push = |state: &crate::lease_raft::LeaseMap| {
+            let store = LeaseStore::holding(state.clone());
+            super::push_committed_lease_owners(&placement, &store, &mut id_map, &mut misnamed);
+            placement.read().unwrap().agreed(7).cloned()
+        };
+        assert_eq!(push(&state), None, "armed, and the group has no lease");
+        assert!(placement.read().unwrap().is_armed());
+
+        state.apply(&place_named(7, 0, &["b", "a"]));
+        let first = push(&state).expect("the group's sets");
+        assert_eq!(first.holder, Some(node("b")));
+        assert_eq!(first.set, [node("b"), node("a")]);
+        assert_eq!(
+            (first.unnamed, first.chain, first.legacy.clone()),
+            (0, 0, None)
+        );
+        assert!(first.earlier.is_empty());
+        assert_eq!(placement.read().unwrap().group_owner(7), node("b"));
+
+        state.apply(&place_named(7, first.epoch, &["c", "d"]));
+        let second = push(&state).expect("the group's sets");
+        assert_eq!(second.set, [node("c"), node("d")]);
+        assert_eq!(second.chain, 1);
+        assert_eq!(second.earlier, BTreeSet::from([node("a"), node("b")]));
+        assert_eq!(second.named().len(), 4);
+        assert!(second.epoch > first.epoch);
+        assert_eq!(
+            placement.read().unwrap().stamp_target(7),
+            Some(second.set.clone())
+        );
+
+        // A node of an earlier set that is in the present one again is no earlier
+        // member: `a` is back, and `c` stayed.
+        state.apply(&place_named(7, second.epoch, &["c", "a"]));
+        let third = push(&state).expect("the group's sets");
+        assert_eq!(third.set, [node("c"), node("a")]);
+        assert_eq!(third.chain, 2);
+        assert_eq!(third.earlier, BTreeSet::from([node("b"), node("d")]));
+    }
+
+    /// A holder this process never saw alive is named from the lease state: its name
+    /// is there, and is the name its id stands for. Gossip alone would leave the
+    /// group without an owner this node can name.
+    #[test]
+    fn a_holder_this_process_never_saw_alive_is_named_from_the_lease_state() {
+        use crate::lease_store::LeaseStore;
+        let node = |name: &str| NodeId(name.into());
+        // This node has seen nobody.
+        let (placement, mut state) = armed_for_a(&[]);
+        state.apply(&place_named(7, 0, &["d", "c"]));
+        let (mut id_map, mut misnamed) = (BTreeMap::new(), BTreeSet::new());
+        let store = LeaseStore::holding(state);
+        super::push_committed_lease_owners(&placement, &store, &mut id_map, &mut misnamed);
+        let placement = placement.read().unwrap();
+        assert_eq!(placement.group_owner(7), node("d"));
+        assert_eq!(placement.committed_owner(7), Some(node("d")));
+        assert!(
+            placement.holder_buried(7),
+            "a holder gossip does not know of"
+        );
+        assert!(misnamed.is_empty());
+    }
+
+    /// A name that does not hash to its id is used for nothing: in the agreed sets
+    /// the member is unnamed and counted, and the group has no stamp target. Only the
+    /// present set's and the pre-arming entry's unnamed members are counted; an
+    /// earlier agreed set is shorter by them.
+    #[test]
+    fn a_name_that_does_not_hash_to_its_id_names_nobody() {
+        use crate::lease_raft::{AgreedLease, ChainLink, Counted, LeaseRecord};
+        use crate::node_registry::raft_id;
+        let node = |name: &str| NodeId(name.into());
+        let id = |name: &str| raft_id(&node(name));
+        let names = BTreeMap::from([
+            (id("a"), "a".to_owned()),
+            (id("b"), "not-b".to_owned()),
+            (id("c"), "c".to_owned()),
+        ]);
+        let lease = LeaseRecord {
+            holder: id("a"),
+            epoch: 5,
+        };
+        let link = |epoch, set: &[&str], counted| ChainLink {
+            epoch,
+            set: set.iter().map(|name| id(name)).collect(),
+            counted,
+        };
+        let agreed = AgreedLease {
+            set: vec![id("a"), id("b")],
+            tenure: 5,
+            chain: vec![link(2, &["b", "c", "d"], Counted::Legacy)],
+            names: names.clone(),
+        };
+        let group = super::agreed_group(&lease, &agreed);
+        assert_eq!(group.holder, Some(node("a")));
+        assert_eq!((group.set.clone(), group.unnamed), (vec![node("a")], 1));
+        // The entry from before the arming: one member named, two not.
+        assert_eq!(group.legacy, Some(vec![node("c")]));
+        assert_eq!(group.legacy_unnamed, 2);
+        assert_eq!(group.earlier, BTreeSet::from([node("c")]));
+        assert_eq!(group.target(), None);
+        // An earlier agreed set with a member that has no usable name is shorter by
+        // it, and nothing counts it: the stamp target is the present set.
+        let later = AgreedLease {
+            set: vec![id("a"), id("c")],
+            chain: vec![link(3, &["a", "b"], Counted::Agreed)],
+            ..agreed.clone()
+        };
+        let group = super::agreed_group(&lease, &later);
+        assert_eq!(
+            (group.unnamed, group.legacy_unnamed, group.chain),
+            (0, 0, 1)
+        );
+        assert!(group.earlier.is_empty() && group.legacy.is_none());
+        assert_eq!(group.target(), Some(&[node("a"), node("c")][..]));
+        // The holder's own name wrong: no holder.
+        let wrong = AgreedLease {
+            names: BTreeMap::from([(id("a"), "b".to_owned())]),
+            ..agreed
+        };
+        assert_eq!(super::agreed_group(&lease, &wrong).holder, None);
+    }
+
+    /// The same through the driver. The lease state holds a name for the holder that
+    /// is not its id's. It is warned of once, however often the driver ticks, and
+    /// names nobody in the agreed sets: no holder there, one member unnamed, no stamp
+    /// target. Who the owner is then goes by gossip, as for a lease without agreed
+    /// sets: the node of that id when gossip has shown it, and nobody this node can
+    /// name when it has not. The store reads the same pair the same way and refuses
+    /// the group on the node that holds it.
+    #[test]
+    fn a_misnamed_holder_is_warned_of_once_and_owns_by_gossip_alone() {
+        use crate::lease_raft::{LeaseRequest, SetChange};
+        use crate::lease_store::LeaseStore;
+        use crate::node_registry::raft_id;
+        let node = |name: &str| NodeId(name.into());
+        let id = |name: &str| raft_id(&node(name));
+        for seen in [true, false] {
+            let (placement, mut state) = armed_for_a(if seen { &["b"] } else { &[] });
+            state.apply(&LeaseRequest::Place {
+                names: vec![(id("a"), "a".into()), (id("b"), "not-b".into())],
+                changes: vec![SetChange {
+                    group: 7,
+                    expect: 0,
+                    set: vec![id("b"), id("a")],
+                }],
+            });
+            assert!(state.get(7).is_some(), "the lease state refused the pair");
+            let store = LeaseStore::holding(state);
+            let (mut id_map, mut misnamed) = (BTreeMap::new(), BTreeSet::new());
+            for _ in 0..2 {
+                super::push_committed_lease_owners(&placement, &store, &mut id_map, &mut misnamed);
+                assert_eq!(misnamed, BTreeSet::from([id("b")]), "seen {seen}");
+            }
+            let placement = placement.read().unwrap();
+            let agreed = placement.agreed(7).expect("the group's sets");
+            assert_eq!(agreed.holder, None, "seen {seen}");
+            assert_eq!((agreed.set.clone(), agreed.unnamed), (vec![node("a")], 1));
+            assert_eq!(placement.stamp_target(7), None);
+            let by_gossip = seen.then(|| node("b"));
+            assert_eq!(placement.committed_owner(7), by_gossip, "seen {seen}");
+            if seen {
+                assert_eq!(placement.group_owner(7), node("b"));
+            }
+        }
+    }
+
+    /// The roster is the lease group's members this process has observed, armed or
+    /// not. A name the lease state holds is no observation: a member gossip never
+    /// showed stays unnamed on the roster though an agreed set names it, and the hold
+    /// on this node's catch-up that the roster stands for is kept. The same member is
+    /// the owner by that name all the same.
+    #[test]
+    fn the_roster_is_the_lease_groups_members_armed_or_not() {
+        use crate::lease_store::LeaseStore;
+        use crate::node_registry::raft_id;
+        let node = |name: &str| NodeId(name.into());
+        let id = |name: &str| raft_id(&node(name));
+        let members: BTreeSet<_> = [id("a"), id("b"), id("c")].into();
+        let roster = |armed: bool| {
+            let (placement, mut state) = armed_for_a(&["b"]);
+            if armed {
+                // `c` is a member gossip never showed, and holds a group by name.
+                state.apply(&place_named(7, 0, &["c", "d"]));
+                assert!(state.is_armed() && state.get(7).is_some());
+            } else {
+                state = crate::lease_raft::LeaseMap::new();
+            }
+            let (mut id_map, mut misnamed) = (BTreeMap::new(), BTreeSet::new());
+            let store = LeaseStore::holding(state);
+            super::push_committed_lease_owners(&placement, &store, &mut id_map, &mut misnamed);
+            let owner = placement.read().unwrap().committed_owner(7);
+            (super::name_roster(&members, &id_map), owner)
+        };
+        // Not armed: a and b by gossip, c never seen.
+        let by_gossip = (BTreeSet::from([node("a"), node("b")]), 1);
+        assert_eq!(roster(false), (by_gossip.clone(), None));
+        // Armed: c owns the group by its name, and is still not observed.
+        assert_eq!(roster(true), (by_gossip, Some(node("c"))));
+    }
+
+    /// An unarmed state pushes nothing new: no names beyond gossip's, and no agreed
+    /// sets, so placement is what it was before there were any.
+    #[test]
+    fn an_unarmed_state_pushes_nothing_new() {
+        use crate::lease_raft::{LeaseMap, LeaseRequest};
+        use crate::lease_store::LeaseStore;
+        use crate::node_registry::raft_id;
+        let node = |name: &str| NodeId(name.into());
+        let mut p = Placement::new(node("a"), DEFAULT_REPLICAS);
+        p.observe(&node("b"), crate::swim::MemberState::Alive, "x:1", None);
+        let placement = Arc::new(RwLock::new(p));
+        let mut state = LeaseMap::new();
+        state.apply(&LeaseRequest::Assign {
+            group: 7,
+            node: raft_id(&node("b")),
+        });
+        let (mut id_map, mut misnamed) = (BTreeMap::new(), BTreeSet::new());
+        let store = LeaseStore::holding(state);
+        super::push_committed_lease_owners(&placement, &store, &mut id_map, &mut misnamed);
+        let placement = placement.read().unwrap();
+        assert!(!placement.is_armed());
+        assert_eq!(placement.agreed_version(), 0);
+        assert_eq!(placement.group_owner(7), node("b"));
+        assert_eq!(id_map.len(), 2, "only the nodes gossip showed");
     }
     use crate::lease_raft::RaftNodeId;
     use crate::placement::{Placement, DEFAULT_REPLICAS};

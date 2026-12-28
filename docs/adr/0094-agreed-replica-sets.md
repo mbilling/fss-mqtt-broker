@@ -315,8 +315,15 @@ once, a second after one the link gave up. Armed, a store asks the lease state w
 holds a group before anything else, and placement, which follows gossip, not at all:
 a holder that gossip has buried or does not name yet serves its group, and a node
 that gossip names and the lease state does not answers as for a group another node
-holds, which a scan of the sessions takes for a clean skip (choice 4 of task T8, the
-store's half; placement's own answers follow). A removal reaches the
+holds, which a scan of the sessions takes for a clean skip (choice 4 of task T8).
+Placement holds a copy of the agreed sets, which the node's driver pushes from the
+lease state every tick beside the lease owners, every node named by the name the
+state holds for it and checked against its id. The owner placement gives is then
+the lease state's holder, also one that gossip has buried: no node takes itself for
+the owner by the fallback, which is for sets that move with membership. The sets
+placement gives are left as they were, the ones gossip forms: the read frames from
+before agreed sets answer by them, and a reader that is not armed has to get what
+it always got. What reads the agreed sets asks for them by name. A removal reaches the
 members of the earlier sets, which hold the key until the seal. Seeded schedules over
 five real stores (lease moves to any set, cuts, stalled links, restarts, a lost store)
 find no offset acknowledged twice and no acknowledged append missing from what the

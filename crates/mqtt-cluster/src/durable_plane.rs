@@ -2031,6 +2031,70 @@ mod tests {
         }
     }
 
+    /// The read frames from before agreed sets are answered by the set gossip forms,
+    /// also when the plane's placement holds a copy of the agreed sets and the two
+    /// differ, in their holder too: a copy stamped for the agreed set alone does not
+    /// answer complete, one stamped for the gossip set does. Over the unpaged frame
+    /// and the paged one. The last line holds a set accessor to never giving an
+    /// empty set: a cleared stamp would be current for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_armed_plane_answers_the_old_read_frames_by_the_gossip_set() {
+        use crate::placement::AgreedGroup;
+        for proto in [None, Some(peer::PROTO_MAX)] {
+            let (p1, p2) = (node("node-1").await, node("node-2").await);
+            match proto {
+                None => link(&p1, &p2),
+                Some(proto) => link_at(&p1, &p2, proto),
+            }
+            let first = append_in(3);
+            let key = crate::cluster_log::op_key(&first).to_string();
+            {
+                let mut copy = p2.replicas.lock().unwrap();
+                assert!(copy.fill_fences(|_| 0));
+                assert!(copy.apply(2, &first));
+            }
+            let gossip = p2.placement.read().unwrap().group_replica_set(3);
+            assert_eq!(gossip, [n("node-2")]);
+            // The agreed set is led by another node than the gossip set.
+            let agreed = vec![n("node-1"), n("node-2")];
+            let view = |unnamed: usize| {
+                let group = AgreedGroup {
+                    epoch: 2,
+                    holder: Some(n("node-1")),
+                    set: agreed[..2 - unnamed].to_vec(),
+                    unnamed,
+                    ..AgreedGroup::default()
+                };
+                Some(std::collections::BTreeMap::from([(3, group)]))
+            };
+            let complete = || async {
+                let read = p1.transport().read_replica(&n("node-2"), &key).await;
+                read.expect("a read").complete
+            };
+            p2.placement.write().unwrap().set_agreed(view(0));
+            {
+                let placement = p2.placement.read().unwrap();
+                assert_eq!(placement.group_owner(3), n("node-1"));
+                assert_eq!(placement.group_replica_set(3), gossip, "{proto:?}");
+            }
+            (p2.replicas.lock().unwrap()).mark_groups_current(&[(3, agreed.clone())]);
+            assert!(
+                !complete().await,
+                "{proto:?}: stamped for the agreed set alone"
+            );
+            (p2.replicas.lock().unwrap()).mark_groups_current(&[(3, gossip.clone())]);
+            assert!(complete().await, "{proto:?}: stamped for the gossip set");
+
+            // A member without a name, and the stamp cleared.
+            p2.placement.write().unwrap().set_agreed(view(1));
+            (p2.replicas.lock().unwrap()).mark_groups_current(&[(3, Vec::new())]);
+            assert!(
+                !complete().await,
+                "{proto:?}: a cleared stamp answered complete"
+            );
+        }
+    }
+
     /// A holder whose own lease state has not applied the arming reads by the rules
     /// from before it, over the read frames from before it. A peer that is armed, and
     /// whose copy of the key is empty and filled, would vouch for the epoch by its

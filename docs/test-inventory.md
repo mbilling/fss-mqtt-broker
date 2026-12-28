@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 714 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 732 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -392,6 +392,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::an_earlier_pipelined_append_is_unaffected_by_a_later_failure`
 - `cluster_log::tests::an_empty_recommit_still_requires_a_write_quorum`
 - `cluster_log::tests::an_empty_recovered_log_still_fences_the_old_owner`
+- `cluster_log::tests::an_empty_set_is_never_current`
 - `cluster_log::tests::an_existing_single_file_store_is_never_resharded`
 - `cluster_log::tests::append_below_quorum_is_rejected_and_leaves_no_committed_hole`
 - `cluster_log::tests::append_commits_at_quorum_without_waiting_on_a_wedged_replica`
@@ -543,6 +544,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::the_own_copy_is_fenced_before_any_member_is_asked`
 - `cluster_store::tests::agreed::the_own_fence_as_first_found_is_kept_for_the_logs_life`
 - `cluster_store::tests::agreed::the_same_with_the_holder_hollow_honours_its_own_lazy_mark`
+- `cluster_store::tests::agreed::the_tick_after_a_disarming_builds_no_log_over_an_agreed_set`
 - `cluster_store::tests::agreed::the_top_of_an_earlier_try_alone_is_not_taken_for_the_key`
 - `cluster_store::tests::agreed::two_members_with_a_hole_each_read_an_agreed_entry_whole`
 - `cluster_store::tests::agreed::what_a_witness_holds_from_before_its_entry_is_not_merged`
@@ -618,11 +620,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_group_with_a_key_to_heal_and_a_verdict_that_is_out_waits_for_the_member`
 - `durable_node::tests::a_guarded_node_opens_by_itself_and_is_not_barred_after_a_restart`
 - `durable_node::tests::a_held_sweep_goes_on_past_its_budget_and_says_so_once`
+- `durable_node::tests::a_holder_this_process_never_saw_alive_is_named_from_the_lease_state`
 - `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`
 - `durable_node::tests::a_member_that_does_not_say_what_it_holds_above_the_mark_holds_the_stamp`
 - `durable_node::tests::a_member_that_holds_nothing_above_does_not_answer_for_one_that_did_not_say`
 - `durable_node::tests::a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going`
 - `durable_node::tests::a_members_entries_below_this_copys_mark_hold_no_stamp_back`
+- `durable_node::tests::a_misnamed_holder_is_warned_of_once_and_owns_by_gossip_alone`
+- `durable_node::tests::a_name_that_does_not_hash_to_its_id_names_nobody`
 - `durable_node::tests::a_newcomer_with_a_partial_view_refuses_a_resume_it_cannot_vouch_for`
 - `durable_node::tests::a_persistent_durable_node_restarts_from_its_data_dir`
 - `durable_node::tests::a_slow_sweep_is_brought_forward_by_a_link_or_a_changed_basis`
@@ -632,11 +637,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::admit_desired_drops_a_member_evicted_from_placement`
 - `durable_node::tests::admit_desired_keeps_a_current_voter_through_a_link_blip`
 - `durable_node::tests::an_armed_sweep_repeats_until_clean_or_out_of_budget`
+- `durable_node::tests::an_unarmed_state_pushes_nothing_new`
 - `durable_node::tests::current_and_pure_shrink_still_apply_while_the_node_stays_in_the_set`
 - `durable_node::tests::linked_members_that_do_not_answer_are_what_the_sweep_waits_for`
 - `durable_node::tests::single_node_durable_store_bootstraps_and_serves`
 - `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
+- `durable_node::tests::the_driver_pushes_the_sets_the_lease_state_names`
 - `durable_node::tests::the_pushed_epoch_moves_with_the_holder_and_not_with_its_set`
+- `durable_node::tests::the_roster_is_the_lease_groups_members_armed_or_not`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_plane::tests::a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group`
 - `durable_plane::tests::a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent`
@@ -652,6 +660,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::a_vouched_read_gives_the_copys_facts_under_the_lock_of_its_entries`
 - `durable_plane::tests::admission_is_off_until_armed_then_bars_and_then_floors`
 - `durable_plane::tests::an_armed_plane_answers_the_old_read_frames_as_before`
+- `durable_plane::tests::an_armed_plane_answers_the_old_read_frames_by_the_gossip_set`
 - `durable_plane::tests::deliver_to_unregistered_peer_is_unreachable`
 - `durable_plane::tests::lease_group_ready_tracks_leadership_and_voter_membership`
 - `durable_plane::tests::lease_group_ready_waits_for_the_first_lease`
@@ -797,6 +806,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::the_vouched_read_is_appended_at_36_and_37`
 - `peer::tests::trailing_bytes_after_a_postcard_body_are_rejected`
 - `peer::tests::two_frames_in_one_buffer`
+- `placement::tests::a_buried_holder_is_still_the_owner_when_armed`
 - `placement::tests::a_cloned_ring_keeps_a_correct_memo`
 - `placement::tests::a_dead_holders_lease_falls_back_to_hrw_a_suspect_holders_does_not`
 - `placement::tests::a_dead_node_only_moves_the_keys_it_owned`
@@ -807,6 +817,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::a_memo_hit_does_not_recompute_the_hrw_pass`
 - `placement::tests::a_narrower_replica_set_is_a_prefix_of_a_wider_one`
 - `placement::tests::a_new_replication_factor_reshapes_sets_and_keeps_owners`
+- `placement::tests::a_set_change_moves_the_agreed_version_and_neither_the_ring_nor_the_ownership_version`
+- `placement::tests::a_set_with_an_unnamed_member_has_no_stamp_target`
 - `placement::tests::a_view_covers_the_roster_only_when_it_names_every_member_and_this_node`
 - `placement::tests::alive_and_suspect_are_eligible_dead_is_removed`
 - `placement::tests::alone_this_node_owns_everything`
@@ -821,6 +833,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::for_each_member_is_the_same_set_as_members`
 - `placement::tests::group_of_is_deterministic_and_in_range`
 - `placement::tests::group_queries_are_consistent`
+- `placement::tests::no_agreed_sets_is_the_state_before`
 - `placement::tests::owner_route_is_none_until_the_owner_address_is_known`
 - `placement::tests::owner_route_points_at_a_remote_owner_and_is_none_when_local`
 - `placement::tests::owns_and_is_replica_agree_with_the_ring`
@@ -836,10 +849,15 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::the_joint_prefix_follows_the_replication_record`
 - `placement::tests::the_memo_invalidates_on_every_input_that_moves_a_replica_set`
 - `placement::tests::the_memoized_replica_set_equals_the_direct_hrw_computation`
+- `placement::tests::the_ownership_version_moves_at_the_arming_and_not_at_a_set_change`
 - `placement::tests::the_ownership_version_moves_only_on_a_real_committed_change`
+- `placement::tests::the_set_accessors_give_the_gossip_set_with_a_view_or_without`
+- `placement::tests::the_stamp_digest_moves_only_with_this_nodes_targets`
+- `placement::tests::the_three_owner_accessors_agree_when_armed`
 - `placement::tests::this_node_is_never_removed`
 - `placement::tests::visiting_the_member_set_never_calls_the_allocating_one`
 - `placement::tests::voter_restricted_owner_is_always_a_voter`
+- `placement::tests::with_a_view_the_holder_is_the_lease_states`
 - `raft_mesh::tests::a_1_3_vote_request_carries_no_leadership_transfer`
 - `raft_mesh::tests::a_member_far_behind_large_entries_catches_up_over_the_wire`
 - `raft_mesh::tests::a_new_member_catches_up_from_a_snapshot_over_the_wire`

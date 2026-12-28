@@ -139,6 +139,56 @@ impl Clone for ReplicaSetMemo {
     }
 }
 
+/// One group's agreed replica sets as placement holds them: a copy of what the lease
+/// state says of the group (ADR 0094 D1), every node by name. The durable driver
+/// pushes it beside the lease owners ([`Placement::set_agreed`]).
+///
+/// It stands beside the set gossip forms and replaces none of it: the set accessors
+/// ([`Placement::group_replica_set`]) give the gossip set, armed or not, which the
+/// read frames from before agreed sets answer by. What reads the agreed sets asks for
+/// them by name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgreedGroup {
+    /// The group's present epoch.
+    pub epoch: u64,
+    /// The holder, when the lease state has a usable name for it.
+    pub holder: Option<NodeId>,
+    /// The members of the present set that have a usable name, holder first.
+    pub set: Vec<NodeId>,
+    /// How many members of the present set have none.
+    pub unnamed: usize,
+    /// The named members of the chain's sets that are not in `set`.
+    pub earlier: BTreeSet<NodeId>,
+    /// The named members of the set of the entry from before the arming, while that
+    /// entry stands on the chain.
+    pub legacy: Option<Vec<NodeId>>,
+    /// How many members of that set have no usable name.
+    pub legacy_unnamed: usize,
+    /// How many entries the chain holds.
+    pub chain: usize,
+}
+
+impl AgreedGroup {
+    /// Every node the group's sets name: the present set and the earlier ones.
+    #[must_use]
+    pub fn named(&self) -> BTreeSet<NodeId> {
+        self.set.iter().chain(&self.earlier).cloned().collect()
+    }
+
+    /// The set a copy of the group is stamped caught up for: the set of the entry
+    /// from before the arming while it stands, whose copies vouch by a stamp that
+    /// covers it, and the present set after. `None` when that set has a member
+    /// without a usable name: a copy is not current for a set that cannot be named in
+    /// full.
+    #[must_use]
+    pub fn target(&self) -> Option<&[NodeId]> {
+        match &self.legacy {
+            Some(legacy) => (self.legacy_unnamed == 0).then_some(legacy.as_slice()),
+            None => (self.unnamed == 0).then_some(self.set.as_slice()),
+        }
+    }
+}
+
 /// The placement ring for one node: maps client ids to their owner and replica
 /// set over the current eligible membership.
 #[derive(Debug, Clone)]
@@ -171,6 +221,14 @@ pub struct Placement {
     /// bootstrap) falls back to the HRW owner, so behaviour is unchanged until the
     /// driver has a committed lease to report.
     lease_owners: BTreeMap<GroupId, NodeId>,
+    /// The agreed sets of every leased group, when the lease state is armed
+    /// (ADR 0094): pushed with [`lease_owners`](Self::lease_owners). `None` is a
+    /// lease state that is not armed, and then nothing here reads differently from
+    /// before there were agreed sets.
+    agreed: Option<BTreeMap<GroupId, AgreedGroup>>,
+    /// Moves at every change of [`agreed`](Self::agreed), a set change under one
+    /// holder too: what a reader of the agreed sets watches.
+    agreed_version: u64,
     /// The epoch of each group's committed lease, pushed with
     /// [`lease_owners`](Self::lease_owners). A lease's epoch is minted only when the
     /// group is assigned, never on renewal, so an unchanged epoch means nobody else held
@@ -261,7 +319,8 @@ impl CommittedOwnership {
 
     /// The cluster-agreed owner of `client`'s session, or `None` when its group has no
     /// committed lease (or the holder is no longer eligible) — see
-    /// [`Placement::committed_group_owner`].
+    /// [`Placement::committed_group_owner`]. Under agreed sets (ADR 0094) it is the
+    /// holder the lease state names, also one gossip has buried.
     #[must_use]
     pub fn session_owner(&self, client: &str) -> Option<&NodeId> {
         self.committed.get(&group_of(client))
@@ -309,6 +368,8 @@ impl Placement {
             eligible,
             voters: BTreeSet::new(),
             lease_owners: BTreeMap::new(),
+            agreed: None,
+            agreed_version: 0,
             lease_epochs: BTreeMap::new(),
             addrs: BTreeMap::new(),
             local_domain: None,
@@ -725,17 +786,111 @@ impl Placement {
     /// [`CommittedOwnership`]. Bounded by [`NUM_GROUPS`] plus the member count.
     #[must_use]
     pub fn committed_ownership(&self) -> CommittedOwnership {
+        let mut committed: BTreeMap<GroupId, NodeId> = self
+            .lease_owners
+            .iter()
+            .filter(|(_, holder)| self.eligible.contains(*holder))
+            .map(|(g, holder)| (*g, holder.clone()))
+            .collect();
+        // Armed, the lease state's holder is the owner whatever gossip makes of it
+        // ([`group_owner`](Self::group_owner)).
+        for (group, agreed) in self.agreed.iter().flatten() {
+            if let Some(holder) = &agreed.holder {
+                committed.insert(*group, holder.clone());
+            }
+        }
         CommittedOwnership {
             epoch: self.ownership_epoch,
             local: self.local.clone(),
-            committed: self
-                .lease_owners
-                .iter()
-                .filter(|(_, holder)| self.eligible.contains(*holder))
-                .map(|(g, holder)| (*g, holder.clone()))
-                .collect(),
+            committed,
             routable: self.addrs.keys().cloned().collect(),
         }
+    }
+
+    /// Replace the agreed sets (ADR 0094), as the durable driver reads them from the
+    /// lease state each tick; `None` for a state that is not armed.
+    ///
+    /// A real change moves the [agreed version](Self::agreed_version). The ownership
+    /// version moves only where an owner can: when the sets appear or go, a group
+    /// gains or loses its entry, or a group's holder changes. The ring version moves
+    /// with it, as at every change of ownership, which empties the memo of the sets
+    /// gossip forms and changes none of them: the set accessors do not read this. A
+    /// set change under one holder moves no owner, and neither of the two.
+    pub fn set_agreed(&mut self, agreed: Option<BTreeMap<GroupId, AgreedGroup>>) {
+        if self.agreed == agreed {
+            return;
+        }
+        let owners_moved = match (&self.agreed, &agreed) {
+            (Some(old), Some(new)) => {
+                !old.keys().eq(new.keys())
+                    || old.iter().any(|(group, was)| {
+                        new.get(group).map(|is| &is.holder) != Some(&was.holder)
+                    })
+            }
+            _ => true,
+        };
+        self.agreed = agreed;
+        self.agreed_version += 1;
+        if owners_moved {
+            self.note_ownership_change();
+        }
+    }
+
+    /// Whether the lease state this placement was last told of holds agreed sets.
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.agreed.is_some()
+    }
+
+    /// The agreed sets of `group`, if the lease state is armed and the group leased.
+    #[must_use]
+    pub fn agreed(&self, group: GroupId) -> Option<&AgreedGroup> {
+        self.agreed.as_ref()?.get(&group)
+    }
+
+    /// A number that moves at every change of the agreed sets.
+    #[must_use]
+    pub fn agreed_version(&self) -> u64 {
+        self.agreed_version
+    }
+
+    /// Whether `group`'s holder by the lease state is no member gossip holds alive:
+    /// one it has buried, or one it never showed this node. It is still the owner
+    /// ([`group_owner`](Self::group_owner)), and may not be reachable.
+    #[must_use]
+    pub fn holder_buried(&self, group: GroupId) -> bool {
+        (self.agreed(group).and_then(|agreed| agreed.holder.as_ref()))
+            .is_some_and(|holder| !self.eligible.contains(holder))
+    }
+
+    /// The set this node's copy of `group` is stamped caught up for: the agreed
+    /// set's [target](AgreedGroup::target) when the group has agreed sets, else the
+    /// set gossip forms. `None` when the agreed set cannot be named in full.
+    #[must_use]
+    pub fn stamp_target(&self, group: GroupId) -> Option<Vec<NodeId>> {
+        match self.agreed(group) {
+            Some(agreed) => agreed.target().map(<[NodeId]>::to_vec),
+            None => Some(self.group_replica_set(group)),
+        }
+    }
+
+    /// A number that moves when what this node's copies are stamped for can have
+    /// moved: over the stamp target and the named nodes of every group whose target
+    /// names this node, or that is in `stamped`. `None` when the lease state is not
+    /// armed. A sweep that finds it unchanged has nothing to do for the agreed sets.
+    #[must_use]
+    pub fn stamp_digest(&self, stamped: &BTreeSet<GroupId>) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let agreed = self.agreed.as_ref()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (group, entry) in agreed {
+            let target = entry.target();
+            let ours = target.is_some_and(|set| set.contains(&self.local));
+            if ours || stamped.contains(group) {
+                (group, target, entry.named()).hash(&mut hasher);
+            }
+        }
+        Some(hasher.finish())
     }
 
     /// The committed durable owner of `group`, if a lease has been reported for it —
@@ -838,8 +993,34 @@ impl Placement {
     /// split (`NotOwner`, retried) until the assigner reconciles; the permanent-split
     /// hazard this overlay fixes needs a *live* skewed holder, which the filter
     /// deliberately leaves lease-first.
+    ///
+    /// **Armed (ADR 0094):** the holder the lease state names is the owner, whatever
+    /// gossip makes of it, when the state has a usable name for it. The liveness rule
+    /// above is for sets gossip forms. Under agreed sets a group's set does not move
+    /// with membership, and a node that took itself for the owner because gossip had
+    /// buried the holder would serve a group it does not hold. A holder gossip has
+    /// buried stays the owner until the lease leader moves the lease
+    /// ([`holder_buried`](Self::holder_buried)).
     #[must_use]
     pub fn group_owner(&self, group: GroupId) -> NodeId {
+        match self.agreed_holder(group) {
+            Some(holder) => holder.clone(),
+            None => self.gossip_owner(group),
+        }
+    }
+
+    /// The holder the armed lease state names for `group`, when it has a usable name.
+    fn agreed_holder(&self, group: GroupId) -> Option<&NodeId> {
+        self.agreed(group)?.holder.as_ref()
+    }
+
+    /// The owner of `group` by the rules from before agreed sets, armed or not: the
+    /// committed lease's holder while gossip holds it alive, else the HRW owner. It
+    /// leads the set gossip forms ([`group_replica_set`](Self::group_replica_set)),
+    /// and is what a store asks that does not read agreed sets, or reads a lease
+    /// without one.
+    #[must_use]
+    pub fn gossip_owner(&self, group: GroupId) -> NodeId {
         self.lease_owners
             .get(&group)
             .filter(|holder| self.eligible.contains(*holder))
@@ -859,8 +1040,14 @@ impl Placement {
     /// liveness-rule note on `group_owner`). The data path is right to fail closed on it;
     /// a caller that DISRUPTS a live session on it would be kicking clients during
     /// ordinary convergence. Used by the hub's rehome-on-settle (issue #284).
+    ///
+    /// Armed, it is the holder the lease state names, without the liveness filter, as
+    /// for [`group_owner`](Self::group_owner).
     #[must_use]
     pub fn committed_group_owner(&self, group: GroupId) -> Option<NodeId> {
+        if let Some(holder) = self.agreed_holder(group) {
+            return Some(holder.clone());
+        }
         self.lease_owners
             .get(&group)
             .filter(|holder| self.eligible.contains(*holder))
@@ -870,6 +1057,11 @@ impl Placement {
     /// The ordered replica set of a placement `group` — the **committed** owner leads
     /// (so the lease holder always holds the group's data), followed by the HRW replica
     /// set, capped at `R` and at the current member count.
+    ///
+    /// This is the set gossip forms, armed or not, led by
+    /// [`gossip_owner`](Self::gossip_owner), and never empty. The agreed sets
+    /// (ADR 0094) do not go into it: a node that reads by the rules from before asks
+    /// for this set, and has to get what it always got.
     ///
     /// Memoized per `(group, ring_version)` — see [`ReplicaSetMemo`]. This is the funnel
     /// every durable message passes through, and the answer is a pure function of a
@@ -883,7 +1075,7 @@ impl Placement {
         // Miss: pay the HRW pass (and the `nodes()` clone it needs) once for this
         // `(group, topology)`. Computed exactly as it always was, so the memo can only
         // ever return what a direct computation would.
-        let set = self.owner_led_replica_set(group, &self.nodes(), self.group_owner(group));
+        let set = self.owner_led_replica_set(group, &self.nodes(), self.gossip_owner(group));
         self.memo_put(group, &set);
         set
     }
@@ -897,7 +1089,7 @@ impl Placement {
         if width.max(1) == self.replicas {
             return self.group_replica_set(group);
         }
-        Self::owner_led_set_of_width(group, &self.nodes(), self.group_owner(group), width)
+        Self::owner_led_set_of_width(group, &self.nodes(), self.gossip_owner(group), width)
     }
 
     /// Whether this node holds placement `group`'s committed lease (its actual owner).
@@ -959,7 +1151,7 @@ impl Placement {
                 if let Some(set) = self.memo_get(g) {
                     return set.len();
                 }
-                let set = self.owner_led_replica_set(g, &nodes, self.group_owner(g));
+                let set = self.owner_led_replica_set(g, &nodes, self.gossip_owner(g));
                 self.memo_put(g, &set);
                 set.len()
             })
@@ -1408,6 +1600,296 @@ mod tests {
         // The holder rejoining (Alive) restores lease-first ownership.
         p.observe(&node("b"), MemberState::Alive, "b:7000", None);
         assert_eq!(p.group_owner(g), node("b"), "rejoined holder: lease-first");
+    }
+
+    /// The agreed sets of one group: `holder` leading `set`, at `epoch`.
+    fn agreed_of(epoch: u64, set: &[&str]) -> super::AgreedGroup {
+        super::AgreedGroup {
+            epoch,
+            holder: set.first().map(|name| node(name)),
+            set: set.iter().map(|name| node(name)).collect(),
+            ..super::AgreedGroup::default()
+        }
+    }
+
+    /// The agreed sets of an armed state with one group in it.
+    fn view(group: super::GroupId, agreed: super::AgreedGroup) -> BTreeMapOf {
+        BTreeMapOf::from([(group, agreed)])
+    }
+
+    type BTreeMapOf = std::collections::BTreeMap<super::GroupId, super::AgreedGroup>;
+
+    /// A set change under one holder moves the agreed version, which readers of the
+    /// agreed sets watch, and neither the ring nor the ownership version: no owner
+    /// moved, and the sets gossip forms do not read the agreed ones.
+    #[test]
+    fn a_set_change_moves_the_agreed_version_and_neither_the_ring_nor_the_ownership_version() {
+        let mut p = ring("a", &["b", "c", "d"]);
+        p.set_agreed(Some(view(7, agreed_of(4, &["a", "b"]))));
+        let before = (p.agreed_version(), p.ring_version, p.ownership_epoch());
+        p.set_agreed(Some(view(7, agreed_of(5, &["a", "c"]))));
+        assert_eq!(p.agreed_version(), before.0 + 1);
+        assert_eq!((p.ring_version, p.ownership_epoch()), (before.1, before.2));
+        // The same view again moves nothing.
+        p.set_agreed(Some(view(7, agreed_of(5, &["a", "c"]))));
+        assert_eq!(p.agreed_version(), before.0 + 1);
+    }
+
+    /// The ownership version moves where an owner can: when the sets appear, when a
+    /// group gains or loses its entry, when a holder changes, and when the sets go
+    /// again at a disarming.
+    #[test]
+    fn the_ownership_version_moves_at_the_arming_and_not_at_a_set_change() {
+        let mut p = ring("a", &["b", "c"]);
+        let mut last = p.ownership_epoch();
+        let mut moved = |p: &Placement| {
+            let now = p.ownership_epoch();
+            let moved = now != last;
+            last = now;
+            moved
+        };
+        let ring = p.ring_version;
+        p.set_agreed(Some(BTreeMapOf::new()));
+        assert!(moved(&p), "the arming");
+        assert_eq!(
+            p.ring_version,
+            ring + 1,
+            "the ring moves with the ownership"
+        );
+        p.set_agreed(Some(view(7, agreed_of(4, &["a", "b"]))));
+        assert!(moved(&p), "a group gains its entry");
+        p.set_agreed(Some(view(7, agreed_of(5, &["a", "c"]))));
+        assert!(!moved(&p), "a set change under one holder");
+        p.set_agreed(Some(view(7, agreed_of(6, &["c", "a"]))));
+        assert!(moved(&p), "another holder");
+        p.set_agreed(Some(BTreeMapOf::new()));
+        assert!(moved(&p), "a group loses its entry");
+        p.set_agreed(None);
+        assert!(moved(&p), "the disarming");
+        assert!(!p.is_armed());
+    }
+
+    /// The set accessors give the set gossip forms, with a view of the agreed sets or
+    /// without one: for every group, whatever the agreed set is, also one that differs
+    /// from gossip's in its holder, and one with a member that has no name.
+    #[test]
+    fn the_set_accessors_give_the_gossip_set_with_a_view_or_without() {
+        use super::NUM_GROUPS;
+        let mut p = ring("a", &["b", "c", "d"]);
+        // The set at the placement's own width, and at every other width up to the
+        // number of nodes: the form the data path asks for goes another way there.
+        let sets = |p: &Placement| -> Vec<(Vec<NodeId>, Vec<Vec<NodeId>>)> {
+            let widths = |g| {
+                (1..=4)
+                    .map(|w| p.group_replica_set_of_width(g, w))
+                    .collect()
+            };
+            (0..NUM_GROUPS)
+                .map(|g| (p.group_replica_set(g), widths(g)))
+                .collect()
+        };
+        let before = sets(&p);
+        let health = p.replication_health();
+        let mut agreed = BTreeMapOf::new();
+        for g in 0..NUM_GROUPS {
+            // Led by a node gossip's set does not lead with, where there is one.
+            let other = ["a", "b", "c", "d"]
+                .into_iter()
+                .find(|name| node(name) != before[usize::try_from(g).unwrap()].0[0])
+                .unwrap();
+            let mut entry = agreed_of(9, &[other, "a"]);
+            entry.unnamed = usize::from(g % 2 == 1);
+            agreed.insert(g, entry);
+        }
+        // The arming moved the ring, so the memo is cold: the accessors compute
+        // every set anew, under the view.
+        p.set_agreed(Some(agreed.clone()));
+        assert_eq!(sets(&p), before);
+        // And cold again, with the health poll asked first. It shares the sets'
+        // memo, and must not leave a set led by an agreed holder behind for the
+        // accessors to find.
+        p.set_agreed(None);
+        p.set_agreed(Some(agreed));
+        assert_eq!(p.replication_health(), health);
+        assert_eq!(sets(&p), before);
+        for (set, _) in sets(&p) {
+            assert!(!set.is_empty());
+        }
+        p.set_agreed(None);
+        assert_eq!(sets(&p), before);
+    }
+
+    /// With a view, the owner is the holder the lease state names: not the HRW owner,
+    /// and not the lease owner that was pushed beside it, where the two differ.
+    #[test]
+    fn with_a_view_the_holder_is_the_lease_states() {
+        use super::NUM_GROUPS;
+        let mut p = ring("a", &["b", "c"]);
+        let g = (0..NUM_GROUPS)
+            .find(|g| p.hrw_owner(*g) == node("a"))
+            .unwrap();
+        // A lease owner was pushed beside the view, alive, and it is another node:
+        // the driver reads the two at two moments, and a move can fall between.
+        p.set_lease_owners(std::collections::BTreeMap::from([(g, node("b"))]));
+        p.set_agreed(Some(view(g, agreed_of(4, &["c", "b"]))));
+        assert_eq!(p.group_owner(g), node("c"));
+        assert_eq!(p.committed_group_owner(g), Some(node("c")));
+        assert_eq!(p.committed_ownership().committed.get(&g), Some(&node("c")));
+        assert!(!p.owns_group(g));
+        assert_eq!(
+            p.gossip_owner(g),
+            node("b"),
+            "the gossip owner is as it was"
+        );
+        p.set_lease_owners(std::collections::BTreeMap::new());
+        assert_eq!(p.gossip_owner(g), node("a"));
+        // A group without an entry, and one whose holder has no usable name: as before.
+        let other = (0..NUM_GROUPS).find(|o| *o != g).unwrap();
+        assert_eq!(p.group_owner(other), p.gossip_owner(other));
+        let mut unnamed = agreed_of(4, &["c", "b"]);
+        unnamed.holder = None;
+        p.set_agreed(Some(view(g, unnamed)));
+        assert_eq!(p.group_owner(g), node("a"));
+    }
+
+    /// Armed, a holder gossip has buried is still the owner: no node takes itself for
+    /// it by the fallback, which is for sets that move with membership. The unarmed
+    /// rule is the test above this group of tests.
+    #[test]
+    fn a_buried_holder_is_still_the_owner_when_armed() {
+        use super::NUM_GROUPS;
+        let mut p = ring("a", &["b", "c"]);
+        let g = (0..NUM_GROUPS)
+            .find(|g| p.hrw_owner(*g) == node("a"))
+            .unwrap();
+        p.set_lease_owners(std::collections::BTreeMap::from([(g, node("b"))]));
+        p.set_agreed(Some(view(g, agreed_of(4, &["b", "c"]))));
+        assert!(!p.holder_buried(g));
+        p.observe(&node("b"), MemberState::Dead, "", None);
+        assert_eq!(p.group_owner(g), node("b"));
+        assert!(p.holder_buried(g));
+        assert!(!p.owns_group(g), "this node took itself for the owner");
+        // The set gossip forms has moved on without the buried node, as before.
+        assert_eq!(p.gossip_owner(g), p.hrw_owner(g));
+        assert!(!p.group_replica_set(g).contains(&node("b")));
+        // Disarmed, the rule from before is back.
+        p.set_agreed(None);
+        assert_eq!(p.group_owner(g), p.hrw_owner(g));
+        assert!(!p.holder_buried(g));
+    }
+
+    /// The three owner accessors agree when armed: the owner, the committed owner,
+    /// and the snapshot of committed ownership, for a holder that is alive and for one
+    /// gossip has buried.
+    #[test]
+    fn the_three_owner_accessors_agree_when_armed() {
+        use super::NUM_GROUPS;
+        let mut p = ring("a", &["b", "c"]);
+        let client = (0..10_000)
+            .map(|i| format!("client-{i}"))
+            .find(|c| p.hrw_owner(super::group_of(c)) == node("a"))
+            .unwrap();
+        let g = super::group_of(&client);
+        assert!(g < NUM_GROUPS);
+        p.set_agreed(Some(view(g, agreed_of(4, &["b", "c"]))));
+        for buried in [false, true] {
+            if buried {
+                p.observe(&node("b"), MemberState::Dead, "", None);
+            }
+            assert_eq!(p.group_owner(g), node("b"), "buried {buried}");
+            assert_eq!(
+                p.committed_group_owner(g),
+                Some(node("b")),
+                "buried {buried}"
+            );
+            let snapshot = p.committed_ownership();
+            assert_eq!(
+                snapshot.committed.get(&g),
+                Some(&node("b")),
+                "buried {buried}"
+            );
+            assert_eq!(p.committed_session_owner(&client), Some(node("b")));
+        }
+    }
+
+    /// A set with a member that has no usable name has no stamp target: no copy is
+    /// current for it. While the entry from before the arming stands, the target is
+    /// that entry's set; a group without agreed sets has the gossip set.
+    #[test]
+    fn a_set_with_an_unnamed_member_has_no_stamp_target() {
+        let mut p = ring("a", &["b", "c"]);
+        assert_eq!(p.stamp_target(7), Some(p.group_replica_set(7)));
+        p.set_agreed(Some(view(7, agreed_of(4, &["a", "b"]))));
+        assert_eq!(p.stamp_target(7), Some(vec![node("a"), node("b")]));
+        assert_eq!(p.stamp_target(8), Some(p.group_replica_set(8)));
+        let mut unnamed = agreed_of(4, &["a", "b"]);
+        unnamed.unnamed = 1;
+        p.set_agreed(Some(view(7, unnamed.clone())));
+        assert_eq!(p.stamp_target(7), None);
+        // The entry from before the arming decides while it stands.
+        unnamed.legacy = Some(vec![node("b"), node("c")]);
+        p.set_agreed(Some(view(7, unnamed.clone())));
+        assert_eq!(p.stamp_target(7), Some(vec![node("b"), node("c")]));
+        unnamed.legacy_unnamed = 1;
+        p.set_agreed(Some(view(7, unnamed)));
+        assert_eq!(p.stamp_target(7), None);
+        let entry = agreed_of(4, &["a", "b"]);
+        let earlier = std::collections::BTreeSet::from([node("c")]);
+        let entry = super::AgreedGroup { earlier, ..entry };
+        assert_eq!(entry.named().len(), 3);
+    }
+
+    /// No agreed sets is the state from before: telling a placement that has none
+    /// that there are none changes nothing of it.
+    #[test]
+    fn no_agreed_sets_is_the_state_before() {
+        let mut p = ring("a", &["b", "c"]);
+        p.set_lease_owners(std::collections::BTreeMap::from([(7, node("b"))]));
+        let before = format!("{p:?}");
+        p.set_agreed(None);
+        assert_eq!(format!("{p:?}"), before);
+        assert!(!p.is_armed() && p.agreed(7).is_none());
+        assert_eq!(p.stamp_digest(&std::collections::BTreeSet::new()), None);
+    }
+
+    /// The stamp digest moves with the targets and names of the groups this node is
+    /// in, and of the groups it holds a stamp for, and with no other group's.
+    #[test]
+    fn the_stamp_digest_moves_only_with_this_nodes_targets() {
+        let mut p = ring("a", &["b", "c", "d"]);
+        let stamped = std::collections::BTreeSet::from([9]);
+        let mut both =
+            |ours: super::AgreedGroup, held: super::AgreedGroup, other: super::AgreedGroup| {
+                p.set_agreed(Some(BTreeMapOf::from([(7, ours), (9, held), (11, other)])));
+                p.stamp_digest(&stamped).unwrap()
+            };
+        let ours = agreed_of(4, &["a", "b"]);
+        let held = agreed_of(4, &["c", "d"]);
+        let other = agreed_of(4, &["b", "c"]);
+        let first = both(ours.clone(), held.clone(), other.clone());
+        // A group this node is not in and holds no stamp for: nothing.
+        assert_eq!(
+            both(ours.clone(), held.clone(), agreed_of(5, &["c", "d"])),
+            first
+        );
+        // Its own group's set, the set of a group it holds a stamp for, and an
+        // earlier member of its own group: each moves it.
+        assert_ne!(
+            both(agreed_of(5, &["a", "c"]), held.clone(), other.clone()),
+            first
+        );
+        assert_ne!(
+            both(ours.clone(), agreed_of(5, &["c", "b"]), other.clone()),
+            first
+        );
+        let earlier = std::collections::BTreeSet::from([node("d")]);
+        let with_earlier = super::AgreedGroup {
+            earlier,
+            ..ours.clone()
+        };
+        assert_ne!(both(with_earlier, held.clone(), other.clone()), first);
+        // An epoch alone, with the same sets, does not.
+        assert_eq!(both(agreed_of(8, &["a", "b"]), held, other), first);
     }
 
     /// Until the durable driver reports a committed lease, the data path is exactly the
