@@ -11,7 +11,8 @@
 //!
 //! - **A set changes only with its epoch.** One request changes a group's set,
 //!   [`Place`]; it mints an epoch and puts what it replaces, epoch and set, at the end
-//!   of the group's chain.
+//!   of the group's chain. A group moves once in one request, so every epoch on a
+//!   chain is one a holder could have served at.
 //! - **An entry leaves a chain only by a [`Seal`]** that names a later epoch of the same
 //!   group: the epoch whose holder has carried everything below it forward. A seal is
 //!   never the way to give an entry up.
@@ -27,7 +28,7 @@
 //! [`Seal`]: LeaseRequest::Seal
 //! [`Disarm`]: LeaseRequest::Disarm
 
-use super::{GroupId, LeaseMap, LeaseRecord, LeaseRequest, LeaseResponse, RaftNodeId};
+use super::{mint, GroupId, LeaseMap, LeaseRecord, LeaseRequest, LeaseResponse, RaftNodeId};
 use super::{ReplicationRecord, REPLICAS_MAX};
 use crate::lease::Epoch;
 use serde::{Deserialize, Serialize};
@@ -265,12 +266,16 @@ fn names_fault(names: &Names) -> Option<Refusal> {
     None
 }
 
-/// The name `names` carries for `id`.
-fn carried(names: &Names, id: RaftNodeId) -> Option<&str> {
+/// A request's names by node: built once for a request, so that what a request costs
+/// to apply grows with its size and not with its changes times its names.
+type Carried<'a> = BTreeMap<RaftNodeId, &'a str>;
+
+/// The names `names` carries, by node.
+fn by_node(names: &Names) -> Carried<'_> {
     names
         .iter()
-        .find(|(named, _)| *named == id)
-        .map(|(_, name)| name.as_str())
+        .map(|(id, name)| (*id, name.as_str()))
+        .collect()
 }
 
 impl LeaseMap {
@@ -330,9 +335,11 @@ impl LeaseMap {
         }
     }
 
-    /// The epoch `group`'s present tenure began at: the first epoch of its present
-    /// holder's unbroken hold. An armed state knows it. An unarmed one holds only the
-    /// epoch the lease was last minted at, which is that or later. 0 without a lease.
+    /// The epoch `group`'s present tenure began at, as far as this state knows. For a
+    /// tenure that began while the state was armed that is the first epoch of the
+    /// holder's unbroken hold. For one from before the arming, and in a state that is
+    /// not armed, it is the epoch the lease was last minted at before it was armed:
+    /// that epoch or a later one. 0 without a lease.
     ///
     /// It never falls, whatever is applied: not at an arming, which keeps the epoch
     /// the lease had, nor at a disarming, which goes from the tenure to the lease's
@@ -350,8 +357,11 @@ impl LeaseMap {
     /// Whether `node` has to keep its copy of `group`: whether the group's set or an
     /// entry of its chain names it. `None` when this state cannot say: it is not
     /// armed, the group has no lease, or its chain still holds an entry from before
-    /// the arming, whose set is only the leader's reading. A copy is to be deleted on
-    /// `Some(false)` and on nothing else.
+    /// the arming, whose set is only the leader's reading.
+    ///
+    /// A copy is not to be deleted on anything but `Some(false)`, and `Some(false)` is
+    /// this state's word and no more. A node whose applied state is behind can hold
+    /// writes of a set that names it already; whoever deletes has to rule that out.
     #[must_use]
     pub fn copy_wanted(&self, group: GroupId, node: RaftNodeId) -> Option<bool> {
         let agreed = self.agreed.as_ref()?;
@@ -453,6 +463,7 @@ impl LeaseMap {
             return Some(fault);
         }
         // A set for every leased group and for no other, in group order.
+        let carried = by_node(names);
         let mut given = sets.iter();
         for (group, lease) in &self.leases {
             let Some((_, set)) = given.next().filter(|(of, _)| of == group) else {
@@ -467,7 +478,7 @@ impl LeaseMap {
             if set[0] != lease.holder {
                 return Some(Refusal::Holder(*group));
             }
-            if let Some(unnamed) = set.iter().find(|id| carried(names, **id).is_none()) {
+            if let Some(unnamed) = set.iter().find(|id| !carried.contains_key(id)) {
                 return Some(Refusal::Unnamed(*unnamed));
             }
         }
@@ -501,6 +512,7 @@ impl LeaseMap {
             armed_at: at,
             ..Agreed::default()
         };
+        let carried = by_node(names);
         let mut last = None;
         for (group, set) in sets {
             let before = self.leases[group];
@@ -517,8 +529,8 @@ impl LeaseMap {
                 },
             );
             for id in set {
-                if let Some(name) = carried(names, *id) {
-                    agreed.names.insert(*id, name.to_owned());
+                if let Some(name) = carried.get(id) {
+                    agreed.names.insert(*id, (*name).to_owned());
                 }
             }
             last = Some(minted);
@@ -566,7 +578,8 @@ impl LeaseMap {
 
     /// Why a set-change request with these names would do nothing at all, whatever
     /// its changes: the state is not armed, or the names are at fault, or they go
-    /// against the names the state holds.
+    /// against the names the state holds. A node keeps the name it has, and a name the
+    /// state holds belongs to its node.
     fn place_refusal(&self, names: &Names) -> Option<Refusal> {
         let Some(agreed) = &self.agreed else {
             return Some(Refusal::NotArmed);
@@ -574,20 +587,30 @@ impl LeaseMap {
         if let Some(fault) = names_fault(names) {
             return Some(fault);
         }
+        let taken: BTreeMap<&str, RaftNodeId> = agreed
+            .names
+            .iter()
+            .map(|(id, name)| (name.as_str(), *id))
+            .collect();
         names.iter().find_map(|(id, name)| {
-            let held = agreed.names.get(id);
-            let other = agreed
-                .names
-                .iter()
-                .any(|(holder, taken)| holder != id && taken == name);
-            (held.is_some_and(|held| held != name) || other).then_some(Refusal::Name(*id))
+            let renamed = agreed.names.get(id).is_some_and(|held| held != name);
+            let of_another = taken.get(name.as_str()).is_some_and(|other| other != id);
+            (renamed || of_another).then_some(Refusal::Name(*id))
         })
     }
 
     /// Why this one change of a set-change request would be skipped, given the
-    /// request's names. Asked of the state the changes before it left.
+    /// request's names. Asked of the state the changes before it left, and of names
+    /// that are not themselves at fault: a request whose names are does nothing at
+    /// all ([`refusal`](Self::refusal) says so), whatever this answers. It does not
+    /// know of the request's other changes either: a group moves once in a request.
     #[must_use]
     pub fn change_refusal(&self, change: &SetChange, names: &Names) -> Option<Refusal> {
+        self.change_fault(change, &by_node(names))
+    }
+
+    /// [`change_refusal`](Self::change_refusal), over names already indexed.
+    fn change_fault(&self, change: &SetChange, carried: &Carried<'_>) -> Option<Refusal> {
         let Some(agreed) = &self.agreed else {
             return Some(Refusal::NotArmed);
         };
@@ -615,16 +638,16 @@ impl LeaseMap {
                 return Some(Refusal::ChainFull(group));
             }
         }
-        let mut added = 0;
-        for id in &change.set {
-            if agreed.names.contains_key(id) {
-                continue;
-            }
-            if carried(names, *id).is_none() {
-                return Some(Refusal::Unnamed(*id));
-            }
-            added += 1;
+        // Every member comes with its name, one the state holds already too: that is
+        // what sets the name beside the one the state has for that node.
+        if let Some(unnamed) = change.set.iter().find(|id| !carried.contains_key(id)) {
+            return Some(Refusal::Unnamed(*unnamed));
         }
+        let added = change
+            .set
+            .iter()
+            .filter(|id| !agreed.names.contains_key(id))
+            .count();
         (agreed.names.len() + added > NAMES_MAX).then_some(Refusal::NamesFull)
     }
 
@@ -633,20 +656,33 @@ impl LeaseMap {
     /// epoch; the lease it replaces, with its set, goes to the end of the group's
     /// chain; the tenure begins anew only when the holder changes.
     ///
+    /// A group moves once in one request. A second change for a group the request has
+    /// moved is skipped, whatever epoch it names: every epoch on a chain is then one
+    /// that a holder could have learned of and served at.
+    ///
     /// This one request is a takeover, the replacement of a member, a move, and the
     /// first lease of a group in an armed state.
     fn place(&mut self, names: &Names, changes: &[SetChange]) -> Option<LeaseResponse> {
         if self.place_refusal(names).is_some() {
             return None;
         }
+        let carried = by_node(names);
+        let mut moved = BTreeSet::new();
         let mut last = None;
         for change in changes {
-            if self.change_refusal(change, names).is_some() {
+            if moved.contains(&change.group) || self.change_fault(change, &carried).is_some() {
                 continue;
             }
-            let before = self.get(change.group);
-            let minted = self.assign_one(change.group, change.set[0]);
-            let agreed = self.agreed.as_mut()?;
+            let Some(agreed) = self.agreed.as_mut() else {
+                break;
+            };
+            let before = self.leases.get(&change.group).copied();
+            let minted = mint(
+                &mut self.leases,
+                &mut self.next_epoch,
+                change.group,
+                change.set[0],
+            );
             let sets = agreed
                 .groups
                 .entry(change.group)
@@ -667,10 +703,11 @@ impl LeaseMap {
             }
             sets.set.clone_from(&change.set);
             for id in &change.set {
-                if let (false, Some(name)) = (agreed.names.contains_key(id), carried(names, *id)) {
-                    agreed.names.insert(*id, name.to_owned());
+                if let (false, Some(name)) = (agreed.names.contains_key(id), carried.get(id)) {
+                    agreed.names.insert(*id, (*name).to_owned());
                 }
             }
+            moved.insert(change.group);
             last = Some(minted);
         }
         last
@@ -756,7 +793,7 @@ mod tests {
         ARMED_FORMAT, ARMED_MAGIC, CHAIN_MAX, CHAIN_SAME_HOLDER_MAX, GROUPS_MAX, NAMES_MAX,
         NAME_MAX_BYTES, SET_MAX,
     };
-    use crate::invariants::{check_agreed, check_lease_step, LeaseLog};
+    use crate::invariants::{check_agreed, check_lease_step, LeaseLog, Violation};
     use crate::lease::Epoch;
     use crate::lease_raft::{
         GroupId, LeaseMap, LeaseRecord, LeaseRequest, RaftNodeId, ReplicationRecord, REPLICAS_MAX,
@@ -815,6 +852,17 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// A set change that carries the name of every member, as a request has to: the
+    /// names [`NODES`] gives them.
+    fn moved(changes: &[Change]) -> LeaseRequest {
+        let members = changes.iter().flat_map(|(_, _, set)| set.iter());
+        let names: Vec<(RaftNodeId, &str)> = NODES
+            .into_iter()
+            .filter(|(id, _)| members.clone().any(|member| member == id))
+            .collect();
+        place(&names, changes)
     }
 
     fn seal(seals: &[(GroupId, Epoch)]) -> LeaseRequest {
@@ -1069,27 +1117,34 @@ mod tests {
         let mut twice = armed();
         refused(&mut twice, &arming(), Refusal::Armed);
 
-        // 147 groups over seven nodes each are 1029 nodes. With a group fewer it arms.
-        for (groups, fits) in [(147u64, false), (146, true)] {
+        // The state names 1024 nodes and no more: 146 groups over seven nodes each
+        // and one over two are 1024, and with a third node in that one, 1025.
+        for (last, fits) in [(2u64, true), (3, false)] {
             let mut wide = LeaseMap::new();
             let ids = |group: u64| (0..7).map(move |i| 1000 + group * 7 + i);
             let mut names = Vec::new();
             let mut sets = Vec::new();
-            for group in 0..groups {
-                let node = ids(group).next().unwrap();
-                wide.apply(&LeaseRequest::Assign { group, node });
-                names.extend(ids(group).map(|id| (id, format!("n{id}"))));
-                sets.push((group, ids(group).collect()));
+            for group in 0..147 {
+                let width = if group == 146 { last } else { 7 };
+                let set: Vec<RaftNodeId> =
+                    ids(group).take(usize::try_from(width).unwrap()).collect();
+                wide.apply(&LeaseRequest::Assign {
+                    group,
+                    node: set[0],
+                });
+                names.extend(set.iter().map(|id| (*id, format!("n{id}"))));
+                sets.push((group, set));
             }
             let arm = LeaseRequest::Arm {
-                at: groups,
+                at: 147,
                 names,
                 sets,
             };
             if fits {
                 assert_eq!(wide.refusal(&arm), None);
                 assert!(wide.apply(&arm).is_some());
-                assert_eq!(wide.names().count(), 1022);
+                assert_eq!(wide.names().count(), NAMES_MAX);
+                assert_eq!(check_agreed(&wide), []);
             } else {
                 refused(&mut wide, &arm, Refusal::NamesFull);
             }
@@ -1130,10 +1185,7 @@ mod tests {
 
         let before = map.clone();
         map.apply(&LeaseRequest::SetReplicas { r: 3 });
-        assert_eq!(
-            map, before,
-            "the factor does not move under leases that have sets"
-        );
+        assert_eq!(map, before, "a factor that is founded is not founded again");
     }
 
     /// A set change mints an epoch and puts what it replaces at the end of the
@@ -1143,7 +1195,7 @@ mod tests {
     fn a_set_change_mints_an_epoch_and_chains_what_it_replaces() {
         let mut map = armed();
         // Group 9, held by 1 over [1, 2] at epoch 5: the second copy is replaced.
-        let last = map.apply(&place(&[(5, "e")], &[(9, 5, &[1, 5])])).unwrap();
+        let last = map.apply(&moved(&[(9, 5, &[1, 5])])).unwrap();
         assert_eq!((last.group, last.holder, last.epoch), (9, 1, 7));
         assert_eq!(chain(&map, 9), [(1, vec![1, 2]), (5, vec![1, 2])]);
         assert_eq!(map.view(9).agreed.unwrap().set, [1, 5]);
@@ -1160,7 +1212,7 @@ mod tests {
 
         // Group 3 goes to another holder; group 200's set is turned around a new node.
         let last = map
-            .apply(&place(&[], &[(3, 4, &[1, 2]), (200, 6, &[7, 5])]))
+            .apply(&moved(&[(3, 4, &[1, 2]), (200, 6, &[7, 5])]))
             .unwrap();
         assert_eq!((last.group, last.epoch), (200, 9));
         assert_eq!(lease(&map, 3), (1, 8));
@@ -1168,7 +1220,7 @@ mod tests {
         assert_eq!(chain(&map, 200), [(3, vec![7]), (6, vec![7])]);
 
         // The same nodes, the other first: a change of holder like any other.
-        assert!(map.apply(&place(&[], &[(200, 9, &[5, 7])])).is_some());
+        assert!(map.apply(&moved(&[(200, 9, &[5, 7])])).is_some());
         assert_eq!(lease(&map, 200), (5, 10));
         assert_eq!(map.high_epoch(), 10);
     }
@@ -1187,8 +1239,11 @@ mod tests {
             ((9, 5, &[1, 1]), Refusal::Set(9)),
             ((9, 5, &[1, 2, 3, 4, 5, 6, 7, 8]), Refusal::Set(9)),
             ((9, 5, &[1, 6]), Refusal::Unnamed(6)),
+            ((4, 0, &[6]), Refusal::Unnamed(6)),
             ((256, 0, &[1, 2]), Refusal::Group(256)),
         ];
+        // The names of every node but 6 and 8.
+        let names = [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e"), (7, "g")];
         for (change, why) in skipped {
             let mut map = armed();
             let (group, expect, set) = change;
@@ -1197,20 +1252,53 @@ mod tests {
                 expect,
                 set: set.to_vec(),
             };
-            assert_eq!(map.change_refusal(&one, &named(&[(5, "e")])), Some(why));
+            assert_eq!(map.change_refusal(&one, &named(&names)), Some(why));
             // Alone it is nothing; with another change, that one applies.
-            refused(&mut map, &place(&[(5, "e")], &[change]), Refusal::Nothing);
-            let last = map.apply(&place(&[(5, "e")], &[change, (200, 6, &[7, 5])]));
+            refused(&mut map, &place(&names, &[change]), Refusal::Nothing);
+            let last = map.apply(&place(&names, &[change, (200, 6, &[7, 5])]));
             assert_eq!(last.map(|l| (l.group, l.epoch)), Some((200, 7)), "{why:?}");
         }
 
-        // The same group twice in one request moves once: the second expects an epoch
-        // that is gone. And the request a second time changes nothing.
+        // A member the state names already still comes with its name: without it the
+        // change is skipped, which is what sets a name beside the one the state holds.
         let mut map = armed();
-        let twice = place(&[(5, "e")], &[(9, 5, &[1, 5]), (9, 5, &[1, 7])]);
+        refused(
+            &mut map,
+            &place(&[(5, "e")], &[(9, 5, &[1, 5])]),
+            Refusal::Nothing,
+        );
+
+        // The request a second time changes nothing: its epoch is gone.
+        let twice = place(&names, &[(9, 5, &[1, 5]), (9, 5, &[1, 7])]);
         assert_eq!(map.apply(&twice).map(|l| l.epoch), Some(7));
         assert_eq!(map.view(9).agreed.unwrap().set, [1, 5]);
         refused(&mut map, &twice, Refusal::Nothing);
+    }
+
+    /// A group moves once in one request, also when a second change names the epoch
+    /// the first one mints: an epoch on a chain is one a holder could have served at,
+    /// and no node learns of an epoch that came and went inside one entry.
+    #[test]
+    fn a_group_moves_once_in_one_request() {
+        let mut map = armed();
+        // Group 9 stands at 5 and the counter at 6: the first change mints 7.
+        let both = moved(&[(9, 5, &[1, 5]), (9, 7, &[1, 2]), (200, 6, &[7, 1])]);
+        assert_eq!(map.apply(&both).map(|l| (l.group, l.epoch)), Some((200, 8)));
+        assert_eq!(lease(&map, 9), (1, 7));
+        assert_eq!(map.view(9).agreed.unwrap().set, [1, 5]);
+        assert_eq!(chain(&map, 9), [(1, vec![1, 2]), (5, vec![1, 2])]);
+        assert_eq!(check_agreed(&map), []);
+        assert_eq!(check_lease_step(&armed(), &both, &map), []);
+
+        // A change that was skipped does not count: the next one for the group applies.
+        let mut map = armed();
+        let second = moved(&[(9, 4, &[1, 5]), (9, 5, &[1, 7])]);
+        assert_eq!(map.apply(&second).map(|l| l.epoch), Some(7));
+        assert_eq!(map.view(9).agreed.unwrap().set, [1, 7]);
+        // A first lease moves once as well.
+        let first = moved(&[(4, 0, &[1, 2]), (4, 8, &[2, 1])]);
+        assert_eq!(map.apply(&first).map(|l| (l.holder, l.epoch)), Some((1, 8)));
+        assert_eq!(chain(&map, 4), []);
     }
 
     /// The tenure begins with the holder and stays through the changes of its own
@@ -1227,15 +1315,15 @@ mod tests {
         };
         step(&mut map, arming()); // 1 holds 9 at epoch 5; the tenure stays at 1
         assert_eq!(map.tenure_start(9), 1);
-        step(&mut map, place(&[(5, "e")], &[(9, 5, &[1, 5])])); // the same holder: 7
+        step(&mut map, moved(&[(9, 5, &[1, 5])])); // the same holder: 7
         assert_eq!(map.tenure_start(9), 1);
         step(&mut map, seal(&[(9, 7)]));
         assert_eq!(map.tenure_start(9), 1);
-        step(&mut map, place(&[], &[(9, 7, &[2, 1])])); // another holder: epoch 8
+        step(&mut map, moved(&[(9, 7, &[2, 1])])); // another holder: epoch 8
         assert_eq!(map.tenure_start(9), 8);
-        step(&mut map, place(&[], &[(9, 8, &[1, 2])])); // and back: epoch 9
+        step(&mut map, moved(&[(9, 8, &[1, 2])])); // and back: epoch 9
         assert_eq!(map.tenure_start(9), 9);
-        step(&mut map, place(&[], &[(9, 9, &[1, 5])])); // its own change: epoch 10
+        step(&mut map, moved(&[(9, 9, &[1, 5])])); // its own change: epoch 10
         assert_eq!(map.tenure_start(9), 9);
         step(&mut map, seal(&[(3, 4), (9, 10), (200, 6)]));
         step(&mut map, LeaseRequest::Disarm { at: 10 });
@@ -1264,7 +1352,7 @@ mod tests {
         assert_eq!(chain(&plain, 3), [(2, vec![2, 1])], "another group's chain");
 
         // The race. The seal for epoch 5 and a change from 5 to 7, in both orders.
-        let change = place(&[(5, "e")], &[(9, 5, &[1, 5])]);
+        let change = moved(&[(9, 5, &[1, 5])]);
         let mut change_first = armed();
         change_first.apply(&change);
         change_first.apply(&seal(&[(9, 5)]));
@@ -1303,13 +1391,20 @@ mod tests {
         let epoch = |map: &LeaseMap| map.get(200).unwrap().epoch;
         // Node 7 holds group 200; its second copy goes back and forth.
         let mut second = [1, 2].into_iter().cycle();
+        // Each step is one the checkers pass, at the limits too.
+        let step = |map: &mut LeaseMap, req: &LeaseRequest| {
+            let before = map.clone();
+            let applied = map.apply(req).is_some();
+            let broken = [check_agreed(map), check_lease_step(&before, req, map)].concat();
+            assert_eq!(broken, [], "{req}");
+            applied
+        };
         while map.chain_len(200) < CHAIN_SAME_HOLDER_MAX {
             let set = [7, second.next().unwrap()];
-            assert!(map
-                .apply(&place(&[], &[(200, epoch(&map), &set)]))
-                .is_some());
+            let change = moved(&[(200, epoch(&map), &set)]);
+            assert!(step(&mut map, &change));
         }
-        let same = place(&[], &[(200, epoch(&map), &[7, second.next().unwrap()])]);
+        let same = moved(&[(200, epoch(&map), &[7, second.next().unwrap()])]);
         assert_eq!(map.refusal(&same), Some(Refusal::Nothing));
         let LeaseRequest::Place { changes, .. } = &same else {
             unreachable!()
@@ -1323,12 +1418,12 @@ mod tests {
         let mut holders = [[1, 7], [2, 7], [7, 1]].into_iter().cycle();
         while map.chain_len(200) < CHAIN_MAX {
             let set = holders.next().unwrap();
-            assert!(map
-                .apply(&place(&[], &[(200, epoch(&map), &set)]))
-                .is_some());
+            let change = moved(&[(200, epoch(&map), &set)]);
+            assert!(step(&mut map, &change));
         }
-        let any = place(&[], &[(200, epoch(&map), &holders.next().unwrap())]);
+        let any = moved(&[(200, epoch(&map), &holders.next().unwrap())]);
         refused(&mut map, &any, Refusal::Nothing);
+        assert!(!step(&mut map, &any));
         assert_eq!(map.chain_len(200), 32);
 
         map.apply(&seal(&[(200, epoch(&map))]));
@@ -1345,10 +1440,10 @@ mod tests {
         let mut map = armed();
         assert_eq!(ids(&map), [1, 2, 7]);
         // 5 replaces 2 in group 9; a name the change does not use is not kept.
-        map.apply(&place(&[(5, "e"), (6, "f")], &[(9, 5, &[1, 5])]));
+        map.apply(&place(&[(1, "a"), (5, "e"), (6, "f")], &[(9, 5, &[1, 5])]));
         assert_eq!(ids(&map), [1, 2, 5, 7]);
         // Group 3 moves from [2, 1] to [1, 5]. 2 is still on two chains.
-        map.apply(&place(&[], &[(3, 4, &[1, 5])]));
+        map.apply(&moved(&[(3, 4, &[1, 5])]));
         map.apply(&seal(&[(9, 7)]));
         assert_eq!(ids(&map), [1, 2, 5, 7], "group 3's chain still names 2");
         map.apply(&seal(&[(3, 8)]));
@@ -1356,7 +1451,7 @@ mod tests {
         assert_eq!(map.name_of(2), None);
         // Named again by a later set, under any name: it is a new mention.
         assert!(map
-            .apply(&place(&[(2, "b2")], &[(9, 7, &[1, 2])]))
+            .apply(&place(&[(1, "a"), (2, "b2")], &[(9, 7, &[1, 2])]))
             .is_some());
         assert_eq!(map.name_of(2), Some("b2"));
     }
@@ -1398,10 +1493,16 @@ mod tests {
             expect: 5,
             set: vec![1, 5],
         };
-        assert_eq!(
-            full.change_refusal(&one, &named(&[(5, "e")])),
-            Some(Refusal::NamesFull)
-        );
+        let names = named(&[(1, "a"), (5, "e")]);
+        assert_eq!(full.change_refusal(&one, &names), Some(Refusal::NamesFull));
+        // The last name the state may hold, and a name of the longest length, go in.
+        full.agreed.as_mut().unwrap().names.remove(&100);
+        assert_eq!(full.change_refusal(&one, &names), None);
+        let longest = "x".repeat(NAME_MAX_BYTES);
+        let mut map = armed();
+        let named_long = place(&[(1, "a"), (5, &longest)], &[change]);
+        assert!(map.apply(&named_long).is_some());
+        assert_eq!(map.name_of(5), Some(longest.as_str()));
     }
 
     /// A disarming waits for every chain, names the counter, and needs a lease. It
@@ -1440,7 +1541,7 @@ mod tests {
 
         // What arrives late does nothing.
         for late in [
-            place(&[(5, "e")], &[(9, 5, &[1, 5])]),
+            moved(&[(9, 5, &[1, 5])]),
             seal(&[(9, 5)]),
             LeaseRequest::Disarm { at: 6 },
         ] {
@@ -1472,7 +1573,7 @@ mod tests {
         map.apply(&seal(&[(3, 4), (9, 5), (200, 6)]));
         // The leader looks: every chain empty, the counter at 6. Then, before its
         // disarming, a change and its seal.
-        map.apply(&place(&[(5, "e")], &[(9, 5, &[1, 5])]));
+        map.apply(&moved(&[(9, 5, &[1, 5])]));
         map.apply(&seal(&[(9, 7)]));
         assert!(map.chains_empty());
         refused(
@@ -1581,12 +1682,12 @@ mod tests {
         );
 
         // After a set change and a seal: a chain of two, then of one; a name more.
-        let mut moved = armed();
-        moved.apply(&place(&[(5, "e")], &[(9, 5, &[1, 5])]));
-        let read = decode_state(&encode_state(&moved).unwrap()).unwrap();
-        assert_eq!(read, moved);
+        let mut changed = armed();
+        changed.apply(&moved(&[(9, 5, &[1, 5])]));
+        let read = decode_state(&encode_state(&changed).unwrap()).unwrap();
+        assert_eq!(read, changed);
         assert_eq!(chain(&read, 9), [(1, vec![1, 2]), (5, vec![1, 2])]);
-        assert!(is_armed_bytes(&encode_state(&moved).unwrap()));
+        assert!(is_armed_bytes(&encode_state(&changed).unwrap()));
         assert!(!is_armed_bytes(&encode_state(&table()).unwrap()));
     }
 
@@ -1617,15 +1718,15 @@ mod tests {
     /// armed, the one after a disarming among them.
     #[test]
     fn a_release_without_agreed_sets_fails_on_an_armed_state_and_reads_the_others() {
-        let mut moved = armed();
-        moved.apply(&place(&[(5, "e")], &[(9, 5, &[1, 5])]));
+        let mut changed = armed();
+        changed.apply(&moved(&[(9, 5, &[1, 5])]));
         let mut empty = LeaseMap::new();
         empty.apply(&LeaseRequest::Arm {
             at: 0,
             names: Vec::new(),
             sets: Vec::new(),
         });
-        for state in [armed(), moved, empty] {
+        for state in [armed(), changed, empty] {
             let encoded = encode_state(&state).unwrap();
             for cut in 1..=encoded.len() {
                 let read = decode_as_1_3(&encoded[..cut]);
@@ -1649,12 +1750,6 @@ mod tests {
             assert_eq!(old.leases.get(&9).copied(), state.get(9));
             assert_eq!(record, state.replication());
         }
-
-        // Why the marker is in front and the record always written: the same parts
-        // without a marker and without the record read, on 1.3.0, as an empty table
-        // with a factor of 0.
-        let misread = decode_as_1_3(&unhex("0000010000")).unwrap();
-        assert_eq!(misread.1.replicas, Some(0));
     }
 
     /// No bytes are both: a state that is not armed never begins with the marker, and
@@ -1725,7 +1820,7 @@ mod tests {
             "and the one at the arming point"
         );
         assert_eq!(map.copy_wanted(4, 1), None, "no lease");
-        map.apply(&place(&[(5, "e")], &[(9, 5, &[1, 5])]));
+        map.apply(&moved(&[(9, 5, &[1, 5])]));
         assert_eq!(map.copy_wanted(9, 2), None, "it still stands");
         map.apply(&seal(&[(9, 5)]));
         // The set is [1, 5]; the chain holds (5, [1, 2]).
@@ -1809,13 +1904,16 @@ mod tests {
     /// A set, well formed or not.
     fn any_set(rng: &mut Rng) -> Vec<RaftNodeId> {
         let len = rng.pick(&[1, 2, 2, 3, 0, 8]);
-        (0..len).map(|_| 1 + rng.below(9)).collect()
+        (0..len).map(|_| 1 + rng.below(8)).collect()
     }
 
     /// The names a set change carries: those of some of the nodes, at times with a
     /// fault among them.
     fn any_names(rng: &mut Rng) -> Vec<(RaftNodeId, String)> {
-        let some = usize::try_from(rng.below(8)).unwrap();
+        // Every member of a set has to come with its name: all of them half the time.
+        let some = usize::try_from(rng.below(8))
+            .unwrap()
+            .max(7 * rng.pick(&[0, 1]));
         let mut names = named(&NODES[..some]);
         if rng.below(8) == 0 {
             names.push((8, rng.pick(&["", "a", "h"]).to_owned()));
@@ -1890,6 +1988,7 @@ mod tests {
     /// survives its own bytes, and what a copy's floor reads never falls.
     #[test]
     fn a_refusal_is_given_exactly_when_a_request_changes_nothing() {
+        let (mut set_changes, mut seals, mut disarmings) = (0, 0, 0);
         let mut armed_steps = 0;
         let mut changed = 0;
         for seed in 1..=400u64 {
@@ -1936,13 +2035,19 @@ mod tests {
                 );
                 armed_steps += usize::from(map.is_armed());
                 changed += usize::from(map != before);
+                let moved = map != before;
+                set_changes += usize::from(moved && matches!(req, LeaseRequest::Place { .. }));
+                seals += usize::from(moved && matches!(req, LeaseRequest::Seal { .. }));
+                disarmings += usize::from(before.is_armed() && !map.is_armed());
             }
         }
         // The sweep is one of armed states that move, not of refusals alone.
+        let counts = [armed_steps, changed, set_changes, seals, disarmings];
         assert!(
-            armed_steps > 8000 && changed > 2000,
-            "{armed_steps} {changed}"
+            armed_steps > 8000 && changed > 2000 && set_changes > 300 && seals > 100,
+            "{counts:?}"
         );
+        assert!(disarmings > 20, "{counts:?}");
     }
 
     /// The largest armed state apply can leave, with ids and epochs at their longest,
@@ -1996,107 +2101,93 @@ mod tests {
         agreed.groups.get_mut(&group).expect("a leased group")
     }
 
-    /// States no request can make, in their sets, chains and tenures.
-    fn broken_sets() -> Vec<(&'static str, Edit)> {
+    /// A change made to a state by hand.
+    fn edit(change: impl Fn(&mut LeaseMap) + 'static) -> Edit {
+        Box::new(change)
+    }
+
+    /// Whether `violations` hold one whose text has `words`.
+    fn reports(violations: &[Violation], words: &str) -> bool {
+        violations.iter().any(|v| v.detail.contains(words))
+    }
+
+    /// A state no request can make: what it is, the change that makes it, and words
+    /// of the fault the checker has to report for it.
+    type BrokenState = (&'static str, Edit, &'static str);
+
+    /// The state the broken states start from. Armed at 3, the counter at 8. Group 9
+    /// is held by 1 over [1, 5] at epoch 7, its tenure from 1, with (1, [1, 2]) and
+    /// (5, [1, 2]) on its chain. Group 3 went from 2 to 1 at epoch 8, with (2, [2, 1])
+    /// and (4, [2, 1]) on its chain. Group 200 is held by 7 at epoch 6, with (3, [7]).
+    fn sound_sets() -> LeaseMap {
+        let mut sound = armed();
+        sound.apply(&moved(&[(9, 5, &[1, 5])]));
+        sound.apply(&moved(&[(3, 4, &[1, 2])]));
+        sound
+    }
+
+    /// States broken in a set or a chain.
+    fn broken_sets() -> Vec<BrokenState> {
         vec![
             (
                 "a lease without a set",
-                Box::new(|m| {
+                edit(|m| {
                     m.agreed.as_mut().unwrap().groups.remove(&9);
                 }),
+                "a lease and no agreed set",
             ),
             (
                 "a set that does not begin with the holder",
-                Box::new(|m| sets(m, 9).set = vec![5, 1]),
+                edit(|m| sets(m, 9).set = vec![5, 1]),
+                "does not begin with holder",
             ),
             (
                 "a set that names a node twice",
-                Box::new(|m| sets(m, 9).set = vec![1, 1]),
+                edit(|m| sets(m, 9).set = vec![1, 1]),
+                "is not a set",
             ),
             (
                 "a set of eight",
-                Box::new(|m| sets(m, 9).set = vec![1, 2, 3, 4, 5, 6, 7, 8]),
+                edit(|m| sets(m, 9).set = vec![1, 2, 3, 4, 5, 6, 7, 8]),
+                "is not a set",
             ),
             (
-                "a chain out of order",
-                Box::new(|m| sets(m, 9).chain.reverse()),
+                "a chain that does not rise",
+                edit(|m| sets(m, 9).chain.reverse()),
+                "do not rise",
             ),
             (
                 "a chain entry at the present epoch",
-                Box::new(|m| sets(m, 9).chain[1].epoch = 7),
+                edit(|m| sets(m, 9).chain[1].epoch = 7),
+                "at or above the present epoch",
             ),
             (
                 "a second entry from before the arming",
-                Box::new(|m| sets(m, 9).chain[1].epoch = 2),
+                edit(|m| sets(m, 9).chain[1].epoch = 2),
+                "a second chain entry from before the arming",
             ),
             (
                 "a chain entry that names a node twice",
-                Box::new(|m| sets(m, 9).chain[0].set = vec![2, 2]),
+                edit(|m| sets(m, 9).chain[0].set = vec![2, 2]),
+                "a chain entry's set is not a set",
             ),
             (
-                "a tenure above the epoch",
-                Box::new(|m| sets(m, 9).tenure = 8),
-            ),
-            (
-                "a tenure that takes in another holder's entry",
-                Box::new(|m| sets(m, 3).tenure = 2),
-            ),
-            (
-                "a tenure that leaves the holder's own entry out",
-                Box::new(|m| sets(m, 9).tenure = 6),
-            ),
-            (
-                "an epoch two groups have",
-                Box::new(|m| sets(m, 9).chain[1].epoch = 6),
-            ),
-            ("an epoch above the counter", Box::new(|m| m.next_epoch = 7)),
-            (
-                "an epoch from before the arming",
-                Box::new(|m| m.agreed.as_mut().unwrap().armed_at = 7),
-            ),
-        ]
-    }
-
-    /// States no request can make, in their names and beyond their limits.
-    fn broken_names_and_limits() -> Vec<(&'static str, Edit)> {
-        vec![
-            (
-                "a member without a name",
-                Box::new(|m| {
-                    m.agreed.as_mut().unwrap().names.remove(&5);
+                "a chain of thirty-three",
+                edit(|m| {
+                    m.next_epoch = 200;
+                    m.leases.get_mut(&200).unwrap().epoch = 200;
+                    sets(m, 200).tenure = 100;
+                    let entry = |epoch| ChainEntry {
+                        epoch,
+                        set: vec![7],
+                    };
+                    sets(m, 200).chain = (100..133).map(entry).collect();
                 }),
-            ),
-            (
-                "a name nothing mentions",
-                Box::new(|m| {
-                    m.agreed.as_mut().unwrap().names.insert(6, "f".to_owned());
-                }),
-            ),
-            (
-                "a name two nodes have",
-                Box::new(|m| {
-                    m.agreed.as_mut().unwrap().names.insert(5, "a".to_owned());
-                }),
-            ),
-            (
-                "an empty name",
-                Box::new(|m| {
-                    m.agreed.as_mut().unwrap().names.insert(5, String::new());
-                }),
-            ),
-            (
-                "an open factor change",
-                Box::new(|m| {
-                    m.replication.change = Some(crate::lease_raft::ReplicaChange {
-                        from: 3,
-                        to: 2,
-                        since: 6,
-                    });
-                }),
+                "a chain of 33",
             ),
             (
                 "a group that is none",
-                Box::new(|m| {
+                edit(|m| {
                     m.next_epoch = 9;
                     m.leases.insert(
                         256,
@@ -2112,211 +2203,508 @@ mod tests {
                     };
                     m.agreed.as_mut().unwrap().groups.insert(256, only);
                 }),
-            ),
-            (
-                "a chain of thirty-three",
-                Box::new(|m| {
-                    m.next_epoch = 200;
-                    m.leases.get_mut(&200).unwrap().epoch = 200;
-                    sets(m, 200).tenure = 100;
-                    sets(m, 200).chain = (100..133)
-                        .map(|epoch| ChainEntry {
-                            epoch,
-                            set: vec![7],
-                        })
-                        .collect();
-                }),
+                "beyond the placement groups",
             ),
         ]
     }
 
-    /// The checker the sweeps run on every state sees each rule of a state broken:
-    /// every one of these states is one no request can make.
+    /// States broken in a tenure or an epoch.
+    fn broken_tenures_and_epochs() -> Vec<BrokenState> {
+        vec![
+            (
+                "a tenure above the epoch",
+                edit(|m| sets(m, 9).tenure = 8),
+                "is above the epoch",
+            ),
+            (
+                "a tenure that takes in another holder's entry",
+                edit(|m| sets(m, 3).tenure = 2),
+                "an entry of another holder within the tenure",
+            ),
+            (
+                "a tenure that leaves the holder's own entry out",
+                edit(|m| sets(m, 9).tenure = 6),
+                "the tenure starts after an entry of its holder",
+            ),
+            (
+                "an epoch two groups have",
+                edit(|m| sets(m, 9).chain[1].epoch = 6),
+                "epoch 6 is held twice",
+            ),
+            (
+                "an epoch above the counter",
+                edit(|m| m.next_epoch = 7),
+                "epoch 8 is not one the counter gave",
+            ),
+            (
+                "an epoch of zero",
+                edit(|m| sets(m, 9).chain[0].epoch = 0),
+                "epoch 0 is not one the counter gave",
+            ),
+            (
+                "an epoch from before the arming",
+                edit(|m| m.agreed.as_mut().unwrap().armed_at = 7),
+                "epoch 7 is from before the arming",
+            ),
+            (
+                "an open factor change",
+                edit(|m| {
+                    m.replication.change = Some(crate::lease_raft::ReplicaChange {
+                        from: 3,
+                        to: 2,
+                        since: 6,
+                    });
+                }),
+                "an open replication-factor change",
+            ),
+        ]
+    }
+
+    /// States broken in their names.
+    fn broken_names() -> Vec<BrokenState> {
+        let name = |id: RaftNodeId, name: String| {
+            edit(move |m| {
+                m.agreed.as_mut().unwrap().names.insert(id, name.clone());
+            })
+        };
+        vec![
+            (
+                "a member without a name",
+                edit(|m| {
+                    m.agreed.as_mut().unwrap().names.remove(&5);
+                }),
+                "group 9: a member without a name",
+            ),
+            (
+                "a mentioned node the names leave out",
+                edit(|m| {
+                    m.agreed.as_mut().unwrap().names.remove(&5);
+                }),
+                "the names are not those",
+            ),
+            (
+                "a name nothing mentions",
+                name(6, "f".to_owned()),
+                "the names are not those",
+            ),
+            (
+                "a name two nodes have",
+                name(5, "a".to_owned()),
+                "two nodes share a name",
+            ),
+            (
+                "an empty name",
+                name(5, String::new()),
+                "a name is empty or too long",
+            ),
+            (
+                "a name of 256 bytes",
+                name(5, "x".repeat(256)),
+                "a name is empty or too long",
+            ),
+            (
+                "a name more than the state may hold",
+                edit(|m| {
+                    let names = &mut m.agreed.as_mut().unwrap().names;
+                    names.extend((100..1121).map(|id| (id, format!("n{id}"))));
+                }),
+                "1025 names",
+            ),
+        ]
+    }
+
+    /// The checker the sweeps run on every state sees each of its rules broken: every
+    /// one of these states is one no request can make, and the fault reported for it
+    /// is the one of the rule it breaks.
     #[test]
     fn the_state_checker_sees_each_rule_broken() {
-        // Group 9 is held by 1 over [1, 5] at epoch 7, with (1, [1, 2]) and
-        // (5, [1, 2]) on its chain; group 3 went from 2 to 1 at epoch 8.
-        let mut sound = armed();
-        sound.apply(&place(&[(5, "e")], &[(9, 5, &[1, 5])]));
-        sound.apply(&place(&[], &[(3, 4, &[1, 2])]));
+        let sound = sound_sets();
         assert_eq!(check_agreed(&sound), []);
         assert_eq!(check_agreed(&table()), []);
+        let longest = "x".repeat(NAME_MAX_BYTES);
+        let mut long_named = sound.clone();
+        long_named.agreed.as_mut().unwrap().names.insert(5, longest);
+        assert_eq!(
+            check_agreed(&long_named),
+            [],
+            "a name of the longest length"
+        );
 
-        for (what, edit) in broken_sets().into_iter().chain(broken_names_and_limits()) {
+        let broken = broken_sets()
+            .into_iter()
+            .chain(broken_tenures_and_epochs())
+            .chain(broken_names());
+        for (what, change, words) in broken {
             let mut map = sound.clone();
-            edit(&mut map);
-            assert!(!check_agreed(&map).is_empty(), "not seen: {what}");
+            change(&mut map);
+            let seen = check_agreed(&map);
+            assert!(
+                reports(&seen, words),
+                "{what}: {words:?} is not among {seen:?}"
+            );
         }
     }
 
-    /// An armed state for the broken steps to start from: group 9 is held by 1 over
-    /// [1, 5] at epoch 7, with two entries on its chain.
+    /// An armed state for the broken steps to start from: armed at 3, the counter at
+    /// 7; group 9 is held by 1 over [1, 5] at epoch 7, its tenure from 1, with
+    /// (1, [1, 2]) and (5, [1, 2]) on its chain; groups 3 and 200 are as armed.
     fn sound_state() -> LeaseMap {
         let mut sound = armed();
-        sound.apply(&place(&[(5, "e")], &[(9, 5, &[1, 5])]));
+        sound.apply(&moved(&[(9, 5, &[1, 5])]));
         sound
     }
 
-    /// A step to break: its name, the state before, the request, and what is then
-    /// done to the result by hand.
-    type BrokenStep = (&'static str, LeaseMap, LeaseRequest, Edit);
+    /// [`sound_state`] with every chain sealed: a disarming at 7 applies to it.
+    fn sealed_state() -> LeaseMap {
+        let mut sealed = sound_state();
+        sealed.apply(&seal(&[(3, 4), (9, 7), (200, 6)]));
+        sealed
+    }
 
-    /// Steps broken within one armed period.
-    fn broken_armed_steps() -> Vec<BrokenStep> {
-        let sound = sound_state();
-        let nothing = seal(&[]);
-        let same_holder = place(&[], &[(9, 7, &[1, 7])]);
-        let new_holder = place(&[], &[(9, 7, &[5, 1])]);
+    /// A step to break: what it is, the state before, the request, what is then done
+    /// to the result by hand, and words of the fault the checker has to report.
+    type BrokenStep = (&'static str, LeaseMap, LeaseRequest, Edit, &'static str);
+
+    /// Steps broken within one epoch of an armed state.
+    fn broken_within_an_epoch() -> Vec<BrokenStep> {
+        let sound = sound_state;
+        let nothing = || seal(&[]);
+        let emptied = || edit(|m| sets(m, 9).chain.clear());
         vec![
             (
                 "the counter fell",
-                sound.clone(),
-                nothing.clone(),
-                Box::new(|m| m.next_epoch -= 1),
+                sound(),
+                nothing(),
+                edit(|m| m.next_epoch -= 1),
+                "the epoch counter fell",
             ),
             (
                 "a set changed within its epoch",
-                sound.clone(),
-                nothing.clone(),
-                Box::new(|m| sets(m, 9).set = vec![1, 2]),
+                sound(),
+                nothing(),
+                edit(|m| sets(m, 9).set = vec![1, 2]),
+                "its set changed within epoch 7",
             ),
             (
-                "an entry left its chain without a seal",
-                sound.clone(),
-                nothing.clone(),
-                Box::new(|m| {
-                    sets(m, 9).chain.remove(0);
-                }),
-            ),
-            (
-                "a seal took the entry at the epoch it named",
-                sound.clone(),
-                seal(&[(9, 5)]),
-                Box::new(|m| sets(m, 9).chain.clear()),
-            ),
-            (
-                "a seal took an entry from the middle",
-                sound.clone(),
-                seal(&[(3, 4)]),
-                Box::new(|m| {
-                    sets(m, 9).chain.remove(1);
-                }),
-            ),
-            (
-                "what a set change replaced is not kept",
-                sound.clone(),
-                same_holder.clone(),
-                Box::new(|m| {
-                    sets(m, 9).chain.pop();
-                }),
-            ),
-            (
-                "a tenure began anew under the same holder",
-                sound.clone(),
-                same_holder.clone(),
-                Box::new(|m| sets(m, 9).tenure = 8),
-            ),
-            (
-                "a tenure went on under another holder",
-                sound.clone(),
-                new_holder.clone(),
-                Box::new(|m| sets(m, 9).tenure = 1),
-            ),
-            (
-                "a set change at an epoch that was used",
-                sound.clone(),
-                same_holder.clone(),
-                Box::new(|m| m.leases.get_mut(&9).unwrap().epoch = 6),
+                "a tenure moved within its epoch",
+                sound(),
+                nothing(),
+                edit(|m| sets(m, 9).tenure = 5),
+                "its tenure moved within epoch 7",
             ),
             (
                 "the start of a tenure fell",
-                sound.clone(),
-                nothing.clone(),
-                Box::new(|m| sets(m, 9).tenure = 0),
+                sound(),
+                nothing(),
+                edit(|m| sets(m, 9).tenure = 0),
+                "the start of its tenure fell",
+            ),
+            (
+                "an entry left its chain under a seal for another group",
+                sound(),
+                seal(&[(3, 5)]),
+                edit(|m| {
+                    sets(m, 9).chain.remove(0);
+                }),
+                "group 9: a chain entry left without its seal",
+            ),
+            (
+                "a seal took the entry at the epoch it named",
+                sound(),
+                seal(&[(9, 5)]),
+                emptied(),
+                "group 9: a chain entry left without its seal",
+            ),
+            (
+                "a seal for an epoch the group never had took entries",
+                sound(),
+                seal(&[(9, 6)]),
+                emptied(),
+                "group 9: a chain entry left without its seal",
+            ),
+            (
+                "a seal changed an entry it kept",
+                sound(),
+                seal(&[(9, 5)]),
+                edit(|m| sets(m, 9).chain[0].set = vec![1, 7]),
+                "its chain changed other than at its oldest end",
             ),
             (
                 "a node's name changed",
-                sound.clone(),
-                nothing.clone(),
-                Box::new(|m| {
+                sound(),
+                nothing(),
+                edit(|m| {
                     m.agreed.as_mut().unwrap().names.insert(5, "x".to_owned());
                 }),
+                "a node's name changed",
+            ),
+            (
+                "the arming point moved",
+                sound(),
+                nothing(),
+                edit(|m| m.agreed.as_mut().unwrap().armed_at = 2),
+                "the arming point moved",
+            ),
+            (
+                "a lease went away",
+                sound(),
+                nothing(),
+                edit(|m| {
+                    m.leases.remove(&9);
+                    m.agreed.as_mut().unwrap().groups.remove(&9);
+                }),
+                "group 9: its lease is gone",
+            ),
+            (
+                "a refused request changed the state",
+                sound(),
+                nothing(),
+                edit(|m| m.next_epoch += 1),
+                "refusal Some(Nothing), changed true",
             ),
         ]
     }
 
-    /// Steps broken where a state is armed or disarmed, or is not of the kind its
-    /// request is for.
-    fn broken_transitions() -> Vec<BrokenStep> {
-        let sound = sound_state();
-        let nothing = seal(&[]);
-        let same_holder = place(&[], &[(9, 7, &[1, 7])]);
-        let disarmed: Edit = Box::new(|m| m.agreed = None);
+    /// Steps broken where an armed state takes a new epoch.
+    fn broken_set_changes() -> Vec<BrokenStep> {
+        let sound = sound_state;
+        let same_holder = || moved(&[(9, 7, &[1, 7])]);
+        let new_holder = || moved(&[(9, 7, &[5, 1])]);
         vec![
             (
-                "a request from before changed an armed state",
-                sound.clone(),
-                LeaseRequest::CommitReplicaChange { to: 2 },
-                Box::new(|m| m.replication.replicas = Some(2)),
+                "what a set change replaced is not kept",
+                sound(),
+                same_holder(),
+                edit(|m| {
+                    sets(m, 9).chain.pop();
+                }),
+                "what epoch 8 replaced is not kept",
+            ),
+            (
+                "a tenure began anew under the same holder",
+                sound(),
+                same_holder(),
+                edit(|m| sets(m, 9).tenure = 8),
+                "tenure 8 at epoch 8",
+            ),
+            (
+                "a tenure went on under another holder",
+                sound(),
+                new_holder(),
+                edit(|m| sets(m, 9).tenure = 1),
+                "tenure 1 at epoch 8",
+            ),
+            (
+                "a set change at an epoch that was used",
+                sound(),
+                same_holder(),
+                edit(|m| m.leases.get_mut(&9).unwrap().epoch = 6),
+                "a new lease at a used epoch 6",
             ),
             (
                 "a set change that applied and left nothing",
-                sound.clone(),
-                same_holder.clone(),
-                Box::new({
-                    let sound = sound.clone();
-                    move |m| *m = sound.clone()
+                sound(),
+                same_holder(),
+                edit(|m| *m = sound_state()),
+                "refusal None, changed false",
+            ),
+            (
+                "a first lease with a chain",
+                sound(),
+                moved(&[(4, 0, &[1, 2])]),
+                edit(|m| {
+                    let past = ChainEntry {
+                        epoch: 5,
+                        set: vec![1, 2],
+                    };
+                    sets(m, 4).chain.push(past);
                 }),
+                "group 4: a first lease with a past",
             ),
             (
-                "disarmed with entries on a chain",
-                sound.clone(),
-                LeaseRequest::Disarm { at: 7 },
-                disarmed,
-            ),
-            (
-                "a state armed by another request",
-                table(),
-                nothing.clone(),
-                Box::new(|m| *m = armed()),
-            ),
-            (
-                "an arming that moved a holder",
-                table(),
-                arming(),
-                Box::new(|m| {
-                    m.leases.get_mut(&9).unwrap().holder = 2;
-                    sets(m, 9).set = vec![2, 1];
+                "a new epoch that no set change gave",
+                sound(),
+                seal(&[]),
+                edit(|m| {
+                    m.next_epoch = 8;
+                    m.leases.get_mut(&9).unwrap().epoch = 8;
+                    let replaced = ChainEntry {
+                        epoch: 7,
+                        set: vec![1, 5],
+                    };
+                    sets(m, 9).chain.push(replaced);
                 }),
+                "group 9: a new epoch without a set change",
             ),
             (
-                "an arming that began a tenure",
-                table(),
-                arming(),
-                Box::new(|m| sets(m, 9).tenure = 5),
+                "a request from before changed an armed state",
+                sound(),
+                LeaseRequest::CommitReplicaChange { to: 2 },
+                edit(|m| m.replication.replicas = Some(2)),
+                "a request from before agreed sets changed an armed state",
             ),
             (
                 "a request for an armed state changed one that is not",
                 table(),
                 LeaseRequest::Disarm { at: 3 },
-                Box::new(|m| m.next_epoch += 1),
+                edit(|m| m.next_epoch += 1),
+                "changed a state that is not armed",
             ),
         ]
     }
 
-    /// And the checker of one applied request sees each rule of a step broken: the
-    /// request is applied, which it passes, and then the result is changed by hand.
+    /// Steps broken where a state is armed.
+    fn broken_armings() -> Vec<BrokenStep> {
+        vec![
+            (
+                "a state armed by another request",
+                table(),
+                seal(&[]),
+                edit(|m| *m = armed()),
+                "armed by something other than an arming at the counter",
+            ),
+            (
+                "an arming that moved a holder",
+                table(),
+                arming(),
+                edit(|m| {
+                    m.leases.get_mut(&9).unwrap().holder = 2;
+                    sets(m, 9).set = vec![2, 1];
+                }),
+                "group 9: an arming moved its holder",
+            ),
+            (
+                "an arming that began a tenure",
+                table(),
+                arming(),
+                edit(|m| sets(m, 9).tenure = 5),
+                "group 9: its lease is not what the arming chained",
+            ),
+            (
+                "an arming that minted out of turn",
+                table(),
+                arming(),
+                edit(|m| {
+                    m.leases.get_mut(&3).unwrap().epoch = 5;
+                    m.leases.get_mut(&9).unwrap().epoch = 4;
+                }),
+                "group 9: not minted again in its turn",
+            ),
+            (
+                "an arming that added a lease",
+                table(),
+                arming(),
+                edit(|m| {
+                    m.next_epoch = 7;
+                    m.leases.insert(
+                        4,
+                        LeaseRecord {
+                            holder: 1,
+                            epoch: 7,
+                        },
+                    );
+                    let only = GroupSets {
+                        set: vec![1],
+                        tenure: 7,
+                        chain: Vec::new(),
+                    };
+                    m.agreed.as_mut().unwrap().groups.insert(4, only);
+                }),
+                "an arming added or removed a lease",
+            ),
+        ]
+    }
+
+    /// Steps broken where a state is disarmed.
+    fn broken_disarmings() -> Vec<BrokenStep> {
+        let disarmed = || edit(|m| m.agreed = None);
+        let disarm = LeaseRequest::Disarm { at: 7 };
+        let mut changing = sealed_state();
+        changing.replication.change = Some(crate::lease_raft::ReplicaChange {
+            from: 3,
+            to: 2,
+            since: 6,
+        });
+        let mut empty = LeaseMap::new();
+        empty.apply(&LeaseRequest::Arm {
+            at: 0,
+            names: Vec::new(),
+            sets: Vec::new(),
+        });
+        vec![
+            (
+                "disarmed with entries on a chain",
+                sound_state(),
+                disarm.clone(),
+                disarmed(),
+                "disarmed with an entry on a chain",
+            ),
+            (
+                "disarmed by another request",
+                sealed_state(),
+                seal(&[]),
+                disarmed(),
+                "disarmed by something other than a disarming at the counter",
+            ),
+            (
+                "disarmed at another counter",
+                sealed_state(),
+                LeaseRequest::Disarm { at: 6 },
+                disarmed(),
+                "disarmed by something other than a disarming at the counter",
+            ),
+            (
+                "a disarming that moved a holder",
+                sealed_state(),
+                disarm.clone(),
+                edit(|m| m.leases.get_mut(&9).unwrap().holder = 2),
+                "a disarming changed a lease or the counter",
+            ),
+            (
+                "a disarming that changed the record",
+                sealed_state(),
+                disarm.clone(),
+                edit(|m| m.replication.replicas = Some(2)),
+                "a disarming changed the replication record",
+            ),
+            (
+                "disarmed with a factor change open",
+                changing,
+                disarm,
+                disarmed(),
+                "disarmed with a factor change open",
+            ),
+            (
+                "disarmed without a lease",
+                empty,
+                LeaseRequest::Disarm { at: 0 },
+                disarmed(),
+                "disarmed without a lease",
+            ),
+        ]
+    }
+
+    /// And the checker of one applied request sees each of its rules broken: the
+    /// request is applied, which the checker passes, the result is then changed by
+    /// hand, and the fault reported is the one of the rule that change breaks.
     #[test]
     fn the_step_checker_sees_each_rule_broken() {
-        let broken = broken_armed_steps().into_iter().chain(broken_transitions());
-        for (what, before, req, edit) in broken {
+        let broken = broken_within_an_epoch()
+            .into_iter()
+            .chain(broken_set_changes())
+            .chain(broken_armings())
+            .chain(broken_disarmings());
+        for (what, before, req, change, words) in broken {
             let mut after = before.clone();
             after.apply(&req);
+            // A state built by hand with an open factor change is not one a request
+            // makes, and the state checker is not asked about it here.
             assert_eq!(check_lease_step(&before, &req, &after), [], "{what}: {req}");
-            edit(&mut after);
+            change(&mut after);
+            let seen = check_lease_step(&before, &req, &after);
             assert!(
-                !check_lease_step(&before, &req, &after).is_empty(),
-                "not seen: {what}"
+                reports(&seen, words),
+                "{what}: {words:?} is not among {seen:?}"
             );
         }
     }
@@ -2344,7 +2732,7 @@ mod tests {
                 names: named(&[(1, "a"), (2, "b"), (7, "g")]),
                 sets: vec![(3, vec![2, 1]), (9, vec![1, 2]), (200, vec![7])],
             },
-            place(&[], &[(9, 8, &[2, 1]), (3, 7, &[1, 2])]),
+            moved(&[(9, 8, &[2, 1]), (3, 7, &[1, 2])]),
         ];
         for req in requests {
             let before = map.clone();

@@ -19,9 +19,11 @@
 > **Written 2026-12-27** from three failing tests and from reading. Three designs were
 > written independently, each was attacked by a reviewer who looked for a schedule that
 > breaks it, and this record is the one that held, with the repairs the attacks found.
-> **Nothing of the design is built or run.** Every statement about the design below is
-> an argument from reading the code, not a measurement. Four decisions are the
-> maintainer's. The first was taken on 2026-12-27; three are open: see "Open decisions".
+> **Of the design, three parts are built and none of them runs in the broker:** the
+> fixes of D8, the rules of D5, and the lease state of D1. Each says so under "As
+> built". Every other statement about the design below is an argument from reading the
+> code, not a measurement. Four decisions are the maintainer's. The first was taken on
+> 2026-12-27; three are open: see "Open decisions".
 
 ## Context
 
@@ -110,7 +112,9 @@ As built on 2026-12-27 (dormant: nothing proposes these requests before the gate
 - **Four requests**: arm, change sets, seal, disarm. Each says what it was decided
   against. An arming and a disarming name the epoch counter, a set change names the
   group's epoch. Epochs are never minted twice, so a request that arrives late, or
-  twice, or from a leader that looked at an older state, changes nothing.
+  twice, or from a leader that looked at an older state, changes nothing. A group
+  moves once in one request: every epoch on a chain is one a holder could have served
+  at.
 - **What arming does to a running group.** One entry carries a set for every leased
   group. Every lease is minted again under its holder, and the lease it replaces goes
   onto the group's chain with the set the entry gives. That entry is the one that is
@@ -131,8 +135,12 @@ As built on 2026-12-27 (dormant: nothing proposes these requests before the gate
 - **Names.** The state names the nodes its sets and chains mention, and no other. A
   name comes in the entry with the set that first uses the node and goes with the seal
   that removes the last mention. One name to a node and one node to a name: a node that
-  returns under another certificate name is another node, and a node whose id collides
-  with a named one cannot enter a set.
+  returns under another certificate name is another node. Every member of a new set
+  comes with its name, a node the state names already too, and a name that differs
+  from the one the state holds for that id stops the whole request: so a node whose id
+  collides with a named one cannot enter a set, as long as the leader sends the node's
+  own name. The state stores a pair as given and does not compare a name with its id.
+  Whoever turns the stored names back into nodes checks that.
 - **The replication factor.** The requests of ADR 0080 do nothing to an armed state:
   its joint phase counts over sets that nobody agreed on. An armed cluster cannot
   change its factor until the factor change on agreed sets exists, which has to come
@@ -219,11 +227,12 @@ As built on 2026-12-27 (the last two; off until the gate of D7 turns them on):
 
 - **The floor is the start of the tenure where the lease state knows it, and else the
   epoch the group's lease was last minted at.** An armed lease state holds the start
-  (D1): the floor then refuses a deposed owner and never the present one, whose lease
-  is minted again at every change of its own set. A lease state that is not armed holds
-  one epoch for a group, and a lease is minted again for its own holder by a factor
-  change and, rarely, when two leaders propose the same assignment. So there the floor
-  is the start of the present tenure or later.
+  of a tenure that began while it was armed (D1): the floor then refuses a deposed
+  owner and never the present one, whose lease is minted again at every change of its
+  own set. For a tenure from before the arming, and in a lease state that is not armed,
+  the state holds one epoch for a group, and a lease is minted again for its own
+  holder by a factor change and, rarely, when two leaders propose the same assignment.
+  So there the floor is the start of the present tenure or later.
   It refuses a deposed owner, and a rightful one only until that owner has applied the
   re-mint of its own lease: its next apply of the lease log, or as long as it is cut off
   from the lease leader. A factor change re-mints every group at once, so an owner that
@@ -346,7 +355,9 @@ A single crash:
 
 ## Why it is safe
 
-An argument from reading, not a proof.
+An argument from reading, not a proof. It is about agreed epochs: those minted while the
+state is armed. The epoch a group had when it was armed is not one, and what holds for
+it is said after the list.
 
 For one group the lease log gives epochs in order, each with one holder and one set. An
 acknowledged append at an epoch was accepted by that epoch's holder and a majority of
@@ -366,6 +377,14 @@ its set.
 
 Loss then needs every such member of some unsealed set destroyed, or the operator's
 command.
+
+The epoch from before the arming ran by today's rules. Its set in the chain is the lease
+leader's reading, and an acknowledgement at it needed a majority of whatever set its
+holder had formed, the holder's copy counted like any other. Steps 1 to 3 do not hold
+for it. The new epoch's holder reads it by a quorum of vouching copies of the set the
+chain names, which is today's rule: if that set is not the one the holder counted over,
+an acknowledged append can be missed, once, as today. That window closes with the
+group's first seal.
 
 ## What it costs
 
@@ -412,6 +431,8 @@ command.
 
 - A cluster that is not armed keeps the defect: during the roll, with the setting off,
   and after a disarm.
+- A group that was armed while running, until its first seal: what it acknowledged
+  before the arming is read by today's rule.
 - Promises made on one copy: the `Local` durability tier, and a set of one.
 - A holder that has not learned it lost its lease still serves reads of keys it had
   recovered, and a client can be attached on both sides of a cut.

@@ -97,6 +97,10 @@ pub enum LeaseRequest {
     /// `at`; `sets` has to name every leased group, in group order, holder first.
     /// Every lease is minted again under its holder, and the lease it replaces goes
     /// onto the group's chain.
+    ///
+    /// It answers with the last lease it minted. On a table without a lease it mints
+    /// none and answers with nothing, as a refused one does: whoever proposes it reads
+    /// the state afterwards.
     Arm {
         /// The epoch counter the proposer read.
         at: Epoch,
@@ -106,22 +110,27 @@ pub enum LeaseRequest {
         sets: Vec<(GroupId, Vec<RaftNodeId>)>,
     },
     /// Change the sets of groups. Each change applies by itself, to the epoch it
-    /// names, and mints a new one; what it replaces goes onto the group's chain.
+    /// names, and mints a new one; what it replaces goes onto the group's chain. A
+    /// group moves once in one request. It answers with the lease of the last change
+    /// that applied.
     Place {
-        /// The name of every node the new sets mention that the state may not hold.
+        /// The name of every node the new sets mention, one the state names already
+        /// too: a change with a member whose name is not here is skipped. The state
+        /// stores a pair as it is given and does not compare a name with its id.
         names: Vec<(RaftNodeId, String)>,
         /// The changes, applied in order.
         changes: Vec<SetChange>,
     },
     /// For each `(group, epoch)`: the group's holder at that epoch has carried
-    /// forward everything its chain holds below it. Those entries are removed.
+    /// forward everything its chain holds below it. Those entries are removed. It
+    /// answers with nothing.
     Seal {
         /// The groups and the epochs that carried.
         seals: Vec<(GroupId, Epoch)>,
     },
     /// Put the state back as it is without agreed sets. Applied only to an armed
     /// state whose epoch counter is `at`, with every chain empty, no factor change
-    /// open, and at least one lease.
+    /// open, and at least one lease. It answers with nothing.
     Disarm {
         /// The epoch counter the proposer read.
         at: Epoch,
@@ -296,12 +305,39 @@ pub struct LeaseMap {
     agreed: Option<agreed::Agreed>,
 }
 
+/// Mint `group`'s lease for `node` at the next epoch of the one counter.
+fn mint(
+    leases: &mut BTreeMap<GroupId, LeaseRecord>,
+    next_epoch: &mut Epoch,
+    group: GroupId,
+    node: RaftNodeId,
+) -> LeaseResponse {
+    *next_epoch += 1;
+    let epoch = *next_epoch;
+    leases.insert(
+        group,
+        LeaseRecord {
+            holder: node,
+            epoch,
+        },
+    );
+    LeaseResponse {
+        group,
+        holder: node,
+        epoch,
+    }
+}
+
 /// Encode the whole state machine for persistence and snapshots (ADR 0080 §1).
 ///
 /// While no replication factor was ever recorded this is exactly the legacy
 /// encoding of the lease table, so an older build in a rolling upgrade still
 /// decodes it. Once one is recorded — which the capability gate allows only when
 /// every member is new enough — it is the table followed by the record.
+///
+/// An armed state (ADR 0094) has a third shape: a marker, a format byte, then the
+/// table, the record and the agreed sets. A build without that record fails on the
+/// marker; see [`ARMED_MAGIC`].
 ///
 /// # Errors
 /// A postcard encoding failure.
@@ -321,13 +357,15 @@ pub fn encode_state(map: &LeaseMap) -> Result<Vec<u8>, postcard::Error> {
     Ok(bytes)
 }
 
-/// Decode what [`encode_state`] wrote, from either shape. Strict: each shape
-/// must consume the bytes exactly, and neither is a prefix-complete reading of
-/// the other (the extended one has bytes left over as legacy; the legacy one
-/// runs out as extended), so the two cannot be confused.
+/// Decode what [`encode_state`] wrote, from any of its shapes. Strict: each shape
+/// must consume the bytes exactly. Of the two older ones neither is a
+/// prefix-complete reading of the other (the extended one has bytes left over as
+/// legacy; the legacy one runs out as extended), so the two cannot be confused.
+/// Bytes that begin with the armed marker are an armed state or an error, and are
+/// never tried as an older shape.
 ///
 /// # Errors
-/// Bytes that are neither shape.
+/// Bytes that are none of the shapes.
 pub fn decode_state(bytes: &[u8]) -> Result<LeaseMap, postcard::Error> {
     if let Some(body) = bytes.strip_prefix(&ARMED_MAGIC[..]) {
         // The armed shape, or an error: bytes that begin with the marker are never
@@ -427,20 +465,7 @@ impl LeaseMap {
 
     /// Assign one group to `node` at a fresh epoch, returning the minted lease.
     fn assign_one(&mut self, group: GroupId, node: RaftNodeId) -> LeaseResponse {
-        self.next_epoch += 1;
-        let epoch = self.next_epoch;
-        self.leases.insert(
-            group,
-            LeaseRecord {
-                holder: node,
-                epoch,
-            },
-        );
-        LeaseResponse {
-            group,
-            holder: node,
-            epoch,
-        }
+        mint(&mut self.leases, &mut self.next_epoch, group, node)
     }
 
     /// The current lease for `group`, if one has been assigned.

@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 512 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 542 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -485,6 +485,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_plane::tests::a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group`
+- `durable_plane::tests::a_copy_takes_a_write_from_the_start_of_the_tenure_and_none_below_it`
 - `durable_plane::tests::a_fence_raise_does_not_open_a_store_that_came_up_without_its_fences`
 - `durable_plane::tests::a_learner_is_ready_under_the_scale_out_capability`
 - `durable_plane::tests::a_node_behind_its_barrier_is_not_ready`
@@ -556,6 +557,32 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_membership::tests::the_upgrade_shrink_is_also_domain_balanced`
 - `lease_membership::tests::vacancy_fill_spreads_across_failure_domains`
 - `lease_membership::tests::within_a_domain_ties_break_by_lowest_id`
+- `lease_raft::agreed::tests::a_chain_takes_sixteen_changes_that_keep_the_holder_and_thirty_two_in_all`
+- `lease_raft::agreed::tests::a_disarming_waits_for_every_chain_and_gives_back_the_old_bytes`
+- `lease_raft::agreed::tests::a_group_moves_once_in_one_request`
+- `lease_raft::agreed::tests::a_name_belongs_to_one_node_and_a_node_has_one_name`
+- `lease_raft::agreed::tests::a_refusal_is_given_exactly_when_a_request_changes_nothing`
+- `lease_raft::agreed::tests::a_release_without_agreed_sets_fails_on_an_armed_state_and_reads_the_others`
+- `lease_raft::agreed::tests::a_seal_drops_what_lies_below_it_and_nothing_at_or_above`
+- `lease_raft::agreed::tests::a_set_change_mints_an_epoch_and_chains_what_it_replaces`
+- `lease_raft::agreed::tests::a_set_change_that_does_not_fit_is_skipped_and_the_rest_applies`
+- `lease_raft::agreed::tests::a_view_is_of_one_state_and_says_when_it_cannot_tell`
+- `lease_raft::agreed::tests::an_armed_state_has_its_bytes`
+- `lease_raft::agreed::tests::an_arming_is_turned_away_by_what_the_state_holds`
+- `lease_raft::agreed::tests::an_arming_or_a_disarming_from_an_older_state_does_nothing`
+- `lease_raft::agreed::tests::an_arming_that_does_not_fit_does_nothing`
+- `lease_raft::agreed::tests::an_empty_table_arms_and_founds_its_groups_from_epoch_zero`
+- `lease_raft::agreed::tests::armed_bytes_are_an_armed_state_or_an_error`
+- `lease_raft::agreed::tests::arming_keeps_every_holder_and_chains_the_lease_it_replaces`
+- `lease_raft::agreed::tests::names_come_with_the_sets_and_go_with_the_last_mention`
+- `lease_raft::agreed::tests::the_format_constants_are_pinned`
+- `lease_raft::agreed::tests::the_largest_armed_state_fits_a_snapshot_four_times_over`
+- `lease_raft::agreed::tests::the_mint_history_is_fed_from_what_a_request_changed`
+- `lease_raft::agreed::tests::the_new_requests_do_nothing_until_the_state_is_armed`
+- `lease_raft::agreed::tests::the_older_requests_do_nothing_to_an_armed_state`
+- `lease_raft::agreed::tests::the_state_checker_sees_each_rule_broken`
+- `lease_raft::agreed::tests::the_step_checker_sees_each_rule_broken`
+- `lease_raft::agreed::tests::the_tenure_begins_with_the_holder_and_its_start_never_falls`
 - `lease_raft::tests::a_recorded_factor_round_trips_and_is_not_misread_as_legacy`
 - `lease_raft::tests::a_replica_change_opens_from_the_factor_in_force_and_closes_on_its_target`
 - `lease_raft::tests::assign_many_applies_each_at_a_fresh_epoch`
@@ -573,9 +600,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_raft::tests::unset_state_encodes_exactly_as_the_legacy_table`
 - `lease_store::tests::a_foreign_lease_schema_version_fails_closed`
 - `lease_store::tests::a_lease_redb_written_by_1_3_opens`
+- `lease_store::tests::a_store_says_what_a_release_without_agreed_sets_cannot_read`
+- `lease_store::tests::an_armed_state_survives_reopen_and_snapshot_install`
 - `lease_store::tests::lease_redb_values_keep_the_1_3_bytes`
 - `lease_store::tests::passes_openraft_conformance_suite_in_memory`
 - `lease_store::tests::passes_openraft_conformance_suite_persistent`
+- `lease_store::tests::the_agreed_set_requests_have_their_own_entry_bytes`
 - `lease_store::tests::the_lease_table_and_every_request_keep_the_1_3_bytes`
 - `lease_store::tests::the_migration_registry_covers_the_contract_range`
 - `lease_store::tests::the_replication_factor_survives_reopen_and_snapshot_install`
@@ -832,10 +862,11 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim_driver::tests::an_attested_domain_overrides_and_fills_the_self_claims`
 - `swim_driver::tests::an_unsigned_message_passes_through_unchanged`
 
-## `crates/mqtt-cluster/tests/durable_sim.rs` — 7 test(s)
+## `crates/mqtt-cluster/tests/durable_sim.rs` — 8 test(s)
 
 - `a_replica_that_lost_its_store_goes_below_nothing_it_acknowledged`
 - `acked_durability_holds_when_takeovers_stop_half_way`
+- `agreed_sets_keep_their_rules_across_seeded_schedules`
 - `every_seed_of_a_sweep_draws_its_own_schedule`
 - `fencing_and_acked_durability_hold_across_seeded_takeover_schedules`
 - `lease_minting_is_monotonic_and_replay_is_deterministic`

@@ -43,7 +43,7 @@
 use mqtt_cluster::cluster_log::{merge_replica_logs, ReplOp, ReplicaRead, ReplicaState};
 use mqtt_cluster::durable_plane::Admission;
 use mqtt_cluster::invariants::{
-    check_agreed, check_bound, check_lease_step, AckLedger, FenceLog, LeaseLog, TokenLog, Violation,
+    check_agreed, check_lease_step, AckLedger, FenceLog, LeaseLog, TokenLog, Violation,
 };
 use mqtt_cluster::lease_raft::{decode_state, encode_state, LeaseMap, LeaseRequest, SetChange};
 use mqtt_cluster::placement::{group_of_key, Placement, NUM_GROUPS};
@@ -827,6 +827,84 @@ fn agreed_request(rng: &mut Rng, map: &LeaseMap, issued: &[LeaseRequest]) -> Lea
     }
 }
 
+/// Whether a set-change request's names let it apply at all, decided here from
+/// ADR 0094 D1 and not by asking the state machine: each name well formed, no node and
+/// no name twice, a node the state names under its name, and no name of another node.
+fn names_fit(before: &LeaseMap, names: &[(u64, String)]) -> bool {
+    let held: BTreeMap<u64, &str> = before.names().collect();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    names.iter().all(|(id, name)| {
+        (1..=255).contains(&name.len())
+            && ids.insert(*id)
+            && seen.insert(name.as_str())
+            && held.get(id).is_none_or(|own| *own == name)
+            && !held
+                .iter()
+                .any(|(other, taken)| other != id && *taken == name)
+    })
+}
+
+/// Whether one change of a set-change request should apply to `before`, decided the
+/// same way: a placement group; one to seven nodes, none twice, each with its name in
+/// the request; the epoch the group has, or 0 for a group without a lease; another
+/// set than the present one; and room on the chain, sixteen entries for a change that
+/// keeps the holder and thirty-two for any.
+fn set_change_fits(before: &LeaseMap, names: &[(u64, String)], change: &SetChange) -> bool {
+    let members: std::collections::BTreeSet<&u64> = change.set.iter().collect();
+    let shaped = (1..=7).contains(&change.set.len()) && members.len() == change.set.len();
+    let carried = |id: &u64| names.iter().any(|(node, _)| node == id);
+    if change.group >= NUM_GROUPS || !shaped || !change.set.iter().all(carried) {
+        return false;
+    }
+    let view = before.view(change.group);
+    match (view.lease, view.agreed) {
+        (None, _) => change.expect == 0,
+        (Some(lease), Some(agreed)) => {
+            let room = if change.set[0] == lease.holder {
+                16
+            } else {
+                32
+            };
+            change.expect == lease.epoch && agreed.set != change.set && agreed.chain.len() < room
+        }
+        (Some(_), None) => false,
+    }
+}
+
+/// A set-change request moved exactly the groups it should have, each once and to the
+/// set of its first change that fits: `map` is `before` with `req` applied.
+fn assert_set_changes(seed: u64, before: &LeaseMap, req: &LeaseRequest, map: &LeaseMap) {
+    let LeaseRequest::Place { names, changes } = req else {
+        return;
+    };
+    let mut moved: BTreeMap<u64, &[u64]> = BTreeMap::new();
+    if before.is_armed() && names_fit(before, names) {
+        for change in changes {
+            if !moved.contains_key(&change.group) && set_change_fits(before, names, change) {
+                moved.insert(change.group, &change.set);
+            }
+        }
+    }
+    for change in changes {
+        let group = change.group;
+        let set = map.view(group).agreed.map(|agreed| agreed.set);
+        assert_eq!(
+            before.get(group) != map.get(group),
+            moved.contains_key(&group),
+            "seed {seed}: whether {req} moved group {group} \
+             (re-run with REPRO_SEED = Some({seed}))"
+        );
+        if let Some(wanted) = moved.get(&group) {
+            assert_eq!(
+                set.as_deref(),
+                Some(*wanted),
+                "seed {seed}: group {group} after {req}"
+            );
+        }
+    }
+}
+
 /// The chains, counted independently of the state machine: an epoch of a group is
 /// unsealed from the set change that replaced it to the seal that names a later one.
 /// `map` is `before` with `req` applied.
@@ -910,6 +988,7 @@ fn agreed_sets_keep_their_rules_across_seeded_schedules() {
             assert_seed_holds(seed, "lease epoch monotonicity", &log.verify());
             assert_seed_holds(seed, "lease map agreement", &log.verify_map(&map));
 
+            assert_set_changes(seed, &before, &req, &map);
             count_unsealed(&mut unsealed, &before, &req, &map);
             for (group, _) in map.leases() {
                 let chain = map.view(group).agreed.map(|agreed| agreed.chain);
@@ -927,11 +1006,6 @@ fn agreed_sets_keep_their_rules_across_seeded_schedules() {
             assert_eq!(replica, map, "seed {seed}: a replica diverged at {req}");
             let bytes = encode_state(&map).unwrap();
             assert_eq!(decode_state(&bytes).unwrap(), map, "seed {seed}: {req}");
-            assert_seed_holds(
-                seed,
-                "lease state size",
-                &check_bound("lease state", bytes.len(), 1 << 20),
-            );
             if let Some(rebuilt) = rebuilt.as_mut() {
                 rebuilt.apply(&req);
             }

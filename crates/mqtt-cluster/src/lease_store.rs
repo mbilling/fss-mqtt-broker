@@ -1101,7 +1101,7 @@ mod tests {
         commit(store, 2, many).await
     }
 
-    /// The four lease requests as 1.3.0 has them, in its order.
+    /// The five lease requests as 1.3.0 has them, in its order.
     #[derive(Debug, serde::Deserialize)]
     #[allow(dead_code)]
     enum RequestOf13 {
@@ -1187,7 +1187,7 @@ mod tests {
             golden_table(&mut store).await?;
             commit(&mut store, 3, arming()).await?;
             let moved = LeaseRequest::Place {
-                names: named(&[(5, "e")]),
+                names: named(&[(1, "a"), (5, "e")]),
                 changes: vec![SetChange {
                     group: 9,
                     expect: 5,

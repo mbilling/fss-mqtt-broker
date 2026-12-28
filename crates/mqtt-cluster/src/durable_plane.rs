@@ -64,16 +64,16 @@ pub struct WriterStats {
 /// [`arm`](Self::arm) is called, and nothing in the broker calls it yet: the rules come
 /// on with the rest of ADR 0094.
 ///
-/// - **The floor.** A write below the epoch the group's present tenure began at, by this
-///   node's own applied lease state, is refused
-///   ([`LeaseMap::tenure_start`](crate::lease_raft::LeaseMap::tenure_start)). A lease
-///   state that holds agreed sets knows that epoch: the floor refuses a deposed owner
-///   and never the present one, whose lease may have been minted again for a change of
-///   its set. A lease state without them holds one epoch for a group, the one its
-///   lease was last minted at, and the floor is that: the start of the tenure or
-///   later. It then refuses a rightful owner too, until that owner has applied a
-///   re-mint of its own lease; a write is always sent at the epoch its owner read from
-///   its own lease state.
+/// - **The floor.** A write below the epoch the group's present tenure began at, as far
+///   as this node's own applied lease state knows it, is refused
+///   ([`LeaseMap::tenure_start`](crate::lease_raft::LeaseMap::tenure_start)). For a
+///   tenure that began under agreed sets the state knows that epoch: the floor refuses
+///   a deposed owner and never the present one, whose lease is minted again at every
+///   change of its own set. For a tenure from before, and in a lease state without
+///   agreed sets, the state holds only the epoch the lease was last minted at, and the
+///   floor is that: the start of the tenure or later. It then refuses a rightful
+///   owner too, until that owner has applied a re-mint of its own lease; a write is
+///   always sent at the epoch its owner read from its own lease state.
 /// - **The barrier.** A store that came up without a fence for every group takes nothing
 ///   until it is [lifted](Self::lift). Such a store is new or has lost its rows. With
 ///   them it lost what it had promised to refuse, and until its lease state is current
@@ -113,8 +113,9 @@ impl std::fmt::Debug for Admission {
 }
 
 impl Admission {
-    /// Turn both rules on, once. `floor` gives the epoch a group's lease stands at by
-    /// this node's applied lease state, 0 for a group without a lease. `barred` says
+    /// Turn both rules on, once. `floor` gives the epoch below which a group takes no
+    /// write, by this node's applied lease state: the start of its tenure as far as
+    /// that state knows it, 0 for a group without a lease. `barred` says
     /// whether the store came up without a fence for every group.
     pub fn arm(&self, floor: impl Fn(GroupId) -> Epoch + Send + Sync + 'static, barred: bool) {
         use std::sync::atomic::Ordering::SeqCst;
@@ -187,7 +188,7 @@ impl Admission {
                 below_floor,
                 while_barred,
                 "a replicated write was refused: it is below the epoch this node's lease \
-                 state has for the group"
+                 state has for the start of the group's tenure"
             );
         } else {
             tracing::warn!(
@@ -1572,12 +1573,12 @@ mod tests {
         p2.raft().shutdown().await.unwrap();
     }
 
-    /// ADR 0094 D5 over D1: once the lease state holds agreed sets, the floor is the
-    /// epoch the holder's tenure began at. The holder's lease is minted again when it
-    /// is armed and at every change of its own set, and a copy that has applied that
-    /// still takes the write the holder sent at the epoch before. A write from before
-    /// the tenure, and after a change of holder a write of the old holder's, is
-    /// refused.
+    /// ADR 0094 D5 over D1: once the lease state holds agreed sets, the floor stays
+    /// where it is while the holder does. The holder's lease is minted again when the
+    /// state is armed and at every change of its own set, and a copy that has applied
+    /// that still takes the write the holder sent at the epoch before. A write below
+    /// the last mint from before the arming is refused, as it was then, and so is a
+    /// write of the old holder's after a change of holder.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_copy_takes_a_write_from_the_start_of_the_tenure_and_none_below_it() {
         use crate::lease_raft::SetChange;
@@ -1596,8 +1597,9 @@ mod tests {
             let done = crate::lease_group::propose(p1.raft(), request).await;
             done.unwrap().data.unwrap().epoch
         };
+        let names = || vec![(one, "node-1".to_owned()), (two, "node-2".to_owned())];
         let place = |expect: u64, set: Vec<u64>| LeaseRequest::Place {
-            names: Vec::new(),
+            names: names(),
             changes: vec![SetChange {
                 group: 3,
                 expect,
@@ -1611,12 +1613,13 @@ mod tests {
             copies.fence_for_key(crate::cluster_log::op_key(&op))
         };
 
-        // node-1 holds group 3 from epoch 2. Arming mints its lease again, at 3, and
-        // the tenure stays where it began.
+        // node-1 has held group 3 since epoch 1, and its lease was minted again at 2.
+        // A state that is not armed knows only that last mint, and arming keeps it: the
+        // lease goes to 3 and the floor stays at 2.
         assert_eq!((mint(&p1).await, mint(&p1).await), (1, 2));
         let arm = LeaseRequest::Arm {
             at: 2,
-            names: vec![(one, "node-1".to_owned()), (two, "node-2".to_owned())],
+            names: names(),
             sets: vec![(3, vec![one, two])],
         };
         assert_eq!(propose(arm).await, 3);
@@ -1624,7 +1627,7 @@ mod tests {
         assert_eq!(leases.tenure_start(3), 2);
         assert!(
             !p1.transport().deliver(&to, 1, &op).await,
-            "a write from before the tenure was taken"
+            "a write below the lease's last mint before the arming was taken"
         );
         assert_eq!((p2.admission().refused(), fence()), ((1, 0), 0));
         assert!(

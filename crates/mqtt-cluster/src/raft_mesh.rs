@@ -55,6 +55,13 @@ type RaftNodeId = u64;
 /// tighter bound reflects the actual content — `LeaseMap` snapshots and
 /// append-entries batches are KiB-scale, so 4 MiB is generous headroom, not a
 /// ceiling anyone should meet.
+///
+/// That holds for the requests proposed today. The set changes of ADR 0094 are
+/// larger, about 19 KiB for one over every group at factor 7, and openraft bounds an
+/// append-entries batch by its count of entries, 300, not by its bytes: a follower far
+/// enough behind such entries would be sent a batch over this bound, which fails
+/// here and is sent again as it is. A batch has to be bounded by bytes before
+/// anything proposes those requests.
 pub(crate) const MAX_RAFT_RPC: usize = 4 * 1024 * 1024;
 
 /// How long a sender waits before it retries an unreachable node: openraft 0.9's

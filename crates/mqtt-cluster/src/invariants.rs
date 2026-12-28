@@ -401,10 +401,16 @@ fn agreed_group_faults(
     if group >= GROUPS_MAX {
         faults.push(format!("group {group}: beyond the placement groups"));
     }
-    if !is_replica_set(&agreed.set) || agreed.set.first() != Some(&lease.holder) {
+    if !is_replica_set(&agreed.set) {
         faults.push(format!(
-            "group {group}: the set {:?} is not one that begins with holder {}",
-            agreed.set, lease.holder
+            "group {group}: the set {:?} is not a set",
+            agreed.set
+        ));
+    }
+    if agreed.set.first() != Some(&lease.holder) {
+        faults.push(format!(
+            "group {group}: the set does not begin with holder {}",
+            lease.holder
         ));
     }
     if lease.epoch <= armed_at {
@@ -416,16 +422,22 @@ fn agreed_group_faults(
     if agreed.chain.len() > CHAIN_MAX {
         faults.push(format!("group {group}: a chain of {}", agreed.chain.len()));
     }
-    let rising = agreed.chain.windows(2).all(|w| w[0].epoch < w[1].epoch);
-    let below = agreed.chain.iter().all(|link| link.epoch < lease.epoch);
-    let one_from_before = agreed
+    if !agreed.chain.windows(2).all(|w| w[0].epoch < w[1].epoch) {
+        faults.push(format!("group {group}: the chain's epochs do not rise"));
+    }
+    if !agreed.chain.iter().all(|link| link.epoch < lease.epoch) {
+        faults.push(format!(
+            "group {group}: a chain entry at or above the present epoch"
+        ));
+    }
+    if !agreed
         .chain
         .iter()
         .skip(1)
-        .all(|link| link.epoch > armed_at);
-    if !rising || !below || !one_from_before {
+        .all(|link| link.epoch > armed_at)
+    {
         faults.push(format!(
-            "group {group}: the chain's epochs are out of order"
+            "group {group}: a second chain entry from before the arming"
         ));
     }
     if !agreed.chain.iter().all(|link| is_replica_set(&link.set)) {
@@ -437,16 +449,26 @@ fn agreed_group_faults(
         .chain
         .iter()
         .partition(|link| link.epoch < agreed.tenure);
-    let own = within
-        .iter()
-        .all(|link| link.set.first() == Some(&lease.holder));
-    let handed_over = before
-        .last()
-        .is_none_or(|link| link.set.first() != Some(&lease.holder));
-    if agreed.tenure > lease.epoch || !own || !handed_over {
+    if agreed.tenure > lease.epoch {
         faults.push(format!(
-            "group {group}: tenure {} does not fit the chain of holder {}",
-            agreed.tenure, lease.holder
+            "group {group}: tenure {} is above the epoch",
+            agreed.tenure
+        ));
+    }
+    if !within
+        .iter()
+        .all(|link| link.set.first() == Some(&lease.holder))
+    {
+        faults.push(format!(
+            "group {group}: an entry of another holder within the tenure"
+        ));
+    }
+    if before
+        .last()
+        .is_some_and(|link| link.set.first() == Some(&lease.holder))
+    {
+        faults.push(format!(
+            "group {group}: the tenure starts after an entry of its holder"
         ));
     }
     if agreed
@@ -468,17 +490,24 @@ fn agreed_name_faults(map: &LeaseMap, mentioned: &BTreeSet<RaftNodeId>) -> Vec<S
         faults.push("the names are not those of the nodes the sets and chains mention".into());
     }
     let distinct: BTreeSet<&str> = names.values().copied().collect();
-    let well_formed = names
+    if distinct.len() != names.len() {
+        faults.push("two nodes share a name".into());
+    }
+    if !names
         .values()
-        .all(|name| (1..=NAME_MAX_BYTES).contains(&name.len()));
-    if distinct.len() != names.len() || !well_formed || names.len() > NAMES_MAX {
-        faults.push("a name is shared, empty or too long, or there are too many".into());
+        .all(|name| (1..=NAME_MAX_BYTES).contains(&name.len()))
+    {
+        faults.push("a name is empty or too long".into());
+    }
+    if names.len() > NAMES_MAX {
+        faults.push(format!("{} names", names.len()));
     }
     faults
 }
 
-/// The rules one lease state keeps when it holds agreed replica sets (ADR 0094 D1),
-/// and that it holds nothing of them when it is not armed.
+/// The rules one lease state keeps when it holds agreed replica sets (ADR 0094 D1).
+/// A state that is not armed holds none, by its type, and has nothing to check here:
+/// that its bytes are the older ones is the encoder's tests' to show.
 #[must_use]
 pub fn check_agreed(map: &LeaseMap) -> Vec<Violation> {
     let mut faults = Vec::new();
@@ -497,10 +526,13 @@ pub fn check_agreed(map: &LeaseMap) -> Vec<Violation> {
                 .map(|link| link.epoch)
                 .chain([lease.epoch])
             {
-                if epoch == 0 || epoch > map.high_epoch() || !epochs.insert(epoch) {
+                if epoch == 0 || epoch > map.high_epoch() {
                     faults.push(format!(
-                        "group {group}: epoch {epoch} is not one mint of one counter"
+                        "group {group}: epoch {epoch} is not one the counter gave"
                     ));
+                }
+                if !epochs.insert(epoch) {
+                    faults.push(format!("group {group}: epoch {epoch} is held twice"));
                 }
             }
             mentioned.extend(agreed.members());
@@ -508,17 +540,6 @@ pub fn check_agreed(map: &LeaseMap) -> Vec<Violation> {
         faults.extend(agreed_name_faults(map, &mentioned));
         if map.replication().change.is_some() {
             faults.push("an armed state holds an open replication-factor change".into());
-        }
-    } else {
-        if map.names().next().is_some() {
-            faults.push("a state that is not armed holds names".into());
-        }
-        for (group, lease) in map.leases() {
-            if map.view(group).agreed.is_some() || map.tenure_start(group) != lease.epoch {
-                faults.push(format!(
-                    "group {group}: a state that is not armed holds a set or a tenure"
-                ));
-            }
         }
     }
     let fail = |detail| violation("agreed-sets", detail);
@@ -547,8 +568,16 @@ fn arming_faults(before: &LeaseMap, req: &LeaseRequest, after: &LeaseMap) -> Vec
         let chained = agreed.as_ref().is_some_and(|a| {
             chain_of(a) == [(was.epoch, a.set.as_slice())] && a.tenure == was.epoch
         });
-        if !kept || after.get(group).map(|l| l.epoch) != Some(minted) || !chained {
-            faults.push(format!("group {group}: not armed as its lease was"));
+        if !kept {
+            faults.push(format!("group {group}: an arming moved its holder"));
+        }
+        if after.get(group).map(|l| l.epoch) != Some(minted) {
+            faults.push(format!("group {group}: not minted again in its turn"));
+        }
+        if !chained {
+            faults.push(format!(
+                "group {group}: its lease is not what the arming chained"
+            ));
         }
     }
     if after.leases().count() != before.leases().count() {
@@ -590,13 +619,24 @@ fn armed_group_faults(
                 && (*carried == old.epoch
                     || replaced.chain.iter().any(|link| link.epoch == *carried))
         ));
-        if old != lease || agreed.set != replaced.set || agreed.tenure != replaced.tenure {
+        if old != lease || agreed.set != replaced.set {
             faults.push(format!(
                 "group {group}: its set changed within epoch {}",
                 old.epoch
             ));
         }
-        if !suffix || (gone > 0 && !by_seal) {
+        if agreed.tenure != replaced.tenure {
+            faults.push(format!(
+                "group {group}: its tenure moved within epoch {}",
+                old.epoch
+            ));
+        }
+        if !suffix {
+            faults.push(format!(
+                "group {group}: its chain changed other than at its oldest end"
+            ));
+        }
+        if gone > 0 && !by_seal {
             faults.push(format!(
                 "group {group}: a chain entry left without its seal"
             ));
@@ -609,10 +649,16 @@ fn armed_group_faults(
         } else {
             lease.epoch
         };
-        if chain_of(agreed) != kept || agreed.tenure != tenure {
+        if chain_of(agreed) != kept {
             faults.push(format!(
                 "group {group}: what epoch {} replaced is not kept",
                 lease.epoch
+            ));
+        }
+        if agreed.tenure != tenure {
+            faults.push(format!(
+                "group {group}: tenure {} at epoch {}",
+                agreed.tenure, lease.epoch
             ));
         }
         if !matches!(req, LeaseRequest::Place { .. }) {
@@ -624,18 +670,26 @@ fn armed_group_faults(
 
 /// What a disarming did wrong: `before` is armed and `after` is not.
 fn disarming_faults(before: &LeaseMap, req: &LeaseRequest, after: &LeaseMap) -> Vec<String> {
-    let fits = matches!(req, LeaseRequest::Disarm { at } if *at == before.high_epoch());
-    let same = before.leases().eq(after.leases())
-        && before.high_epoch() == after.high_epoch()
-        && before.replication() == after.replication();
-    let ready = before.chains_empty()
-        && before.replication().change.is_none()
-        && before.leases().next().is_some();
-    if fits && same && ready {
-        Vec::new()
-    } else {
-        vec!["disarmed against the rules of a disarming".into()]
+    let mut faults = Vec::new();
+    if !matches!(req, LeaseRequest::Disarm { at } if *at == before.high_epoch()) {
+        faults.push("disarmed by something other than a disarming at the counter".into());
     }
+    if !before.leases().eq(after.leases()) || before.high_epoch() != after.high_epoch() {
+        faults.push("a disarming changed a lease or the counter".into());
+    }
+    if before.replication() != after.replication() {
+        faults.push("a disarming changed the replication record".into());
+    }
+    if !before.chains_empty() {
+        faults.push("disarmed with an entry on a chain".into());
+    }
+    if before.replication().change.is_some() {
+        faults.push("disarmed with a factor change open".into());
+    }
+    if before.leases().next().is_none() {
+        faults.push("disarmed without a lease".into());
+    }
+    faults
 }
 
 /// The rules one applied lease request keeps (ADR 0094 D1): `after` is `before` with
@@ -644,13 +698,17 @@ fn disarming_faults(before: &LeaseMap, req: &LeaseRequest, after: &LeaseMap) -> 
 /// - The epoch counter never falls, a new lease is above it, and the start of a
 ///   group's tenure never falls.
 /// - A request for an armed state does nothing to one that is not, and the requests
-///   from before do nothing to an armed one. A state is armed only by an arming and
-///   disarmed only by a disarming, which leaves the leases as they are.
+///   from before do nothing to an armed one, but for a factor founded while no group
+///   has a lease. A state is armed only by an arming and disarmed only by a disarming,
+///   which leaves the leases as they are.
 /// - **A set changes only with its epoch**, and what is replaced is kept: the chain
 ///   afterwards is the chain before with the replaced epoch and its set at the end.
 /// - **An entry leaves a chain only by a seal** that names a later epoch of its group.
 /// - A node keeps its name.
-/// - [`LeaseMap::refusal`] is given exactly when the request changes nothing.
+/// - For the four requests of ADR 0094, [`LeaseMap::refusal`] is given exactly when
+///   the request changes nothing. For a set change and a seal that refusal is itself
+///   read off what applying does, so this rule says nothing about whether they should
+///   have applied; the tests of the requests, and the schedules' own count, do.
 #[must_use]
 pub fn check_lease_step(before: &LeaseMap, req: &LeaseRequest, after: &LeaseMap) -> Vec<Violation> {
     let mut faults = Vec::new();
