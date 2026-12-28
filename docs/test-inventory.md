@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 627 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 629 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -459,6 +459,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_member_given_up_after_the_wait_ended_is_asked_again`
 - `cluster_store::tests::agreed::a_member_is_read_only_after_its_fence_was_answered`
 - `cluster_store::tests::agreed::a_member_that_is_not_needed_is_not_waited_for`
+- `cluster_store::tests::agreed::a_member_that_refuses_the_fence_at_once_is_asked_once_a_moment`
 - `cluster_store::tests::agreed::a_member_with_no_link_is_asked_again_at_once`
 - `cluster_store::tests::agreed::a_read_that_is_not_needed_is_not_waited_for`
 - `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
@@ -475,6 +476,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_takeover_tried_again_numbers_above_its_first_try`
 - `cluster_store::tests::agreed::a_takeover_writes_the_mark_it_read_to_the_new_set`
 - `cluster_store::tests::agreed::a_touch_that_cannot_be_served_does_not_wait_for_what_cannot_help`
+- `cluster_store::tests::agreed::a_touch_that_waited_for_another_keys_renewed_fence_counts_the_read_it_holds`
 - `cluster_store::tests::agreed::a_write_of_the_replaced_log_after_the_new_fence_reaches_nobody`
 - `cluster_store::tests::agreed::an_agreed_set_below_the_write_floor_takes_no_append`
 - `cluster_store::tests::agreed::an_answer_that_came_after_the_wait_ended_is_kept`

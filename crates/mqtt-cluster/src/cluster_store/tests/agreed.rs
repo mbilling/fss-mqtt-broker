@@ -1205,6 +1205,8 @@ async fn a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again() {
         assert_eq!(rig.sent(old), [rig.fence_frame(epoch)]);
     }
     rig.set_silent("f1", false);
+    // A member that did not answer is left alone for a moment.
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
     assert_eq!(rig.log.append(&rig.key, b"c".to_vec()).await.unwrap(), 3);
     assert_eq!(rig.records().await.unwrap(), ["a", "b", "c"]);
 }
@@ -1254,8 +1256,9 @@ async fn a_member_given_up_after_the_wait_ended_is_asked_again() {
     // The old holder answers, which is enough; the other old member says nothing.
     rig.set_silent("f2", true);
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
-    // The link gives the silent member up, after the touch is over.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The link gives the silent member up, after the touch is over, and the member
+    // is left alone for a moment.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     rig.set_silent("f2", false);
 
     // Another key of the group, for which the old holder does not vouch: the other
@@ -1287,6 +1290,7 @@ async fn the_own_fence_as_first_found_is_kept_for_the_logs_life() {
     rig.set_silent("f1", false);
     // The new member vouches for nothing, and is not asked to.
     rig.set_hollow("f3");
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
     assert_eq!(
         rig.log.read(&rig.other_key(), 0, 10).await.unwrap().len(),
@@ -1403,10 +1407,12 @@ async fn a_takeover_tried_again_numbers_above_its_first_try() {
     assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
     assert_eq!(rig.held("f3").last().map(|e| e.2.as_str()), Some("y"));
 
-    // The second try: the old holder is gone, and the other old member is read.
+    // The second try, a moment later: the old holder is gone, and the other old
+    // member is read.
     rig.set_silent("f1", true);
     rig.set_silent("f2", false);
     rig.set_silent("f3", true);
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
     assert_eq!(rig.records().await.unwrap(), ["a", "b", "x"]);
 
     // No two copies hold different records under one tag.
@@ -1596,6 +1602,102 @@ async fn the_keys_of_a_group_wait_for_a_silent_member_once() {
     rig.set_silent("f1", false);
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
     assert_eq!(rig.fences("f1", epoch), 2);
+}
+
+/// A member whose link is up and that refuses the fence at once, having taken a later
+/// epoch, is sent the fence once a moment and not once a touch: a hundred touches in
+/// a row cost it one frame, and each of them is refused without a wait.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_refuses_the_fence_at_once_is_asked_once_a_moment() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    // Both old members have taken a later epoch for the group.
+    let later = ReplOp::Truncate {
+        key: super::super::floor_key(rig.group).to_string(),
+        up_to: 0,
+    };
+    for old in ["f1", "f2"] {
+        assert!(rig.followers[old]
+            .copy
+            .lock()
+            .unwrap()
+            .apply(epoch + 1, &later));
+    }
+    let started = tokio::time::Instant::now();
+    for _ in 0..100 {
+        assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!((rig.fences("f1", epoch), rig.fences("f2", epoch)), (1, 1));
+
+    // A moment later they are asked again, once.
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
+    for _ in 0..100 {
+        assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    }
+    assert_eq!((rig.fences("f1", epoch), rig.fences("f2", epoch)), (2, 2));
+}
+
+/// A touch keeps the read it holds from a member when another key's touch has to
+/// fence that member again, and waits for that fence like for any answer that can
+/// still decide it. The member is not read again for the key.
+///
+/// Here the first touch has read the old holder and waits for a member of the next
+/// set. A second key's touch gets no read from the old holder, which is therefore
+/// fenced again before it is read again; a third touch sends that fence. The answer
+/// the first touch waited for comes while the fence is out.
+#[tokio::test(start_paused = true)]
+async fn a_touch_that_waited_for_another_keys_renewed_fence_counts_the_read_it_holds() {
+    let rig = Arc::new(Rig::armed());
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    rig.holds("f1", 1, &["a", "b"]);
+    rig.holds("f2", 1, &["a", "b"]);
+    assert_eq!(rig.place(&["f2", "f3"]), 2);
+    rig.holds("f2", 2, &["a", "b"]);
+    rig.holds("f3", 2, &["a", "b"]);
+    let epoch = rig.place(&["owner", "f3"]);
+    // The member of both earlier sets does not vouch: the first set is read from its
+    // holder, the second from its other member, whose answer to the fence is held.
+    rig.set_hollow("f2");
+    rig.followers["f3"].hold.send(true).unwrap();
+    let started = tokio::time::Instant::now();
+    let first = {
+        let rig = rig.clone();
+        tokio::spawn(async move { rig.records().await })
+    };
+    let read = format!("read {}", rig.key);
+    let reads = |node: &str| rig.sent(node).iter().filter(|f| **f == read).count();
+    rig.until(|| reads("f1") == 1 && reads("f2") == 1).await;
+    assert_eq!((reads("f1"), reads("f2"), reads("f3")), (1, 1, 0));
+
+    // Another key: the old holder has no link and gives it no read.
+    let other = rig.other_key();
+    rig.unlink("f1");
+    let refused = rig.log.read(&other, 0, 10).await;
+    assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+    // Its link is back, and the other key's next touch fences it again. That answer
+    // is held too.
+    rig.relink("f1");
+    rig.followers["f1"].hold.send(true).unwrap();
+    let third = {
+        let (rig, other) = (rig.clone(), other.clone());
+        tokio::spawn(async move { rig.log.read(&other, 0, 10).await })
+    };
+    rig.until(|| rig.fences("f1", epoch) == 2).await;
+    assert_eq!(rig.fences("f1", epoch), 2);
+
+    // What the first touch waited for comes in while the old holder's fence is out.
+    rig.followers["f3"].hold.send(false).unwrap();
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!first.is_finished(), "the touch did not wait for the fence");
+    rig.followers["f1"].hold.send(false).unwrap();
+    assert_eq!(first.await.unwrap().unwrap(), ["a", "b"]);
+    assert_eq!(third.await.unwrap().unwrap().len(), 0);
+    // The key was read from the old holder once, before its second fence.
+    assert_eq!(reads("f1"), 1);
+    assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
 /// A member with no link says so at once, and is asked again by the very next touch:

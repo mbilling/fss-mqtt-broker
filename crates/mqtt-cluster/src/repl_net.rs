@@ -423,6 +423,10 @@ impl PeerReplicaTransport {
 
 #[async_trait]
 impl ReplicaTransport for PeerReplicaTransport {
+    fn linked(&self, replica: &NodeId) -> bool {
+        self.lock().followers.contains_key(replica)
+    }
+
     async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (ack_tx, ack_rx) = oneshot::channel();

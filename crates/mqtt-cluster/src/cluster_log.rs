@@ -1987,6 +1987,13 @@ pub trait ReplicaTransport: Send + Sync {
     /// afterwards; it counts on both.
     async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool;
 
+    /// Whether there is a link to `replica` now. A delivery that came back with a no
+    /// over a link that is up was refused, or not answered; one over no link was not
+    /// sent. A transport that cannot tell says yes.
+    fn linked(&self, _replica: &NodeId) -> bool {
+        true
+    }
+
     /// Read `replica`'s stored log for `key` (with its truncation low-water), for a new
     /// owner to rebuild the committed log on takeover (workstream F). Returns `None` if
     /// the replica is unreachable. The default supports no recovery-reads (single-node
@@ -2011,6 +2018,10 @@ pub trait ReplicaTransport: Send + Sync {
 impl<T: ReplicaTransport + ?Sized> ReplicaTransport for std::sync::Arc<T> {
     async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
         (**self).deliver(replica, epoch, op).await
+    }
+
+    fn linked(&self, replica: &NodeId) -> bool {
+        (**self).linked(replica)
     }
 
     async fn read_replica(&self, replica: &NodeId, key: &str) -> Option<ReplicaRead> {

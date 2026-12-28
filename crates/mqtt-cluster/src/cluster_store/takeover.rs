@@ -41,10 +41,14 @@
 //! kept with the group's log, and every touch of the group waits on the same ones.
 //! A wait ends as soon as its outcome is decided, either way: when the members that
 //! answered can be read from, and when those still out could no longer make up what
-//! is missing. A member whose link is up and that does not answer costs one touch one
-//! wait: it is not asked again for a moment ([`FENCE_RETRY`]), and the touches in
-//! between are refused at once. One with no link says so at once, and is asked again
-//! by the next touch.
+//! is missing. A member whose link is up and that does not take the fence, because it
+//! refuses it or because it does not answer, is not asked again for a moment
+//! ([`FENCE_RETRY`]), and the touches in between that need it are refused at once: a
+//! member that does not answer costs one touch one wait, and one that refuses is sent
+//! one frame a moment and not one a touch. One with no link says so at once, and is
+//! asked again by the next touch. A touch that holds a member's read keeps it when
+//! another key's touch has to fence the member again, and waits for that fence like
+//! for any answer that can still decide it.
 //!
 //! [`ClusterLog::quiesce`]: crate::cluster_log::ClusterLog::quiesce
 //! [`ClusterLog::with_holder_copy`]: crate::cluster_log::ClusterLog::with_holder_copy
@@ -67,10 +71,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// A member that took this long to say no to the fence, or to fail a read, has a link
-/// that is up and does not answer: the transport gave it up.
+/// A member that took this long to fail a read has a link that is up and does not
+/// answer: the transport gave it up.
 const FENCE_SLOW: Duration = Duration::from_secs(1);
-/// Such a member is not asked again for this long.
+/// A member that said no to the fence over a link that is up, or gave no read for
+/// [`FENCE_SLOW`], is not asked again for this long.
 pub(super) const FENCE_RETRY: Duration = Duration::from_secs(1);
 
 /// What a group's log remembers of its fence round, for every key it takes over.
@@ -111,18 +116,23 @@ struct Answers {
     fenced: BTreeSet<NodeId>,
     /// The members whose answer is out.
     out: BTreeSet<NodeId>,
-    /// The members that were slow to say no ([`FENCE_SLOW`]), and when they did.
+    /// The members that did not take the fence over a link that is up, or were slow
+    /// to give no read ([`FENCE_SLOW`]), and when: left alone for [`FENCE_RETRY`].
     slow: BTreeMap<NodeId, Instant>,
 }
 
 impl Members {
-    /// A member's answer to the fence, which took `after`.
-    fn answer(&self, node: NodeId, took: bool, after: Duration) {
+    /// A member's answer to the fence. A no over a link that is up (`linked`) is a
+    /// member that refuses, having taken a later epoch or standing behind its barrier,
+    /// or one that does not answer: the next touch would hear the same, so it is left
+    /// alone for a moment. A no over no link is asked again by the next touch, which
+    /// finds the link back as soon as it is.
+    fn answer(&self, node: NodeId, took: bool, linked: bool) {
         let mut answers = lock_or_recover(&self.answers);
         answers.out.remove(&node);
         if took {
             answers.fenced.insert(node);
-        } else if after >= FENCE_SLOW {
+        } else if linked {
             answers.slow.insert(node, Instant::now());
         }
         drop(answers);
@@ -141,32 +151,31 @@ impl Members {
 }
 
 /// A delivery of the fence that has not reported yet. If its task ends without
-/// reporting, because the delivery panicked or the task was stopped, it reports a no:
-/// a member left as "being asked" would be asked by nobody again, and waited for by
-/// every touch that needs it.
+/// reporting, because the delivery panicked or the task was stopped, it reports a no
+/// as over no link: a member left as "being asked" would be asked by nobody again,
+/// and waited for by every touch that needs it.
 struct Asking {
     members: Arc<Members>,
     node: Option<NodeId>,
-    since: Instant,
 }
 
 impl Asking {
-    fn answer(&mut self, took: bool) {
+    fn answer(&mut self, took: bool, linked: bool) {
         if let Some(node) = self.node.take() {
-            self.members.answer(node, took, self.since.elapsed());
+            self.members.answer(node, took, linked);
         }
     }
 }
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        self.answer(false);
+        self.answer(false, false);
     }
 }
 
 impl Round {
     /// Send `fence` to every one of `targets` that has not taken it, is not being
-    /// asked, and was not slow to refuse it a moment ago.
+    /// asked, and was not left alone a moment ago.
     fn ask<T: ReplicaTransport + Clone + 'static>(
         &self,
         transport: &T,
@@ -198,12 +207,11 @@ impl Round {
             let mut asked = Asking {
                 members: self.members.clone(),
                 node: Some(node.clone()),
-                since: now,
             };
             let (transport, node, fence) = (transport.clone(), node.clone(), fence.clone());
             asking.spawn(async move {
                 let took = transport.deliver(&node, epoch, &fence).await;
-                asked.answer(took);
+                asked.answer(took, took || transport.linked(&node));
             });
         }
     }
@@ -267,11 +275,15 @@ impl Reading<'_> {
     }
 
     /// Whether every entry could be read if each member that has not been read yet
-    /// vouched: one that took the fence, or one whose answer is `pending`.
+    /// vouched: one that took the fence, or one whose answer is `pending`. A member
+    /// that was read and vouches counts as well while its answer is `pending`:
+    /// another key's touch found it without a read and is fencing it again.
     fn readable_with(&self, fenced: &BTreeSet<NodeId>, pending: &BTreeSet<NodeId>) -> bool {
         let may_count = |entry: &ReadEntry, node: &NodeId| {
-            if node == self.local || self.reads.contains_key(node) {
-                self.counts(entry, fenced, node)
+            if node == self.local {
+                self.own_counts(entry)
+            } else if let Some(read) = self.reads.get(node) {
+                read.complete && (fenced.contains(node) || pending.contains(node))
             } else {
                 !self.silent.contains(node) && (fenced.contains(node) || pending.contains(node))
             }

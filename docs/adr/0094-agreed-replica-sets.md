@@ -251,8 +251,9 @@ today, which asks its copy to be gap-free and stamped for the set its own gossip
 gives. That is stricter than an agreed entry needs, and it is tied to gossip: a member
 the lease state names and its own gossip leaves out answers "not whole", and a taker
 that needs it is refused. A touch waits for a member only as long as its answer can
-change the outcome, the keys of a group wait together, and a member that does not
-answer is asked once and then left alone for a second. A removal reaches the
+change the outcome, the keys of a group wait together, and a member whose link is up
+and that does not take the fence, because it refuses it or does not answer, is asked
+once and then left alone for a second. A removal reaches the
 members of the earlier sets, which hold the key until the seal. Seeded schedules over
 five real stores (lease moves to any set, cuts, stalled links, restarts, a lost store)
 find no offset acknowledged twice and no acknowledged append missing from what the
