@@ -250,8 +250,12 @@ Before a holder at epoch `e` serves anything in a group:
 
    When there is nothing to read (the group's first lease, or a sealed chain), the key
    goes on above the truncation mark the holder's own copy holds for it, and takes no
-   entry from that copy. A queue that was read to its end is a mark and no entry, and
-   numbered from 1 again its next record would sit below that mark.
+   entry of an earlier epoch from that copy. A queue that was read to its end is a mark
+   and no entry, and numbered from 1 again its next record would sit below that mark.
+   What the copy holds of the key at the present epoch is taken: it is an earlier try
+   of this very touch, whose re-commit reached the holder's copy and no quorum. The key
+   goes on with those entries and numbers above their tags, or its next records would
+   be given the tags of that try.
 5. **Carry and seal.** In the background the holder takes over every key the fenced
    members listed. When all are carried, the lease leader commits a seal. A seal names
    the group and the epoch whose holder carried, and removes the chain's entries below

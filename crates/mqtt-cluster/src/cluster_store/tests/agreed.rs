@@ -1460,6 +1460,60 @@ async fn a_takeover_tried_again_numbers_above_its_first_try() {
     assert!(under.keys().any(|(_, tag)| *tag > (epoch, 3)));
 }
 
+/// A key's first touch that has nothing to read still finds what this log's own
+/// earlier try at the key left on this node's copy, and goes on above it. Here the
+/// first try read the old holder and re-committed; that reached this node's copy
+/// and one member, and no quorum. Then the group was sealed. Numbered from 1 again,
+/// the key's next records would stand under the tags of that try: on the member
+/// that took only the try, beside other records, and a later merge keeps the first
+/// it meets.
+#[tokio::test(start_paused = true)]
+async fn a_first_touch_after_a_failed_try_and_a_seal_numbers_above_that_try() {
+    let rig = Rig::start(Setup {
+        stamped: false,
+        ..Setup::armed()
+    });
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    rig.holds("f1", 1, &["m1", "m2", "m3"]);
+    let epoch = rig.place(&["owner", "f2", "f3"]);
+
+    // The first try: the old holder is read, the re-commit reaches this node's copy
+    // and one new member whose answers are lost, and the other member takes nothing.
+    rig.set_silent("f2", true);
+    rig.set_mute("f3", true);
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    let tags = |node: &str| -> Vec<(Epoch, u64)> { rig.held(node).iter().map(|e| e.1).collect() };
+    assert_eq!(tags("owner"), [(epoch, 1), (epoch, 2), (epoch, 3)]);
+    assert_eq!(rig.held("f3").last().map(|e| e.2.as_str()), Some("m3"));
+
+    // The group is sealed, and the member that took the try is gone.
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, epoch)],
+    });
+    rig.set_silent("f2", false);
+    rig.set_silent("f3", true);
+    for (offset, record) in (4..).zip(["p1", "p2", "p3"]) {
+        let appended = rig.log.append(&rig.key, record.as_bytes().to_vec()).await;
+        assert_eq!(appended.unwrap(), offset, "{record}");
+    }
+    let all = ["m1", "m2", "m3", "p1", "p2", "p3"];
+    assert_eq!(rig.records().await.unwrap(), all);
+
+    // No two copies hold different records under one tag.
+    let mut under: BTreeMap<(u64, (Epoch, u64)), String> = BTreeMap::new();
+    for node in ["owner", "f2", "f3"] {
+        for (offset, tag, record) in rig.held(node) {
+            let first = under.entry((offset, tag)).or_insert_with(|| record.clone());
+            assert_eq!(*first, record, "offset {offset} under {tag:?} on {node}");
+        }
+    }
+    assert!(
+        tags("owner").iter().all(|tag| *tag > (epoch, 3)),
+        "{:?}",
+        tags("owner")
+    );
+}
+
 /// The chain a touch reads is the one of its own grant. After a seal, which says
 /// every key of the earlier epochs is carried, the next key's first touch reads no
 /// earlier set.

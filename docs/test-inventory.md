@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 642 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 643 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -456,6 +456,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_delivery_that_dies_counts_as_a_no`
 - `cluster_store::tests::agreed::a_disarming_at_the_same_epoch_replaces_the_log`
 - `cluster_store::tests::agreed::a_fenced_member_that_gives_no_read_is_fenced_again`
+- `cluster_store::tests::agreed::a_first_touch_after_a_failed_try_and_a_seal_numbers_above_that_try`
 - `cluster_store::tests::agreed::a_first_touch_after_a_seal_goes_on_above_its_own_mark`
 - `cluster_store::tests::agreed::a_holder_that_restarts_at_its_epoch_reads_its_own_epoch`
 - `cluster_store::tests::agreed::a_holder_whose_copy_took_a_later_epoch_is_refused`

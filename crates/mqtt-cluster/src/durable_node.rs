@@ -773,7 +773,8 @@ impl CatchUp {
                 held,
                 ?waits_for,
                 "catch-up sweep is holding stamps: the members this node cannot name, or that \
-                 have not answered key discovery, may hold the groups' history (issue #1218)"
+                 have not answered key discovery or said what they hold of a key above this \
+                 node's truncation mark, may hold the groups' history (issue #1218)"
             );
         }
         if !stamps.is_empty() {

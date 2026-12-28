@@ -472,12 +472,26 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // The key goes on above the mark this node's own copy holds for it. A
             // queue that was read to its end is carried as a mark and no entry;
             // numbered from 1 again, its next record would sit below that mark on
-            // every copy that holds it. No entry of the copy is taken: nothing that
-            // was read vouches for one. The mark is, also from a copy that vouches for
-            // nothing, which a merge does not do: there a mark hides the entries below
-            // it, and here there are none, so it can only number the next record higher.
-            let mark = lock_or_recover(&self.local_replicas).watermark(key);
-            return Ok((Vec::new(), mark, None));
+            // every copy that holds it. No entry of an earlier epoch is taken from
+            // the copy: nothing that was read vouches for one. The mark is, also from
+            // a copy that vouches for nothing, which a merge does not do: there a mark
+            // hides the entries below it, and here it can only number the next record
+            // higher.
+            //
+            // What the copy holds of the key at this epoch is this log's own: an
+            // earlier touch of the key whose re-commit reached this copy, which takes
+            // every write first, and no quorum. It is read as the full path reads the
+            // own epoch, so the key goes on with those entries and numbers above their
+            // tags. Left out, the next records would be given the same tags, and a
+            // member that took only the earlier try would hold other records under
+            // them.
+            let epoch = entry.log.epoch();
+            let (mut own, _) = self.read_own_copy(key, group);
+            own.entries.retain(|held| held.epoch == epoch);
+            let high = highest_tag(std::slice::from_ref(&own));
+            let mark = own.watermark;
+            let earlier_try = merge_replica_logs_tagged(std::slice::from_ref(&own));
+            return Ok((earlier_try, mark, high));
         }
 
         // This node's own copy. It was fenced in `begin_round`, so it is read after
