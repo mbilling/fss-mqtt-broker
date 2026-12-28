@@ -303,7 +303,9 @@ cleared by the sweep, which goes by gossip until T8 turns it to the agreed sets.
 link below 17 gives no such read and does not count. It is sent the fence once, which
 stops its old holder there as on any member, and is asked for no read: a read that
 fails takes a member off the fenced ones, and it would be fenced again at every
-touch. The read frames from before are
+touch. When its link carries the read it is fenced once more before it is read: on
+the older build a node that lost its store took writes before it had its fences
+back. The read frames from before are
 answered as before, also by an armed node, for a reader that is not armed trusts their
 verdict by the rules from before. A touch waits for a member only as long as its answer can
 change the outcome, the keys of a group wait together, and a member whose link is up

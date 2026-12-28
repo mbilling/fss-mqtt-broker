@@ -67,8 +67,9 @@ pub(super) fn required(agreed: &AgreedGrant, epoch: Epoch, own_before: Epoch) ->
     // one entry on a chain and mints, a set change appends the epoch it replaces, and
     // a seal cuts from the old end. `below` for that entry rests on it. Further up a
     // chain the next epoch would be a later one, and a copy filled after the arming
-    // would vouch for the time before it. [`bound`] gives such an entry its own
-    // epoch, which no copy that took a write at it stands from before.
+    // would vouch for the time before it. [`bound`] holds such an entry to its own
+    // epoch, which is the stricter bound: a copy filled at that epoch or later, any
+    // one filled after the arming among them, does not vouch for it.
     debug_assert!(
         (agreed.chain.iter().skip(1)).all(|link| link.counted == Counted::Agreed),
         "an entry from before the arming that is not the oldest of its chain"
@@ -103,8 +104,11 @@ pub(super) fn required(agreed: &AgreedGrant, epoch: Epoch, own_before: Epoch) ->
 /// The epoch a copy has to stand from before, to vouch for a chain entry at `index`
 /// with epoch `own`, when `next` is the epoch after it. An entry's own epoch; for the
 /// entry from before the arming the first agreed epoch, which is the next one when
-/// that entry is the oldest of its chain. One that is not is held to its own epoch:
-/// nothing vouches for it, and the keys that need it are refused.
+/// that entry is the oldest of its chain. One that is not is held to its own epoch,
+/// as an agreed entry is. That is the stricter of the two: a copy filled at that
+/// epoch or later does not vouch for it, so none that was filled after the arming
+/// does. A copy that stands from before it still does; the entry is not refused
+/// outright.
 fn bound(kind: Kind, index: usize, own: Epoch, next: Epoch) -> Epoch {
     if kind == Kind::Legacy && index == 0 {
         next
@@ -408,8 +412,8 @@ mod tests {
 
     /// The bound a copy's start is held to: an entry's own epoch, and for the entry
     /// from before the arming the epoch after it, when it is the oldest of its chain.
-    /// Further up a chain it is held to its own epoch, in a release build too: no
-    /// copy vouches for it then.
+    /// Further up a chain it is held to its own epoch, in a release build too: the
+    /// stricter bound, which no copy filled after the arming passes.
     #[test]
     fn the_entry_from_before_the_arming_is_held_to_the_next_epoch_only_as_the_oldest() {
         assert_eq!(bound(Kind::Legacy, 0, 3, 7), 7);

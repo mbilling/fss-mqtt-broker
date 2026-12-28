@@ -1456,16 +1456,18 @@ async fn a_member_on_a_link_without_the_facts_does_not_count() {
     for old in ["f1", "f2"] {
         assert_eq!(rig.sent(old), [rig.fence_frame(epoch)], "{old}");
     }
-    // On a link that carries it, the old holder is read at the next touch. It took
-    // the fence already, and its copy holds that.
+    // On a link that carries it, the old holder is read at the next touch, after
+    // one more fence: the one it took may be from another life of it, on a build
+    // that does not keep a lost store from taking writes.
     rig.unlink("f1");
     rig.relink("f1");
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    let fence = rig.fence_frame(epoch);
     assert_eq!(
-        rig.sent("f1")[..2],
-        [rig.fence_frame(epoch), facts_read(&rig.key)]
+        rig.sent("f1")[..3],
+        [fence.clone(), fence.clone(), facts_read(&rig.key)]
     );
-    assert_eq!(rig.sent("f2"), [rig.fence_frame(epoch)]);
+    assert_eq!(rig.sent("f2"), [fence]);
 }
 
 /// A member that took the fence over a link that carried the read, and whose link
@@ -1498,6 +1500,18 @@ async fn a_member_whose_link_came_back_without_the_facts_is_not_fenced_again() {
         assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
     }
     assert_eq!(rig.sent("f1"), before, "the member was sent something more");
+
+    // Its link carries the read again, and its copy vouches now. It is fenced once
+    // more before it is read: what it did on the other link, this node cannot know.
+    rig.unlink("f1");
+    rig.relink("f1");
+    rig.followers["f1"]
+        .ways
+        .hollow
+        .store(false, Ordering::SeqCst);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    let after = rig.sent("f1")[before.len()..].to_vec();
+    assert_eq!(after[..2], [rig.fence_frame(epoch), facts_read(&rig.key)]);
 }
 
 /// The old holder answers the fence first and does not vouch. That is no reason to

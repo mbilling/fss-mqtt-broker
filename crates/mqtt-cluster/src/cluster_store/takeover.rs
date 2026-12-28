@@ -134,6 +134,11 @@ struct Answers {
     /// to give no read ([`FENCE_SLOW`]), each with the instant until which it is left
     /// alone.
     slow: BTreeMap<NodeId, Instant>,
+    /// The members found on a link that cannot carry the read with a copy's facts.
+    /// Such a member is fenced and not read. It is fenced once more when its link
+    /// carries the read: the fence it took may be from another life of it, on a
+    /// build that does not refill a lost store's fences before it takes writes.
+    old_link: BTreeSet<NodeId>,
 }
 
 impl Members {
@@ -158,6 +163,27 @@ impl Members {
         }
         drop(answers);
         self.answered.notify_waiters();
+    }
+
+    /// Which of `targets` cannot be asked for a read with a copy's facts over their
+    /// links as they stand. One that could not at an earlier touch and can now is
+    /// taken off the fenced members, so that it is fenced again before it is read.
+    fn on_old_links(
+        &self,
+        targets: &BTreeSet<NodeId>,
+        reads_facts: impl Fn(&NodeId) -> bool,
+    ) -> BTreeSet<NodeId> {
+        let mut answers = lock_or_recover(&self.answers);
+        let mut cannot = BTreeSet::new();
+        for node in targets {
+            if !reads_facts(node) {
+                answers.old_link.insert(node.clone());
+                cannot.insert(node.clone());
+            } else if answers.old_link.remove(node) {
+                answers.fenced.remove(node);
+            }
+        }
+        cannot
     }
 
     /// A fenced member gave no read, after `after`. It is fenced again before it is
@@ -206,7 +232,8 @@ impl Round {
     /// A target whose link cannot carry the read with a copy's facts is sent the
     /// fence like any other, once: its old holder is stopped there too. It is asked
     /// for no read ([`read_members`](GroupRoutedLog::read_members)), so it stays
-    /// fenced, and is read by the first touch after its link carries the read.
+    /// fenced. The first touch after its link carries the read fences it once more
+    /// and then reads it ([`Members::on_old_links`]).
     fn ask<T: ReplicaTransport + Clone + 'static>(
         &self,
         transport: &T,
@@ -477,16 +504,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             up_to: 0,
         };
         let round = &entry.round;
-        round.ask(&self.transport, entry.log.epoch(), &fence, &targets);
         // A member whose link cannot carry the read with a copy's facts gives none
         // in this touch, and is not asked for one: a read that fails takes a member
         // off the fenced ones, and it would be fenced again at every touch. Fenced
-        // once, it stays so, and counts for nothing until its link carries the read.
-        for node in &targets {
-            if !self.transport.reads_facts(node) {
-                reading.silent.insert(node.clone());
-            }
-        }
+        // once, it stays so while its link is that one, and counts for nothing.
+        let cannot =
+            (round.members).on_old_links(&targets, |node| self.transport.reads_facts(node));
+        reading.silent.extend(cannot);
+        round.ask(&self.transport, entry.log.epoch(), &fence, &targets);
         let nobody = BTreeSet::new();
         loop {
             // Until the members that took the fence could be read from, or those
