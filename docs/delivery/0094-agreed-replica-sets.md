@@ -180,3 +180,7 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   steps they belong to. Twelve choices are the maintainer's.
 - **2026-12-28** — The maintainer took the recommended option in all twelve of T8's
   choices (ADR 0094, "The choices of task T8").
+- **2026-12-28** — T8, the copy's start: one stored epoch a group, decided group by
+  group when the store is filled, never lower; what a copy says of itself (filled,
+  start, stamp); a deleted key raises its group's start on a filled store. Read by
+  1.3.0 as fences of groups it does not have, pinned on both engines.

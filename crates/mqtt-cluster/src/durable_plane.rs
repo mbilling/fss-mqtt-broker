@@ -1846,6 +1846,9 @@ mod tests {
         };
         assert_eq!(fence(3), epoch, "the group's lease stands there");
         assert_eq!(fence(4), 0, "a group without a lease");
+        // And its copies start there: it holds nothing of the epochs up to them.
+        let start = |group| again.replicas.lock().unwrap().start_of(group);
+        assert_eq!((start(3), start(4)), (epoch, 0));
 
         p1.raft().shutdown().await.unwrap();
         again.raft().shutdown().await.unwrap();

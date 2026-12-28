@@ -317,15 +317,17 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 644 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 656 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
 - `cluster_identity::tests::a_joiner_adopts_once_and_persists`
 - `cluster_identity::tests::a_suffix_goes_on_a_minted_id_only`
 - `cluster_identity::tests::two_foundings_yield_distinct_ids`
+- `cluster_log::replica_log::tests::a_1_3_binary_reads_the_start_rows_as_fences_of_groups_it_does_not_have`
 - `cluster_log::replica_log::tests::a_batch_larger_than_a_segment_keeps_the_head_it_rolled_with`
 - `cluster_log::replica_log::tests::a_failed_compaction_append_is_retried_not_a_permanent_pin`
+- `cluster_log::replica_log::tests::a_fill_cut_at_any_record_never_leaves_a_filled_store_without_its_starts`
 - `cluster_log::replica_log::tests::a_foreign_format_or_shard_count_fails_closed`
 - `cluster_log::replica_log::tests::a_log_whose_consumers_keep_up_stays_bounded`
 - `cluster_log::replica_log::tests::a_redb_store_is_imported_once_and_retired`
@@ -340,8 +342,11 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::replica_log::tests::replay_time_at_open_per_gb` — `#[ignore]`d
 - `cluster_log::replica_log::tests::the_default_store_is_the_log_for_a_fresh_dir_and_keeps_an_existing_one`
 - `cluster_log::replica_log::tests::the_log_store_equals_the_redb_store_live_and_after_reopen`
+- `cluster_log::tests::a_1_3_binary_reads_the_start_rows_as_fences_of_groups_it_does_not_have`
 - `cluster_log::tests::a_batch_cannot_lower_a_fence`
 - `cluster_log::tests::a_catch_up_back_fill_never_plants_a_dipping_tag`
+- `cluster_log::tests::a_collected_key_clears_its_groups_stamp_first_on_a_filled_store`
+- `cluster_log::tests::a_collected_key_raises_its_groups_start_on_a_filled_store_and_writes_no_row_on_another`
 - `cluster_log::tests::a_copy_deleted_while_a_batch_is_written_stays_deleted_or_whole`
 - `cluster_log::tests::a_drained_queue_is_listed_by_its_mark`
 - `cluster_log::tests::a_dropped_same_epoch_tail_still_bounds_the_next_seq`
@@ -350,8 +355,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_failed_pipelined_append_fails_the_staged_tail_and_leaves_no_hole`
 - `cluster_log::tests::a_fence_raised_while_a_batch_is_written_does_not_fall`
 - `cluster_log::tests::a_filled_store_holds_a_fence_for_every_group_and_keeps_them`
+- `cluster_log::tests::a_filled_store_starts_every_group_at_the_fill`
 - `cluster_log::tests::a_follower_that_refuses_the_top_of_a_recommit_is_sent_nothing_below_it`
 - `cluster_log::tests::a_foreign_replica_schema_version_fails_closed`
+- `cluster_log::tests::a_group_fenced_before_the_fill_still_gets_its_start`
 - `cluster_log::tests::a_groups_fence_does_not_reject_another_groups_older_epoch`
 - `cluster_log::tests::a_joint_append_needs_a_quorum_of_the_new_set_too`
 - `cluster_log::tests::a_joint_recommit_and_fence_need_a_quorum_of_the_new_set_too`
@@ -368,7 +375,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_removal_reaches_a_node_that_is_no_follower`
 - `cluster_log::tests::a_replica_keeps_the_newer_version_of_an_offset`
 - `cluster_log::tests::a_sharded_store_round_trips_every_key_and_survives_reopen`
+- `cluster_log::tests::a_start_never_falls`
+- `cluster_log::tests::a_start_row_lies_in_its_groups_file`
 - `cluster_log::tests::a_store_that_lost_a_file_is_not_a_filled_store`
+- `cluster_log::tests::a_store_that_lost_a_file_starts_only_that_files_groups_anew`
 - `cluster_log::tests::a_takeover_that_stops_half_way_costs_nothing_acknowledged`
 - `cluster_log::tests::a_takeover_that_stops_in_its_fan_out_costs_nothing_acknowledged`
 - `cluster_log::tests::a_takeover_whose_own_copy_refuses_a_write_leaves_no_new_tag_below_it`
@@ -415,12 +425,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::session_store_over_cluster_log_survives_replica_loss`
 - `cluster_log::tests::stale_leader_is_fenced`
 - `cluster_log::tests::the_default_layout_is_a_single_file_under_its_original_name`
+- `cluster_log::tests::the_facts_of_a_copy_are_its_fill_its_start_and_its_stamp`
 - `cluster_log::tests::the_group_index_follows_every_apply`
 - `cluster_log::tests::the_group_index_keeps_no_empty_group_and_can_be_dropped`
 - `cluster_log::tests::the_holder_fences_its_own_copy_at_its_epoch`
 - `cluster_log::tests::the_holders_copy_rules_by_themselves`
 - `cluster_log::tests::the_joint_rule_needs_both_majorities`
 - `cluster_log::tests::the_migration_registry_covers_the_contract_range`
+- `cluster_log::tests::the_start_rows_change_nothing_the_fences_are_read_for`
 - `cluster_log::tests::the_unlocked_shard_writer_matches_apply_batch`
 - `cluster_log::tests::truncate_is_local_first_and_propagates`
 - `cluster_log::tests::truncate_succeeds_with_followers_down`

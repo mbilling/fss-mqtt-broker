@@ -323,6 +323,22 @@ As built on 2026-12-27 (the last two; off until the gate of D7 turns them on):
   files, and once, a store that has not been opened with these rules on. An older
   release reads the row and makes nothing of it. The fence raise of a factor change
   waits for the lift, so that the fill finds no fence below a lease's epoch.
+- **The fill also says from which epoch a copy stands** (the copy's start, as built in
+  task T8). A fence says what a copy refuses, not what it holds: a store that lost its
+  rows and was filled again has a fence at its lease's epoch and nothing of that epoch.
+  So each group gets one row more, its start: the highest of the fence it had and its
+  lease's epoch when the store was filled. Of an epoch above its start a copy holds
+  what it was sent; of the start and below it may hold a part or nothing, and does not
+  vouch (D4). It is decided group by group, for a group that has no fence or no start:
+  a store that lost one of its files starts that file's groups anew and keeps the
+  others. The starts are written before the fences and the mark, so a store that reads
+  as filled has them wherever the fill was cut. A start never falls. The rows are of
+  the fence kind, numbered 840 above the group, which puts them in the group's own
+  file for any number of files; an older release reads them as fences of groups it
+  does not have. A copy that deletes a key (the collection after a factor change)
+  first clears its caught-up stamp for the group and then raises the group's start to
+  its fence: it no longer holds the group as its epochs left it. A store that was
+  never filled does none of this.
 - **The point is a commit this process heard**, made under the lease leader it follows.
   A single node hears its own first commit. If the node follows another leader by the
   time it has applied that far, it starts over. It is not a point a quorum confirmed

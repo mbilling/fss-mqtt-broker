@@ -383,6 +383,18 @@ fn r_decode_key(bytes: &[u8]) -> (String, Offset) {
     (key, Offset::from_be_bytes(o))
 }
 
+/// What a copy of a group is ([`ReplicaState::facts`]): what a reader judges it by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyFacts {
+    /// Whether the store has its fences from the lease state and has kept its rows
+    /// since ([`ReplicaState::filled`]).
+    pub filled: bool,
+    /// The epoch from which the copy stands ([`ReplicaState::start_of`]).
+    pub start: Epoch,
+    /// The set the copy's caught-up stamp names; empty without one.
+    pub stamp: BTreeSet<NodeId>,
+}
+
 /// One page of a group's keys on a copy ([`ReplicaState::group_keys_page`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeysPage {
@@ -484,6 +496,16 @@ pub const R_SHARD_COUNT_FACT: &str = "shard_count";
 /// of files the per-shard batches get too shallow to amortize their own barrier,
 /// and every shard is another open redb handle to release at shutdown.
 pub const R_MAX_SHARDS: usize = 8;
+
+// A group's start row is numbered 840 above the group ([`ReplicaState::start_of`]) and
+// has to lie in the group's own file, whatever the number of files.
+const _: () = {
+    let mut files = 1;
+    while files <= R_MAX_SHARDS {
+        assert!(840 % files == 0);
+        files += 1;
+    }
+};
 
 /// A shard's file name within the data dir. Shard 0 of a **sharded** store is
 /// `replicas.0.redb`; a single-file store is `replicas.redb` and keeps that name
@@ -1404,6 +1426,44 @@ impl ReplicaState {
             && (0..crate::placement::NUM_GROUPS).all(|g| self.fences.contains_key(&g))
     }
 
+    /// The first of the rows that hold the groups' starts: group `g`'s is the fence
+    /// row numbered `START_BASE + g`. A row for a group number no group has, like
+    /// [`FILLED`](Self::FILLED): a release that knows nothing of it reads a fence for a
+    /// group it does not have, and never asks for it. 840 is a multiple of every
+    /// number of files a store can have, so a group's start lies in the group's own
+    /// file ([`shard_of_group`] is a remainder) and is lost and kept with its rows.
+    const START_BASE: GroupId = 840;
+
+    /// The epoch from which this copy of `group` stands: what it took of an epoch
+    /// above this one it holds, as far as its own writes go; of this epoch and the
+    /// ones below it may hold a part, or nothing (ADR 0094 D5). 0 on a store that was
+    /// never [filled](Self::fill_fences).
+    #[must_use]
+    pub fn start_of(&self, group: GroupId) -> Epoch {
+        (self.fences.get(&(Self::START_BASE + group)).copied()).unwrap_or(0)
+    }
+
+    /// The highest epoch this copy has answered for in `group`; 0 if none.
+    #[must_use]
+    pub fn group_fence(&self, group: GroupId) -> Epoch {
+        self.fences.get(&group).copied().unwrap_or(0)
+    }
+
+    /// Store `rows` where the disk has none or a lower one, then take them where they
+    /// are higher. The one way a start is written: a row never falls, on disk or in
+    /// memory, also where the engine reads back the row it was given last.
+    fn raise_rows(&mut self, rows: &Fences) -> bool {
+        let to_store = self.unpersisted(rows);
+        if !to_store.is_empty() {
+            if let Err(e) = self.persist_batch(&to_store, &[]) {
+                tracing::warn!(error = %e, "writing the replica fences failed; retrying");
+                return false;
+            }
+        }
+        self.raise(rows, Some(&to_store));
+        true
+    }
+
     /// Give every group that has no fence one, durably, at `epoch_of` the group: the
     /// epoch its lease stands at by this node's applied lease state, once that state is
     /// current (ADR 0094 D5); and leave the mark that says so ([`filled`](Self::filled)).
@@ -1411,9 +1471,29 @@ impl ReplicaState {
     /// leaves, so a release that knows nothing of this reads them. Returns whether they
     /// were stored.
     ///
+    /// Before that, each group that has no fence or no start gets its
+    /// [start](Self::start_of): the highest of the start and the fence it has and
+    /// `epoch_of` the group. Group by group, so a store that lost one of its files
+    /// starts that file's groups anew and no other; a store that was never filled gets
+    /// a start for every group. The starts are flushed first: a store that reads as
+    /// filled then has them, wherever the fill was cut. Tried again, a fill raises
+    /// them and never lowers one.
+    ///
     /// On a state the shard writers share it has to run [`alone`](Self::alone), as
     /// [`raise_fences`](Self::raise_fences) does.
     pub fn fill_fences(&mut self, epoch_of: impl Fn(GroupId) -> Epoch) -> bool {
+        let starts: Fences = (0..crate::placement::NUM_GROUPS)
+            .filter(|g| {
+                !self.fences.contains_key(g) || !self.fences.contains_key(&(Self::START_BASE + g))
+            })
+            .map(|g| {
+                let start = self.start_of(g).max(self.group_fence(g)).max(epoch_of(g));
+                (Self::START_BASE + g, start)
+            })
+            .collect();
+        if !self.raise_rows(&starts) {
+            return false;
+        }
         let mut missing: Fences = (0..crate::placement::NUM_GROUPS)
             .filter(|g| !self.fences.contains_key(g))
             .map(|g| (g, epoch_of(g)))
@@ -1431,6 +1511,19 @@ impl ReplicaState {
         self.persisted_fences.extend(missing.clone());
         self.fences.extend(missing);
         true
+    }
+
+    /// What this copy of `group` is, for whoever reads it to judge by (ADR 0094 D4):
+    /// whether the store is [filled](Self::filled), the group's
+    /// [start](Self::start_of), and the set its caught-up stamp names, empty if it has
+    /// none.
+    #[must_use]
+    pub fn facts(&self, group: GroupId) -> CopyFacts {
+        CopyFacts {
+            filled: self.filled(),
+            start: self.start_of(group),
+            stamp: self.caught_up.get(&group).cloned().unwrap_or_default(),
+        }
     }
 
     /// Run `write` on a state the shard writers share, with no batch under way: it
@@ -1465,14 +1558,38 @@ impl ReplicaState {
     /// applied at the group's own fence, so it persists like any op and leaves
     /// the fence where it was: a later owner's writes are judged exactly as
     /// before. Returns whether it was stored.
+    ///
+    /// On a [filled](Self::filled) store the copy also stops standing for what it
+    /// lets go of (ADR 0094 D5). First the group's caught-up stamp is cleared, in a
+    /// write of its own, and nothing is deleted while it stands. Then one write holds
+    /// the removal and raises the group's [start](Self::start_of) to its fence: the
+    /// copy no longer holds the group as its epochs left it. A store that was never
+    /// filled does what it did.
     pub fn forget(&mut self, key: &str) -> bool {
+        let group = group_of_key(key);
         let fence = self.fence_for_key(key);
-        self.apply(
-            fence,
-            &ReplOp::Remove {
-                key: key.to_string(),
-            },
-        )
+        let remove = ReplOp::Remove {
+            key: key.to_string(),
+        };
+        if !self.filled() {
+            return self.apply(fence, &remove);
+        }
+        let stamped = |r: &Self| r.caught_up.get(&group).is_some_and(|set| !set.is_empty());
+        if stamped(self) {
+            self.mark_groups_current(&[(group, Vec::new())]);
+            if stamped(self) {
+                return false;
+            }
+        }
+        let rows = Fences::from([(group, fence), (Self::START_BASE + group, fence)]);
+        let to_store = self.unpersisted(&rows);
+        if let Err(e) = self.persist_batch(&to_store, &[(fence, &remove)]) {
+            tracing::warn!(error = %e, "replica persist failed; the key is not deleted");
+            return false;
+        }
+        self.raise(&rows, Some(&to_store));
+        self.apply_in_memory(fence, &remove);
+        true
     }
 
     /// Whether `op` is an Append for an offset already held at a higher
@@ -6356,6 +6473,325 @@ mod tests {
             !r.filled(),
             "a store without one of its files counted as filled"
         );
+    }
+
+    /// The start of every group on `r`.
+    fn starts(r: &ReplicaState) -> Vec<Epoch> {
+        (0..crate::placement::NUM_GROUPS)
+            .map(|g| r.start_of(g))
+            .collect()
+    }
+
+    /// A key of `group`, and a first record for it.
+    fn first_of(group: crate::lease_raft::GroupId) -> (String, ReplOp) {
+        let key = (0..1_000_000)
+            .map(|i| format!("q/s{i}"))
+            .find(|key| group_of_key(key) == group)
+            .unwrap();
+        let op = append_at(&key, 1);
+        (key, op)
+    }
+
+    /// A store that is filled for the first time gets a start for every group, with
+    /// the fence: the epoch the group's lease stands at, also where that is 0, and the
+    /// fence of a group it had answered for above it. The rows are there after a
+    /// reopen. Both backends.
+    #[test]
+    fn a_filled_store_starts_every_group_at_the_fill() {
+        use crate::placement::NUM_GROUPS;
+        let epoch_of = |group| if group % 2 == 0 { 0 } else { group + 3 };
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, wrote) = first_of(7);
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert_eq!(starts(&r), vec![0; 256], "a new store has no start");
+                assert!(r.apply(90, &wrote));
+                assert!((0..NUM_GROUPS).all(|g| !r.fences.contains_key(&(840 + g))));
+                assert!(r.fill_fences(epoch_of));
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            for group in 0..NUM_GROUPS {
+                let row = r.fences.get(&(ReplicaState::START_BASE + group));
+                let expected = if group == 7 { 90 } else { epoch_of(group) };
+                assert_eq!(row, Some(&expected), "{backend:?} group {group}");
+                assert_eq!(r.start_of(group), expected);
+            }
+            assert!(r.filled());
+        }
+    }
+
+    /// A group that had a fence before the store was filled, from a factor change's
+    /// fence raise or from a write, still gets its start: at that fence, where the
+    /// lease stands below it.
+    #[test]
+    fn a_group_fenced_before_the_fill_still_gets_its_start() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.raise_fences(5));
+                assert_eq!(starts(&r), vec![0; 256]);
+                assert!(r.fill_fences(|group| if group < 100 { 3 } else { 8 }));
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            for group in 0..crate::placement::NUM_GROUPS {
+                let start = if group < 100 { 5 } else { 8 };
+                assert_eq!(r.start_of(group), start, "{backend:?} group {group}");
+                assert_eq!(
+                    r.group_fence(group),
+                    5,
+                    "a fence that was there is left alone"
+                );
+            }
+        }
+    }
+
+    /// A group's start row lies in the group's own file, whatever the number of files:
+    /// it is lost with the group's rows and kept with them.
+    #[test]
+    fn a_start_row_lies_in_its_groups_file() {
+        for files in 1..=super::R_MAX_SHARDS {
+            for group in 0..crate::placement::NUM_GROUPS {
+                let row = ReplicaState::START_BASE + group;
+                assert_eq!(
+                    super::shard_of_group(row, files),
+                    super::shard_of_group(group, files),
+                    "{files} files, group {group}"
+                );
+            }
+        }
+    }
+
+    /// A store that lost one of its files starts that file's groups anew when it is
+    /// filled again, and no other group: with four files the lost one holds the fill's
+    /// mark, with three it does not, and it makes no difference.
+    #[test]
+    fn a_store_that_lost_a_file_starts_only_that_files_groups_anew() {
+        use crate::placement::NUM_GROUPS;
+        for files in [4_u64, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let files_n = usize::try_from(files).unwrap();
+            {
+                let mut r = ReplicaState::open_sharded(dir.path(), files_n).unwrap();
+                assert!(r.fill_fences(|_| 4));
+            }
+            std::fs::remove_file(dir.path().join(super::shard_file_name(0))).unwrap();
+            let mark_lost = ReplicaState::FILLED.is_multiple_of(files);
+            assert_eq!(mark_lost, files == 4);
+            {
+                let mut r = ReplicaState::open_sharded(dir.path(), files_n).unwrap();
+                assert_eq!(r.fences.contains_key(&ReplicaState::FILLED), !mark_lost);
+                assert!(!r.filled());
+                for group in 0..NUM_GROUPS {
+                    let kept = !group.is_multiple_of(files);
+                    assert_eq!(r.fences.contains_key(&(840 + group)), kept, "group {group}");
+                }
+                assert!(r.fill_fences(|_| 9));
+                assert!(r.filled());
+            }
+            let r = ReplicaState::open_sharded(dir.path(), files_n).unwrap();
+            assert!(r.filled(), "{files} files");
+            for group in 0..NUM_GROUPS {
+                let expected = if group.is_multiple_of(files) { 9 } else { 4 };
+                assert_eq!(r.start_of(group), expected, "{files} files, group {group}");
+                assert_eq!(
+                    r.group_fence(group),
+                    expected,
+                    "{files} files, group {group}"
+                );
+            }
+        }
+    }
+
+    /// A start never falls. Here a group's start stands above its fence, because the
+    /// lease had moved on when the store was filled; deleting a key of the group
+    /// raises the start to the fence, which is lower, and the start stays. Both
+    /// backends, and after a reopen.
+    #[test]
+    fn a_start_never_falls() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (key, wrote) = first_of(7);
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.apply(5, &wrote));
+                assert!(r.fill_fences(|_| 9));
+                assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9));
+                assert!(r.forget(&key));
+                assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9), "{backend:?}");
+                // And a fill tried again does not lower one either.
+                assert!(r.fill_fences(|_| 1));
+                assert_eq!(r.start_of(7), 9);
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9), "{backend:?}");
+            assert!(r.keys().is_empty());
+        }
+    }
+
+    /// Deleting a key on a filled store raises its group's start to the group's
+    /// fence: the copy no longer holds the group as its epochs left it. On a store
+    /// that was never filled the deletion writes what it always wrote, and no start.
+    #[test]
+    fn a_collected_key_raises_its_groups_start_on_a_filled_store_and_writes_no_row_on_another() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            for filled in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (key, wrote) = first_of(7);
+                {
+                    let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                    if filled {
+                        assert!(r.fill_fences(|_| 2));
+                    }
+                    assert!(r.apply(6, &wrote));
+                    assert_eq!(r.start_of(7), if filled { 2 } else { 0 });
+                    assert!(r.forget(&key));
+                }
+                let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                let which = format!("{backend:?}, filled {filled}");
+                assert!(r.keys().is_empty(), "{which}");
+                assert_eq!(r.group_fence(7), 6, "{which}");
+                assert_eq!(r.start_of(7), if filled { 6 } else { 0 }, "{which}");
+                assert_eq!(r.fences.contains_key(&(840 + 7)), filled, "{which}");
+                assert_eq!(r.start_of(8), if filled { 2 } else { 0 }, "another group");
+            }
+        }
+    }
+
+    /// On a filled store a deletion clears the group's caught-up stamp first: a copy
+    /// that lets go of a key does not go on vouching for the group. A store that was
+    /// never filled keeps its stamp, as it did.
+    #[test]
+    fn a_collected_key_clears_its_groups_stamp_first_on_a_filled_store() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            for filled in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (key, wrote) = first_of(7);
+                let set = vec![n("a"), n("b")];
+                {
+                    let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                    if filled {
+                        assert!(r.fill_fences(|_| 2));
+                    }
+                    assert!(r.apply(6, &wrote));
+                    r.mark_groups_current(&[(7, set.clone()), (8, set.clone())]);
+                    assert!(r.forget(&key));
+                }
+                let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                let which = format!("{backend:?}, filled {filled}");
+                assert_eq!(r.group_current(7, &set), !filled, "{which}");
+                assert!(r.group_current(8, &set), "{which}: another group's stamp");
+            }
+        }
+    }
+
+    /// The start rows change nothing the fences are read for: a write is judged by
+    /// its group's fence and not by the start, a key's fence is its group's, a factor
+    /// change's fence raise moves the groups' fences and leaves the starts, and the
+    /// store is filled as before.
+    #[test]
+    fn the_start_rows_change_nothing_the_fences_are_read_for() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (key, wrote) = first_of(7);
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert!(r.apply(5, &wrote));
+            assert!(r.fill_fences(|_| 9));
+            assert_eq!((r.fence_for_key(&key), r.start_of(7)), (5, 9));
+            // Below the start and at the fence: taken. Below the fence: refused.
+            assert!(r.apply(5, &append_at(&key, 2)));
+            assert!(!r.apply(4, &append_at(&key, 3)));
+            let before = starts(&r);
+            assert!(r.raise_fences(7));
+            assert_eq!(r.group_fence(7), 7);
+            assert_eq!(r.group_fence(8), 9, "a fence above the floor stays");
+            assert_eq!(starts(&r), before, "{backend:?}");
+            assert_eq!(r.fences.get(&ReplicaState::FILLED), Some(&0));
+            assert!(r.filled());
+        }
+    }
+
+    /// What a copy says of itself: whether its store is filled, the group's start, and
+    /// the set its caught-up stamp names.
+    #[test]
+    fn the_facts_of_a_copy_are_its_fill_its_start_and_its_stamp() {
+        let set = vec![n("a"), n("b")];
+        let mut r = ReplicaState::new();
+        assert_eq!(r.facts(7), super::CopyFacts::default());
+        r.mark_groups_current(&[(7, set.clone())]);
+        assert!(r.fill_fences(|group| group + 1));
+        let facts = r.facts(7);
+        assert!(facts.filled);
+        assert_eq!(facts.start, 8);
+        assert_eq!(facts.stamp, set.iter().cloned().collect());
+        let other = r.facts(9);
+        assert_eq!(
+            (other.filled, other.start, other.stamp.len()),
+            (true, 10, 0)
+        );
+    }
+
+    /// What a 1.3.0 binary makes of a store that holds the fill's mark and the starts.
+    /// This is 1.3.0's loop over the fence rows of the redb engine, word for word: it
+    /// parses the number after `fence/` and keeps the row. The starts and the mark are
+    /// fences of groups it does not have, which it never asks for; every group it has
+    /// reads the fence it had.
+    #[test]
+    fn a_1_3_binary_reads_the_start_rows_as_fences_of_groups_it_does_not_have() {
+        use crate::placement::NUM_GROUPS;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, wrote) = first_of(7);
+        let had: Vec<Epoch> = {
+            let mut r = ReplicaState::open_store(dir.path(), 2, super::StoreBackend::Redb).unwrap();
+            assert!(r.apply(90, &wrote));
+            assert!(r.fill_fences(|group| group + 3));
+            (0..NUM_GROUPS).map(|g| r.group_fence(g)).collect()
+        };
+        let mut fences = super::Fences::new();
+        let mut rows = Vec::new();
+        for file in 0..2 {
+            let db = redb::Database::open(dir.path().join(super::shard_file_name(file))).unwrap();
+            let txn = db.begin_read().unwrap();
+            for item in txn
+                .open_table(super::R_META)
+                .unwrap()
+                .range::<&str>(..)
+                .unwrap()
+            {
+                let (k, v) = item.unwrap();
+                if let Some(group) = k.value().strip_prefix(super::R_FENCE_PREFIX) {
+                    if let Ok(group) = group.parse::<crate::lease_raft::GroupId>() {
+                        fences.insert(group, v.value());
+                    }
+                }
+                rows.push(k.value().to_string());
+            }
+        }
+        for group in 0..NUM_GROUPS {
+            assert_eq!(
+                fences.get(&group),
+                Some(&had[usize::try_from(group).unwrap()])
+            );
+            assert!(
+                rows.contains(&format!("fence/{}", 840 + group)),
+                "group {group}"
+            );
+        }
+        assert_eq!(
+            fences.get(&(840 + 7)),
+            Some(&90),
+            "the start, as a fence of group 847"
+        );
+        let beyond: Vec<_> = fences.keys().filter(|g| **g >= NUM_GROUPS).collect();
+        assert_eq!(
+            beyond.len(),
+            257,
+            "the mark and a start a group, and nothing else"
+        );
+        assert!(beyond
+            .iter()
+            .all(|g| **g == 256 || (840..840 + 256).contains(*g)));
     }
 
     /// An append whose wait is dropped, by a task that was aborted here, is no longer
