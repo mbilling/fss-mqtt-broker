@@ -28,9 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// What the lease group has committed, and the lease state as of each epoch.
-struct LeaseGroup {
-    state: LeaseMap,
-    at: BTreeMap<Epoch, LeaseMap>,
+pub(super) struct LeaseGroup {
+    pub(super) state: LeaseMap,
+    pub(super) at: BTreeMap<Epoch, LeaseMap>,
 }
 
 impl LeaseGroup {
@@ -52,7 +52,7 @@ impl LeaseGroup {
 
 /// The lease a node reads from its own copy of the lease state: the state as of the
 /// epoch the test says the node has applied.
-struct AppliedLease {
+pub(super) struct AppliedLease {
     applied: Arc<Mutex<Option<Epoch>>>,
     me: NodeId,
     placement: Arc<RwLock<Placement>>,
@@ -99,27 +99,52 @@ impl LeaseSource for AppliedLease {
     }
 }
 
-struct Member {
-    id: NodeId,
-    copy: Arc<Mutex<ReplicaState>>,
-    placement: Arc<RwLock<Placement>>,
-    transport: Arc<PeerReplicaTransport>,
-    lease: Arc<Mutex<Option<Epoch>>>,
-    log: GroupRoutedLog<AppliedLease, Arc<PeerReplicaTransport>>,
+/// A node's store, as the harness builds it.
+pub(super) type Store = GroupRoutedLog<AppliedLease, Arc<PeerReplicaTransport>>;
+
+pub(super) struct Member {
+    pub(super) id: NodeId,
+    pub(super) copy: Arc<Mutex<ReplicaState>>,
+    pub(super) placement: Arc<RwLock<Placement>>,
+    pub(super) transport: Arc<PeerReplicaTransport>,
+    /// The epoch up to which the node has applied the lease state.
+    pub(super) lease: Arc<Mutex<Option<Epoch>>>,
+    log: Store,
 }
 
 /// Five nodes that all see each other, with one group picked and a key in it.
-struct Cluster {
-    members: Vec<Member>,
-    group: GroupId,
-    key: String,
+pub(super) struct Cluster {
+    pub(super) members: Vec<Member>,
+    pub(super) group: GroupId,
+    pub(super) key: String,
+    /// What the lease group has committed.
+    pub(super) leases: Arc<Mutex<LeaseGroup>>,
 }
 
-const NAMES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
+pub(super) const NAMES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 
 impl Cluster {
+    /// A store for `member` over its copy, its links and its reading of the lease
+    /// state: the one it starts with, or its next life after a restart.
+    pub(super) fn store_for(&self, member: &Member) -> Store {
+        let source = AppliedLease {
+            applied: member.lease.clone(),
+            me: member.id.clone(),
+            placement: member.placement.clone(),
+            leases: self.leases.clone(),
+        };
+        GroupRoutedLog::new(
+            member.id.clone(),
+            member.placement.clone(),
+            member.transport.clone(),
+            source,
+            member.copy.clone(),
+        )
+        .with_agreed_sets(true)
+    }
+
     /// `replicas` is the replication factor. Nobody holds a lease yet.
-    fn start(replicas: usize) -> Self {
+    pub(super) fn start(replicas: usize) -> Self {
         let all: BTreeSet<NodeId> = NAMES.iter().map(|n| nid(n)).collect();
         let leases = Arc::new(Mutex::new(LeaseGroup::armed()));
         let members: Vec<Member> = NAMES
@@ -181,6 +206,7 @@ impl Cluster {
             members,
             group,
             key,
+            leases,
         };
         for from in &cluster.members {
             for to in &cluster.members {

@@ -1,0 +1,469 @@
+//! Seeded schedules over five real stores that read agreed replica sets (ADR 0094).
+//!
+//! Each seed draws a schedule of steps: the lease group gives the group to a node over
+//! a set, also one no planner would propose; a node applies the lease state as far as
+//! it has got; a node appends or reads; a link is cut, stalled after a few frames, or
+//! joined; a node restarts, with its store or, once, without it. The lease group here
+//! does not hold a group back while its old set cannot be read, as a real leader
+//! would (D3): the store is what has to refuse.
+//!
+//! What is checked: no offset is acknowledged twice, and whenever the holder at the
+//! lease state's present epoch serves the key, it serves every append that was ever
+//! acknowledged, by any holder, at the offset it was acknowledged at.
+
+use super::partition::{Cluster, Store, NAMES};
+use super::*;
+use crate::lease_raft::{LeaseRequest, SetChange};
+use crate::node_registry::raft_id;
+use mqtt_storage::repl::ReplError;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % (n as u64)).expect("below a usize")
+    }
+}
+
+/// One direction of a link.
+struct Wire {
+    /// It takes frames and does nothing with them.
+    stalled: AtomicBool,
+    /// How many frames it still carries before it stalls.
+    budget: AtomicU32,
+}
+
+/// What a run counts, to show that the schedules do what they are meant to.
+#[derive(Default, Debug)]
+struct Counts {
+    acknowledged: usize,
+    refused: usize,
+    served_by_the_present_holder: usize,
+    moves: usize,
+    seals: usize,
+    restarts: usize,
+    stores_lost: usize,
+}
+
+struct World {
+    seed: u64,
+    cluster: Cluster,
+    /// Each node's store: replaced at a restart.
+    stores: Vec<Store>,
+    wires: BTreeMap<(usize, usize), Arc<Wire>>,
+    /// Every append that was acknowledged: its offset and its record.
+    acked: BTreeMap<u64, Vec<u8>>,
+    /// A store has been lost in this run: sets of one are not placed, and no second
+    /// store is lost. Either would lose what was acknowledged, by the operator's
+    /// choice of a set that could not afford it.
+    may_lose_a_store: bool,
+    counts: Counts,
+    appends: u64,
+}
+
+impl World {
+    fn start(seed: u64) -> Self {
+        let cluster = Cluster::start(3);
+        let stores = cluster
+            .members
+            .iter()
+            .map(|m| cluster.store_for(m))
+            .collect();
+        let mut world = Self {
+            seed,
+            cluster,
+            stores,
+            wires: BTreeMap::new(),
+            acked: BTreeMap::new(),
+            may_lose_a_store: seed.is_multiple_of(3),
+            counts: Counts::default(),
+            appends: 0,
+        };
+        for from in 0..NAMES.len() {
+            for to in 0..NAMES.len() {
+                world.join(from, to);
+            }
+        }
+        world
+    }
+
+    /// The link from `from` to `to` is up and carries everything.
+    fn join(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let wire = Arc::new(Wire {
+            stalled: AtomicBool::new(false),
+            budget: AtomicU32::new(u32::MAX),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (sender, receiver) = (&self.cluster.members[from], &self.cluster.members[to]);
+        sender.transport.register(receiver.id.clone(), tx);
+        tokio::spawn(carry(
+            sender.transport.clone(),
+            receiver.copy.clone(),
+            self.cluster.group,
+            wire.clone(),
+            rx,
+        ));
+        self.wires.insert((from, to), wire);
+    }
+
+    /// The lease as the lease group has it: its holder and its epoch.
+    fn lease(&self) -> Option<(usize, Epoch)> {
+        let leases = self.cluster.leases.lock().unwrap();
+        let lease = leases.state.get(self.cluster.group)?;
+        let holder = (0..NAMES.len()).find(|n| raft_id(&nid(NAMES[*n])) == lease.holder);
+        Some((
+            holder.expect("a lease held by one of the five"),
+            lease.epoch,
+        ))
+    }
+
+    /// The lease group gives the group to `set`, its first node the holder.
+    fn place(&mut self, set: &[usize]) {
+        let group = self.cluster.group;
+        let mut leases = self.cluster.leases.lock().unwrap();
+        let expect = leases.state.get(group).map_or(0, |lease| lease.epoch);
+        let placed = leases.state.apply(&LeaseRequest::Place {
+            names: (NAMES.iter())
+                .map(|n| (raft_id(&nid(n)), (*n).to_owned()))
+                .collect(),
+            changes: vec![SetChange {
+                group,
+                expect,
+                set: set.iter().map(|n| raft_id(&nid(NAMES[*n]))).collect(),
+            }],
+        });
+        if let Some(lease) = placed.filter(|lease| lease.epoch > expect) {
+            let state = leases.state.clone();
+            leases.at.insert(lease.epoch, state);
+            self.counts.moves += 1;
+        }
+    }
+
+    /// The lease group seals the group at `epoch`: its holder has carried the key.
+    fn seal(&mut self, epoch: Epoch) {
+        let mut leases = self.cluster.leases.lock().unwrap();
+        let before = leases.state.clone();
+        leases.state.apply(&LeaseRequest::Seal {
+            seals: vec![(self.cluster.group, epoch)],
+        });
+        if leases.state != before {
+            let state = leases.state.clone();
+            leases.at.insert(epoch, state);
+            self.counts.seals += 1;
+        }
+    }
+
+    /// `node` applies the lease state as far as the lease group has got, and its
+    /// placement is told the holder, as the node's driver tells it.
+    fn apply(&self, node: usize) {
+        let Some((holder, epoch)) = self.lease() else {
+            return;
+        };
+        let member = &self.cluster.members[node];
+        *member.lease.lock().unwrap() = Some(epoch);
+        let owners = BTreeMap::from([(self.cluster.group, nid(NAMES[holder]))]);
+        member.placement.write().unwrap().set_lease_owners(owners);
+    }
+
+    /// Whether `node` has applied the lease state's present epoch and holds the group
+    /// at it.
+    fn is_the_present_holder(&self, node: usize) -> bool {
+        let applied = *self.cluster.members[node].lease.lock().unwrap();
+        self.lease()
+            .is_some_and(|(holder, epoch)| holder == node && applied == Some(epoch))
+    }
+
+    async fn append(&mut self, node: usize) {
+        self.appends += 1;
+        let record = format!("s{}-{}", self.seed, self.appends).into_bytes();
+        let key = self.cluster.key.clone();
+        match self.stores[node].append(&key, record.clone()).await {
+            Ok(offset) => {
+                let twice = self.acked.insert(offset, record);
+                assert!(
+                    twice.is_none(),
+                    "seed {}: offset {offset} was acknowledged twice, the second time by {}",
+                    self.seed,
+                    NAMES[node]
+                );
+                self.counts.acknowledged += 1;
+                self.carried(node);
+            }
+            Err(ReplError::NoQuorum | ReplError::UnderReplicated { .. }) => {
+                self.counts.refused += 1;
+            }
+            Err(ReplError::NotOwner) => {}
+            Err(other) => panic!("seed {}: an append answered {other:?}", self.seed),
+        }
+    }
+
+    /// Read the key at `node`. Whether it was served.
+    async fn read(&mut self, node: usize) -> bool {
+        let present = self.is_the_present_holder(node);
+        let key = self.cluster.key.clone();
+        let Ok(served) = self.stores[node].read(&key, 0, 100_000).await else {
+            return false;
+        };
+        // A node that the lease state has moved on from may serve what it has: only
+        // the present holder is held to everything that was acknowledged.
+        if present {
+            let served: BTreeMap<u64, &[u8]> = served
+                .iter()
+                .map(|e| (e.offset, e.record.as_slice()))
+                .collect();
+            for (offset, record) in &self.acked {
+                assert_eq!(
+                    served.get(offset).copied(),
+                    Some(record.as_slice()),
+                    "seed {}: {} holds the group at the present epoch and does not serve \
+                     what was acknowledged at offset {offset}",
+                    self.seed,
+                    NAMES[node]
+                );
+            }
+            self.counts.served_by_the_present_holder += 1;
+            self.carried(node);
+        }
+        true
+    }
+
+    /// `node` has served the key. If it holds the group at the present epoch it has
+    /// carried the only key there is, and the lease group may seal.
+    fn carried(&mut self, node: usize) {
+        if !self.is_the_present_holder(node) || self.seed.is_multiple_of(2) {
+            return;
+        }
+        if let Some((_, epoch)) = self.lease() {
+            self.seal(epoch);
+        }
+    }
+
+    /// `node` starts again. With `lost`, on a store that has lost its rows: it gets
+    /// its fences from the lease state before it opens, and no stamp.
+    fn restart(&mut self, node: usize, lost: bool) {
+        if lost {
+            let group = self.cluster.group;
+            let epoch = self.lease().map_or(0, |(_, epoch)| epoch);
+            let mut copy = ReplicaState::new();
+            assert!(copy.fill_fences(|g| if g == group { epoch } else { 0 }));
+            *self.cluster.members[node].copy.lock().unwrap() = copy;
+            self.apply(node);
+            self.counts.stores_lost += 1;
+        }
+        self.stores[node] = self.cluster.store_for(&self.cluster.members[node]);
+        self.counts.restarts += 1;
+    }
+
+    /// One step of the schedule.
+    async fn step(&mut self, rng: &mut Rng) {
+        let node = rng.below(NAMES.len());
+        let other = (node + 1 + rng.below(NAMES.len() - 1)) % NAMES.len();
+        match rng.below(100) {
+            0..=19 => self.append(node).await,
+            // The holder as the lease group has it appends; half the time it has
+            // applied the lease state first.
+            20..=44 => {
+                if let Some((holder, _)) = self.lease() {
+                    if rng.below(2) == 0 {
+                        self.apply(holder);
+                    }
+                    self.append(holder).await;
+                }
+            }
+            45..=54 => {
+                self.read(node).await;
+            }
+            55..=60 => {
+                // A set of one to three, or two to three once a store may be lost.
+                let least = if self.may_lose_a_store { 2 } else { 1 };
+                let size = least + rng.below(4 - least);
+                let mut set = vec![node];
+                while set.len() < size {
+                    let more = rng.below(NAMES.len());
+                    if !set.contains(&more) {
+                        set.push(more);
+                    }
+                }
+                self.place(&set);
+            }
+            61..=74 => self.apply(node),
+            75..=80 => {
+                let sender = &self.cluster.members[node];
+                sender.transport.fail_node(&nid(NAMES[other]));
+            }
+            81..=85 => {
+                let frames = u32::try_from(rng.below(6)).expect("a few frames");
+                self.wires[&(node, other)]
+                    .budget
+                    .store(frames, Ordering::SeqCst);
+            }
+            86..=95 => self.join(node, other),
+            96..=98 => self.restart(node, false),
+            _ => {
+                if self.may_lose_a_store && self.counts.stores_lost == 0 {
+                    self.restart(node, true);
+                }
+            }
+        }
+    }
+
+    /// Every link is joined, every node applies the lease state, and the holder
+    /// reads. Whether it served.
+    async fn heal_and_read(&mut self) -> bool {
+        for from in 0..NAMES.len() {
+            for to in 0..NAMES.len() {
+                self.join(from, to);
+            }
+            self.apply(from);
+        }
+        let Some((holder, _)) = self.lease() else {
+            return false;
+        };
+        for _ in 0..3 {
+            if self.read(holder).await {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// One direction of a link: `to`'s copy takes what `from` sends, and answers a read
+/// as a node does, with whether its copy vouches: gap-free, and stamped caught up.
+async fn carry(
+    from: Arc<PeerReplicaTransport>,
+    to: Arc<Mutex<ReplicaState>>,
+    group: GroupId,
+    wire: Arc<Wire>,
+    mut rx: mpsc::UnboundedReceiver<PeerMessage>,
+) {
+    while let Some(frame) = rx.recv().await {
+        let left = wire
+            .budget
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |b| b.checked_sub(1));
+        if left.is_err() {
+            wire.stalled.store(true, Ordering::SeqCst);
+        }
+        if wire.stalled.load(Ordering::SeqCst) {
+            continue;
+        }
+        match frame {
+            PeerMessage::Replicate {
+                req_id, epoch, op, ..
+            } => {
+                let accepted = to.lock().unwrap().apply(epoch, &op);
+                from.complete_ack(req_id, accepted);
+            }
+            PeerMessage::ReplicaRead { req_id, key } => {
+                let (watermark, complete, entries) = {
+                    let copy = to.lock().unwrap();
+                    let stamped = copy.caught_up_set(group).is_some_and(|set| !set.is_empty());
+                    let wire_entry =
+                        |e: crate::cluster_log::EpochEntry| crate::peer::ReplicaEntryWire {
+                            offset: e.offset,
+                            epoch: e.epoch,
+                            seq: e.seq,
+                            record: e.record,
+                        };
+                    (
+                        copy.watermark(&key),
+                        copy.complete(&key) && stamped,
+                        copy.epoch_entries(&key)
+                            .into_iter()
+                            .map(wire_entry)
+                            .collect(),
+                    )
+                };
+                from.complete_read(req_id, watermark, complete, entries);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One seed's schedule. What it counted, and whether the holder served the key once
+/// every link was back.
+async fn run(seed: u64, steps: usize) -> (Counts, bool) {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut world = World::start(seed);
+    for _ in 0..steps {
+        world.step(&mut rng).await;
+    }
+    let served = world.heal_and_read().await;
+    (world.counts, served)
+}
+
+/// How many seeds a run sweeps, from 1 up. `MQTTD_SIM_SEEDS=N` widens it, as for
+/// the other seeded sweeps.
+const SEED_SWEEP: u64 = 400;
+
+/// Seeds whose schedule fails when one rule is taken out, each found by a sweep with
+/// that rule removed. They are run whatever the sweep is: 1, no fence is sent to the
+/// members; 21, the holder's own epoch is not read; 24, one other member is taken for
+/// enough to read an epoch; 33, an own copy without a stamp counts; 228, a peer that
+/// does not vouch counts; 1551, a write that the holder's own copy refused goes to
+/// the followers. A change to the steps a seed draws moves these, and they have to be
+/// found again.
+const SEEDS_THAT_CAUGHT_A_RULE: [u64; 6] = [1, 21, 24, 33, 228, 1551];
+
+/// Across seeded schedules of lease moves, cuts, stalls, restarts and one lost store:
+/// no offset is acknowledged twice, and the holder at the present epoch never serves
+/// the key without everything that was acknowledged.
+///
+/// Two rules this cannot show, because its steps run one after the other and nothing
+/// is on its way between them: the fence on the holder's own copy, which the
+/// takeover's own re-commit would raise before anything else reached the copy; and
+/// that a member is read only after it answered the fence. The tests of the takeover
+/// show those.
+#[tokio::test(start_paused = true)]
+async fn nothing_acknowledged_is_missing_across_seeded_schedules() {
+    let sweep = std::env::var("MQTTD_SIM_SEEDS")
+        .ok()
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(SEED_SWEEP);
+    let seeds: std::collections::BTreeSet<u64> =
+        (1..=sweep).chain(SEEDS_THAT_CAUGHT_A_RULE).collect();
+    let mut total = Counts::default();
+    let mut served_at_the_end = 0;
+    for seed in &seeds {
+        let (counts, served) = run(*seed, 120).await;
+        served_at_the_end += usize::from(served);
+        total.acknowledged += counts.acknowledged;
+        total.refused += counts.refused;
+        total.served_by_the_present_holder += counts.served_by_the_present_holder;
+        total.moves += counts.moves;
+        total.seals += counts.seals;
+        total.restarts += counts.restarts;
+        total.stores_lost += counts.stores_lost;
+    }
+    println!(
+        "{} seeds: {total:?}, {served_at_the_end} served at the end",
+        seeds.len()
+    );
+    // The schedules do what they are meant to: holders are acknowledged and refused,
+    // the group moves and is sealed, nodes restart and stores are lost.
+    assert!(total.acknowledged > 5_000, "{total:?}");
+    assert!(total.refused > 4_000, "{total:?}");
+    assert!(total.served_by_the_present_holder > 700, "{total:?}");
+    assert!(total.moves > 2_500 && total.seals > 500, "{total:?}");
+    assert!(
+        total.restarts > 1_300 && total.stores_lost > 80,
+        "{total:?}"
+    );
+    assert!(
+        served_at_the_end * 10 > seeds.len() * 9,
+        "{served_at_the_end} served at the end"
+    );
+}

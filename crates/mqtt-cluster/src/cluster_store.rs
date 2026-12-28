@@ -1520,6 +1520,7 @@ mod tests {
     mod rebuild;
     mod restart;
     mod retire;
+    mod schedules;
 
     use super::{GroupRoutedLog, LeaseSource};
     use crate::cluster_log::{ReplOp, ReplicaState};

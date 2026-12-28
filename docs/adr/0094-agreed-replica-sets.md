@@ -252,8 +252,12 @@ gives. That is stricter than an agreed entry needs, and it is tied to gossip: a 
 the lease state names and its own gossip leaves out answers "not whole", and a taker
 that needs it is refused. A touch waits for a member only as long as its answer can
 change the outcome, the keys of a group wait together, and a member that does not
-answer is asked once and then left alone for a second. Not built: step 5, and the
-leader's side (D3).
+answer is asked once and then left alone for a second. A removal reaches the
+members of the earlier sets, which hold the key until the seal. Seeded schedules over
+five real stores (lease moves to any set, cuts, stalled links, restarts, a lost store)
+find no offset acknowledged twice and no acknowledged append missing from what the
+present holder serves, and find one or the other when a rule above is taken out. Not
+built: step 5, and the leader's side (D3).
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 

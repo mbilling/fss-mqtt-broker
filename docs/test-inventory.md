@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 620 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 621 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -523,6 +523,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::retire::only_the_named_clear_is_let_go_of`
 - `cluster_store::tests::retire::the_floor_applies_to_writes_of_topics_without_a_record_only`
 - `cluster_store::tests::retire::the_floor_is_written_once_for_many_topics`
+- `cluster_store::tests::schedules::nothing_acknowledged_is_missing_across_seeded_schedules`
 - `cluster_store::tests::takeover_recommits_an_adopted_orphan_to_a_write_quorum`
 - `cluster_store::tests::takeover_recovers_a_keys_log_from_the_shared_replica_state`
 - `cluster_store::tests::the_lease_source_keeps_a_grant_until_the_lease_state_moves`
