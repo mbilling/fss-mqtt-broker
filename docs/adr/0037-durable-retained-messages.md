@@ -161,6 +161,9 @@ and, for the topics it owns, record, however old they are. Beyond that number th
 under the rule above. How long a node can be away is thus a matter of how many topics are
 cleared meanwhile, not of time.
 
+The number stays 4,096 in 1.4.0, and it is a constant, not a setting (decided by the
+maintainer on 2026-12-28).
+
 - **The number is a constant.** A topic counts once, however often it is cleared, and no
   longer once it is retained again. The clears that a Message Expiry Interval commits count
   like any other.
