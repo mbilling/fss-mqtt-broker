@@ -243,9 +243,10 @@ struct GroupEntry<T: ReplicaTransport> {
 /// replica neither answers nor drops is refused after it.
 const REPLACED_LOG_SETTLES: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How many removals a store has on their way to the members of groups' earlier sets
-/// at once (ADR 0094 D4). Each is sent from a task of its own and nobody reads its
-/// answer; with a member gone it lives for the link's timeout.
+/// How many removals a store has on their way at once to one member of groups'
+/// earlier sets (ADR 0094 D4). Each is sent from a task of its own and nobody reads
+/// its answer; with the member gone it lives for the link's timeout. Counted by
+/// member, so that one that is gone takes no place from another.
 const EARLIER_REMOVALS_AT_ONCE: usize = 64;
 
 /// Lock `m`, also after a thread panicked while holding it.
@@ -331,9 +332,13 @@ pub struct GroupRoutedLog<S: LeaseSource, T: ReplicaTransport + Clone + 'static>
     /// over the set its lease grants. Without it a grant that carries a set is
     /// refused.
     agreed_sets: bool,
-    /// How many removals may be on their way to members of earlier sets at once
+    /// The places for removals on their way to each member of an earlier set
     /// ([`EARLIER_REMOVALS_AT_ONCE`]).
-    earlier_removals: Arc<tokio::sync::Semaphore>,
+    earlier_removals: Mutex<HashMap<NodeId, Arc<tokio::sync::Semaphore>>>,
+    /// How many removals were not sent to a member of an earlier set, because it had
+    /// its share on their way; and when that was last warned about.
+    removals_not_sent: std::sync::atomic::AtomicU64,
+    removals_not_sent_warned: Mutex<Option<std::time::Instant>>,
     /// When each `(group, refusal)` was last warned about (issue #1049), so a key
     /// whose recovery keeps refusing is named at WARN once a minute, not on every
     /// retry.
@@ -484,7 +489,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             owner_writer: None,
             top_alone: false,
             agreed_sets: false,
-            earlier_removals: Arc::new(tokio::sync::Semaphore::new(EARLIER_REMOVALS_AT_ONCE)),
+            earlier_removals: Mutex::new(HashMap::new()),
+            removals_not_sent: std::sync::atomic::AtomicU64::new(0),
+            removals_not_sent_warned: Mutex::new(None),
             refusals_warned: Mutex::new(HashMap::new()),
             floor_turns: (0..NUM_GROUPS)
                 .map(|_| tokio::sync::Mutex::default())
@@ -1005,6 +1012,41 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         entry
     }
 
+    /// How many removals were not sent to a member of an earlier set because that
+    /// member already had its share on their way. Until the group is sealed, a later
+    /// takeover can read such a key back from that member.
+    #[must_use]
+    pub fn removals_not_sent(&self) -> u64 {
+        self.removals_not_sent
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count a removal that `member` was not sent, and say so once a minute.
+    fn note_removal_not_sent(&self, key: &str, member: &NodeId) {
+        let so_far = self
+            .removals_not_sent
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let now = std::time::Instant::now();
+        let warn = {
+            let mut warned = lock_or_recover(&self.removals_not_sent_warned);
+            let due = warned.is_none_or(|at| now.duration_since(at) >= REFUSAL_WARN_EVERY);
+            if due {
+                *warned = Some(now);
+            }
+            due
+        };
+        if warn {
+            tracing::warn!(
+                key,
+                member = %member.0,
+                so_far,
+                "a removal was not sent to a member of the group's earlier sets, which has \
+                 too many on their way; until the group is sealed the key can come back from it"
+            );
+        }
+    }
+
     /// The named members of the group's earlier sets that are not in its present one,
     /// by the lease as it is granted now (ADR 0094 D1: the chain). None where the
     /// store does not read agreed sets, the lease is not over one, or it is not this
@@ -1456,21 +1498,26 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
             // D4). Their answers are not judged, as a follower's are not.
             // In a task of its own: a member that is gone would cost every removal of
             // the group its link's timeout, for an answer nobody reads.
-            // No more than a few at once: with a member gone each one lives for the
-            // link's timeout, and a clear of many topics would pile them up. One that
-            // finds no place is not sent, which leaves that member what a lost frame
-            // leaves it.
-            let earlier = self.chain_members(group_of_key(key)).await;
-            if !earlier.is_empty() {
-                if let Ok(place) = self.earlier_removals.clone().try_acquire_owned() {
-                    let (log, key) = (log.clone(), key.clone());
-                    tokio::spawn(async move {
-                        log.remove_on(&earlier, &key).await;
-                        drop(place);
-                    });
-                } else {
-                    tracing::debug!(key, "a removal was not sent to the group's earlier sets");
-                }
+            // No more than a few at once to one member: with the member gone each lives
+            // for the link's timeout, and a clear of many topics would pile them up. A
+            // removal that finds no place is not sent to that member, which leaves it
+            // what a lost frame leaves it.
+            for member in self.chain_members(group_of_key(key)).await {
+                let places = lock_or_recover(&self.earlier_removals)
+                    .entry(member.clone())
+                    .or_insert_with(|| {
+                        Arc::new(tokio::sync::Semaphore::new(EARLIER_REMOVALS_AT_ONCE))
+                    })
+                    .clone();
+                let Ok(place) = places.try_acquire_owned() else {
+                    self.note_removal_not_sent(key, &member);
+                    continue;
+                };
+                let (log, key) = (log.clone(), key.clone());
+                tokio::spawn(async move {
+                    log.remove_on(std::slice::from_ref(&member), &key).await;
+                    drop(place);
+                });
             }
             if !log.is_closed() {
                 return removed;
