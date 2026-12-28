@@ -234,6 +234,17 @@ Before a holder at epoch `e` serves anything in a group:
    re-committed at `e` to the holder's copy and a majority of the new set: first the
    key's truncation mark, then the entries, numbered above every tag of `e` that any
    copy read holds. Then the key is served.
+
+   A witness gives what it took at its entry's epoch or later, from the earliest of
+   them when it is the witness of several, and everything for the entry from before
+   the arming. Every write carries its log's epoch, so nothing an epoch acknowledged
+   is left out; what a node holds from an earlier time it was named is, and with it a
+   key that was removed while the node was named nowhere.
+
+   When there is nothing to read (the group's first lease, or a sealed chain), the key
+   goes on above the truncation mark the holder's own copy holds for it, and takes no
+   entry from that copy. A queue that was read to its end is a mark and no entry, and
+   numbered from 1 again its next record would sit below that mark.
 5. **Carry and seal.** In the background the holder takes over every key the fenced
    members listed. When all are carried, the lease leader commits a seal. A seal names
    the group and the epoch whose holder carried, and removes the chain's entries below

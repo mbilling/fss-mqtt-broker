@@ -170,3 +170,6 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
 - **2026-12-28** — A defect of the catch-up sweep, in 1.3.0 too, found by the attack on
   T8's design and fixed by itself: a copy that held a truncation mark and no entry was
   stamped caught up while a member held entries above the mark.
+- **2026-12-28** — T8, a third part that depends on none of its open choices: a
+  witness gives what it took at its entry's epoch or later, and a key's first touch
+  with nothing to read goes on above the mark its holder's own copy holds.

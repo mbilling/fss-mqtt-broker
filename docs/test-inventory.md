@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 635 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 640 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -456,6 +456,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_delivery_that_dies_counts_as_a_no`
 - `cluster_store::tests::agreed::a_disarming_at_the_same_epoch_replaces_the_log`
 - `cluster_store::tests::agreed::a_fenced_member_that_gives_no_read_is_fenced_again`
+- `cluster_store::tests::agreed::a_first_touch_after_a_seal_goes_on_above_its_own_mark`
 - `cluster_store::tests::agreed::a_holder_that_restarts_at_its_epoch_reads_its_own_epoch`
 - `cluster_store::tests::agreed::a_holder_whose_copy_took_a_later_epoch_is_refused`
 - `cluster_store::tests::agreed::a_member_given_up_after_the_wait_ended_is_asked_again`
@@ -464,6 +465,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_member_that_refuses_the_fence_at_once_is_asked_once_a_moment`
 - `cluster_store::tests::agreed::a_member_with_no_link_is_asked_again_at_once`
 - `cluster_store::tests::agreed::a_read_that_is_not_needed_is_not_waited_for`
+- `cluster_store::tests::agreed::a_recommit_that_stopped_half_way_still_merges_whole`
 - `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
 - `cluster_store::tests::agreed::a_removal_does_not_wait_for_an_earlier_member_that_is_gone`
 - `cluster_store::tests::agreed::a_removal_reaches_the_members_of_earlier_sets`
@@ -485,7 +487,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::an_append_the_holders_copy_did_not_take_is_not_acknowledged`
 - `cluster_store::tests::agreed::an_append_under_way_on_the_replaced_log_is_waited_for`
 - `cluster_store::tests::agreed::an_armed_group_is_built_over_the_set_the_lease_state_names`
+- `cluster_store::tests::agreed::an_entry_from_before_the_arming_gives_what_an_earlier_holder_wrote`
 - `cluster_store::tests::agreed::an_entry_from_before_the_arming_needs_a_majority`
+- `cluster_store::tests::agreed::an_entry_on_the_own_copy_is_not_read_when_nothing_is_required`
 - `cluster_store::tests::agreed::an_old_holder_that_does_not_vouch_does_not_block_the_others`
 - `cluster_store::tests::agreed::an_old_member_takes_no_old_write_once_the_taker_has_read_it`
 - `cluster_store::tests::agreed::an_unarmed_store_built_for_agreed_sets_sends_what_it_sent_before`
@@ -494,6 +498,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::the_keys_of_a_group_wait_for_a_silent_member_once`
 - `cluster_store::tests::agreed::the_own_copy_is_fenced_before_any_member_is_asked`
 - `cluster_store::tests::agreed::the_own_fence_as_first_found_is_kept_for_the_logs_life`
+- `cluster_store::tests::agreed::what_a_witness_holds_from_before_its_entry_is_not_merged`
 - `cluster_store::tests::an_acked_append_survives_owner_restart_via_its_durable_self_copy`
 - `cluster_store::tests::an_unarmed_lease_reads_as_before`
 - `cluster_store::tests::an_unstamped_owner_cannot_fabricate_an_empty_log`

@@ -1099,6 +1099,40 @@ async fn an_entry_from_before_the_arming_needs_a_majority() {
     }
 }
 
+/// The entry from before the arming gives everything its witnesses hold, whatever its
+/// tag. Before the arming a holder re-committed a key when it was first touched, so a
+/// key its last holder never touched still carries an earlier holder's tags.
+#[tokio::test(start_paused = true)]
+async fn an_entry_from_before_the_arming_gives_what_an_earlier_holder_wrote() {
+    // The group ran unarmed under f2 at epoch 1, which wrote the key, and then under
+    // f1 at epoch 2, which did not touch it. Arming names the set and mints epoch 3.
+    let group = Rig::armed().group;
+    let mut state = LeaseMap::new();
+    for holder in ["f2", "f1"] {
+        state.apply(&LeaseRequest::Assign {
+            group,
+            node: id(holder),
+        });
+    }
+    let all = ["owner", "f1", "f2", "f3"];
+    state.apply(&LeaseRequest::Arm {
+        at: 2,
+        names: all.iter().map(|n| (id(n), (*n).to_owned())).collect(),
+        sets: vec![(group, vec![id("f1"), id("f2"), id("f3")])],
+    });
+    assert!(state.is_armed());
+    let rig = Rig::start(Setup {
+        state,
+        ..Setup::armed()
+    });
+    for member in ["f1", "f2"] {
+        rig.holds(member, 1, &["a", "b"]);
+    }
+    assert_eq!(rig.place(&["owner", "f1"]), 4);
+    rig.set_silent("f3", true);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+}
+
 /// For the entry from before the arming this node's own copy is one vote, and it has
 /// to be gap-free as that vote was: a copy with a hole does not make up the majority.
 #[tokio::test(start_paused = true)]
@@ -1449,6 +1483,104 @@ async fn a_seal_shortens_what_the_next_key_reads() {
         seals: vec![(rig.group, epoch)],
     });
     assert_eq!(rig.log.read(&other, 0, 10).await.unwrap().len(), 0);
+}
+
+/// A witness gives what it took at its entry's epoch or later. What it holds from
+/// before is from an earlier time it was named, and what became of those entries
+/// since is not on it: here the key was removed while the node was named nowhere,
+/// and its rows of the first epoch are the only ones any copy holds.
+#[tokio::test(start_paused = true)]
+async fn what_a_witness_holds_from_before_its_entry_is_not_merged() {
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    rig.holds("f1", 1, &["removed since", "also"]);
+    // The group goes on without the node, and the key is removed there.
+    assert_eq!(rig.place(&["f2", "f3"]), 2);
+    // The node is named again, the earlier epochs are sealed, and the group moves on.
+    assert_eq!(rig.place(&["f1", "f3"]), 3);
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, 3)],
+    });
+    assert_eq!(rig.place(&["owner", "f3"]), 4);
+    // The holder of the one earlier epoch is its witness.
+    rig.set_hollow("f3");
+    assert_eq!(rig.records().await.unwrap(), Vec::<String>::new());
+    assert_eq!(rig.log.append(&rig.key, b"new".to_vec()).await.unwrap(), 1);
+    assert_eq!(rig.records().await.unwrap(), ["new"]);
+}
+
+/// A node that is the witness of two epochs gives what it took from the earlier of
+/// them on. Here the second epoch's holder had re-committed the key's last entry and
+/// no more when it was lost: the entries below it carry the first epoch's tags, and
+/// the key is whole only with them.
+#[tokio::test(start_paused = true)]
+async fn a_recommit_that_stopped_half_way_still_merges_whole() {
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    rig.holds("f1", 1, &["a", "b", "c"]);
+    rig.holds("f2", 1, &["a", "b", "c"]);
+    assert_eq!(rig.place(&["f2", "f1"]), 2);
+    // From the top down: the last entry got the second epoch's tag, on both.
+    let last = ReplOp::Append {
+        key: rig.key.clone(),
+        offset: 3,
+        seq: 1,
+        record: b"c".to_vec(),
+    };
+    for node in ["f1", "f2"] {
+        assert!(rig.followers[node].copy.lock().unwrap().apply(2, &last));
+    }
+    assert_eq!(rig.place(&["owner", "f3"]), 3);
+    // The second epoch's holder is gone: the other member is the witness of both.
+    rig.set_silent("f2", true);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b", "c"]);
+}
+
+/// A key's first touch that has nothing to read goes on above the mark this node's
+/// own copy holds for it. A queue that was read to its end is a mark and no entry;
+/// numbered from 1 again, its next record would sit below that mark on every copy
+/// that holds it, and a later read would not find it.
+#[tokio::test(start_paused = true)]
+async fn a_first_touch_after_a_seal_goes_on_above_its_own_mark() {
+    let rig = Rig::armed();
+    // As a member of the first epoch this node took the queue's mark.
+    assert_eq!(rig.place(&["f1", "owner"]), 1);
+    let mark = ReplOp::Truncate {
+        key: rig.key.clone(),
+        up_to: 5,
+    };
+    assert!(rig.own.lock().unwrap().apply(1, &mark));
+    assert_eq!(rig.place(&["owner", "f3"]), 2);
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, 2)],
+    });
+    // Nothing is read: no member is sent a read, and none of the first epoch a fence.
+    assert_eq!(rig.log.append(&rig.key, b"next".to_vec()).await.unwrap(), 6);
+    assert_eq!(rig.sent("f1"), Vec::<String>::new());
+    assert_eq!(rig.held("owner"), [(6, (2, 1), "next".to_owned())]);
+    assert_eq!(
+        rig.followers["f3"].copy.lock().unwrap().watermark(&rig.key),
+        5
+    );
+
+    // The next holder's takeover serves it.
+    assert_eq!(rig.place(&["owner", "f1"]), 3);
+    assert_eq!(rig.records().await.unwrap(), ["next"]);
+}
+
+/// With nothing to read, an entry on this node's own copy is not taken either: no
+/// epoch of the group's chain vouches for it. Only the mark is, which can do no more
+/// than move the key's offsets up.
+#[tokio::test(start_paused = true)]
+async fn an_entry_on_the_own_copy_is_not_read_when_nothing_is_required() {
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "owner"]), 1);
+    rig.holds("owner", 1, &["left over"]);
+    assert_eq!(rig.place(&["owner", "f3"]), 2);
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, 2)],
+    });
+    assert_eq!(rig.records().await.unwrap(), Vec::<String>::new());
 }
 
 /// What the fence is for. Once the taker has asked an old member, that member takes

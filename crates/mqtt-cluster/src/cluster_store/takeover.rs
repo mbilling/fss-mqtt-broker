@@ -460,7 +460,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // Nothing to read: the group's first lease, or a chain that is sealed,
             // which says every key of the earlier epochs is carried or let go. And
             // this node did not hold the group at this epoch in an earlier life.
-            return Ok((Vec::new(), 0, None));
+            //
+            // The key goes on above the mark this node's own copy holds for it. A
+            // queue that was read to its end is carried as a mark and no entry;
+            // numbered from 1 again, its next record would sit below that mark on
+            // every copy that holds it. No entry of the copy is taken: nothing that
+            // was read vouches for one, and a mark can only move the offsets up.
+            let mark = lock_or_recover(&self.local_replicas).watermark(key);
+            return Ok((Vec::new(), mark, None));
         }
 
         // This node's own copy. It was fenced in `begin_round`, so it is read after
@@ -481,7 +488,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             chosen = self.read_members(key, group, entry, &mut reading).await;
         }
         match chosen {
-            Ok(chosen) => Ok(merge_witnesses(reading.reads, &chosen)),
+            Ok(chosen) => Ok(merge_witnesses(reading.reads, &required, &chosen)),
             Err((epoch, kind, missing)) => {
                 let (why, what) = match kind {
                     Kind::Own => (
@@ -520,20 +527,48 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
 /// mark among them; and the highest tag over everything that was read, so that this
 /// epoch's tags go on above every one a copy holds.
 ///
+/// A witness gives what it took at its entry's epoch or later: at the earliest of
+/// them when it is the witness of several, and everything when one of them is the
+/// entry from before the arming. Nothing an entry acknowledged is left out by that.
+/// Every write a log sends carries the log's epoch, an append and a re-commit alike,
+/// so what an epoch acknowledged through a member is on that member at a tag of that
+/// epoch or a later one. What a witness holds from before its entry is from an
+/// earlier time it was named: the entry's epoch never vouched for it, and whatever
+/// became of it while the node was named nowhere, a removal for one, is not on it.
+///
 /// A mark on a copy that is no witness is left out with the copy. A truncation that
 /// was counted is on a witness of its epoch, as every counted write is. One that was
 /// not counted, the kind an acknowledgement sends along without waiting, can be on
 /// that copy alone: what it had let go is then served again, as it can be today when
 /// the copies a recovery reads did not get it. A mark is not taken from a copy that
 /// vouches for nothing, because it can be from an earlier life of the key.
-fn merge_witnesses(reads: BTreeMap<NodeId, ReplicaRead>, chosen: &[Vec<NodeId>]) -> Recovered {
+fn merge_witnesses(
+    reads: BTreeMap<NodeId, ReplicaRead>,
+    required: &[ReadEntry],
+    chosen: &[Vec<NodeId>],
+) -> Recovered {
     let read: Vec<ReplicaRead> = reads.values().cloned().collect();
     let reads_high = highest_tag(&read);
-    let picked: BTreeSet<&NodeId> = chosen.iter().flatten().collect();
+    // For each witness, the earliest epoch it is a witness of.
+    let mut from: BTreeMap<&NodeId, Epoch> = BTreeMap::new();
+    for (entry, witnesses) in required.iter().zip(chosen) {
+        let epoch = if entry.kind == Kind::Legacy {
+            0
+        } else {
+            entry.epoch
+        };
+        for node in witnesses {
+            let earliest = from.entry(node).or_insert(epoch);
+            *earliest = (*earliest).min(epoch);
+        }
+    }
     let merged: Vec<ReplicaRead> = reads
         .into_iter()
-        .filter(|(node, _)| picked.contains(node))
-        .map(|(_, read)| read)
+        .filter_map(|(node, mut read)| {
+            let earliest = *from.get(&node)?;
+            read.entries.retain(|entry| entry.epoch >= earliest);
+            Some(read)
+        })
         .collect();
     let floor = merged.iter().map(|read| read.watermark).max().unwrap_or(0);
     (merge_replica_logs_tagged(&merged), floor, reads_high)
