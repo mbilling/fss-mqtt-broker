@@ -257,8 +257,15 @@ impl PeerReplicaTransport {
         }
     }
 
-    /// Ask one page of `key` from `replica`, above offset `after`.
-    async fn read_page(&self, replica: &NodeId, key: &str, after: u64) -> Option<ChunkReply> {
+    /// Ask one page of `key` from `replica`, above offset `after`, of about
+    /// `max_bytes` of records.
+    async fn read_page(
+        &self,
+        replica: &NodeId,
+        key: &str,
+        after: u64,
+        max_bytes: u32,
+    ) -> Option<ChunkReply> {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
         {
@@ -275,7 +282,7 @@ impl PeerReplicaTransport {
                 req_id,
                 key: key.to_string(),
                 after,
-                max_bytes: READ_PAGE_BYTES,
+                max_bytes,
             };
             if tx.send(frame).is_err() {
                 inner.pending_chunks.remove(&req_id);
@@ -306,7 +313,8 @@ impl PeerReplicaTransport {
         let mut complete = true;
         let mut entries: Vec<ReplicaEntryWire> = Vec::new();
         loop {
-            let (wm, page_complete, page, more) = self.read_page(replica, key, after).await?;
+            let (wm, page_complete, page, more) =
+                self.read_page(replica, key, after, READ_PAGE_BYTES).await?;
             watermark = watermark.max(wm);
             complete &= page_complete;
             let progressed = page.last().is_some_and(|e| e.offset > after);
@@ -341,6 +349,25 @@ impl PeerReplicaTransport {
                 })
                 .collect(),
         })
+    }
+
+    /// Whether `replica` holds an entry of `key` above offset `after`, for a copy that
+    /// holds a truncation mark there and no entry (the catch-up sweep, ADR 0043 P1).
+    /// One entry of a page from there on a link that pages reads (#758), the whole
+    /// read on one that does not. `None`: no link, or no answer in time.
+    pub async fn holds_above(&self, replica: &NodeId, key: &str, after: u64) -> Option<bool> {
+        let paged = self
+            .lock()
+            .protos
+            .get(replica)
+            .is_some_and(|p| *p >= crate::peer::PROTO_REPLICA_READ_PAGED);
+        if paged {
+            // A page holds at least one entry when any remain, whatever its budget.
+            let (_, _, page, _) = self.read_page(replica, key, after, 1).await?;
+            return Some(page.iter().any(|entry| entry.offset > after));
+        }
+        let read = self.read_replica(replica, key).await?;
+        Some(read.entries.iter().any(|entry| entry.offset > after))
     }
 
     /// Ask `owner` to re-commit `key`'s committed log (ADR 0043 P1) — the
@@ -892,6 +919,107 @@ mod tests {
                 transport.read_replica(&b, "q/k").await.is_none(),
                 "a read that stops short must fail whole (stall={stall})"
             );
+            transport.fail_node(&b);
+            server.abort();
+        }
+    }
+
+    /// A replica that holds offsets 4 and 5 of "q/k" above a mark of 3, nothing of
+    /// "q/none", and of "q/low" only what is at or below the offset asked about. It
+    /// answers for no other key. `asked` gets each page request's offset and budget.
+    fn serve_offsets(
+        transport: Arc<PeerReplicaTransport>,
+        mut rx: mpsc::UnboundedReceiver<PeerMessage>,
+        asked: Arc<Mutex<Vec<(u64, u32)>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let entry = |offset| crate::peer::ReplicaEntryWire {
+            offset,
+            epoch: 1,
+            seq: offset,
+            record: b"m".to_vec(),
+        };
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    PeerMessage::ReplicaReadFrom {
+                        req_id,
+                        key,
+                        after,
+                        max_bytes,
+                    } => {
+                        asked.lock().unwrap().push((after, max_bytes));
+                        let held: Vec<_> = [4, 5].into_iter().filter(|o| *o > after).collect();
+                        let page: Vec<_> = held.iter().take(1).map(|o| entry(*o)).collect();
+                        match key.as_str() {
+                            "q/k" => {
+                                let more = held.len() > 1;
+                                transport.complete_read_chunk(req_id, 3, true, page, more);
+                            }
+                            "q/none" => {
+                                transport.complete_read_chunk(req_id, 0, true, Vec::new(), false);
+                            }
+                            // Not what was asked for: an entry at the offset.
+                            "q/low" => {
+                                let low = vec![entry(after)];
+                                transport.complete_read_chunk(req_id, 0, true, low, false);
+                            }
+                            _ => {}
+                        }
+                    }
+                    PeerMessage::ReplicaRead { req_id, key } => {
+                        let held = match key.as_str() {
+                            "q/k" => Some((3, vec![entry(4), entry(5)])),
+                            "q/none" => Some((0, Vec::new())),
+                            "q/low" => Some((0, vec![entry(2), entry(3)])),
+                            _ => None,
+                        };
+                        if let Some((mark, entries)) = held {
+                            transport.complete_read(req_id, mark, true, entries);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    /// Whether a replica holds an entry above an offset: one entry of a page from
+    /// there on a link that pages reads, the whole read on one that does not, and no
+    /// answer where there is no link or the replica does not reply.
+    #[tokio::test]
+    async fn what_a_replica_holds_above_an_offset_is_asked_by_one_small_page() {
+        for paged in [true, false] {
+            let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_millis(
+                100,
+            )));
+            let b = n("b");
+            let (tx, rx) = mpsc::unbounded_channel();
+            if paged {
+                transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_REPLICA_READ_PAGED);
+            } else {
+                transport.register(b.clone(), tx);
+            }
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let server = serve_offsets(transport.clone(), rx, asked.clone());
+            let cases = [
+                (&b, "q/k", 3, Some(true)),
+                (&b, "q/k", 4, Some(true)),
+                (&b, "q/k", 5, Some(false)),
+                (&b, "q/none", 3, Some(false)),
+                (&b, "q/low", 3, Some(false)),
+                // A key the replica does not answer for, and a node with no link.
+                (&b, "q/silent", 3, None),
+                (&n("c"), "q/k", 3, None),
+            ];
+            for (node, key, above, holds) in cases {
+                let said = transport.holds_above(node, key, above).await;
+                assert_eq!(said, holds, "{key} above {above}, paged={paged}");
+            }
+            if paged {
+                // From the offset asked about, and one entry's worth.
+                let asked = asked.lock().unwrap().clone();
+                assert_eq!(asked, [(3, 1), (4, 1), (5, 1), (3, 1), (3, 1), (3, 1)]);
+            }
             transport.fail_node(&b);
             server.abort();
         }

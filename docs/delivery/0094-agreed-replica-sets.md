@@ -167,3 +167,6 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   lists a group's keys, also one that holds only a truncation mark; and a member whose
   link is up and that refuses the fence is left alone for a second, with the test of a
   touch that holds a read while another key's touch fences the member again.
+- **2026-12-28** — A defect of the catch-up sweep, in 1.3.0 too, found by the attack on
+  T8's design and fixed by itself: a copy that held a truncation mark and no entry was
+  stamped caught up while a member held entries above the mark.

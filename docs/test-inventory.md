@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 631 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 635 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -545,6 +545,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_catch_up_stamp_waits_for_a_view_of_every_committed_member`
 - `durable_node::tests::a_catch_up_stamp_waits_for_every_member_not_only_the_set`
 - `durable_node::tests::a_committed_member_this_process_never_observed_is_counted_not_named`
+- `durable_node::tests::a_copy_with_only_a_mark_is_hollow_while_a_member_holds_entries_above_it`
 - `durable_node::tests::a_factor_changes_fence_raise_waits_for_the_barrier`
 - `durable_node::tests::a_first_stamp_finds_the_history_once_the_buried_member_answers`
 - `durable_node::tests::a_first_stamp_waits_for_every_committed_member_not_only_the_live_ones`
@@ -552,7 +553,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_guarded_node_opens_by_itself_and_is_not_barred_after_a_restart`
 - `durable_node::tests::a_held_sweep_goes_on_past_its_budget_and_says_so_once`
 - `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`
+- `durable_node::tests::a_member_that_does_not_say_what_it_holds_above_the_mark_holds_the_stamp`
 - `durable_node::tests::a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going`
+- `durable_node::tests::a_members_entries_below_this_copys_mark_hold_no_stamp_back`
 - `durable_node::tests::a_newcomer_with_a_partial_view_refuses_a_resume_it_cannot_vouch_for`
 - `durable_node::tests::a_persistent_durable_node_restarts_from_its_data_dir`
 - `durable_node::tests::a_slow_sweep_is_brought_forward_by_a_link_or_a_changed_basis`
@@ -778,6 +781,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `repl_net::tests::fail_node_resolves_in_flight_requests`
 - `repl_net::tests::read_replica_times_out_on_a_wedged_replica`
 - `repl_net::tests::stale_epoch_is_fenced_over_the_wire`
+- `repl_net::tests::what_a_replica_holds_above_an_offset_is_asked_by_one_small_page`
 - `replay::tests::a_large_forward_gap_slides_the_window_and_accepts`
 - `replay::tests::a_sequence_below_the_window_is_rejected`
 - `replay::tests::allocates_strictly_increasing_from_zero`

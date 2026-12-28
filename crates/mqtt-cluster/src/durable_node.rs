@@ -508,7 +508,9 @@ impl CatchUp {
         }
         let mut responses: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
         while let Some(answer) = asked.join_next().await {
-            if let Ok((Some(keys), peer)) = answer {
+            if let Ok((Some(mut keys), peer)) = answer {
+                // In order: the sweep looks single keys up in them.
+                keys.sort_unstable();
                 responses.insert(peer, keys);
             }
         }
@@ -528,14 +530,65 @@ impl CatchUp {
     }
 
     /// The keys of one group this node's copy is hollow for: a discovered key we
-    /// hold nothing of (no entries, no truncation watermark), or a gappy copy.
-    fn hollow_keys(&self, keys: Option<&BTreeSet<String>>) -> Vec<String> {
-        let r = self.lock_replicas();
-        keys.into_iter()
-            .flatten()
-            .filter(|key| !r.complete(key) || (r.entries(key).is_empty() && r.watermark(key) == 0))
-            .cloned()
-            .collect()
+    /// hold nothing of (no entries, no truncation watermark), a gappy copy, or a
+    /// copy that holds a truncation mark and no entry while a member that listed the
+    /// key holds an entry above the mark.
+    ///
+    /// The last is a copy that took a truncation before it took the entries. A node
+    /// that is back with an empty store, or new to a set, is sent what the owner
+    /// writes from then on, and a subscriber's acknowledgement is among it: the copy
+    /// then holds the mark and none of the messages behind it. It has no gap and is
+    /// not empty, and stamped as it is it would vouch for a queue it does not hold.
+    ///
+    /// A member lists the keys it holds entries of, not how far they go, so each one
+    /// that listed such a key is asked for one entry above the mark. Entries at or
+    /// below the mark are what a member has not dropped yet, and hold nothing back.
+    /// A member that does not answer counts as one that holds something, and is not
+    /// asked again in this sweep (`unanswered`): its answer is out for every key.
+    async fn hollow_keys(
+        &self,
+        keys: Option<&BTreeSet<String>>,
+        responses: &BTreeMap<NodeId, Vec<String>>,
+        unanswered: &mut BTreeSet<NodeId>,
+    ) -> Vec<String> {
+        let (mut hollow, marked) = {
+            let r = self.lock_replicas();
+            let (mut hollow, mut marked) = (Vec::new(), Vec::new());
+            for key in keys.into_iter().flatten() {
+                let (held, mark) = (!r.entries(key).is_empty(), r.watermark(key));
+                if !r.complete(key) || (!held && mark == 0) {
+                    hollow.push(key.clone());
+                } else if !held {
+                    marked.push((key.clone(), mark));
+                }
+            }
+            (hollow, marked)
+        };
+        for (key, mark) in marked {
+            let listed = (responses.iter())
+                .filter(|(_, keys)| keys.binary_search(&key).is_ok())
+                .map(|(peer, _)| peer);
+            let mut above = false;
+            for peer in listed {
+                let answer = if unanswered.contains(peer) {
+                    None
+                } else {
+                    self.transport.holds_above(peer, &key, mark).await
+                };
+                if answer.is_none() {
+                    unanswered.insert(peer.clone());
+                }
+                // No answer counts as an entry above the mark.
+                if answer.unwrap_or(true) {
+                    above = true;
+                    break;
+                }
+            }
+            if above {
+                hollow.push(key);
+            }
+        }
+        hollow
     }
 
     /// What a full catch-up may conclude from one round of key discovery; see
@@ -594,6 +647,8 @@ impl CatchUp {
         // Of those, the ones that wait for the view or for an answer.
         let mut held = 0;
         let mut stamps: Vec<(GroupId, Vec<NodeId>)> = Vec::new();
+        // The members that did not say what they hold above a mark in this sweep.
+        let mut unanswered = BTreeSet::new();
         for group in 0..NUM_GROUPS {
             let (set, owner) = {
                 let p = placement
@@ -640,7 +695,9 @@ impl CatchUp {
                 continue;
             }
             // Heal every hollow key of the group; stamp only when none is left.
-            let hollow_keys = self.hollow_keys(group_keys.get(&group));
+            let hollow_keys = self
+                .hollow_keys(group_keys.get(&group), &responses, &mut unanswered)
+                .await;
             if hollow_keys.is_empty() {
                 stamps.push((group, set));
                 continue;
@@ -2694,6 +2751,199 @@ mod tests {
             stamped(other_group).is_some(),
             "a group nobody holds a key of is stamped once every member was heard"
         );
+    }
+
+    /// A node back with an empty store, its set-mate, and two queues: of each the
+    /// mate holds `held` at offsets 1.. and has dropped them up to `mate_mark`, and
+    /// this node's copy holds a truncation mark of `own_mark` and no entry.
+    struct MarkOnly {
+        sweep: super::CatchUp,
+        placement: Arc<RwLock<Placement>>,
+        replicas: Arc<std::sync::Mutex<crate::cluster_log::ReplicaState>>,
+        keys: [String; 2],
+        /// The frames the mate was sent.
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl MarkOnly {
+        fn start(held: u64, mate_mark: u64, own_mark: u64, answers_reads: bool) -> Self {
+            use crate::cluster_log::{ReplOp, ReplicaState};
+            use crate::peer::PeerMessage;
+            use crate::repl_net::PeerReplicaTransport;
+            use crate::swim::MemberState;
+            use std::sync::Mutex;
+            use std::time::Duration;
+            use tokio::sync::mpsc;
+
+            let (back, mate) = (NodeId("back".into()), NodeId("mate".into()));
+            let mut p = Placement::new(back.clone(), 2);
+            p.observe(&mate, MemberState::Alive, "mate:7000", None);
+            p.set_durable_roster([&back, &mate].into_iter().cloned().collect(), 0);
+            let placement = Arc::new(RwLock::new(p));
+            let keys = ["q/read-in-part".to_string(), "q/another".to_string()];
+            let mate_state = Arc::new(Mutex::new(ReplicaState::new()));
+            let replicas = Arc::new(Mutex::new(ReplicaState::new()));
+            for key in &keys {
+                let truncate = |up_to| ReplOp::Truncate {
+                    key: key.clone(),
+                    up_to,
+                };
+                for offset in 1..=held {
+                    let append = ReplOp::Append {
+                        key: key.clone(),
+                        offset,
+                        seq: offset,
+                        record: b"message".to_vec(),
+                    };
+                    assert!(mate_state.lock().unwrap().apply(3, &append));
+                }
+                if mate_mark > 0 {
+                    assert!(mate_state.lock().unwrap().apply(3, &truncate(mate_mark)));
+                }
+                assert!(replicas.lock().unwrap().apply(3, &truncate(own_mark)));
+            }
+
+            let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_millis(
+                200,
+            )));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (served_tx, served_rx) = mpsc::unbounded_channel();
+            transport.register(mate, tx);
+            serve_replica(
+                transport.clone(),
+                mate_state.clone(),
+                served_rx,
+                placement.clone(),
+            );
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (frames, links) = (asked.clone(), transport.clone());
+            tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    let line = match &msg {
+                        PeerMessage::ReplicaKeys { .. } => "keys".to_owned(),
+                        PeerMessage::ReplicaRead { key, .. } => format!("read {key}"),
+                        PeerMessage::ReplicaCatchUp { key } => format!("catch up {key}"),
+                        _ => "other".to_owned(),
+                    };
+                    frames.lock().unwrap().push(line);
+                    match msg {
+                        // The keys in no order: nothing says a member sorts them.
+                        PeerMessage::ReplicaKeys { req_id } => {
+                            let mut keys = mate_state.lock().unwrap().keys();
+                            keys.reverse();
+                            links.complete_keys(req_id, keys);
+                        }
+                        PeerMessage::ReplicaRead { .. } if !answers_reads => {}
+                        msg => {
+                            let _ = served_tx.send(msg);
+                        }
+                    }
+                }
+            });
+            let sweep = super::CatchUp {
+                node: back,
+                transport,
+                replicas: replicas.clone(),
+                source: Arc::new(NoSource),
+            };
+            Self {
+                sweep,
+                placement,
+                replicas,
+                keys,
+                asked,
+            }
+        }
+
+        /// Whether the group of each of the two keys is stamped.
+        fn stamped(&self) -> [bool; 2] {
+            let copy = self.replicas.lock().unwrap();
+            self.keys.each_ref().map(|key| {
+                let group = crate::placement::group_of_key(key);
+                copy.caught_up_set(group).is_some_and(|set| !set.is_empty())
+            })
+        }
+
+        /// How often the mate was sent `what` for each of the two keys.
+        fn asked(&self, what: &str) -> [usize; 2] {
+            let asked = self.asked.lock().unwrap();
+            self.keys.each_ref().map(|key| {
+                let line = format!("{what} {key}");
+                asked.iter().filter(|a| **a == line).count()
+            })
+        }
+    }
+
+    /// A copy that holds only a truncation mark for a queue is hollow while a member
+    /// holds an entry above the mark. A node that comes back with an empty store is
+    /// sent what the owner writes from then on, and a subscriber's acknowledgement is
+    /// among it: the copy then holds the mark and none of the messages behind it.
+    /// Stamped as it is, it would vouch for the queue, and a recovery that reads it
+    /// would serve the queue without them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_with_only_a_mark_is_hollow_while_a_member_holds_entries_above_it() {
+        use crate::cluster_log::ReplOp;
+        // The mate holds 4 and 5 above its mark of 3; this copy holds the mark.
+        let t = MarkOnly::start(5, 3, 3, true);
+        assert!(t.sweep.sweep(&t.placement).await.pending > 0);
+        assert_eq!(
+            t.stamped(),
+            [false; 2],
+            "the copy holds none of the messages"
+        );
+        assert_eq!(t.asked("catch up"), [1, 1]);
+        let groups = t
+            .keys
+            .each_ref()
+            .map(|key| crate::placement::group_of_key(key));
+        let other = (0..crate::placement::NUM_GROUPS)
+            .find(|g| !groups.contains(g))
+            .expect("a third group");
+        let elsewhere = t.replicas.lock().unwrap().caught_up_set(other).cloned();
+        assert!(elsewhere.is_some(), "a group with no such key is stamped");
+
+        // The owner's re-commit arrives: the copy holds what the mate holds.
+        for key in &t.keys {
+            for offset in 4..=5 {
+                let append = ReplOp::Append {
+                    key: key.clone(),
+                    offset,
+                    seq: offset,
+                    record: b"message".to_vec(),
+                };
+                assert!(t.replicas.lock().unwrap().apply(3, &append));
+            }
+        }
+        assert_eq!(t.sweep.sweep(&t.placement).await.pending, 0);
+        assert_eq!(t.stamped(), [true; 2]);
+        // A key the copy holds entries of is not asked about.
+        assert_eq!(t.asked("read"), [1, 1]);
+    }
+
+    /// What a member still holds at or below this copy's mark is what the member has
+    /// not dropped yet, and holds no stamp back: a truncation is sent once, and a
+    /// member that missed it lists the key until the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_members_entries_below_this_copys_mark_hold_no_stamp_back() {
+        // The mate holds 1..3 and has dropped nothing; this copy's mark is 3.
+        let t = MarkOnly::start(3, 0, 3, true);
+        assert_eq!(t.sweep.sweep(&t.placement).await.pending, 0);
+        assert_eq!(t.stamped(), [true; 2]);
+        assert_eq!(t.asked("read"), [1, 1], "the member is asked once a key");
+        assert_eq!(t.asked("catch up"), [0, 0]);
+    }
+
+    /// A member that listed the key and does not say what it holds above the mark
+    /// counts as one that holds something: the copy is not stamped on a guess. It is
+    /// asked about one key and no more in that sweep, since its answer is out for
+    /// every key and each wait is as long as the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_that_does_not_say_what_it_holds_above_the_mark_holds_the_stamp() {
+        let t = MarkOnly::start(3, 0, 3, false);
+        assert!(t.sweep.sweep(&t.placement).await.pending > 0);
+        assert_eq!(t.stamped(), [false; 2]);
+        assert_eq!(t.asked("read").iter().sum::<usize>(), 1);
+        assert_eq!(t.asked("catch up"), [1, 1]);
     }
 
     fn basis(members: &[u64], replicas: u8, named: &[&str], unnamed: usize) -> super::SweepBasis {
