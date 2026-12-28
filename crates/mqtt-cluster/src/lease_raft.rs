@@ -32,8 +32,8 @@ use std::collections::BTreeMap;
 
 mod agreed;
 pub use agreed::{
-    is_armed_bytes, AgreedLease, ChainEntry, ChainLink, Counted, LeaseView, Refusal, SetChange,
-    ARMED_FORMAT, ARMED_MAGIC, CHAIN_MAX, CHAIN_SAME_HOLDER_MAX, GROUPS_MAX, NAMES_MAX,
+    is_armed_bytes, AgreedLease, ChainEntry, ChainLink, Counted, LeaseVersion, LeaseView, Refusal,
+    SetChange, ARMED_FORMAT, ARMED_MAGIC, CHAIN_MAX, CHAIN_SAME_HOLDER_MAX, GROUPS_MAX, NAMES_MAX,
     NAME_MAX_BYTES, SET_MAX,
 };
 

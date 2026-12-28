@@ -102,13 +102,21 @@ pub trait LeaseSource: Send + Sync {
 pub struct LocalLeaseSource {
     store: LeaseStore,
     local: RaftNodeId,
+    /// The grants made of an agreed set, by group, each with the version of the lease
+    /// state it was made from. Such a grant holds the group's set and chain by name,
+    /// and is asked for at every durable operation: it is made once for a version.
+    kept: Arc<Mutex<BTreeMap<GroupId, (crate::lease_raft::LeaseVersion, LeaseGrant)>>>,
 }
 
 impl LocalLeaseSource {
     /// A source reading `store` (this node's lease map) for leases held by `local`.
     #[must_use]
     pub fn new(store: LeaseStore, local: RaftNodeId) -> Self {
-        Self { store, local }
+        Self {
+            store,
+            local,
+            kept: Arc::default(),
+        }
     }
 }
 
@@ -160,7 +168,19 @@ impl LeaseSource for LocalLeaseSource {
     }
 
     async fn grant_for(&self, group: GroupId) -> Result<LeaseGrant, ReplError> {
-        let view = self.store.lease_view(group);
+        // The grant made of this very version of the lease state, if one is kept.
+        // Only a grant over an agreed set is: the others hold two numbers, and a
+        // state that is not armed is read as it always was, under one lock.
+        let mut kept_grant = None;
+        let (version, view) = self.store.lease_view_unless(group, |version| {
+            let kept = lock_or_recover(&self.kept);
+            let found = kept.get(&group).filter(|(at, _)| at == version);
+            kept_grant = found.map(|(_, grant)| grant.clone());
+            kept_grant.is_some()
+        });
+        let Some(view) = view else {
+            return kept_grant.ok_or(ReplError::NoQuorum);
+        };
         let grant = grant_from_view(&view, self.local);
         if matches!(grant, Err(ReplError::NotOwner)) {
             // The same line `lease_for` logs: who the lease state names, when it is
@@ -172,6 +192,17 @@ impl LeaseSource for LocalLeaseSource {
                 lease_epoch = ?view.lease.as_ref().map(|r| r.epoch),
                 "lease store refuses group epoch to its placement-ring owner"
             );
+        }
+        if version.2.is_some() {
+            let mut kept = lock_or_recover(&self.kept);
+            match &grant {
+                Ok(made) if made.agreed.is_some() => {
+                    kept.insert(group, (version, made.clone()));
+                }
+                _ => {
+                    kept.remove(&group);
+                }
+            }
         }
         grant
     }
@@ -961,6 +992,27 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         entry
     }
 
+    /// The named members of the group's earlier sets that are not in its present one,
+    /// by the lease as it is granted now (ADR 0094 D1: the chain). None where the
+    /// store does not read agreed sets, the lease is not over one, or it is not this
+    /// node's.
+    async fn chain_members(&self, group: GroupId) -> Vec<NodeId> {
+        if !self.agreed_sets {
+            return Vec::new();
+        }
+        let Ok(grant) = self.leases.grant_for(group).await else {
+            return Vec::new();
+        };
+        let Some(agreed) = grant.agreed.as_deref() else {
+            return Vec::new();
+        };
+        let earlier: BTreeSet<&NodeId> = (agreed.chain.iter())
+            .flat_map(|entry| entry.set.iter().flatten())
+            .filter(|node| !agreed.set.contains(node))
+            .collect();
+        earlier.into_iter().cloned().collect()
+    }
+
     /// The group's lease as its source grants it (see [`LeaseSource::grant_for`]), with
     /// the ownership-split diagnostic on a refusal.
     async fn lease_of(
@@ -1380,6 +1432,13 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
         loop {
             let log = self.log_for_key(key, false).await?;
             let removed = log.remove(key).await;
+            // The members of the group's earlier sets hold the key too, until the
+            // group is carried and sealed, and a later takeover reads them (ADR 0094
+            // D4). Their answers are not judged, as a follower's are not.
+            let earlier = self.chain_members(group_of_key(key)).await;
+            if !earlier.is_empty() {
+                log.remove_on(&earlier, key).await;
+            }
             if !log.is_closed() {
                 return removed;
             }
@@ -1408,6 +1467,11 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
                 }
             }
         };
+        // And the members of the group's earlier sets, which hold the record until the
+        // group is carried and sealed (ADR 0094 D4), in the roster or not. Asked anew
+        // at every call: after a seal they are waited for no longer.
+        let mut members = members;
+        members.extend(self.chain_members(group_of_key(key)).await);
         // Above `last` itself, and above the one offset after it: a write that failed
         // can have left its record there, on a member that missed what followed.
         self.raise_floor(group_of_key(key), last.saturating_add(1))
@@ -2035,6 +2099,84 @@ mod tests {
         assert!(matches!(
             source.lease_for(9).await,
             Err(ReplError::NotOwner)
+        ));
+    }
+
+    /// The lease source makes the grant of an agreed set once for a version of the
+    /// lease state, and hands the same one out until the state moves for the group:
+    /// at a set change and at a seal. What it hands out is always what a fresh reading
+    /// of the state gives.
+    #[tokio::test]
+    async fn the_lease_source_keeps_a_grant_until_the_lease_state_moves() {
+        use crate::cluster_store::{grant_from_view, LocalLeaseSource};
+        use crate::lease_raft::{LeaseMap, LeaseRequest, SetChange};
+        use crate::lease_store::LeaseStore;
+        use crate::node_registry::raft_id;
+        let id = |name: &str| raft_id(&nid(name));
+        let names: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|n| (id(n), (*n).to_owned()))
+            .collect();
+        let place = |group, expect, set: &[&str]| LeaseRequest::Place {
+            names: names.clone(),
+            changes: vec![SetChange {
+                group,
+                expect,
+                set: set.iter().map(|n| id(n)).collect(),
+            }],
+        };
+        let mut state = LeaseMap::new();
+        state.apply(&LeaseRequest::Arm {
+            at: 0,
+            names: Vec::new(),
+            sets: Vec::new(),
+        });
+        state.apply(&place(7, 0, &["a", "b"]));
+        let store = LeaseStore::holding(state);
+        let source = LocalLeaseSource::new(store.clone(), id("a"));
+        let fresh = || grant_from_view(&store.lease_view(7), id("a")).ok();
+        let same = |a: &super::LeaseGrant, b: &super::LeaseGrant| match (&a.agreed, &b.agreed) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let mut last = source.grant_for(7).await.unwrap();
+        assert!(
+            same(&last, &source.grant_for(7).await.unwrap()),
+            "made twice"
+        );
+        // Another group's change does not move this one's: the same grant.
+        store.apply(&place(9, 0, &["b", "a"]));
+        assert!(same(&last, &source.grant_for(7).await.unwrap()));
+
+        let seal = LeaseRequest::Seal {
+            seals: vec![(7, 4)],
+        };
+        let moves = [
+            ("a set change", place(7, 1, &["a", "c"])),
+            ("a second set change", place(7, 3, &["a", "b"])),
+            ("a seal", seal),
+        ];
+        for (what, request) in moves {
+            let before = store.lease_view(7);
+            store.apply(&request);
+            assert_ne!(store.lease_view(7), before, "{what} changed nothing");
+            let grant = source.grant_for(7).await.unwrap();
+            assert_eq!(Some(&grant), fresh().as_ref(), "{what}");
+            assert!(
+                !same(&grant, &last),
+                "{what}: the grant from before was handed out"
+            );
+            assert!(
+                same(&grant, &source.grant_for(7).await.unwrap()),
+                "{what}: made twice"
+            );
+            last = grant;
+        }
+        // Given to another node: nothing is handed out, kept or not.
+        store.apply(&place(7, 4, &["b", "a"]));
+        assert!(matches!(
+            source.grant_for(7).await,
+            Err(mqtt_storage::repl::ReplError::NotOwner)
         ));
     }
 

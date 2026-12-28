@@ -296,11 +296,46 @@ impl LeaseStore {
         self.lock().sm.view(group)
     }
 
+    /// [`lease_view`](Self::lease_view) with the version it has
+    /// ([`LeaseMap::version`]), from ONE applied state. Where the state is armed and
+    /// `known` says the caller holds what it made of that version, the version alone:
+    /// an armed view carries the group's set and chain, and a caller that asks at
+    /// every durable operation need not have them copied each time.
+    #[must_use]
+    pub fn lease_view_unless(
+        &self,
+        group: GroupId,
+        known: impl FnOnce(&crate::lease_raft::LeaseVersion) -> bool,
+    ) -> (crate::lease_raft::LeaseVersion, Option<LeaseView>) {
+        let guard = self.lock();
+        let version = guard.sm.version(group);
+        if version.2.is_some() && known(&version) {
+            return (version, None);
+        }
+        let view = guard.sm.view(group);
+        (version, Some(view))
+    }
+
+    /// Apply `request` to the applied state, as the lease group would.
+    #[cfg(test)]
+    pub(crate) fn apply(&self, request: &crate::lease_raft::LeaseRequest) {
+        self.lock().sm.apply(request);
+    }
+
     /// The epoch `group`'s present tenure began at
     /// ([`LeaseMap::tenure_start`]): what a copy refuses writes below.
     #[must_use]
     pub fn tenure_start(&self, group: GroupId) -> crate::lease::Epoch {
         self.lock().sm.tenure_start(group)
+    }
+
+    /// `group`'s current lease with the epoch its holder's tenure began at
+    /// ([`LeaseMap::tenure_start`]), both from ONE applied state.
+    #[must_use]
+    pub fn lease_and_tenure(&self, group: GroupId) -> Option<(LeaseRecord, crate::lease::Epoch)> {
+        let guard = self.lock();
+        let lease = guard.sm.get(group)?;
+        Some((lease, guard.sm.tenure_start(group)))
     }
 
     /// Whether `node` has to keep its copy of `group` ([`LeaseMap::copy_wanted`]);

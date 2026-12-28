@@ -1703,6 +1703,135 @@ async fn a_fenced_member_that_gives_no_read_is_fenced_again() {
     assert_eq!(rig.fences("f1", epoch), 2);
 }
 
+/// A removal reaches the members of the group's earlier sets, which are no followers
+/// of its log. They hold the key until the group is carried and sealed, and the next
+/// takeover would read it back from them. A node that is in an earlier set and in the
+/// present one is sent it once.
+#[tokio::test(start_paused = true)]
+async fn a_removal_reaches_the_members_of_earlier_sets() {
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    rig.holds("f1", 1, &["a", "b"]);
+    rig.holds("f2", 1, &["a", "b"]);
+    let epoch = rig.place(&["owner", "f2"]);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    rig.log.remove(&rig.key).await.unwrap();
+    let removal = ReplOp::Remove {
+        key: rig.key.clone(),
+    };
+    let removal = format!("{epoch} {removal:?}");
+    for member in ["f1", "f2"] {
+        let sent = rig.sent(member).iter().filter(|f| **f == removal).count();
+        assert_eq!(sent, 1, "{member} was sent the removal {sent} times");
+        assert_eq!(rig.held(member), [], "{member} still holds the key");
+    }
+    // After a seal no earlier set is left, and nobody outside the set is sent it.
+    rig.log.append(&rig.key, b"c".to_vec()).await.unwrap();
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, epoch)],
+    });
+    let before = rig.sent("f1").len();
+    rig.log.remove(&rig.key).await.unwrap();
+    assert_eq!(rig.sent("f1").len(), before);
+}
+
+/// Letting go of a key's last record waits for the members of the group's earlier
+/// sets as it waits for the roster: one of them that has not confirmed could hand the
+/// record back to a later takeover. After a seal it waits for them no longer.
+#[tokio::test(start_paused = true)]
+async fn a_retirement_waits_for_the_members_of_earlier_sets() {
+    use mqtt_storage::repl::ReplicatedLog;
+    let rig = Rig::armed();
+    {
+        let roster = ["owner", "f3"].into_iter().map(nid).collect();
+        rig.placement.write().unwrap().set_durable_roster(roster, 0);
+    }
+    let epoch = rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+
+    // A member of the earlier set, which the roster does not name, does not answer.
+    rig.set_silent("f1", true);
+    let refused = rig.log.retire(&rig.key, 2).await;
+    let Err(ReplError::Backend(why)) = &refused else {
+        panic!("the retirement did not wait for the earlier member: {refused:?}");
+    };
+    assert!(why.contains("f1"), "{why}");
+    assert_eq!(
+        rig.records().await.unwrap(),
+        ["a", "b"],
+        "the key was let go"
+    );
+
+    // It answers: the retirement goes through.
+    rig.set_silent("f1", false);
+    assert!(rig.log.retire(&rig.key, 2).await.unwrap());
+    assert_eq!(rig.records().await.unwrap(), Vec::<String>::new());
+
+    // After a seal the earlier member is not waited for.
+    let last = rig.log.append(&rig.key, b"c".to_vec()).await.unwrap();
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, epoch)],
+    });
+    rig.set_silent("f1", true);
+    assert!(rig.log.retire(&rig.key, last).await.unwrap());
+}
+
+/// A transport whose deliveries to one node panic, and that hands everything else to
+/// the rig's links.
+#[derive(Clone)]
+struct PanicsFor {
+    node: NodeId,
+    links: Arc<PeerReplicaTransport>,
+}
+
+#[async_trait]
+impl ReplicaTransport for PanicsFor {
+    async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+        assert!(*replica != self.node, "the delivery to {replica:?} fails");
+        self.links.deliver(replica, epoch, op).await
+    }
+
+    async fn read_replica(
+        &self,
+        replica: &NodeId,
+        key: &str,
+    ) -> Option<crate::cluster_log::ReplicaRead> {
+        self.links.read_replica(replica, key).await
+    }
+}
+
+/// A delivery of the fence that ends without an answer counts as a no. The member is
+/// not left as one that is being asked, which nobody would ask again and every touch
+/// that needs it would wait for: the touch is refused, and the next one is too.
+#[tokio::test(start_paused = true)]
+async fn a_delivery_that_dies_counts_as_a_no() {
+    let rig = Rig::armed();
+    rig.taken_from_f1();
+    rig.set_silent("f2", true);
+    let store = GroupRoutedLog::new(
+        nid("owner"),
+        rig.placement.clone(),
+        PanicsFor {
+            node: nid("f1"),
+            links: rig.transport.clone(),
+        },
+        StateLease {
+            state: rig.state.clone(),
+            local: id("owner"),
+        },
+        rig.own.clone(),
+    )
+    .with_owner_writer(Arc::new(vec![rig.writer.clone()]))
+    .with_agreed_sets(true);
+    for _ in 0..2 {
+        let touch = tokio::time::timeout(Duration::from_mins(1), store.read(&rig.key, 0, 10));
+        let refused = touch
+            .await
+            .expect("the touch waited for an answer that cannot come");
+        assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+    }
+}
+
 /// What the log this one replaced still has under way gets its wait before the new
 /// epoch is fenced, whichever key is touched: an append to one key that is on its
 /// way when the set changes is waited for before another key's takeover fences this

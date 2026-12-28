@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 614 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 620 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -448,6 +448,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::a_takeover_recovers_the_retained_value_and_its_token`
 - `cluster_store::tests::agreed::a_copy_that_does_not_vouch_does_not_count`
 - `cluster_store::tests::agreed::a_copy_with_a_hole_is_no_vote_for_the_entry_from_before_the_arming`
+- `cluster_store::tests::agreed::a_delivery_that_dies_counts_as_a_no`
 - `cluster_store::tests::agreed::a_disarming_at_the_same_epoch_replaces_the_log`
 - `cluster_store::tests::agreed::a_fenced_member_that_gives_no_read_is_fenced_again`
 - `cluster_store::tests::agreed::a_holder_that_restarts_at_its_epoch_reads_its_own_epoch`
@@ -458,6 +459,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_member_with_no_link_is_asked_again_at_once`
 - `cluster_store::tests::agreed::a_read_that_is_not_needed_is_not_waited_for`
 - `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
+- `cluster_store::tests::agreed::a_removal_reaches_the_members_of_earlier_sets`
+- `cluster_store::tests::agreed::a_retirement_waits_for_the_members_of_earlier_sets`
 - `cluster_store::tests::agreed::a_seal_keeps_the_log`
 - `cluster_store::tests::agreed::a_seal_shortens_what_the_next_key_reads`
 - `cluster_store::tests::agreed::a_set_that_does_not_begin_with_this_node_is_refused`
@@ -522,6 +525,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::retire::the_floor_is_written_once_for_many_topics`
 - `cluster_store::tests::takeover_recommits_an_adopted_orphan_to_a_write_quorum`
 - `cluster_store::tests::takeover_recovers_a_keys_log_from_the_shared_replica_state`
+- `cluster_store::tests::the_lease_source_keeps_a_grant_until_the_lease_state_moves`
 - `cluster_store::tests::the_lease_source_refuses_an_armed_lease_it_holds`
 - `cluster_store::tests::the_ownership_gate_follows_the_committed_lease_in_both_directions`
 - `decommission::tests::a_solo_drain_completes_immediately`
@@ -551,6 +555,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::linked_members_that_do_not_answer_are_what_the_sweep_waits_for`
 - `durable_node::tests::single_node_durable_store_bootstraps_and_serves`
 - `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
+- `durable_node::tests::the_pushed_epoch_moves_with_the_holder_and_not_with_its_set`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_plane::tests::a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group`
 - `durable_plane::tests::a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent`
@@ -645,6 +650,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_raft::agreed::tests::armed_bytes_are_an_armed_state_or_an_error`
 - `lease_raft::agreed::tests::arming_keeps_every_holder_and_chains_the_lease_it_replaces`
 - `lease_raft::agreed::tests::names_come_with_the_sets_and_go_with_the_last_mention`
+- `lease_raft::agreed::tests::one_version_of_a_group_is_one_view`
 - `lease_raft::agreed::tests::the_format_constants_are_pinned`
 - `lease_raft::agreed::tests::the_largest_armed_state_fits_a_snapshot_four_times_over`
 - `lease_raft::agreed::tests::the_mint_history_is_fed_from_what_a_request_changed`

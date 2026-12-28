@@ -140,6 +140,30 @@ impl Members {
     }
 }
 
+/// A delivery of the fence that has not reported yet. If its task ends without
+/// reporting, because the delivery panicked or the task was stopped, it reports a no:
+/// a member left as "being asked" would be asked by nobody again, and waited for by
+/// every touch that needs it.
+struct Asking {
+    members: Arc<Members>,
+    node: Option<NodeId>,
+    since: Instant,
+}
+
+impl Asking {
+    fn answer(&mut self, took: bool) {
+        if let Some(node) = self.node.take() {
+            self.members.answer(node, took, self.since.elapsed());
+        }
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.answer(false);
+    }
+}
+
 impl Round {
     /// Send `fence` to every one of `targets` that has not taken it, is not being
     /// asked, and was not slow to refuse it a moment ago.
@@ -162,11 +186,15 @@ impl Round {
             if skip || !answers.out.insert(node.clone()) {
                 continue;
             }
-            let (members, transport) = (self.members.clone(), transport.clone());
-            let (node, fence) = (node.clone(), fence.clone());
+            let mut asked = Asking {
+                members: self.members.clone(),
+                node: Some(node.clone()),
+                since: now,
+            };
+            let (transport, node, fence) = (transport.clone(), node.clone(), fence.clone());
             asking.spawn(async move {
                 let took = transport.deliver(&node, epoch, &fence).await;
-                members.answer(node, took, now.elapsed());
+                asked.answer(took);
             });
         }
     }
@@ -356,8 +384,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                 return reading.witnesses(&fenced);
             }
             let mut out = tokio::task::JoinSet::new();
-            for node in unread {
-                let (transport, key) = (self.transport.clone(), key.to_string());
+            for node in &unread {
+                let (transport, key, node) =
+                    (self.transport.clone(), key.to_string(), node.clone());
                 out.spawn(async move {
                     let sent = Instant::now();
                     let read = transport.read_replica(&node, &key).await;
@@ -380,6 +409,12 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                 }
                 if let Ok(chosen) = reading.witnesses(&fenced) {
                     return Ok(chosen);
+                }
+            }
+            // A read whose task ended without an answer is one that gave none.
+            for node in unread {
+                if !reading.reads.contains_key(&node) {
+                    reading.silent.insert(node);
                 }
             }
         }

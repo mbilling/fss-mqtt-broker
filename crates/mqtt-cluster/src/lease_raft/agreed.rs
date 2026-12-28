@@ -185,6 +185,9 @@ impl AgreedLease {
     }
 }
 
+/// What a group's [`LeaseView`] changes with ([`LeaseMap::version`]).
+pub type LeaseVersion = (Option<LeaseRecord>, ReplicationRecord, Option<Epoch>, usize);
+
 /// One group as the lease state has it, all of it from one state: the lease, the
 /// replication record, whether the state is armed, and when it is, the group's set,
 /// tenure and chain. A reader that asked for these one by one could have an arming or
@@ -389,6 +392,25 @@ impl LeaseMap {
         self.agreed
             .iter()
             .flat_map(|agreed| agreed.names.iter().map(|(id, name)| (*id, name.as_str())))
+    }
+
+    /// What [`view`](Self::view) of `group` changes with, and nothing is cloned for
+    /// it: the group's lease, the replication record, whether and since when the state
+    /// is armed, and how many entries the group's chain holds.
+    ///
+    /// Two states with one version give one view. A set changes only with its epoch,
+    /// and so does what a chain gains; a seal only takes entries off a chain, oldest
+    /// first; every node a set or a chain mentions has its name for as long as it is
+    /// mentioned, and a name never changes; and an arming and a disarming move the
+    /// armed epoch.
+    #[must_use]
+    pub fn version(&self, group: GroupId) -> LeaseVersion {
+        (
+            self.get(group),
+            self.replication(),
+            self.armed_at(),
+            self.chain_len(group),
+        )
     }
 
     /// How many entries `group`'s chain holds.
@@ -1983,6 +2005,42 @@ mod tests {
                 at: late(rng, map.high_epoch(), 3),
             },
         }
+    }
+
+    /// Over the same seeded requests: whatever was applied in between, two states
+    /// that give a group one version give it one view. The store keeps what it made
+    /// of a view for as long as the version stands.
+    #[test]
+    fn one_version_of_a_group_is_one_view() {
+        let (mut views, mut armed_views) = (0, 0);
+        for seed in 1..=400u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut map = if seed % 2 == 0 {
+                table()
+            } else {
+                LeaseMap::new()
+            };
+            let mut seen: Vec<(GroupId, super::LeaseVersion, super::LeaseView)> = Vec::new();
+            for _ in 0..60 {
+                let req = any_request(&mut rng, &map);
+                map.apply(&req);
+                for group in [3, 4, 9, 200] {
+                    let (version, view) = (map.version(group), map.view(group));
+                    let known = (seen.iter()).find(|(g, at, _)| *g == group && *at == version);
+                    if let Some((_, _, before)) = known {
+                        assert_eq!(*before, view, "seed {seed}: {req}, group {group}");
+                    } else {
+                        views += 1;
+                        armed_views += usize::from(view.agreed.is_some());
+                        seen.push((group, version, view));
+                    }
+                }
+            }
+        }
+        assert!(
+            views > 2_000 && armed_views > 500,
+            "{views} views, {armed_views} armed"
+        );
     }
 
     /// Over seeded requests of every kind, on armed and unarmed states: a request is

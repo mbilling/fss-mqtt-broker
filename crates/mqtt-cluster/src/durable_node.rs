@@ -1466,8 +1466,12 @@ fn push_committed_lease_owners(
     let mut owners: BTreeMap<GroupId, NodeId> = BTreeMap::new();
     let mut epochs: BTreeMap<GroupId, u64> = BTreeMap::new();
     for group in 0..NUM_GROUPS {
-        if let Some(rec) = lease_store.current_lease(group) {
-            epochs.insert(group, rec.epoch);
+        // The number a session's group is known by is the epoch its holder's tenure
+        // began at. Without agreed sets that is the lease's epoch. With them a change
+        // of the holder's set mints an epoch and keeps the holder, and the number has
+        // to stay: it says the group was given out again (issue #1058).
+        if let Some((rec, tenure)) = lease_store.lease_and_tenure(group) {
+            epochs.insert(group, tenure);
             if let Some(nid) = id_map.get(&rec.holder) {
                 owners.insert(group, nid.clone());
             }
@@ -1485,6 +1489,76 @@ mod tests {
     use super::{
         admit_desired, build_durable_node, build_durable_node_with, stamp_decision, StampDecision,
     };
+
+    /// What the hub knows a session's group by moves when the group is given to
+    /// another holder, and stays when the same holder's set changes or the lease
+    /// state is armed, although each of those mints an epoch. Without agreed sets it
+    /// is the lease's epoch, as it was.
+    #[test]
+    fn the_pushed_epoch_moves_with_the_holder_and_not_with_its_set() {
+        use crate::lease_raft::{LeaseMap, LeaseRequest, SetChange};
+        use crate::lease_store::LeaseStore;
+        use crate::node_registry::raft_id;
+        use std::collections::BTreeMap;
+        let node = |name: &str| NodeId(name.into());
+        let id = |name: &str| raft_id(&node(name));
+        let mut p = Placement::new(node("a"), DEFAULT_REPLICAS);
+        for other in ["b", "c"] {
+            p.observe(&node(other), crate::swim::MemberState::Alive, "x:1", None);
+        }
+        let placement = Arc::new(RwLock::new(p));
+        let client = "client-0";
+        let group = crate::placement::group_of(client);
+        let mut id_map = BTreeMap::new();
+        let mut pushed = |state: &LeaseMap| {
+            let store = LeaseStore::holding(state.clone());
+            super::push_committed_lease_owners(&placement, &store, &mut id_map);
+            let placement = placement.read().unwrap();
+            (
+                placement.session_lease_epoch(client),
+                placement.group_owner(group),
+            )
+        };
+        let names: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|n| (id(n), (*n).to_owned()))
+            .collect();
+        let place = |expect, set: [&str; 2]| LeaseRequest::Place {
+            names: names.clone(),
+            changes: vec![SetChange {
+                group,
+                expect,
+                set: set.iter().map(|n| id(n)).collect(),
+            }],
+        };
+        let mut state = LeaseMap::new();
+        let assign = LeaseRequest::Assign {
+            group,
+            node: id("a"),
+        };
+        state.apply(&assign);
+        assert_eq!(pushed(&state), (Some(1), node("a")));
+        // Not armed, the group given out again is another epoch, also to the same node.
+        state.apply(&assign);
+        assert_eq!(pushed(&state), (Some(2), node("a")));
+
+        // An arming mints an epoch for the group, and so does a set change that keeps
+        // the holder. The number stays.
+        state.apply(&LeaseRequest::Arm {
+            at: 2,
+            names: names.clone(),
+            sets: vec![(group, vec![id("a"), id("b")])],
+        });
+        assert_eq!(state.get(group).map(|lease| lease.epoch), Some(3));
+        assert_eq!(pushed(&state), (Some(2), node("a")));
+        state.apply(&place(3, ["a", "c"]));
+        assert_eq!(state.get(group).map(|lease| lease.epoch), Some(4));
+        assert_eq!(pushed(&state), (Some(2), node("a")));
+
+        // Another holder: the number moves to the epoch its tenure begins at.
+        state.apply(&place(4, ["b", "c"]));
+        assert_eq!(pushed(&state), (Some(5), node("b")));
+    }
     use crate::lease_raft::RaftNodeId;
     use crate::placement::{Placement, DEFAULT_REPLICAS};
     use crate::NodeId;
