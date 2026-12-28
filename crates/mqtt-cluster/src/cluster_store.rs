@@ -198,7 +198,7 @@ struct GroupEntry<T: ReplicaTransport> {
     /// is still another one, counted and recovered by the other rules.
     armed: bool,
     /// The fence round of this log, when it is over an agreed set (ADR 0094 D4).
-    round: tokio::sync::Mutex<takeover::Round>,
+    round: takeover::Round,
     /// The logs this one replaced that still had appends under way. Before a key is
     /// recovered here, each of them settles it ([`ClusterLog::settle`]); one with
     /// nothing under way any more is let go of.
@@ -331,9 +331,11 @@ enum RecoveryRefusal {
     /// The agreed set the lease grants is not one this node can lead a log over.
     SetUnusable,
     /// This node's own copy did not take the fence at the group's epoch (ADR 0094 D4):
-    /// it has taken a later one, it could not store it, or it has not been given its
-    /// fences from the lease state yet (D5) and so cannot say what it took before.
+    /// it has taken a later one, or it could not store it.
     OwnCopyRefused,
+    /// This node's own copy has not been given its fences from the lease state yet
+    /// (ADR 0094 D5), and so cannot say what an earlier life of the node took.
+    OwnCopyUnfilled,
     /// This node held the group at this epoch before, in an earlier life, and what it
     /// acknowledged then cannot be read: its own copy does not vouch, and not every
     /// other member of the set answered.
@@ -356,6 +358,7 @@ impl RecoveryRefusal {
             Self::AgreedSetsOff => "agreed-sets-off",
             Self::SetUnusable => "agreed-set-unusable",
             Self::OwnCopyRefused => "own-copy-refused-fence",
+            Self::OwnCopyUnfilled => "own-copy-not-filled",
             Self::OwnEpochUnread => "own-epoch-unread",
             Self::ChainUnread => "chain-unread",
         }
@@ -760,7 +763,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         // adopt a single-replica orphan, and building on it un-replicated lets
         // the next takeover gap out the acked tail above it. A NoQuorum here
         // leaves the recovery marker unset, so the next touch retries. The
-        // floor keeps the offset space above every read replica's durable
+        // floor keeps the offset space above every merged copy's durable
         // truncation watermark (the exhibit's second face: an empty merge
         // must not restart a truncated queue's offsets at 1).
         //
@@ -951,7 +954,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             replica_set: replica_set.to_vec(),
             joint_prefix,
             armed,
-            round: tokio::sync::Mutex::default(),
+            round: takeover::Round::default(),
             replaced: Mutex::new(replaced),
         });
         cache.insert(group, entry.clone());

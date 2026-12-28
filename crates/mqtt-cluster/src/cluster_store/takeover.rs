@@ -37,6 +37,15 @@
 //! raises the copy's fence for the group, changes no data, and is answered after the
 //! copy has it on disk, behind every write queued before it.
 //!
+//! How it waits. No lock is held while a member's answer is out: the answers are
+//! kept with the group's log, and every touch of the group waits on the same ones.
+//! A wait ends as soon as its outcome is decided, either way: when the members that
+//! answered can be read from, and when those still out could no longer make up what
+//! is missing. A member whose link is up and that does not answer costs one touch one
+//! wait: it is not asked again for a moment ([`FENCE_RETRY`]), and the touches in
+//! between are refused at once. One with no link says so at once, and is asked again
+//! by the next touch.
+//!
 //! [`ClusterLog::quiesce`]: crate::cluster_log::ClusterLog::quiesce
 //! [`ClusterLog::with_holder_copy`]: crate::cluster_log::ClusterLog::with_holder_copy
 
@@ -54,10 +63,30 @@ use crate::NodeId;
 use mqtt_storage::repl::ReplError;
 use mqtt_storage::Offset;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// A member that took this long to say no to the fence, or to fail a read, has a link
+/// that is up and does not answer: the transport gave it up.
+const FENCE_SLOW: Duration = Duration::from_secs(1);
+/// Such a member is not asked again for this long.
+pub(super) const FENCE_RETRY: Duration = Duration::from_secs(1);
 
 /// What a group's log remembers of its fence round, for every key it takes over.
 #[derive(Default)]
 pub(super) struct Round {
+    /// The steps taken once. The lock is held across the replaced logs' wait and the
+    /// own copy's fence, and across no member's answer.
+    begun: tokio::sync::Mutex<Begun>,
+    /// What the members answered: shared with the deliveries.
+    members: Arc<Members>,
+    /// The deliveries. They go on when a touch stops waiting, and end with the log.
+    asking: Mutex<tokio::task::JoinSet<()>>,
+}
+
+#[derive(Default)]
+struct Begun {
     /// The logs this one replaced have had their wait.
     quiesced: bool,
     /// This node's own copy's fence for the group as it was before this log fenced
@@ -67,34 +96,93 @@ pub(super) struct Round {
     own_before: Option<Epoch>,
     /// This node's own copy has taken the fence at this log's epoch.
     own_fenced: bool,
+}
+
+#[derive(Default)]
+struct Members {
+    answers: Mutex<Answers>,
+    /// Woken at every answer.
+    answered: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct Answers {
     /// The members that answered the fence with yes.
     fenced: BTreeSet<NodeId>,
-    /// The members whose answer is still out.
-    asked: BTreeSet<NodeId>,
-    /// Their deliveries. They go on when a touch stops waiting for them, and the
-    /// next touch takes their answers.
-    asking: tokio::task::JoinSet<(NodeId, bool)>,
+    /// The members whose answer is out.
+    out: BTreeSet<NodeId>,
+    /// The members that were slow to say no ([`FENCE_SLOW`]), and when they did.
+    slow: BTreeMap<NodeId, Instant>,
+}
+
+impl Members {
+    /// A member's answer to the fence, which took `after`.
+    fn answer(&self, node: NodeId, took: bool, after: Duration) {
+        let mut answers = lock_or_recover(&self.answers);
+        answers.out.remove(&node);
+        if took {
+            answers.fenced.insert(node);
+        } else if after >= FENCE_SLOW {
+            answers.slow.insert(node, Instant::now());
+        }
+        drop(answers);
+        self.answered.notify_waiters();
+    }
+
+    /// A fenced member gave no read, after `after`. It is fenced again before it is
+    /// read again: whatever stopped the read may have been the member starting anew.
+    fn gave_no_read(&self, node: &NodeId, after: Duration) {
+        let mut answers = lock_or_recover(&self.answers);
+        answers.fenced.remove(node);
+        if after >= FENCE_SLOW {
+            answers.slow.insert(node.clone(), Instant::now());
+        }
+    }
 }
 
 impl Round {
-    /// Take the answers that are in.
-    fn collect(&mut self) {
-        while let Some(done) = self.asking.try_join_next() {
-            self.note(done);
+    /// Send `fence` to every one of `targets` that has not taken it, is not being
+    /// asked, and was not slow to refuse it a moment ago.
+    fn ask<T: ReplicaTransport + Clone + 'static>(
+        &self,
+        transport: &T,
+        epoch: Epoch,
+        fence: &ReplOp,
+        targets: &BTreeSet<NodeId>,
+    ) {
+        let mut asking = lock_or_recover(&self.asking);
+        while asking.try_join_next().is_some() {}
+        let mut answers = lock_or_recover(&self.members.answers);
+        let now = Instant::now();
+        answers
+            .slow
+            .retain(|_, since| now.duration_since(*since) < FENCE_RETRY);
+        for node in targets {
+            let skip = answers.fenced.contains(node) || answers.slow.contains_key(node);
+            if skip || !answers.out.insert(node.clone()) {
+                continue;
+            }
+            let (members, transport) = (self.members.clone(), transport.clone());
+            let (node, fence) = (node.clone(), fence.clone());
+            asking.spawn(async move {
+                let took = transport.deliver(&node, epoch, &fence).await;
+                members.answer(node, took, now.elapsed());
+            });
         }
     }
 
-    fn note(&mut self, done: Result<(NodeId, bool), tokio::task::JoinError>) {
-        if let Ok((node, took)) = done {
-            self.asked.remove(&node);
-            if took {
-                self.fenced.insert(node);
+    /// Wait until `done` says so of the members' answers. It is asked now and after
+    /// every answer.
+    async fn until<R>(&self, mut done: impl FnMut(&Answers) -> Option<R>) -> R {
+        loop {
+            let answered = self.members.answered.notified();
+            tokio::pin!(answered);
+            answered.as_mut().enable();
+            let found = done(&lock_or_recover(&self.members.answers));
+            if let Some(found) = found {
+                return found;
             }
-        }
-        // A delivery that did not come back as an answer leaves nobody waited for
-        // once none is out.
-        if self.asking.is_empty() {
-            self.asked.clear();
+            answered.await;
         }
     }
 }
@@ -102,6 +190,81 @@ impl Round {
 /// What a recovery hands back: the entries, the truncation mark, and the highest tag
 /// any read held.
 pub(super) type Recovered = (Vec<EpochEntry>, Offset, Option<(Epoch, u64)>);
+
+/// An entry that has no witness: its epoch, its kind, and its members that do not
+/// count.
+type Unread = (Epoch, Kind, String);
+
+/// What one touch knows while it reads the entries of its chain.
+struct Reading<'a> {
+    local: &'a NodeId,
+    /// The present set, which says whom to prefer among the members that count.
+    present: &'a [NodeId],
+    required: &'a [ReadEntry],
+    /// Whether this node's own copy carries a caught-up stamp for the group.
+    stamped: bool,
+    /// Whether this node's own copy of the key is gap-free.
+    own_whole: bool,
+    /// The copies read, this node's own among them.
+    reads: BTreeMap<NodeId, ReplicaRead>,
+    /// The fenced members that gave no read in this touch. It reads a member once,
+    /// also when another key's touch has the member fenced again meanwhile.
+    silent: BTreeSet<NodeId>,
+}
+
+impl Reading<'_> {
+    /// This node's own copy vouches when it is stamped caught up for the group. For
+    /// the entry from before the arming its copy is one vote among the others, so it
+    /// has to be gap-free too, as today's rule asks.
+    fn own_counts(&self, entry: &ReadEntry) -> bool {
+        self.stamped && (entry.kind != Kind::Legacy || self.own_whole)
+    }
+
+    /// Whether `node` counts for `entry`: it took the fence, was read after it, and
+    /// vouches for its copy.
+    fn counts(&self, entry: &ReadEntry, fenced: &BTreeSet<NodeId>, node: &NodeId) -> bool {
+        if node == self.local {
+            return self.own_counts(entry);
+        }
+        fenced.contains(node) && self.reads.get(node).is_some_and(|read| read.complete)
+    }
+
+    /// Whether every entry could be read if each member that has not been read yet
+    /// vouched: one that took the fence, or one whose answer is `pending`.
+    fn readable_with(&self, fenced: &BTreeSet<NodeId>, pending: &BTreeSet<NodeId>) -> bool {
+        let may_count = |entry: &ReadEntry, node: &NodeId| {
+            if node == self.local || self.reads.contains_key(node) {
+                self.counts(entry, fenced, node)
+            } else {
+                !self.silent.contains(node) && (fenced.contains(node) || pending.contains(node))
+            }
+        };
+        (self.required.iter()).all(|entry| agreed::readable(entry, |node| may_count(entry, node)))
+    }
+
+    /// A witness for every entry, or the first entry that has none.
+    fn witnesses(&self, fenced: &BTreeSet<NodeId>) -> Result<Vec<Vec<NodeId>>, Unread> {
+        let chosen = |entry: &ReadEntry| {
+            let counts = |node: &NodeId| self.counts(entry, fenced, node);
+            agreed::chosen(entry, self.local, self.present, counts).ok_or_else(|| {
+                let missing: Vec<&str> = (entry.set.iter().flatten())
+                    .filter(|node| !counts(node))
+                    .map(|node| node.0.as_str())
+                    .collect();
+                (entry.epoch, entry.kind, missing.join(", "))
+            })
+        };
+        self.required.iter().map(chosen).collect()
+    }
+
+    /// The members of `targets` that took the fence and have not been read.
+    fn unread(&self, fenced: &BTreeSet<NodeId>, targets: &BTreeSet<NodeId>) -> Vec<NodeId> {
+        (fenced.intersection(targets))
+            .filter(|node| !self.reads.contains_key(*node) && !self.silent.contains(*node))
+            .cloned()
+            .collect()
+    }
+}
 
 impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T> {
     /// Steps 1 and 2: the replaced logs' wait, and the fence on this node's own copy.
@@ -112,15 +275,15 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         group: GroupId,
         entry: &GroupEntry<T>,
     ) -> Result<Epoch, ReplError> {
-        let mut round = entry.round.lock().await;
-        if !round.quiesced {
+        let mut begun = entry.round.begun.lock().await;
+        if !begun.quiesced {
             let replaced = lock_or_recover(&entry.replaced).clone();
             for old in &replaced {
                 old.quiesce(REPLACED_LOG_SETTLES).await;
             }
-            round.quiesced = true;
+            begun.quiesced = true;
         }
-        let own_before = if let Some(found) = round.own_before {
+        let own_before = if let Some(found) = begun.own_before {
             found
         } else {
             // Only a copy that has its fences from the lease state says what an
@@ -135,14 +298,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             let Some(found) = found else {
                 return Err(self.refuse(
                     key,
-                    RecoveryRefusal::OwnCopyRefused,
+                    RecoveryRefusal::OwnCopyUnfilled,
                     "this node's own copy has not been given its fences from the lease state yet",
                 ));
             };
-            round.own_before = Some(found);
+            begun.own_before = Some(found);
             found
         };
-        if !round.own_fenced {
+        if !begun.own_fenced {
             if !entry.log.fence_own_copy(floor_key(group)).await {
                 return Err(self.refuse(
                     key,
@@ -150,75 +313,76 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                     "this node's own copy did not take the fence at the group's epoch",
                 ));
             }
-            round.own_fenced = true;
+            begun.own_fenced = true;
         }
         Ok(own_before)
     }
 
-    /// Step 4: send the fence to every one of `targets` that has not taken it and is
-    /// not being asked, and wait until the members that took it are `enough` or every
-    /// answer is in. The members that have taken it, and whether answers are still out.
-    async fn fence_members(
+    /// Steps 4 and 5: fence the members of the entries, read each after its answer,
+    /// and stop as soon as every entry has a witness, or cannot get one from the
+    /// answers that are still out. The witnesses, or the entry that has none.
+    async fn read_members(
         &self,
+        key: &str,
         group: GroupId,
         entry: &GroupEntry<T>,
-        targets: &BTreeSet<NodeId>,
-        enough: impl Fn(&BTreeSet<NodeId>) -> bool,
-    ) -> (BTreeSet<NodeId>, bool) {
-        let mut round = entry.round.lock().await;
-        round.collect();
-        let epoch = entry.log.epoch();
+        reading: &mut Reading<'_>,
+    ) -> Result<Vec<Vec<NodeId>>, Unread> {
+        let targets: BTreeSet<NodeId> = (reading.required.iter())
+            .flat_map(|entry| entry.set.iter().flatten())
+            .filter(|node| *node != reading.local)
+            .cloned()
+            .collect();
         let fence = ReplOp::Truncate {
             key: floor_key(group).to_string(),
             up_to: 0,
         };
-        for node in targets {
-            if round.fenced.contains(node) || !round.asked.insert(node.clone()) {
-                continue;
+        let round = &entry.round;
+        round.ask(&self.transport, entry.log.epoch(), &fence, &targets);
+        let nobody = BTreeSet::new();
+        loop {
+            // Until the members that took the fence could be read from, or those
+            // still out could not make up what is missing.
+            let (fenced, hope) = round
+                .until(|answers| {
+                    let pending = answers.out.intersection(&targets).cloned().collect();
+                    let now = reading.readable_with(&answers.fenced, &nobody);
+                    let ever = now || reading.readable_with(&answers.fenced, &pending);
+                    (now || !ever).then(|| (answers.fenced.clone(), now))
+                })
+                .await;
+            let unread = reading.unread(&fenced, &targets);
+            if !hope || unread.is_empty() {
+                return reading.witnesses(&fenced);
             }
-            let (transport, node, fence) = (self.transport.clone(), node.clone(), fence.clone());
-            round.asking.spawn(async move {
-                let took = transport.deliver(&node, epoch, &fence).await;
-                (node, took)
-            });
-        }
-        while !enough(&round.fenced) {
-            let Some(done) = round.asking.join_next().await else {
-                break;
-            };
-            round.note(done);
-        }
-        (round.fenced.clone(), !round.asking.is_empty())
-    }
-
-    /// Wait for every answer to the fence that is still out, and ask nobody anew: a
-    /// member that has just said no, or said nothing, is asked again by the next
-    /// touch, not by this one. The members that have taken the fence.
-    async fn fences_still_out(&self, entry: &GroupEntry<T>) -> BTreeSet<NodeId> {
-        let mut round = entry.round.lock().await;
-        while let Some(done) = round.asking.join_next().await {
-            round.note(done);
-        }
-        round.fenced.clone()
-    }
-
-    /// Read `key` from each of `nodes` at once; the reads that came back.
-    async fn read_members(&self, key: &str, nodes: &[NodeId]) -> BTreeMap<NodeId, ReplicaRead> {
-        let mut reading = tokio::task::JoinSet::new();
-        for node in nodes {
-            let (transport, node, key) = (self.transport.clone(), node.clone(), key.to_string());
-            reading.spawn(async move {
-                let read = transport.read_replica(&node, &key).await;
-                (node, read)
-            });
-        }
-        let mut reads = BTreeMap::new();
-        while let Some(done) = reading.join_next().await {
-            if let Ok((node, Some(read))) = done {
-                reads.insert(node, read);
+            let mut out = tokio::task::JoinSet::new();
+            for node in unread {
+                let (transport, key) = (self.transport.clone(), key.to_string());
+                out.spawn(async move {
+                    let sent = Instant::now();
+                    let read = transport.read_replica(&node, &key).await;
+                    (node, read, sent.elapsed())
+                });
+            }
+            // The reads still out when every entry has its witness are dropped. No
+            // tag of this epoch is missed by that: the holder's own copy is read,
+            // and it took every write of this epoch before any other copy did.
+            while let Some(done) = out.join_next().await {
+                match done {
+                    Ok((node, Some(read), _)) => {
+                        reading.reads.insert(node, read);
+                    }
+                    Ok((node, None, after)) => {
+                        round.members.gave_no_read(&node, after);
+                        reading.silent.insert(node);
+                    }
+                    Err(_) => {}
+                }
+                if let Ok(chosen) = reading.witnesses(&fenced) {
+                    return Ok(chosen);
+                }
             }
         }
-        reads
     }
 
     /// Recover `key` at the group's present epoch from the sets the lease state names
@@ -246,87 +410,22 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         // This node's own copy. It was fenced in `begin_round`, so it is read after
         // its fence like any other.
         let (own, stamped) = self.read_own_copy(key, group);
-        let own_gap_free = own.complete;
-        let mut reads = BTreeMap::from([(self.local.clone(), own)]);
-
-        // Whether `node` counts for `entry`, given who took the fence and what was
-        // read: it took the fence, was read after it, and vouches for its copy.
-        let local = &self.local;
-        // This node's own copy vouches when it is stamped caught up for the group. For
-        // the entry from before the arming its copy is one vote among the others, so
-        // it has to be gap-free too, as today's rule asks.
-        let own_counts =
-            |entry: &ReadEntry| stamped && (entry.kind != Kind::Legacy || own_gap_free);
-        let counts = |entry: &ReadEntry,
-                      fenced: &BTreeSet<NodeId>,
-                      reads: &BTreeMap<NodeId, ReplicaRead>,
-                      node: &NodeId| {
-            if node == local {
-                own_counts(entry)
-            } else {
-                fenced.contains(node) && reads.get(node).is_some_and(|read| read.complete)
-            }
+        let mut reading = Reading {
+            local: &self.local,
+            present: &agreed.set,
+            required: &required,
+            stamped,
+            own_whole: own.complete,
+            reads: BTreeMap::from([(self.local.clone(), own)]),
+            silent: BTreeSet::new(),
         };
-        let witnesses = |fenced: &BTreeSet<NodeId>, reads: &BTreeMap<NodeId, ReplicaRead>| {
-            let chosen = |entry: &ReadEntry| {
-                let counts = |node: &NodeId| counts(entry, fenced, reads, node);
-                agreed::chosen(entry, local, &agreed.set, counts).ok_or_else(|| {
-                    // The members of the entry that do not count, for the refusal.
-                    let missing: Vec<&str> = (entry.set.iter().flatten())
-                        .filter(|node| !counts(node))
-                        .map(|node| node.0.as_str())
-                        .collect();
-                    (entry.epoch, entry.kind, missing.join(", "))
-                })
-            };
-            required.iter().map(chosen).collect::<Result<Vec<_>, _>>()
-        };
-
-        let nobody = BTreeSet::new();
-        let mut chosen = witnesses(&nobody, &reads);
+        // With this node's own copy a witness of every entry, no member is asked.
+        let mut chosen = reading.witnesses(&BTreeSet::new());
         if chosen.is_err() {
-            let targets: BTreeSet<NodeId> = required
-                .iter()
-                .flat_map(|entry| entry.set.iter().flatten())
-                .filter(|node| *node != local)
-                .cloned()
-                .collect();
-            // Enough fences are in when every entry could be read if the members that
-            // took one all vouched.
-            let could_read = |fenced: &BTreeSet<NodeId>| {
-                required.iter().all(|entry| {
-                    agreed::readable(entry, |node| {
-                        if node == local {
-                            own_counts(entry)
-                        } else {
-                            fenced.contains(node)
-                        }
-                    })
-                })
-            };
-            let (mut fenced, mut out) = self
-                .fence_members(group, entry, &targets, &could_read)
-                .await;
-            loop {
-                let unread: Vec<NodeId> = fenced
-                    .iter()
-                    .filter(|node| !reads.contains_key(*node))
-                    .cloned()
-                    .collect();
-                let more = self.read_members(key, &unread).await;
-                reads.extend(more);
-                chosen = witnesses(&fenced, &reads);
-                // The members that answered first did not all vouch, and others have
-                // not answered yet: their answers may still make a witness.
-                if chosen.is_ok() || !out {
-                    break;
-                }
-                fenced = self.fences_still_out(entry).await;
-                out = false;
-            }
+            chosen = self.read_members(key, group, entry, &mut reading).await;
         }
-        let chosen = match chosen {
-            Ok(chosen) => chosen,
+        match chosen {
+            Ok(chosen) => Ok(merge_witnesses(reading.reads, &chosen)),
             Err((epoch, kind, missing)) => {
                 let (why, what) = match kind {
                     Kind::Own => (
@@ -342,11 +441,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                     "epoch {epoch}, {what}, has not been read from enough of its set; \
                      members that do not count: {missing}"
                 );
-                return Err(self.refuse(key, why, &detail));
+                Err(self.refuse(key, why, &detail))
             }
-        };
-
-        Ok(merge_witnesses(reads, &chosen))
+        }
     }
 
     /// This node's own copy of `key` as a read, and whether the copy carries a
@@ -366,6 +463,13 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
 /// Step 6: the merge over the witnesses' copies alone, with the highest truncation
 /// mark among them; and the highest tag over everything that was read, so that this
 /// epoch's tags go on above every one a copy holds.
+///
+/// A mark on a copy that is no witness is left out with the copy. A truncation that
+/// was counted is on a witness of its epoch, as every counted write is. One that was
+/// not counted, the kind an acknowledgement sends along without waiting, can be on
+/// that copy alone: what it had let go is then served again, as it can be today when
+/// the copies a recovery reads did not get it. A mark is not taken from a copy that
+/// vouches for nothing, because it can be from an earlier life of the key.
 fn merge_witnesses(reads: BTreeMap<NodeId, ReplicaRead>, chosen: &[Vec<NodeId>]) -> Recovered {
     let read: Vec<ReplicaRead> = reads.values().cloned().collect();
     let reads_high = highest_tag(&read);

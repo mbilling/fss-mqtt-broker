@@ -207,6 +207,11 @@ mod tests {
         assert!(reads(&of(5), &[1, 2, 3]) && !reads(&of(5), &[1, 2]));
         assert!(reads(&of(7), &[1, 2, 3, 4]) && !reads(&of(7), &[1, 2, 3]));
         assert!(reads(&of(7), &[0]));
+        // An even set acknowledges with the holder and half of the others or more,
+        // so it is read from two of three others, and three of five.
+        assert!(reads(&of(4), &[1, 2]) && !reads(&of(4), &[1]));
+        assert!(reads(&of(6), &[1, 2, 3]) && !reads(&of(6), &[1, 2]));
+        assert!(reads(&of(4), &[0]) && reads(&of(6), &[0]));
     }
 
     /// The holder's own epoch: its own copy, or every other member.

@@ -3133,7 +3133,8 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             tracing::warn!(
                 key,
                 epoch = self.lease.epoch,
-                "the holder's own copy did not take a takeover's re-commit; refusing to                  serve the recovered log"
+                "the holder's own copy did not take a takeover's re-commit; refusing to serve \
+                 the recovered log"
             );
             return Err(ReplError::NoQuorum);
         }

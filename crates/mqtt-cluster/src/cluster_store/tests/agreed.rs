@@ -95,6 +95,8 @@ struct Setup {
     /// Whether the owner's own copy has its fences from the lease state (ADR 0094
     /// D5): a node's store has, once it is open.
     filled: bool,
+    /// After how long a link gives up a member that takes a frame and does not answer.
+    gives_up: Duration,
 }
 
 /// A lease state that is armed and holds no lease yet.
@@ -116,6 +118,8 @@ impl Setup {
             floor: 1,
             stamped: true,
             filled: true,
+            // Short: such a member is given up soon, and asked again by the next touch.
+            gives_up: Duration::from_millis(200),
         }
     }
 }
@@ -204,10 +208,7 @@ impl Rig {
         }
         let (group, client) = owned_group_and_client(&p);
         let key = format!("q/{}", client.0);
-        // Short: a member that takes a frame and never answers is given up soon.
-        let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_millis(
-            200,
-        )));
+        let transport = Arc::new(PeerReplicaTransport::with_timeout(setup.gives_up));
         let mut followers = BTreeMap::new();
         for name in FOLLOWERS {
             let copy = Arc::new(Mutex::new(ReplicaState::new()));
@@ -384,6 +385,27 @@ impl Rig {
     fn set_hollow(&self, follower: &str) {
         let ways = &self.followers[follower].ways;
         ways.hollow.store(true, Ordering::SeqCst);
+    }
+
+    /// The link to `follower` is gone: a frame for it is refused at once.
+    fn unlink(&self, follower: &str) {
+        self.transport.fail_node(&nid(follower));
+    }
+
+    /// The link to `follower` is back, to the copy it had.
+    fn relink(&self, follower: &'static str) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.transport.register(nid(follower), tx);
+        let known = &self.followers[follower];
+        let parts = (known.copy.clone(), known.frames.clone(), known.ways.clone());
+        let gate = known.hold.subscribe();
+        tokio::spawn(follow(self.transport.clone(), parts, gate, rx));
+    }
+
+    /// How many times `follower` was sent the fence at `epoch`.
+    fn fences(&self, follower: &str, epoch: Epoch) -> usize {
+        let fence = self.fence_frame(epoch);
+        self.sent(follower).iter().filter(|f| **f == fence).count()
     }
 
     fn set_mute(&self, follower: &str, mute: bool) {
@@ -1282,7 +1304,7 @@ async fn a_store_that_lost_its_rows_reads_its_own_epoch_once_it_has_its_fences()
     assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
     assert_eq!(
         refusals(&rig.log),
-        vec![(rig.group, RecoveryRefusal::OwnCopyRefused)]
+        vec![(rig.group, RecoveryRefusal::OwnCopyUnfilled)]
     );
     for follower in FOLLOWERS {
         assert_eq!(
@@ -1507,6 +1529,178 @@ async fn a_write_of_the_replaced_log_after_the_new_fence_reaches_nobody() {
         before,
         "an old member was sent it"
     );
+}
+
+/// The link of a real node gives a member up after seconds, not at once.
+fn slow_links() -> Setup {
+    Setup {
+        gives_up: Duration::from_secs(5),
+        ..Setup::armed()
+    }
+}
+
+/// Many keys of one group touched at once wait for a member that does not answer
+/// together, once, and not one after the other. And for a moment after it was given up
+/// the member is not asked again: the touches in between are refused at once.
+#[tokio::test(start_paused = true)]
+async fn the_keys_of_a_group_wait_for_a_silent_member_once() {
+    let rig = Arc::new(Rig::start(slow_links()));
+    let epoch = rig.taken_from_f1();
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    let keys: Vec<String> = (0..100_000)
+        .map(|i| format!("q/many-{i}"))
+        .filter(|key| super::super::group_of_key(key) == rig.group)
+        .take(10)
+        .collect();
+    let started = tokio::time::Instant::now();
+    let mut touches = tokio::task::JoinSet::new();
+    for key in keys {
+        let rig = rig.clone();
+        touches.spawn(async move { rig.log.read(&key, 0, 10).await });
+    }
+    while let Some(touch) = touches.join_next().await {
+        assert!(matches!(touch.unwrap(), Err(ReplError::NoQuorum)));
+    }
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_secs(6),
+        "ten keys waited {waited:?} between them"
+    );
+    assert_eq!((rig.fences("f1", epoch), rig.fences("f2", epoch)), (1, 1));
+
+    // Straight after: refused at once, and nobody is asked.
+    let started = tokio::time::Instant::now();
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!((rig.fences("f1", epoch), rig.fences("f2", epoch)), (1, 1));
+
+    // A moment later the members are asked again, and answer.
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
+    rig.set_silent("f1", false);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    assert_eq!(rig.fences("f1", epoch), 2);
+}
+
+/// A member with no link says so at once, and is asked again by the very next touch:
+/// when the link is back nothing has to pass first.
+#[tokio::test(start_paused = true)]
+async fn a_member_with_no_link_is_asked_again_at_once() {
+    let rig = Rig::start(slow_links());
+    rig.taken_from_f1();
+    rig.unlink("f1");
+    rig.unlink("f2");
+    let started = tokio::time::Instant::now();
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    rig.relink("f1");
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// A touch that cannot be served is refused when that is certain, and does not wait
+/// for an answer that cannot change it. Here one earlier epoch's members have no
+/// link, and the holder of another does not answer.
+#[tokio::test(start_paused = true)]
+async fn a_touch_that_cannot_be_served_does_not_wait_for_what_cannot_help() {
+    let rig = Rig::start(slow_links());
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    assert_eq!(rig.place(&["f3", "f2"]), 2);
+    let epoch = rig.place(&["owner", "f3"]);
+    rig.unlink("f1");
+    rig.unlink("f2");
+    rig.set_silent("f3", true);
+    let started = tokio::time::Instant::now();
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "it waited for the silent holder"
+    );
+    assert_eq!(rig.fences("f3", epoch), 1);
+}
+
+/// A member that is not needed is not waited for. Of four, the old holder answers and
+/// does not vouch; this node's own copy and one more member are the two of three
+/// others that read the epoch; the last one does not answer.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_is_not_needed_is_not_waited_for() {
+    let rig = Rig::start(slow_links());
+    assert_eq!(rig.place(&["f1", "f2", "f3", "owner"]), 1);
+    for member in ["f1", "f2", "f3", "owner"] {
+        rig.holds(member, 1, &["a", "b"]);
+    }
+    rig.place(&["owner", "f2"]);
+    rig.set_hollow("f1");
+    rig.set_silent("f3", true);
+    let started = tokio::time::Instant::now();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "it waited for the silent member"
+    );
+}
+
+/// A read that is not needed is not waited for. Both old members took the fence at an
+/// earlier key. At the next key one of them takes the read and does not answer; the
+/// old holder's copy is the witness, and the key is served when it has answered.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_is_not_needed_is_not_waited_for() {
+    let rig = Rig::start(Setup {
+        stamped: false,
+        ..slow_links()
+    });
+    let epoch = rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let fenced = |member: &str| {
+        rig.followers[member]
+            .copy
+            .lock()
+            .unwrap()
+            .fence_for_key(&rig.key)
+    };
+    assert_eq!((fenced("f1"), fenced("f2")), (epoch, epoch));
+
+    rig.set_silent("f2", true);
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        rig.log.read(&rig.other_key(), 0, 10).await.unwrap().len(),
+        0
+    );
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "it waited for a read it did not need"
+    );
+}
+
+/// A member that took the fence and then gives no read is fenced again before it is
+/// read again: whatever stopped the read may have been the member starting anew.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_member_that_gives_no_read_is_fenced_again() {
+    let rig = Rig::start(Setup {
+        stamped: false,
+        ..Setup::armed()
+    });
+    let epoch = rig.taken_from_f1();
+    rig.set_silent("f2", true);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    assert_eq!(rig.fences("f1", epoch), 1);
+
+    // Another key: the old holder takes the read and does not answer it.
+    let other = rig.other_key();
+    rig.set_silent("f1", true);
+    assert!(matches!(
+        rig.log.read(&other, 0, 10).await,
+        Err(ReplError::NoQuorum)
+    ));
+    assert_eq!(rig.fences("f1", epoch), 1, "it was fenced, and only read");
+    rig.set_silent("f1", false);
+    assert_eq!(rig.log.read(&other, 0, 10).await.unwrap().len(), 0);
+    assert_eq!(rig.fences("f1", epoch), 2);
 }
 
 /// What the log this one replaced still has under way gets its wait before the new
