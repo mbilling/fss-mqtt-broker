@@ -22,8 +22,8 @@
 > **Of the design, three parts are built and none of them runs in the broker:** the
 > fixes of D8, the rules of D5, and the lease state of D1. Each says so under "As
 > built". Every other statement about the design below is an argument from reading the
-> code, not a measurement. Four decisions are the maintainer's. The first was taken on
-> 2026-12-27; three are open: see "Open decisions".
+> code, not a measurement. Four decisions were the maintainer's. The first was taken on
+> 2026-12-27 and the other three on 2026-12-28: see "The decisions".
 
 ## Context
 
@@ -164,8 +164,8 @@ All of these hold:
 
 The hot path gains nothing beyond the local read it has. No clock, no call to the leader.
 
-Rule 3 is what lets a live holder change its set from its own copy alone. It is open
-decision O4.
+Rule 3 is what lets a live holder change its set from its own copy alone. It was
+decision O4, and is taken: the rule holds.
 
 ### D3 — Only the lease leader changes a set
 
@@ -262,12 +262,12 @@ A group whose old copies are cut off or destroyed is refused: publishes to its s
 get no acknowledgement, and the group is named on `/statusz` and counted by a gauge.
 
 The ways out: a node returns with its disk, or an operator runs a command that names the
-lost nodes and accepts the loss, which is logged per group. Nothing does this by itself.
-This is open decision O3.
+lost nodes and accepts the loss, which is logged per group. Nothing does this by itself:
+decision O3, taken, is that there is no timer.
 
 Accepting a loss is a committed lease entry of its own, which names the members or the
 entries given up. It is not a seal: the entry given up need not be the oldest, and one
-lost member is not an entry. A timer, if O3 goes that way, can only be such an entry
+lost member is not an entry. A timer, had O3 gone that way, could only be such an entry
 proposed by a lease leader: the state machine has no clock, and with no leader nothing
 starts over either.
 
@@ -298,7 +298,7 @@ until a seal makes room.
   older release cannot read: the refused ones and the disarming itself among them. A
   node then reports that a rollback is safe.
 
-Whether arming is on by default is open decision O2.
+Arming is off by default in 1.4.0, and an operator turns it on: decision O2.
 
 ### D8 — Three defects found on the way, each fixed by itself
 
@@ -453,30 +453,37 @@ group's first seal.
   its barrier on its own word. The readiness quarantine for a refounded node is the
   defence there.
 
-## Open decisions
+## The decisions
+
+All four are the maintainer's, and all four are taken.
 
 **O1 — Which release carries it. Decided 2026-12-27: 1.4.0.** It changes the lease
 log's format, so it cannot be a patch release (ADR 0058). The choice was between 1.4.0
 shipping with D8's three fixes and the known limit, and 1.4.0 waiting for all of it. The
 maintainer decided that every fix is released in 1.4.0, D8's three first. The
-recommendation had been the other option. 1.4.0 therefore waits for this record, and so
-for O2 to O4.
+recommendation had been the other option. 1.4.0 therefore waits for this record.
 
-**O2 — On by default, or opt-in at first.** Opt-in in its first minor keeps "rolling
-back needs nothing" true unless an operator chose otherwise, and by the time it is the
-default the previous minor understands it. On by default protects sooner and makes the
-disarm step part of every rollback. Recommended: opt-in first.
+**O2 — On by default, or opt-in at first. Decided 2026-12-28: opt-in at first.** Opt-in
+in its first minor keeps "rolling back needs nothing" true unless an operator chose
+otherwise, and by the time it is the default the previous minor understands it. On by
+default would protect sooner and make the disarm step part of every rollback. As
+recommended.
 
-**O3 — A group whose copies are all gone.** Refuse it until an operator accepts the
-loss, or start it over by itself after some minutes. A timer brings the defect back for
-every cut that outlasts it. Recommended: refuse, with no timer.
+**O3 — A group whose copies are all gone. Decided 2026-12-28: it is refused until an
+operator accepts the loss, and there is no timer.** The other choice was to start it
+over by itself after some minutes. A timer brings the defect back for every cut that
+outlasts it. As recommended.
 
-**O4 — The holder's own disk in every acknowledgement at factor 3.** With it, a live
-holder replaces dead followers from its own copy and a takeover reads the old holder
-alone. Without it, any two of three carry an acknowledgement as today, a takeover needs
-two of the three old members, and a group whose two followers die waits for one of
-them. For five members that is three of the five, for seven four of the seven: enough
-to meet every majority. At factor 2 nothing changes either way. Recommended: with it.
+**O4 — The holder's own disk in every acknowledgement at factor 3. Decided 2026-12-28:
+with it.** A live holder replaces dead followers from its own copy and a takeover reads
+the old holder alone. Without it, any two of three would carry an acknowledgement as
+today, a takeover would need two of the three old members, and a group whose two
+followers die would wait for one of them; for five members three of the five, for
+seven four of the seven: enough to meet every majority. As recommended. The maintainer
+added that the default factor is to be 2. It is: a new cluster is founded at 2 unless
+`durable.replicas` says otherwise (ADR 0080). At factor 2 an acknowledgement needs
+both copies already, so this decision changes nothing there. Its cost, a holder's slow
+disk stalling its groups, falls on clusters that chose 3 or more.
 
 ## Alternatives
 

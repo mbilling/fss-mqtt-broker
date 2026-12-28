@@ -135,6 +135,12 @@ const REPRO_SEED: Option<u64> = None;
 /// seed; `MQTTD_STRESS_SEEDS=N` widens the sweep for a soak run (ADR 0042 §5).
 const DEFAULT_SEEDS: u64 = 1;
 
+/// How often the oracle lets a broker close a subscriber's connection while it is
+/// owed messages, before it takes that for a failure. A broker closes on a subscriber
+/// whose group has moved to another node, so that it reconnects there; after a join a
+/// group moves a few times at most.
+const RECONNECTS_WHILE_OWED: u32 = 8;
+
 fn seeds() -> Vec<u64> {
     if let Some(s) = REPRO_SEED {
         return vec![s];
@@ -1479,15 +1485,23 @@ async fn run_schedule(seed: u64) {
         // the connection, so that the client reconnects and is sent its queue there.
         // The subscriber does what a client does, for as long as it is closed on.
         let settled = Instant::now() + Duration::from_secs(30);
+        let mut closed_on = 0;
         while stress.subs[i].conn.is_none()
             && !owed.iter().all(|p| stress.subs[i].received.contains(p))
         {
             if Instant::now() >= settled {
                 break;
             }
-            // In the trace, so that a failure shows how often it was closed on: a
-            // replay that keeps failing must not pass for one that moved once.
+            // In the trace, so that a failure shows how often it was closed on. And
+            // bounded: a group moves a few times after a join, and a replay that keeps
+            // failing must not pass for one.
             let id = stress.subs[i].id.clone();
+            closed_on += 1;
+            if closed_on > RECONNECTS_WHILE_OWED {
+                stress.fail(&format!(
+                    "subscriber {id} was closed on {closed_on} times while owed messages"
+                ));
+            }
             stress.note(format!(
                 "subscriber {id} was closed on while owed messages; reconnecting"
             ));

@@ -813,11 +813,23 @@ mod tests {
         assert_eq!(log.segments().len(), 2, "the batch rolled again");
         assert_eq!(log.segments()[1].first, head_at);
         drop(log);
-        let (log, _, seen) = open(dir.path(), 256);
+        let (mut log, _, seen) = open(dir.path(), 256);
         assert_eq!(log.segments().len(), 2);
         let kinds: Vec<u8> = seen.iter().map(|r| r.1).collect();
         assert_eq!(kinds, [1, 2, 1, 1]);
         assert_eq!(seen[2].2, big);
+        // The segment is over its size. A reopen takes it as full, not as one with
+        // room left: the next write starts a third.
+        log.append(&[(1, b"next")]).unwrap();
+        assert_eq!(
+            log.segments().len(),
+            3,
+            "the oversized segment took another write"
+        );
+        drop(log);
+        let (_, _, seen) = open(dir.path(), 256);
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[4].2, b"next");
     }
 
     /// Cut the last batch mid-write, as a crash would: the log resumes at the

@@ -497,7 +497,8 @@ impl RaftLogReader<LeaseConfig> for LeaseStore {
         let mut batch = Vec::new();
         let mut bytes = 0;
         for entry in inner.log.range(start..end).map(|(_, entry)| entry) {
-            bytes += ser(entry)?.len();
+            // Measured, not encoded: this runs with the store's lock held.
+            bytes += postcard::experimental::serialized_size(entry).map_err(|e| io_err(pe(e)))?;
             if bytes > REPLICATION_BATCH_BYTES && !batch.is_empty() {
                 break;
             }
@@ -937,7 +938,12 @@ mod tests {
     // The bytes mqttd 1.3 wrote for the lease table itself (the `sm` value, which is
     // also a snapshot's body) at four stages, and for the four lease requests that
     // `V13_ENTRIES` does not cover. From the 1.3.0 release's own code (commit 5c16308a),
-    // run on these values.
+    // run on these values. To make them again: check that commit out, and in a test of
+    // this module there build the table as the test below does (an `Assign` of group 9
+    // to node 1, an `AssignMany` of (3, 2) and (200, 7), then `SetReplicas` 2,
+    // `BeginReplicaChange` 2 to 3 and `CommitReplicaChange` 3), printing the hex of
+    // `encode_state` after each stage and of `postcard::to_allocvec` of each request's
+    // entry at log ids (3, 1, 11..=14).
     const V13_STATE_BARE: &str = "03030202090101c801070303";
     const V13_STATE_FACTOR: &str = "03030202090101c801070303010200";
     const V13_STATE_CHANGE: &str = "03030204090105c801070606010201020303";
