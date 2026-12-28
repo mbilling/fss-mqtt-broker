@@ -548,7 +548,8 @@ group's first seal.
 
 ## The decisions
 
-All four are the maintainer's, and all four are taken.
+All four are the maintainer's, and all four are taken. So are the twelve choices the
+design of task T8 left, listed after them.
 
 **O1 — Which release carries it. Decided 2026-12-27: 1.4.0.** It changes the lease
 log's format, so it cannot be a patch release (ADR 0058). The choice was between 1.4.0
@@ -577,6 +578,50 @@ added that the default factor is to be 2. It is: a new cluster is founded at 2 u
 `durable.replicas` says otherwise (ADR 0080). At factor 2 an acknowledgement needs
 both copies already, so this decision changes nothing there. Its cost, a holder's slow
 disk stalling its groups, falls on clusters that chose 3 or more.
+
+### The choices of task T8. Decided 2026-12-28: all twelve as recommended
+
+The design of the task that makes agreed sets group-wide (carry, seal, deletion, what
+vouches) left twelve choices to the maintainer. Each was put with its options; the
+maintainer took the recommended one in all twelve.
+
+1. **New messages between nodes.** Two pairs, a read that carries what the copy is and
+   the listing of a group's keys, appended under peer protocol 17. No link uses 17
+   before the gate (D7).
+2. **A copy that is named again after a gap.** It refuses a write of an epoch its node's
+   lease state has not minted, an append only at an epoch whose set names the node is
+   taken, and a copy that has to be emptied refuses while one task empties it. This adds
+   refusals to D5. A follower that is behind on the lease log refuses a new epoch's
+   appends for about a heartbeat, which pauses a factor 2 group that long.
+3. **The entry from before the arming.** A copy vouches for it by a caught-up stamp that
+   covers its set, a gap-free key, and a start below the first agreed epoch. It is read
+   from more than half of its set, each vouching; or, when every member answered after
+   the fence and at least one vouches, from all of them, every mark taken, as today's
+   recovery does. A member that does not answer still holds the group.
+4. **A holder gossip has buried.** Armed, the lease state's holder is the owner whatever
+   gossip says, and no node takes itself for the owner by the fallback.
+5. **A held group and publishes that match no session the node knows.** The task leaves
+   the hub alone and gives the accessors; the operations task gives the hub one unit a
+   held group, before the gate.
+6. **The holder's report that it has carried.** A key of its own in the group.
+7. **Removals.** Under an unsealed chain a removal keeps a mark at the highest offset
+   the key reached, and the key's next life gets no offset before a write quorum holds
+   the mark. Not closed by it: with that count short and the holder lost before the next
+   life, a follower that missed the mark hands the removed life back.
+8. **Gauges and the drain on an armed node.** They go by the agreed sets; a
+   decommission drain waits until no set and no chain names the node.
+9. **Where a copy's start is stored.** As rows of the fence kind, with no schema step,
+   decided group by group when the fences are filled.
+10. **A guarded copy on a node whose state is not armed.** It refuses an append of an
+    epoch its lease state has not minted there too. Today's broker does not guard its
+    copies, so nothing changes for it.
+11. **A first stamp that waits for a member its group names.** Nothing ends the wait by
+    itself: the member answers, a seal removes the entry that names it, or an operator
+    accepts the loss (O3: no timer).
+12. **When a copy that nothing names is emptied.** Only once its fence is below the
+    group's present epoch. In a settled group such a copy can stay, and after a
+    disarming its marks fall under the unarmed rules. Whether a disarming mints epochs,
+    which would let the copies go at once, is the gate's to decide.
 
 ## Alternatives
 

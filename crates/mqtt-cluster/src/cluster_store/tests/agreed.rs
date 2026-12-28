@@ -1545,16 +1545,17 @@ async fn the_top_of_an_earlier_try_alone_is_not_taken_for_the_key() {
         refusals(&rig.log),
         vec![(rig.group, RecoveryRefusal::OwnEpochUnread)]
     );
+    // With the first as well there is a hole in it: still not the key.
+    let lower = |offset, record: &str| ReplOp::Append {
+        key: rig.key.clone(),
+        offset,
+        seq: offset,
+        record: record.as_bytes().to_vec(),
+    };
+    assert!(rig.own.lock().unwrap().apply(epoch, &lower(1, "a")));
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
     // The whole of it, from above the mark, is taken.
-    for (offset, record) in [(2, "b"), (1, "a")] {
-        let lower = ReplOp::Append {
-            key: rig.key.clone(),
-            offset,
-            seq: offset,
-            record: record.as_bytes().to_vec(),
-        };
-        assert!(rig.own.lock().unwrap().apply(epoch, &lower));
-    }
+    assert!(rig.own.lock().unwrap().apply(epoch, &lower(2, "b")));
     assert_eq!(rig.records().await.unwrap(), ["a", "b", "c"]);
 }
 

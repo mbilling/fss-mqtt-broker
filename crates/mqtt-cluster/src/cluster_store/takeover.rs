@@ -492,8 +492,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // down, and stops at a write the copy refuses. What it left is then the top
             // of the key and not the key, and what lay below can no longer be read. The
             // key is refused: served from its top, it would have lost the rest unseen.
+            // Nor is a run with a hole in it, which today's write path does not leave.
             let lowest = own.entries.first().map(|held| held.offset);
-            if lowest.is_some_and(|lowest| lowest != own.watermark + 1) {
+            let run = (own.entries.windows(2)).all(|pair| pair[1].offset == pair[0].offset + 1);
+            if lowest.is_some_and(|lowest| lowest != own.watermark + 1) || !run {
                 return Err(self.refuse(
                     key,
                     RecoveryRefusal::OwnEpochUnread,
