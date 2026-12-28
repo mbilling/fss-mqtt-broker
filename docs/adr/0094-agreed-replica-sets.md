@@ -298,8 +298,9 @@ epoch, and a gap-free key. For an agreed entry no gossip goes into it and no sta
 store that was lost and stamped again does not vouch for the epoch it was filled at.
 For the entry from before the arming that holds for a store lost after the arming.
 One lost and stamped again before it still vouches, as under today's rule, until the
-group's first seal ("What it does not fix"); and its stamp is still laid, shrunk and
-cleared by the sweep, which goes by gossip until T8 turns it to the agreed sets. A member on a
+group's first seal ("What it does not fix"). Its stamp is laid, shrunk and cleared by
+the sweep, which under agreed sets goes by the set the lease state names ("The
+catch-up sweep under agreed sets", below). A member on a
 link below 17 gives no such read and does not count. It is sent the fence once, which
 stops its old holder there as on any member, and is asked for no read: a read that
 fails takes a member off the fenced ones, and it would be fenced again at every
@@ -338,6 +339,54 @@ two ways a copy vouches, and the holder's copy first. Two rules they cannot show
 because their steps run one after the other: the fence on the holder's own copy, and
 reading a member only after its answer. Tests of the takeover hold those. Not built:
 step 5, and the leader's side (D3).
+
+**The catch-up sweep under agreed sets. As built, 2026-12-28, off in the broker.** A
+copy is stamped caught up for the set the lease state names for its group: the set of
+the entry from before the arming while that entry stands, whose copies vouch by that
+stamp, and the present set after. Gossip's set earns nothing there and shrinks
+nothing: when one member of three dies before a group's first seal, the two that are
+left keep the stamp for the three, and vouch for the entry. A group the lease state
+has no entry for goes by gossip, as before. The rules of the sweep are the ones from
+before, with five more.
+
+- A set the lease state cannot name in full is no target. A stamp is neither laid nor
+  cleared for it, since this node cannot tell that it left the set either. A node
+  that holds a stamp for the group, or that the group's sets name, waits and says for
+  which groups; a node the group has nothing to do with does not.
+- A first stamp waits for every node the group's own sets name, beside the lease
+  group's members it waited for before (choice 11). The lease leader can have dropped
+  a dead member from the lease group while the group's chain still names it.
+- Once the entry from before the arming is gone, only the key lists of the nodes the
+  group's sets name count. Every acknowledged write is then on a majority of a set
+  the chain names, and a set leaves the chain only when its entries were carried.
+  What a node outside them still lists is rows of a sealed epoch, a key removed since
+  among them, and counting it kept a copy hollow for good. While that entry stands
+  every node's list counts: the history from before the arming can sit on any member.
+- The node asked to re-commit a hollow key is the lease state's holder. A node the
+  present set does not name asks for none: the holder re-commits to the present set.
+- A holder that still has the group's entries to carry asks its store for no re-commit
+  of the group's keys: the carry brings them, and a re-commit before it would read the
+  sets before once per key. The sweep goes on while that lasts, as it does for a
+  member that does not answer, and warns of nothing. Whether a carry is pending is
+  the store's to say; until the carry is built it says no.
+
+The sweep is armed by what armed it before, and by a change of what it reads of the
+agreed sets: a number over the groups that are the node's or that it holds a stamp
+for, taking in each one's target, the nodes its sets name, its holder, and whether
+the entry from before the arming stands. Such a change brings one sweep within the
+usual spacing, however many changes fall in it, since the lease leader moves groups
+in a row and a sweep makes every member list its keys. A sweep that clears a stamp
+changes the number itself, and is followed by one more that finds nothing to do.
+
+The factor change of ADR 0080 does nothing while the state is armed. The lease state
+takes none, its sets do not move with the factor, and a copy a node left by gossip's
+set at the new factor may be one the lease state counts: a proposed factor is held
+and not sent, the leader starts no verification round, the list of groups to collect
+is dropped, and a deletion that was queued before the arming asks the lease store,
+with the copy held, and deletes nothing after it. The store it asks is the node's
+own, which can be behind: a node that has not applied the arming still deletes, and
+that is safe once a copy refuses an append of an epoch its state has not minted
+(choice 10, with the writer's decision in task T8).
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
@@ -557,12 +606,35 @@ window closes with the group's first seal.
   refused though every member answers and one vouches, until the operator accepts
   the loss (D6). At factor 2 one lost follower does not hold the group: the holder's
   copy held every acknowledgement.
-- The entry from before the arming asks for a stamp that covers its set, and until
-  the sweep goes by the agreed sets (task T8) gossip still shrinks that stamp: when
-  one member of three dies before the group's first seal, the two that are left are
-  stamped for the two of them, neither vouches for the entry, and the keys not yet
-  taken over are refused until the member is back and a sweep has ended. The rule
-  from before served them. Nothing arms before that sweep is built.
+- A set with a member the lease state holds no usable name for is no set a copy can
+  be current for. The nodes it does name, and any node that holds a stamp for the
+  group, keep their stamps as they are, sweep for about two minutes at the usual
+  spacing and then about once a minute for as long as the name is missing, and warn
+  once, with the groups. The name does not come by itself: it is a state the lease
+  leader never writes, and what clears it is the operator's.
+- A holder that still has a group's entries to carry heals none of the group's hollow
+  keys by itself, and its sweep does not stand down while that lasts: for about two
+  minutes at the usual spacing, then about once a minute.
+- A node the present set dropped, still in the set of the entry from before the
+  arming, asks for no re-commit: one would go to the present set. If its copy was
+  hollow it stays unstamped, and vouches for that entry no more than it did.
+- A member the present set dropped and named again keeps its stamp throughout, since
+  the set of the entry from before the arming named it all along, and no later sweep
+  looks at a copy that is stamped for its target. A key written while it was out
+  reaches it with the new holder's carry or not at all: missed, the key is on the
+  other members only, with nothing said, and after a disarming that copy answers for
+  a key it does not hold. The same holds for a member that was dropped and named
+  again between two sweeps. The refill that goes with the carry has to cover it
+  (task T8, with the carry); nothing arms before.
+- The copies a committed shrink of the factor took a node out of are not collected
+  once the state is armed, and are not taken up again at a disarming. They stay
+  until the node is in the group's set again, where they become its copy, or until
+  they are removed by hand: the deletion of a copy nothing names (choice 12) is not
+  built yet, and reaches them only while the state is armed. After a disarming such
+  rows are listed in key discovery as any stale leftover is, and a key removed since
+  can keep a member that needs a new stamp from getting it.
+- While the state is armed a proposed replication factor is held, with a note on
+  `/statusz`, and is proposed after a disarming by whichever node then leads.
 - Until a group is sealed, letting go of a retained topic's last record waits for the
   members of the group's earlier sets, also one that is dead: the record stays, as a
   cleared topic's record, and is let go after the seal. A removal is sent to them

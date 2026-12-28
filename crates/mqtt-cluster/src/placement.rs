@@ -878,10 +878,14 @@ impl Placement {
         }
     }
 
-    /// A number that moves when what this node's copies are stamped for can have
-    /// moved: over the stamp target and the named nodes of every group whose target
-    /// names this node, or that is in `stamped`. `None` when the lease state is not
-    /// armed. A sweep that finds it unchanged has nothing to do for the agreed sets.
+    /// A number that moves when a catch-up sweep can have something new to do for
+    /// the agreed sets: over what a sweep reads of every group that is this node's,
+    /// or that is in `stamped`. A group is this node's when its stamp target names
+    /// the node, or when that target cannot be named and the group's sets name the
+    /// node. What a sweep reads of a group: the target, the nodes its sets name, the
+    /// holder it asks to re-commit a key, and whether the entry from before the
+    /// arming stands, which decides whose key lists count. `None` when the lease
+    /// state is not armed. A sweep that finds it unchanged has nothing new to do.
     #[must_use]
     pub fn stamp_digest(&self, stamped: &BTreeSet<GroupId>) -> Option<u64> {
         use std::hash::{Hash, Hasher};
@@ -889,9 +893,13 @@ impl Placement {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for (group, entry) in agreed {
             let target = entry.target();
-            let ours = target.is_some_and(|set| set.contains(&self.local));
+            let ours = match target {
+                Some(set) => set.contains(&self.local),
+                None => entry.set.contains(&self.local) || entry.earlier.contains(&self.local),
+            };
             if ours || stamped.contains(group) {
-                (group, target, entry.named()).hash(&mut hasher);
+                let read = (target, entry.named(), &entry.holder, entry.legacy.is_some());
+                (group, read).hash(&mut hasher);
             }
         }
         Some(hasher.finish())
@@ -1909,8 +1917,51 @@ mod tests {
             ..ours.clone()
         };
         assert_ne!(both(with_earlier, held.clone(), other.clone()), first);
+        // The holder a sweep asks, among the same members: the target of the entry
+        // from before the arming does not move with it.
+        let before = |holder: &str| super::AgreedGroup {
+            holder: Some(node(holder)),
+            legacy: Some(vec![node("a"), node("b")]),
+            chain: 1,
+            ..ours.clone()
+        };
+        let led_by_a = both(before("a"), held.clone(), other.clone());
+        assert_ne!(led_by_a, first, "the entry from before the arming stands");
+        assert_ne!(both(before("b"), held.clone(), other.clone()), led_by_a);
+        // A set that cannot be named, of a group whose sets name this node: it is
+        // this node's to wait for.
+        let unnamed = |set: &[&str]| super::AgreedGroup {
+            unnamed: 1,
+            ..agreed_of(4, set)
+        };
+        let waits = both(ours.clone(), held.clone(), unnamed(&["b", "a"]));
+        assert_ne!(waits, first);
+        assert_eq!(both(ours.clone(), held.clone(), unnamed(&["b"])), first);
         // An epoch alone, with the same sets, does not.
         assert_eq!(both(agreed_of(8, &["a", "b"]), held, other), first);
+    }
+
+    /// The seal of a group whose set did not change since the arming takes the
+    /// entry from before the arming away and leaves target and names as they were.
+    /// The number moves all the same: from then on only the key lists of the nodes
+    /// the group's sets name count, and a copy that a stale key kept hollow can be
+    /// stamped.
+    #[test]
+    fn the_stamp_digest_moves_when_the_entry_from_before_the_arming_goes() {
+        let mut p = ring("a", &["b", "c"]);
+        let nothing = std::collections::BTreeSet::new();
+        let sealed = agreed_of(4, &["a", "b"]);
+        let standing = super::AgreedGroup {
+            legacy: Some(sealed.set.clone()),
+            chain: 1,
+            ..sealed.clone()
+        };
+        assert_eq!(standing.target(), sealed.target());
+        assert_eq!(standing.named(), sealed.named());
+        p.set_agreed(Some(view(7, standing)));
+        let before = p.stamp_digest(&nothing);
+        p.set_agreed(Some(view(7, sealed)));
+        assert_ne!(p.stamp_digest(&nothing), before);
     }
 
     /// Until the durable driver reports a committed lease, the data path is exactly the

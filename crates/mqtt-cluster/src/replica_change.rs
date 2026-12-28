@@ -26,6 +26,12 @@
 //! ([`collect_round`]), but only once every member of the group's new set is
 //! verified to hold everything the copy holds, the check the decommission
 //! drain makes before a node leaves (ADR 0043 P3).
+//!
+//! Under agreed replica sets (ADR 0094) none of this runs. The sets are the lease
+//! state's and do not move with the factor: a proposed factor is held and not sent,
+//! a round has nothing to verify, and a copy this node left by gossip's set may be
+//! one the lease state still counts, so the collection deletes nothing once the
+//! lease state is armed. What a factor change means for agreed sets is not built.
 
 use crate::cluster_log::{
     merge_replica_logs_tagged, Quorum, ReplicaRead, ReplicaState, ReplicaTransport,
@@ -360,10 +366,9 @@ impl ChangeVerifier {
                     .placement
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // The set gossip forms and the owner that leads it: one pair. Armed,
-                // `group_owner` is the lease state's holder, which is no member of
-                // this set's reading; this pass goes by gossip until it reads the
-                // agreed sets (ADR 0094 T8).
+                // The set gossip forms and the owner that leads it: one pair. Under
+                // agreed sets the driver starts no round (ADR 0094), so this is read
+                // without them only, where the owner by gossip is the owner.
                 (p.group_replica_set(group), p.gossip_owner(group))
             };
             let prefix = usize::from(change.prefix_width()).min(set.len());
@@ -455,17 +460,26 @@ impl ChangeVerifier {
     }
 }
 
+/// Whether the lease state holds agreed replica sets (ADR 0094), read from the
+/// lease store when asked.
+pub type Armed = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// One collection pass over this node's copies of `groups` (the groups a
 /// committed shrink took it out of): a key is deleted once every member of its
 /// group's current set holds everything this copy holds; a member that falls
 /// short is handed the key by the group's owner. A group this node is back in
 /// the set of is dropped from `groups` untouched. Returns the keys left.
+///
+/// Nothing is deleted once `armed` says the lease state holds agreed sets: the copy
+/// may be one that state counts, whatever gossip's set says. It is asked at each
+/// deletion, since a pass can be under way when the arming applies.
 pub async fn collect_round(
     node: &NodeId,
     placement: &Arc<RwLock<Placement>>,
     transport: &Arc<PeerReplicaTransport>,
     replicas: &Arc<Mutex<ReplicaState>>,
     groups: &mut BTreeSet<GroupId>,
+    armed: &Armed,
 ) -> usize {
     let lock_replicas = || {
         replicas
@@ -517,11 +531,25 @@ pub async fn collect_round(
         // node since (it re-entered the set) leaves it alone. With no batch of the
         // shard writers under way (`ReplicaState::alone`): one that had decided on a
         // write for the key and not applied it yet would put the entry back.
+        //
+        // And only while the lease state holds no agreed sets. Asked here, with the
+        // copy held and of the lease store itself: the members were read over the
+        // network since this pass began, and an arming applied meanwhile makes the
+        // copy one the lease state may count. The copy's lock is taken first and the
+        // lease store's inside it, the order the store's own section keeps.
+        //
+        // The answer is this node's own applied state, which can be behind the
+        // cluster's. A node that has not applied an arming yet deletes, and that is a
+        // deletion before the arming as long as its copy has taken nothing of an
+        // agreed epoch: a copy refuses an append of an epoch its lease state has not
+        // minted (ADR 0094, choice 10), which the writer's decision enforces once it
+        // asks the custody rules.
         let forgotten = {
-            let (replicas, key) = (replicas.clone(), key.clone());
+            let (replicas, key, armed) = (replicas.clone(), key.clone(), armed.clone());
             tokio::task::spawn_blocking(move || {
                 ReplicaState::alone(&replicas, |r| {
-                    r.watermark(&key) == watermark
+                    !armed()
+                        && r.watermark(&key) == watermark
                         && r.epoch_entries(&key) == entries
                         && r.forget(&key)
                 })
@@ -584,7 +612,17 @@ mod tests {
     fn spawn_peer(
         transport: Arc<PeerReplicaTransport>,
         state: Arc<Mutex<ReplicaState>>,
+        rx: mpsc::UnboundedReceiver<PeerMessage>,
+    ) {
+        spawn_peer_that(transport, state, rx, || {});
+    }
+
+    /// As [`spawn_peer`]; `before_read` runs before each recovery read is answered.
+    fn spawn_peer_that(
+        transport: Arc<PeerReplicaTransport>,
+        state: Arc<Mutex<ReplicaState>>,
         mut rx: mpsc::UnboundedReceiver<PeerMessage>,
+        before_read: impl Fn() + Send + 'static,
     ) {
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
@@ -596,6 +634,7 @@ mod tests {
                         transport.complete_ack(req_id, accepted);
                     }
                     PeerMessage::ReplicaRead { req_id, key } => {
+                        before_read();
                         let (watermark, complete, entries) = {
                             let s = state.lock().unwrap();
                             (
@@ -763,12 +802,29 @@ mod tests {
         append(&states[0], 3, &key, b"m1");
 
         let mut groups = BTreeSet::from([group]);
-        let left = collect_round(&gone, &placement, &transport, &gone_state, &mut groups).await;
+        let unarmed: super::Armed = Arc::new(|| false);
+        let left = collect_round(
+            &gone,
+            &placement,
+            &transport,
+            &gone_state,
+            &mut groups,
+            &unarmed,
+        )
+        .await;
         assert_eq!(left, 1, "one member of the new set lacks the entry");
         assert_eq!(gone_state.lock().unwrap().keys(), vec![key.clone()]);
 
         append(&states[1], 3, &key, b"m1");
-        let left = collect_round(&gone, &placement, &transport, &gone_state, &mut groups).await;
+        let left = collect_round(
+            &gone,
+            &placement,
+            &transport,
+            &gone_state,
+            &mut groups,
+            &unarmed,
+        )
+        .await;
         assert_eq!(left, 0);
         assert!(groups.is_empty());
         assert!(gone_state.lock().unwrap().keys().is_empty(), "collected");
@@ -777,6 +833,81 @@ mod tests {
             3,
             "deleting leaves the fence where it was"
         );
+    }
+
+    /// A collection pass reads the members of the new set over the network, key
+    /// by key, and an arming can apply meanwhile. The copy it was about to delete is
+    /// then one the lease state may count, whatever gossip's set says: the deletion
+    /// asks the lease store itself, with the copy held, and deletes nothing. Here
+    /// the arming applies while the last member answers its read, after every check
+    /// the pass makes before it deletes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_collection_queued_before_an_arming_deletes_nothing_after_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gone = nid("gone");
+        let p = ring(&gone, 2, None);
+        let key = (0..100_000)
+            .map(|i| format!("q/cl-{i}"))
+            .find(|k| !p.group_replica_set(group_of_key(k)).contains(&gone))
+            .expect("a key whose two-member set excludes `gone`");
+        let group = group_of_key(&key);
+        let set = p.group_replica_set(group);
+        let placement = Arc::new(RwLock::new(p));
+
+        let gone_state = Arc::new(Mutex::new(ReplicaState::new()));
+        append(&gone_state, 3, &key, b"m1");
+        let transport = Arc::new(PeerReplicaTransport::new());
+        let arming = Arc::new(AtomicBool::new(false));
+        let applied = Arc::new(AtomicBool::new(false));
+        for (at, node) in set.iter().enumerate() {
+            let state = Arc::new(Mutex::new(ReplicaState::new()));
+            append(&state, 3, &key, b"m1");
+            let (tx, rx) = mpsc::unbounded_channel();
+            transport.register(node.clone(), tx);
+            let last = at + 1 == set.len();
+            let (arming, applied) = (arming.clone(), applied.clone());
+            spawn_peer_that(transport.clone(), state, rx, move || {
+                if last && arming.load(Ordering::SeqCst) {
+                    applied.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        let asked = applied.clone();
+        let armed: super::Armed = Arc::new(move || asked.load(Ordering::SeqCst));
+
+        arming.store(true, Ordering::SeqCst);
+        let mut groups = BTreeSet::from([group]);
+        let left = collect_round(
+            &gone,
+            &placement,
+            &transport,
+            &gone_state,
+            &mut groups,
+            &armed,
+        )
+        .await;
+        assert!(
+            applied.load(Ordering::SeqCst),
+            "the last member was not read"
+        );
+        assert_eq!(left, 1, "the key is left");
+        assert_eq!(groups, BTreeSet::from([group]));
+        assert_eq!(gone_state.lock().unwrap().keys(), vec![key.clone()]);
+
+        // The same pass with no arming deletes the copy: every member holds it.
+        applied.store(false, Ordering::SeqCst);
+        arming.store(false, Ordering::SeqCst);
+        let left = collect_round(
+            &gone,
+            &placement,
+            &transport,
+            &gone_state,
+            &mut groups,
+            &armed,
+        )
+        .await;
+        assert_eq!(left, 0);
+        assert!(gone_state.lock().unwrap().keys().is_empty(), "collected");
     }
 
     fn at(replicas: u8) -> ReplicationRecord {

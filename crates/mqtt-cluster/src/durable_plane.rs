@@ -305,6 +305,16 @@ pub trait CatchUpSource: Send + Sync {
     /// owner's fan-out does not reach yet. Additive, idempotent, best-effort:
     /// the requesting drain verifies by reading the target back.
     async fn catch_up_key_to(&self, key: &str, target: &NodeId);
+
+    /// Whether this node, as `group`'s holder under agreed sets, still has the
+    /// group's entries from the sets before to carry to the present one (ADR 0094
+    /// D4). While it has, the catch-up sweep asks for no re-commit of the group's
+    /// keys: the carry brings them, and a re-commit before it would read the sets
+    /// before as a takeover does, once per key. A source without a carry has none
+    /// pending.
+    fn carry_pending(&self, _group: GroupId) -> bool {
+        false
+    }
 }
 
 /// A node's endpoint on the durable plane: its lease-group consensus handle, its

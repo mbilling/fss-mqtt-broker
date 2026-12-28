@@ -319,6 +319,7 @@ pub async fn build_durable_node_with(
         replicas: replicas.clone(),
         source: group_log.clone(),
     });
+    let armed = armed_probe(&lease_store);
     let driver = tokio::spawn(run_driver(
         raft,
         network,
@@ -338,7 +339,12 @@ pub async fn build_durable_node_with(
             replicas,
             source: group_log,
         },
-        ChangeDriver::new(plane.replica_change(), verifier, plane.admission().clone()),
+        ChangeDriver::new(
+            plane.replica_change(),
+            verifier,
+            plane.admission().clone(),
+            armed,
+        ),
     ));
 
     (store, retained, plane, driver)
@@ -455,15 +461,102 @@ struct Coverage {
 impl Coverage {
     /// What holds the stamps of a round that left groups waiting for it: the view,
     /// or the members that did not answer key discovery together with `unanswered`,
-    /// those that did not say what they hold of a key.
-    fn hold(&self, unanswered: BTreeSet<NodeId>) -> ViewHold {
+    /// those that did not say what they hold of a key or that a group's own sets
+    /// name; or, when no member is waited for, the groups in `unnamed_sets`.
+    fn hold(&self, unanswered: BTreeSet<NodeId>, unnamed_sets: Vec<GroupId>) -> ViewHold {
         if !self.whole_roster {
             return ViewHold::RosterNotWhole {
                 unnamed: self.unnamed,
             };
         }
         let silent = self.silent_live.iter().chain(&self.silent_roster);
-        ViewHold::Silent(silent.cloned().chain(unanswered).collect())
+        let silent: BTreeSet<NodeId> = silent.cloned().chain(unanswered).collect();
+        if silent.is_empty() && !unnamed_sets.is_empty() {
+            return ViewHold::SetsUnnamed(unnamed_sets);
+        }
+        ViewHold::Silent(silent)
+    }
+}
+
+/// What a sweep reads of one group in placement, under one lock.
+struct GroupView {
+    /// The set this node's copy of the group is stamped for
+    /// ([`Placement::stamp_target`]): the set gossip forms, or under agreed sets the
+    /// one the lease state names. `None` when that one cannot be named in full.
+    target: Option<Vec<NodeId>>,
+    /// The node asked to re-commit a hollow key ([`Placement::group_owner`]): under
+    /// agreed sets the lease state's holder when it has a usable name for it,
+    /// whatever gossip makes of the group.
+    owner: NodeId,
+    /// Under agreed sets, every node the group's own sets name
+    /// ([`AgreedGroup::named`](crate::placement::AgreedGroup::named)).
+    named: Option<BTreeSet<NodeId>>,
+    /// Whether the entry from before the arming stands on the group's chain.
+    legacy: bool,
+    /// Whether a re-commit by the owner reaches `node`: always before agreed sets,
+    /// and under them when the group's present set names it. The target can be the
+    /// set of the entry from before the arming, which the present set has moved on
+    /// from; a re-commit goes to the present set.
+    reached: bool,
+}
+
+impl GroupView {
+    fn read(placement: &Arc<RwLock<Placement>>, group: GroupId, node: &NodeId) -> Self {
+        let p = placement
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let agreed = p.agreed(group);
+        Self {
+            target: p.stamp_target(group),
+            owner: p.group_owner(group),
+            named: agreed.map(crate::placement::AgreedGroup::named),
+            legacy: agreed.is_some_and(|agreed| agreed.legacy.is_some()),
+            reached: agreed.is_none_or(|agreed| agreed.set.contains(node)),
+        }
+    }
+
+    /// The nodes whose key lists count for the group, when not every node's does.
+    ///
+    /// Before agreed sets, and while the entry from before the arming stands, the
+    /// group's history may sit on any member: after a grow the set can be all
+    /// newcomers (#390). After it, every acknowledged write is on a majority of a set
+    /// the chain names, and a set leaves the chain only once its entries were carried
+    /// to the present one (ADR 0094 D4). A node nothing names then holds nothing the
+    /// group needs. What it still lists is rows it kept from an epoch that is sealed,
+    /// a key removed since among them, which no re-commit would ever bring: counted,
+    /// such a key keeps this copy hollow, and its group unstamped, for good.
+    fn heard_of(&self) -> Option<&BTreeSet<NodeId>> {
+        self.named.as_ref().filter(|_| !self.legacy)
+    }
+}
+
+/// What one sweep has found so far.
+#[derive(Default)]
+struct Tally {
+    pending: usize,
+    /// Of those, the ones that wait for the view or for an answer.
+    held: usize,
+    /// And the ones this node holds and waits to carry before it heals them.
+    carrying: usize,
+    /// The stamps to write; an empty set clears one.
+    stamps: Vec<(GroupId, Vec<NodeId>)>,
+    /// The members that did not say what they hold above a mark in this sweep.
+    unanswered: BTreeSet<NodeId>,
+    /// The nodes a group's own sets name that did not answer key discovery.
+    silent_named: BTreeSet<NodeId>,
+    /// The keys this copy holds only a mark of, below a member's entries.
+    marks_below: usize,
+    /// The groups whose set the lease state cannot name in full.
+    unnamed_sets: Vec<GroupId>,
+    /// Hollow groups whose present set does not name this node: nothing is asked.
+    outside: usize,
+}
+
+impl Tally {
+    /// One more group that waits: for the view, for an answer, or for a name.
+    fn hold(&mut self) {
+        self.pending += 1;
+        self.held += 1;
     }
 }
 
@@ -482,13 +575,21 @@ struct Hollow {
 /// What one catch-up sweep left behind.
 #[derive(Debug)]
 struct Swept {
-    /// Groups still unstamped (0 = swept clean).
+    /// Groups that are not done (0 = swept clean): still unstamped, or under agreed
+    /// sets waiting with whatever stamp they hold for a set that cannot be named.
     pending: usize,
-    /// Of those, the ones that wait for this node's view of the membership or for a
-    /// member's answer. One that also has a copy to heal is among them.
+    /// Of those, the ones that wait for this node's view of the membership, for a
+    /// member's answer, or for a name. One that also has a copy to heal is among
+    /// them.
     held: usize,
     /// What they wait for; `None` when there are none.
     waits_for: Option<ViewHold>,
+    /// Groups this node holds whose hollow keys it has not healed, because it has
+    /// the group's entries to carry first (ADR 0094 D4). They are among `pending`,
+    /// and not among `held` unless they wait for an answer as well.
+    carrying: usize,
+    /// The groups among `held` whose set the lease state cannot name in full.
+    unnamed_sets: Vec<GroupId>,
 }
 
 /// The handles the **catch-up sweep** (ADR 0043 P1) runs over: this node's
@@ -564,17 +665,33 @@ impl CatchUp {
     /// answer would then have every such key re-committed. The member is not asked
     /// again in this sweep (`unanswered`): its answer is out for every key, and each
     /// wait is as long as the first.
+    ///
+    /// With `heard_of`, only those nodes' lists count ([`GroupView::heard_of`]): a
+    /// key that this copy holds no entry of and none of them listed is not the
+    /// group's, and a node outside them is not asked what it holds of a key.
     async fn hollow_keys(
         &self,
         keys: Option<&BTreeSet<String>>,
         responses: &BTreeMap<NodeId, Vec<String>>,
+        heard_of: Option<&BTreeSet<NodeId>>,
         unanswered: &mut BTreeSet<NodeId>,
     ) -> Hollow {
+        // The members whose list counts and that listed `key`.
+        let listed = |key: &str| -> Vec<&NodeId> {
+            (responses.iter())
+                .filter(|(peer, _)| heard_of.is_none_or(|nodes| nodes.contains(*peer)))
+                .filter(|(_, keys)| keys.binary_search_by(|k| k.as_str().cmp(key)).is_ok())
+                .map(|(peer, _)| peer)
+                .collect()
+        };
         let (mut heal, marked) = {
             let r = self.lock_replicas();
             let (mut hollow, mut marked) = (Vec::new(), Vec::new());
             for key in keys.into_iter().flatten() {
                 let (held, mark) = (!r.entries(key).is_empty(), r.watermark(key));
+                if !held && heard_of.is_some() && listed(key).is_empty() {
+                    continue;
+                }
                 if !r.complete(key) || (!held && mark == 0) {
                     hollow.push(key.clone());
                 } else if !held {
@@ -585,13 +702,10 @@ impl CatchUp {
         };
         let (mut below_a_member, mut unsure) = (0, false);
         for (key, mark) in marked {
-            let listed = (responses.iter())
-                .filter(|(_, keys)| keys.binary_search(&key).is_ok())
-                .map(|(peer, _)| peer);
             // Whether a member holds an entry above the mark; `None` while one that
             // listed the key has not said and none has said yes.
             let mut above = Some(false);
-            for peer in listed {
+            for peer in listed(&key) {
                 let answer = if unanswered.contains(peer) {
                     None
                 } else {
@@ -671,12 +785,14 @@ impl CatchUp {
     }
 
     /// One sweep over every group this node replicates, driving each toward its
-    /// durable **caught-up stamp** (the watermark recovery reads trust):
+    /// durable **caught-up stamp** (the watermark recovery reads trust). The set a
+    /// copy is stamped for is the one gossip forms, or under agreed sets the one the
+    /// lease state names for the group ([`Placement::stamp_target`], ADR 0094):
     ///
-    /// - stamp matches the current replica set → current, nothing to do;
-    /// - stamped for a **superset** of the current set (a pure shrink — every
-    ///   current member was in the cohort this node was already current with) →
-    ///   re-stamp immediately, no data moved;
+    /// - stamp matches that set → current, nothing to do;
+    /// - stamped for a **superset** of it (a pure shrink — every current member was
+    ///   in the cohort this node was already current with) → re-stamp immediately,
+    ///   no data moved;
     /// - otherwise (never stamped, or new cohort members) → full catch-up: this
     ///   node must be able to name every member the lease group counts (its own
     ///   view of the membership fills in over seconds after a join, issue #1218),
@@ -686,85 +802,154 @@ impl CatchUp {
     ///   the owner to re-commit — or re-committing ourselves when we own the
     ///   group), and only then is the group stamped.
     ///
+    /// Under agreed sets a set that cannot be named in full is held as it is, a first
+    /// stamp also waits for the nodes the group's own sets name, a key that only a
+    /// node outside them lists does not count once the entry from before the arming
+    /// is gone, and no re-commit is asked for by a node the present set does not
+    /// name, or of a holder that has the group's entries to carry first
+    /// ([`CatchUp::hollow_of`], ADR 0094).
+    ///
     /// Returns how many groups are still pending, and what they wait for.
     async fn sweep(&self, placement: &Arc<RwLock<Placement>>) -> Swept {
         let (responses, group_keys) = self.discover().await;
         let coverage = self.discovery_coverage(placement, &responses);
-
-        let mut pending = 0;
-        // Of those, the ones that wait for the view or for an answer.
-        let mut held = 0;
-        let mut stamps: Vec<(GroupId, Vec<NodeId>)> = Vec::new();
-        // The members that did not say what they hold above a mark in this sweep, and
-        // the keys this copy holds only a mark of, below a member's entries.
-        let mut unanswered = BTreeSet::new();
-        let mut marks_below = 0;
+        let mut tally = Tally::default();
         for group in 0..NUM_GROUPS {
-            let (set, owner) = {
-                let p = placement
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // The set gossip forms and the owner that leads it: one pair. Armed,
-                // `group_owner` is the lease state's holder, which is no member of
-                // this set's reading; this pass goes by gossip until it reads the
-                // agreed sets (ADR 0094 T8).
-                (p.group_replica_set(group), p.gossip_owner(group))
+            let view = GroupView::read(placement, group, &self.node);
+            let Some(hollow) = self
+                .hollow_of(group, &view, &coverage, &responses, &group_keys, &mut tally)
+                .await
+            else {
+                continue;
             };
-            let (decision, first_stamp) = {
-                let r = self.lock_replicas();
-                let stored = r.caught_up_set(group);
-                (
-                    stamp_decision(&self.node, &set, stored),
-                    stored.is_none_or(BTreeSet::is_empty),
-                )
-            };
-            match decision {
-                StampDecision::NotOurs | StampDecision::Current => continue,
-                StampDecision::Clear => {
-                    // Custody lapsed: the group's writes no longer reach us.
-                    stamps.push((group, Vec::new()));
-                    continue;
-                }
-                StampDecision::Shrink => {
-                    stamps.push((group, set));
-                    continue;
-                }
-                StampDecision::CatchUp => {}
-            }
-            // Full catch-up: this node's view must cover the committed roster, and
-            // every other live member must have answered discovery.
-            if !coverage.whole_roster || !coverage.silent_live.is_empty() {
-                pending += 1;
-                held += 1;
-                continue;
-            }
-            // A first stamp also needs every committed member's answer. A node
-            // that already holds a stamp for the group was current with a cohort
-            // and has been in the set since (the stamp is cleared on leaving), so
-            // its own copy carries the history and the live members' answers are
-            // enough, as before.
-            if first_stamp && !coverage.silent_roster.is_empty() {
-                pending += 1;
-                held += 1;
-                continue;
-            }
-            // Heal every hollow key of the group; stamp only when none is left and
-            // no key's verdict is out.
-            let hollow = self
-                .hollow_keys(group_keys.get(&group), &responses, &mut unanswered)
-                .await;
-            if hollow.heal.is_empty() && !hollow.unsure {
-                stamps.push((group, set));
-                continue;
-            }
-            pending += 1;
-            marks_below += hollow.below_a_member;
+            tally.pending += 1;
+            tally.marks_below += hollow.below_a_member;
             if hollow.unsure {
                 // The group waits for a member's answer, whatever else it waits for.
-                held += 1;
+                tally.held += 1;
             }
-            self.heal(&owner, hollow.heal).await;
+            if !view.reached {
+                // The owner re-commits to the group's present set, which does not
+                // name this node: asked at every sweep, it would re-commit every such
+                // key for nobody. The copy is stamped as it stands or not at all.
+                tally.outside += 1;
+                continue;
+            }
+            // Under agreed sets the holder first carries the group's entries from
+            // the sets before to the present one, and a re-commit of a key before
+            // that would read them as a takeover does, once per hollow key. The
+            // carry brings them; the keys still hollow after it are healed here.
+            let carries = view.named.is_some()
+                && view.owner == self.node
+                && !hollow.heal.is_empty()
+                && self.source.carry_pending(group);
+            if carries {
+                tally.carrying += 1;
+                continue;
+            }
+            self.heal(&view.owner, hollow.heal).await;
         }
+        self.conclude(tally, &coverage).await
+    }
+
+    /// One group of a sweep: its stamp decided and noted in `tally`, or what a full
+    /// catch-up found of its keys when the copy is not whole yet.
+    async fn hollow_of(
+        &self,
+        group: GroupId,
+        view: &GroupView,
+        coverage: &Coverage,
+        responses: &BTreeMap<NodeId, Vec<String>>,
+        group_keys: &BTreeMap<GroupId, BTreeSet<String>>,
+        tally: &mut Tally,
+    ) -> Option<Hollow> {
+        let stored = self.lock_replicas().caught_up_set(group).cloned();
+        let first_stamp = stored.as_ref().is_none_or(BTreeSet::is_empty);
+        let Some(set) = &view.target else {
+            // The lease state names a member of the set by an id it holds no name
+            // for. A copy is not current for a set that cannot be named in full, and
+            // this node cannot tell that it left it either: a stamp is neither laid
+            // nor cleared, since clearing would throw a good one away. It waits where
+            // it holds a stamp or is named; a node the group has nothing to do with
+            // has nothing to wait for.
+            let named = (view.named.as_ref()).is_some_and(|named| named.contains(&self.node));
+            if named || !first_stamp {
+                tally.hold();
+                tally.unnamed_sets.push(group);
+            }
+            return None;
+        };
+        match stamp_decision(&self.node, set, stored.as_ref()) {
+            StampDecision::NotOurs | StampDecision::Current => return None,
+            StampDecision::Clear => {
+                // Custody lapsed: the group's writes no longer reach us.
+                tally.stamps.push((group, Vec::new()));
+                return None;
+            }
+            StampDecision::Shrink => {
+                tally.stamps.push((group, set.clone()));
+                return None;
+            }
+            StampDecision::CatchUp => {}
+        }
+        // Full catch-up: this node's view must cover the committed roster, and
+        // every other live member must have answered discovery.
+        if !coverage.whole_roster || !coverage.silent_live.is_empty() {
+            tally.hold();
+            return None;
+        }
+        // A first stamp also needs every committed member's answer. A node
+        // that already holds a stamp for the group was current with a cohort
+        // and has been in the set since (the stamp is cleared on leaving), so
+        // its own copy carries the history and the live members' answers are
+        // enough, as before.
+        if first_stamp && !coverage.silent_roster.is_empty() {
+            tally.hold();
+            return None;
+        }
+        // Under agreed sets it needs the answer of every node the group's own
+        // sets name as well. The lease leader can have dropped a dead member from
+        // the lease group while the group's chain still names it, and what that
+        // member holds is then history only the chain remembers.
+        let silent_named: Vec<NodeId> = (view.named.iter().flatten())
+            .filter(|node| first_stamp && **node != self.node && !responses.contains_key(*node))
+            .cloned()
+            .collect();
+        if !silent_named.is_empty() {
+            tally.hold();
+            tally.silent_named.extend(silent_named);
+            return None;
+        }
+        // Heal every hollow key of the group; stamp only when none is left and
+        // no key's verdict is out.
+        let hollow = self
+            .hollow_keys(
+                group_keys.get(&group),
+                responses,
+                view.heard_of(),
+                &mut tally.unanswered,
+            )
+            .await;
+        if hollow.heal.is_empty() && !hollow.unsure {
+            tally.stamps.push((group, set.clone()));
+            return None;
+        }
+        Some(hollow)
+    }
+
+    /// The end of a sweep: what it held is said, its stamps are written.
+    async fn conclude(&self, tally: Tally, coverage: &Coverage) -> Swept {
+        let Tally {
+            pending,
+            held,
+            carrying,
+            stamps,
+            mut unanswered,
+            silent_named,
+            marks_below,
+            unnamed_sets,
+            outside,
+        } = tally;
         if marks_below > 0 {
             debug!(
                 keys = marks_below,
@@ -773,15 +958,34 @@ impl CatchUp {
                  unstamped until the owner's re-commit brings them"
             );
         }
-        let waits_for = (held > 0).then(|| coverage.hold(unanswered));
-        if let Some(waits_for) = &waits_for {
+        if carrying > 0 {
             debug!(
+                groups = carrying,
+                "catch-up sweep: this node holds groups with hollow keys and has their \
+                 entries from the sets before to carry first (ADR 0094 D4)"
+            );
+        }
+        unanswered.extend(silent_named);
+        let waits_for = (held > 0).then(|| coverage.hold(unanswered, unnamed_sets.clone()));
+        match &waits_for {
+            Some(waits_for) if unnamed_sets.is_empty() => debug!(
                 held,
                 ?waits_for,
                 "catch-up sweep is holding stamps: the members this node cannot name, or that \
                  have not answered key discovery or said what they hold of a key above this \
                  node's truncation mark, may hold the groups' history (issue #1218)"
-            );
+            ),
+            Some(waits_for) => debug!(
+                held,
+                ?waits_for,
+                sets_unnamed = ?unnamed_sets,
+                "catch-up sweep is holding stamps: the lease state names a member of the sets \
+                 of the groups in sets_unnamed by an id it has no usable name for (ADR 0094); \
+                 and the members this node cannot name, or that have not answered key \
+                 discovery or said what they hold of a key above this node's truncation \
+                 mark, may hold the other groups' history (issue #1218)"
+            ),
+            None => {}
         }
         if !stamps.is_empty() {
             debug!(
@@ -798,10 +1002,20 @@ impl CatchUp {
             })
             .await;
         }
+        if outside > 0 {
+            debug!(
+                groups = outside,
+                "catch-up sweep: this node's copy is hollow for keys of groups whose present \
+                 set does not name it; no re-commit is asked for, since one goes to the \
+                 present set (ADR 0094)"
+            );
+        }
         Swept {
             pending,
             held,
             waits_for,
+            carrying,
+            unnamed_sets,
         }
     }
 
@@ -812,7 +1026,8 @@ impl CatchUp {
     }
 }
 
-/// How this node's view of the membership holds catch-up stamps back (#1218).
+/// What holds catch-up stamps back: this node's view of the membership (#1218), or
+/// under agreed sets a set the lease state cannot name (ADR 0094).
 #[derive(Debug, PartialEq, Eq)]
 enum ViewHold {
     /// The committed roster has not been pushed, does not name this node, or
@@ -821,6 +1036,9 @@ enum ViewHold {
     /// These members did not answer key discovery, or did not say what they hold of
     /// a key above this copy's truncation mark, for want of a link or in time.
     Silent(BTreeSet<NodeId>),
+    /// Under agreed sets, and with no member waited for: the lease state names a
+    /// member of these groups' sets by an id it holds no usable name for (ADR 0094).
+    SetsUnnamed(Vec<GroupId>),
 }
 
 /// What a catch-up sweep's verdicts rest on. A change to any of it can turn a
@@ -854,7 +1072,8 @@ struct SweepBasis {
 /// heal. Sweeps held by the view or by a member's silence do not count toward that:
 /// after as many of them the held ones slow to every [`CATCH_UP_SWEEP_HELD_EVERY`]
 /// ticks, and go on. A sweep that left groups waiting is armed again when a peer's
-/// link comes up.
+/// link comes up. Under agreed sets (ADR 0094) it is armed as well when the sets this
+/// node's copies are stamped for change, at the usual spacing and no sooner.
 #[derive(Debug, Default)]
 struct SweepSchedule {
     /// The basis the sweep was last armed on. `None` before the first tick, so
@@ -874,18 +1093,35 @@ struct SweepSchedule {
     /// Whether another sweep is to come.
     armed: bool,
     ticks_to_sweep: u32,
+    /// What this node's copies are stamped for under agreed sets, as one number
+    /// ([`Placement::stamp_digest`]), on the last tick. `None` while the lease state
+    /// is not armed.
+    targets: Option<u64>,
+    /// Whether this arming has said that its wait used up its sweeps.
+    said: bool,
 }
 
 impl SweepSchedule {
     /// One driver tick: whether a sweep is due on it. `linked` is the peers this
-    /// node has a replication link to, the ones key discovery can ask.
-    fn due(&mut self, basis: SweepBasis, linked: BTreeSet<NodeId>) -> bool {
+    /// node has a replication link to, the ones key discovery can ask. `targets` is
+    /// what this node's copies are stamped for under agreed sets, as one number, and
+    /// `None` while the lease state is not armed.
+    fn due(&mut self, basis: SweepBasis, linked: BTreeSet<NodeId>, targets: Option<u64>) -> bool {
         let gained_link = !linked.is_subset(&self.linked);
         self.linked = linked;
+        // Kept at every tick, also one whose basis changed: the tick after would
+        // else take the same change for a new one.
+        let targets_moved = self.targets != targets;
+        self.targets = targets;
         if self.basis.as_ref() != Some(&basis) {
             self.basis = Some(basis);
             self.arm(0);
-        } else if gained_link && self.left_pending {
+            return self.tick();
+        }
+        if targets_moved {
+            self.rearm_spaced();
+        }
+        if gained_link && self.left_pending {
             // A sweep waits for every member's answer, and a peer that could not
             // be asked now can. Armed at the usual spacing and no sooner: that is
             // what keeps an owner from being asked to re-commit a key faster than it
@@ -894,6 +1130,11 @@ impl SweepSchedule {
             // neither arms.
             self.arm(CATCH_UP_SWEEP_EVERY);
         }
+        self.tick()
+    }
+
+    /// Count the tick down: whether the sweep is due on it.
+    fn tick(&mut self) -> bool {
         if !self.armed {
             return false;
         }
@@ -904,10 +1145,32 @@ impl SweepSchedule {
         false
     }
 
+    /// The sets this node's copies are stamped for have changed (ADR 0094): another
+    /// sweep, within the usual spacing and no sooner. The lease leader can move many
+    /// groups tick after tick, and a sweep at each change would ask the holders to
+    /// re-commit faster than they can; ten changes in ten ticks give one sweep. One
+    /// already waiting for its tick is not put off. The budget of sweeps that find
+    /// copies to heal is whole again, since there are new copies to earn. The budget
+    /// of held sweeps is not, while a sweep is to come: what a held sweep waits for
+    /// is the view or a member's answer, and a set change answers for neither.
+    ///
+    /// A schedule that stood down has no wait under way, since a held sweep never
+    /// stands down. For it this is a whole arming: a wait the new sets begin is asked
+    /// about at the usual spacing first, and is warned of.
+    fn rearm_spaced(&mut self) {
+        if !self.armed {
+            self.arm(CATCH_UP_SWEEP_EVERY);
+            return;
+        }
+        self.heals_left = CATCH_UP_SWEEP_BUDGET;
+        self.ticks_to_sweep = self.ticks_to_sweep.min(CATCH_UP_SWEEP_EVERY);
+    }
+
     /// Give the sweep whole budgets, the next one due within `ticks`.
     fn arm(&mut self, ticks: u32) {
         self.heals_left = CATCH_UP_SWEEP_BUDGET;
         self.waits_left = CATCH_UP_SWEEP_BUDGET;
+        self.said = false;
         // A sweep already waiting for its tick is not put off.
         self.ticks_to_sweep = if self.armed {
             self.ticks_to_sweep.min(ticks)
@@ -921,19 +1184,43 @@ impl SweepSchedule {
     /// waiting for the view or for an answer when `held`. Returns whether the wait has
     /// now used up its sweeps, which is said once per arming.
     fn swept(&mut self, pending: usize, held: bool) -> bool {
+        if held {
+            return self.waited(pending, true);
+        }
         self.left_pending = pending > 0;
         self.ticks_to_sweep = CATCH_UP_SWEEP_EVERY;
-        if held {
-            let last = self.waits_left == 1;
-            self.waits_left = self.waits_left.saturating_sub(1);
-            if self.waits_left == 0 {
-                self.ticks_to_sweep = CATCH_UP_SWEEP_HELD_EVERY;
-            }
-            return last;
-        }
         self.heals_left = self.heals_left.saturating_sub(1);
         self.armed = self.left_pending && self.heals_left > 0;
         false
+    }
+
+    /// Record a sweep that left `pending` groups waiting: it does not stand down,
+    /// and slows once the budget for waits is spent. With `say`, returns whether to
+    /// say that it is, which is said once per arming.
+    fn waited(&mut self, pending: usize, say: bool) -> bool {
+        self.left_pending = pending > 0;
+        self.ticks_to_sweep = CATCH_UP_SWEEP_EVERY;
+        self.waits_left = self.waits_left.saturating_sub(1);
+        if self.waits_left == 0 {
+            self.ticks_to_sweep = CATCH_UP_SWEEP_HELD_EVERY;
+        }
+        let report = say && self.waits_left == 0 && !self.said;
+        self.said |= report;
+        report
+    }
+
+    /// Record the sweep that was due by what it left behind. Returns whether to
+    /// warn that its wait has used up its sweeps.
+    ///
+    /// A sweep whose groups wait only for this node's own carry (ADR 0094 D4) is
+    /// one that waits: asking again brings nothing before the carry is through, so
+    /// it does not stand down and slows as a held one does. There is nothing to warn
+    /// of in it, and it leaves the arming's one warning for a wait there is.
+    fn record(&mut self, swept: &Swept) -> bool {
+        if swept.held == 0 && swept.carrying > 0 {
+            return self.waited(swept.pending, false);
+        }
+        self.swept(swept.pending, swept.held > 0)
     }
 }
 
@@ -996,8 +1283,9 @@ async fn run_driver(
     // the cluster it runs in committed (it joined, or restarted, into an existing
     // cluster).
     let mut replicas_mismatch_logged = false;
-    // Catch-up sweep state: armed (with a budget) on boot and on every change to
-    // what its verdicts rest on, run every few ticks until nothing is hollow or
+    // Catch-up sweep state: armed (with a budget) on boot, on every change to
+    // what its verdicts rest on, and under agreed sets on a change of the sets this
+    // node's copies are stamped for; run every few ticks until nothing is hollow or
     // the budget is spent.
     let mut sweep_schedule = SweepSchedule::default();
     // Static-seed overrides already warned about, so the mismatch is loud once per
@@ -1235,44 +1523,7 @@ async fn run_driver(
             roster,
             barred: change.admission.barred(),
         };
-        let linked = catch_up.transport.connected().into_iter().collect();
-        let due = sweep_schedule.due(basis, linked);
-        if due && change.admission.barred() {
-            // Behind the barrier every re-commit a sweep asks for is refused (ADR 0094
-            // D5). It asks for none and counts as one that waits; the lift arms the
-            // sweep afresh.
-            let _ = sweep_schedule.swept(1, true);
-        } else if due {
-            // Inline on the driver: one RPC timeout at most for key discovery, against
-            // *registered* (live-link) peers only. A linked member that never answers
-            // makes each sweep take that long, and what else is on this loop, a lease
-            // move included, is late by as much: at the usual spacing for the first
-            // [`CATCH_UP_SWEEP_BUDGET`] sweeps, then about once a minute.
-            let Swept {
-                pending,
-                held,
-                waits_for,
-            } = catch_up.sweep(&placement).await;
-            // A copy that will not heal by asking again ends the sweep quietly, as it
-            // always has. A wait is not that: these copies vouch for nothing until it
-            // ends. Said once per arming.
-            let report = sweep_schedule.swept(pending, held > 0);
-            if let (true, Some(waits_for)) = (report, waits_for) {
-                warn!(
-                    held,
-                    pending,
-                    ?waits_for,
-                    rounds = CATCH_UP_SWEEP_BUDGET,
-                    "catch-up sweep still holds groups unstamped: this node cannot name every \
-                     member of the lease group, or is not in it yet, or the members named here \
-                     do not answer key discovery, or do not say what they hold of a key above \
-                     this node's truncation mark. Its copies of those groups vouch for nothing \
-                     until that changes, and durable operations on a group are refused where no \
-                     other member's copy vouches for it. It goes on asking about once a minute \
-                     (issue #1218)"
-                );
-            }
-        }
+        sweep_tick(&mut sweep_schedule, basis, &placement, &catch_up).await;
     }
 }
 
@@ -1331,6 +1582,10 @@ struct ChangeDriver {
     /// The collection pass in flight, handing the groups left back.
     collecting: Option<tokio::task::JoinHandle<(usize, BTreeSet<GroupId>)>>,
     ticks_to_collect: u32,
+    /// Whether the lease state holds agreed sets (ADR 0094), read from the lease
+    /// store when asked. The sets are then the lease state's and do not move with
+    /// the factor: this driver verifies nothing and collects nothing.
+    armed: crate::replica_change::Armed,
 }
 
 impl ChangeDriver {
@@ -1338,6 +1593,7 @@ impl ChangeDriver {
         control: Arc<ReplicaChangeControl>,
         verifier: Arc<ChangeVerifier>,
         admission: Arc<crate::durable_plane::Admission>,
+        armed: crate::replica_change::Armed,
     ) -> Self {
         Self {
             control,
@@ -1350,6 +1606,7 @@ impl ChangeDriver {
             collect: BTreeSet::new(),
             collecting: None,
             ticks_to_collect: 0,
+            armed,
         }
     }
 
@@ -1390,8 +1647,22 @@ impl ChangeDriver {
                 self.fenced = Some(c.since);
             }
         }
-        self.propose(raft, placement, record, leader, capable).await;
-        self.verify(raft, record, leader).await;
+        // Under agreed sets a factor change is not this driver's to carry out: the
+        // lease state takes none, and its sets are not the ones a round would verify
+        // or a collection would judge a copy by. A proposed factor is held and not
+        // sent, no round is started, and one in flight is stopped, as on a node that
+        // is not the leader.
+        let armed = (self.armed)();
+        if armed {
+            self.hold_while_armed();
+        } else {
+            self.propose(raft, placement, record, leader, capable).await;
+        }
+        self.verify(raft, record, leader && !armed).await;
+        if armed {
+            self.drop_collection();
+            return;
+        }
         if let Some(c) = closed {
             if record.replicas == Some(c.to) && c.to < c.from {
                 let p = placement
@@ -1529,6 +1800,44 @@ impl ChangeDriver {
         self.round = Some(tokio::spawn(async move { verifier.round(open).await }));
     }
 
+    /// The lease state holds agreed sets: a proposed factor waits. Sent, the armed
+    /// state would take the request for nothing, and this driver would log a change
+    /// as begun and forget the proposal. Held, it is still there after a disarming,
+    /// and `/statusz` says why it waits.
+    fn hold_while_armed(&self) {
+        const WHY: &str = "the lease state holds agreed replica sets, which do not move with \
+                           the replication factor (ADR 0094)";
+        let proposed = self.control.proposed();
+        if proposed.is_some() && self.control.hold(WHY) {
+            tracing::info!(
+                ?proposed,
+                reason = WHY,
+                "replication factor change held (ADR 0080)"
+            );
+        }
+    }
+
+    /// The lease state holds agreed sets: the copies a committed shrink took this
+    /// node out of are not this driver's to delete any more. Which copies count is
+    /// what the lease state says, and gossip's set at the new factor says nothing of
+    /// that. The list is dropped and a pass in flight is stopped; a deletion it had
+    /// queued already asks the lease store itself before it deletes
+    /// ([`collect_round`]).
+    fn drop_collection(&mut self) {
+        let stopped = self.collecting.take().map(|task| task.abort());
+        if stopped.is_none() && self.collect.is_empty() {
+            return;
+        }
+        tracing::info!(
+            groups = self.collect.len(),
+            pass_stopped = stopped.is_some(),
+            "the lease state holds agreed replica sets: the copies a replication factor \
+             change took this node out of are left where they are (ADR 0094)"
+        );
+        self.collect.clear();
+        self.control.set_collect_pending(0);
+    }
+
     async fn collect(&mut self, placement: &Arc<RwLock<Placement>>, catch_up: &CatchUp) {
         if self
             .collecting
@@ -1558,11 +1867,133 @@ impl ChangeDriver {
         let placement = placement.clone();
         let transport = catch_up.transport.clone();
         let replicas = catch_up.replicas.clone();
+        let armed = self.armed.clone();
         self.collecting = Some(tokio::spawn(async move {
-            let left = collect_round(&node, &placement, &transport, &replicas, &mut groups).await;
+            let left = collect_round(
+                &node,
+                &placement,
+                &transport,
+                &replicas,
+                &mut groups,
+                &armed,
+            )
+            .await;
             (left, groups)
         }));
     }
+}
+
+/// Whether the lease state holds agreed replica sets, asked of `leases` at each
+/// call: the applied state, not placement's copy of it, which is a tick behind.
+fn armed_probe(leases: &LeaseStore) -> crate::replica_change::Armed {
+    let leases = leases.clone();
+    Arc::new(move || leases.is_armed())
+}
+
+/// One driver tick of the catch-up sweep (ADR 0043 P1): ask the schedule, and run
+/// the sweep that is due.
+async fn sweep_tick(
+    schedule: &mut SweepSchedule,
+    basis: SweepBasis,
+    placement: &Arc<RwLock<Placement>>,
+    catch_up: &CatchUp,
+) {
+    let barred = basis.barred;
+    let linked = catch_up.transport.connected().into_iter().collect();
+    let due = schedule.due(basis, linked, stamp_targets(placement, catch_up));
+    if !due {
+        return;
+    }
+    if barred {
+        // Behind the barrier every re-commit a sweep asks for is refused (ADR 0094
+        // D5). It asks for none and counts as one that waits; the lift arms the
+        // sweep afresh.
+        let _ = schedule.swept(1, true);
+        return;
+    }
+    // Inline on the driver: one RPC timeout at most for key discovery, against
+    // *registered* (live-link) peers only. A linked member that never answers
+    // makes each sweep take that long, and what else is on this loop, a lease
+    // move included, is late by as much: at the usual spacing for the first
+    // [`CATCH_UP_SWEEP_BUDGET`] sweeps, then about once a minute.
+    let swept = catch_up.sweep(placement).await;
+    // A copy that will not heal by asking again ends the sweep quietly, as it
+    // always has. A wait is not that: these copies vouch for nothing until it
+    // ends. Said once per arming.
+    let report = schedule.record(&swept);
+    let Swept {
+        pending,
+        held,
+        waits_for,
+        carrying: _,
+        unnamed_sets,
+    } = swept;
+    let (true, Some(waits_for)) = (report, waits_for) else {
+        return;
+    };
+    if unnamed_sets.is_empty() {
+        warn!(
+            held,
+            pending,
+            ?waits_for,
+            rounds = CATCH_UP_SWEEP_BUDGET,
+            "catch-up sweep still holds groups unstamped: this node cannot name every \
+             member of the lease group, or is not in it yet, or the members named here \
+             do not answer key discovery, or do not say what they hold of a key above \
+             this node's truncation mark. Its copies of those groups vouch for nothing \
+             until that changes, and durable operations on a group are refused where no \
+             other member's copy vouches for it. It goes on asking about once a minute \
+             (issue #1218)"
+        );
+    } else {
+        warn!(
+            held,
+            pending,
+            ?waits_for,
+            sets_unnamed = ?unnamed_sets,
+            rounds = CATCH_UP_SWEEP_BUDGET,
+            "catch-up sweep still holds groups: the lease state names a member of the sets \
+             of the groups in sets_unnamed by an id it holds no usable name for. This \
+             node's copies of those groups keep the stamp they hold and earn no new one \
+             until the name is there, which does not come by itself (ADR 0094). Any other \
+             group held is unstamped: this node cannot name every member of the lease \
+             group, or is not in it yet, or the members named here do not answer key \
+             discovery, or do not say what they hold of a key above this node's \
+             truncation mark; its copy vouches for nothing until that changes. It goes \
+             on asking about once a minute (issue #1218)"
+        );
+    }
+}
+
+/// What this node's copies are stamped for under agreed sets, as one number that
+/// moves when a sweep could have something new to do ([`Placement::stamp_digest`]):
+/// over the groups whose stamp target names this node and the groups it holds a stamp
+/// for. `None` while the lease state is not armed, and then the copy is not read.
+///
+/// A sweep that clears a stamp takes the group out of the number, so one more sweep
+/// follows it, at the usual spacing, and finds nothing to do. Taking the number
+/// again after a sweep would hide a change of the sets that fell inside it.
+fn stamp_targets(placement: &Arc<RwLock<Placement>>, catch_up: &CatchUp) -> Option<u64> {
+    let armed = placement
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_armed();
+    if !armed {
+        return None;
+    }
+    // The copy's lock and placement's are never held together.
+    let stamped: BTreeSet<GroupId> = {
+        let copy = catch_up.lock_replicas();
+        let has = |group: &GroupId| {
+            copy.caught_up_set(*group)
+                .is_some_and(|set| !set.is_empty())
+        };
+        (0..NUM_GROUPS).filter(has).collect()
+    };
+    placement
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stamp_digest(&stamped)
 }
 
 /// Push the COMMITTED durable owner map (group → holder) into [`Placement`] so the data
@@ -2389,7 +2820,8 @@ mod tests {
         let admission = Arc::new(crate::durable_plane::Admission::default());
         admission.arm(|_| 0, true);
         let control = Arc::new(ReplicaChangeControl::new());
-        let mut driver = ChangeDriver::new(control, verifier, admission.clone());
+        let mut driver =
+            ChangeDriver::new(control, verifier, admission.clone(), Arc::new(|| false));
         let open = ReplicationRecord {
             replicas: Some(3),
             change: Some(crate::lease_raft::ReplicaChange {
@@ -2409,6 +2841,177 @@ mod tests {
             .tick(&raft, &placement, &catch_up, open, false, false)
             .await;
         assert_eq!(fence(), 9, "the raise never came after the lift");
+        raft.shutdown().await.unwrap();
+    }
+
+    /// Sets a flag when it is dropped: a task that owns it was stopped, or ended.
+    struct Stopped(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A factor-change driver that asks `armed`, on one node of three at a factor of
+    /// two: a shrink from three took the node out of some groups.
+    async fn change_driver_asking(
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        super::ChangeDriver,
+        super::LeaseRaft,
+        Arc<RwLock<Placement>>,
+        super::CatchUp,
+        Arc<super::ReplicaChangeControl>,
+    ) {
+        use super::{
+            lease_config, raft_id, CatchUp, ChangeDriver, ChangeVerifier, LeaseRaft,
+            MeshRaftNetwork, Mutex, PeerReplicaTransport, Raft, ReplicaChangeControl, ReplicaState,
+        };
+        let node = NodeId("n".into());
+        let leases = crate::lease_store::LeaseStore::new();
+        let raft: LeaseRaft = Raft::new(
+            raft_id(&node),
+            lease_config(),
+            MeshRaftNetwork::new(),
+            leases.clone(),
+            leases,
+        )
+        .await
+        .unwrap();
+        let mut p = Placement::new(node.clone(), 2);
+        for peer in ids(&["p1", "p2"]) {
+            let addr = format!("{}:7000", peer.0);
+            p.observe(&peer, crate::swim::MemberState::Alive, &addr, None);
+        }
+        p.set_replication(2, None);
+        let placement = Arc::new(RwLock::new(p));
+        let transport = Arc::new(PeerReplicaTransport::new());
+        let replicas = Arc::new(Mutex::new(ReplicaState::new()));
+        let catch_up = CatchUp {
+            node: node.clone(),
+            transport: transport.clone(),
+            replicas: replicas.clone(),
+            source: Arc::new(NoSource),
+        };
+        let verifier = Arc::new(ChangeVerifier {
+            node,
+            placement: placement.clone(),
+            transport,
+            replicas,
+            source: Arc::new(NoSource),
+        });
+        let admission = Arc::new(crate::durable_plane::Admission::default());
+        let control = Arc::new(ReplicaChangeControl::new());
+        let asked = move || armed.load(std::sync::atomic::Ordering::SeqCst);
+        let driver = ChangeDriver::new(control.clone(), verifier, admission, Arc::new(asked));
+        (driver, raft, placement, catch_up, control)
+    }
+
+    /// Under agreed sets the lease state's sets do not move with the factor, and a
+    /// factor change is not this driver's to carry out: the leader starts no
+    /// verification round and stops one in flight, and the copies a committed shrink
+    /// took this node out of are no longer its to delete. Gossip's set at the new
+    /// factor says nothing of which copies the lease state counts.
+    #[tokio::test(start_paused = true)]
+    async fn an_armed_driver_starts_no_round_and_drops_its_collection() {
+        use super::{ReplicationRecord, CHANGE_GRACE, CHANGE_ROUND_EVERY};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let armed = Arc::new(AtomicBool::new(false));
+        let (mut driver, raft, placement, catch_up, control) =
+            change_driver_asking(armed.clone()).await;
+        let open = ReplicationRecord {
+            replicas: Some(3),
+            change: Some(crate::lease_raft::ReplicaChange {
+                from: 3,
+                to: 2,
+                since: 8,
+            }),
+        };
+
+        // Leading an open change with no agreed sets: a round after the grace.
+        driver
+            .tick(&raft, &placement, &catch_up, open, true, false)
+            .await;
+        tokio::time::advance(CHANGE_GRACE).await;
+        driver
+            .tick(&raft, &placement, &catch_up, open, true, false)
+            .await;
+        assert!(driver.round.is_some(), "no round was started");
+        // A committed shrink left this node groups to collect, and a pass is on.
+        let stopped = Arc::new(AtomicBool::new(false));
+        let on = Stopped(stopped.clone());
+        driver.collect.insert(7);
+        driver.collecting = Some(tokio::spawn(async move {
+            let _on = on;
+            std::future::pending().await
+        }));
+        control.set_collect_pending(3);
+        assert!(control
+            .statusz_fragment()
+            .contains("\"collect_pending_keys\":3"));
+
+        armed.store(true, Ordering::SeqCst);
+        driver
+            .tick(&raft, &placement, &catch_up, open, true, false)
+            .await;
+        assert!(driver.round.is_none(), "the round was left to run");
+        assert!(driver.collecting.is_none(), "the pass was left to run");
+        assert!(driver.collect.is_empty());
+        for _ in 0..100 {
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(stopped.load(Ordering::SeqCst), "the pass was not stopped");
+        assert!(control
+            .statusz_fragment()
+            .contains("\"collect_pending_keys\":0"));
+        // A factor proposed while the state is armed is held, and says why.
+        control.propose(4);
+        driver
+            .tick(&raft, &placement, &catch_up, open, true, false)
+            .await;
+        assert_eq!(control.proposed(), Some(4));
+        let status = control.statusz_fragment();
+        assert!(status.contains("agreed replica sets"), "{status}");
+        // Nor is a round started later, however long the change stays open.
+        tokio::time::advance(2 * CHANGE_GRACE).await;
+        for _ in 0..=CHANGE_ROUND_EVERY {
+            driver
+                .tick(&raft, &placement, &catch_up, open, true, false)
+                .await;
+            assert!(driver.round.is_none());
+        }
+
+        // The shrink commits while the state is armed: nothing is put up for
+        // collection.
+        let closed = ReplicationRecord {
+            replicas: Some(2),
+            change: None,
+        };
+        driver
+            .tick(&raft, &placement, &catch_up, closed, true, false)
+            .await;
+        assert!(driver.collect.is_empty() && driver.collecting.is_none());
+
+        // Disarmed, it leads the change again, and collects when it commits.
+        armed.store(false, Ordering::SeqCst);
+        driver
+            .tick(&raft, &placement, &catch_up, open, true, false)
+            .await;
+        tokio::time::advance(CHANGE_GRACE).await;
+        for _ in 0..=CHANGE_ROUND_EVERY {
+            driver
+                .tick(&raft, &placement, &catch_up, open, true, false)
+                .await;
+        }
+        assert!(driver.round.is_some());
+        driver
+            .tick(&raft, &placement, &catch_up, closed, true, false)
+            .await;
+        assert!(!driver.collect.is_empty() || driver.collecting.is_some());
         raft.shutdown().await.unwrap();
     }
 
@@ -3193,7 +3796,8 @@ mod tests {
         }
 
         /// As [`start`](Self::start); with `third`, a third member "also" that holds
-        /// what the mate holds, lists it, and never says what it holds of a key.
+        /// what the mate holds, lists it, and never says what it holds of a key. A
+        /// member that does not answer is waited for 200 ms.
         fn start_with(
             held: u64,
             mate_mark: u64,
@@ -3201,12 +3805,25 @@ mod tests {
             answers_reads: bool,
             third: bool,
         ) -> Self {
+            let short = std::time::Duration::from_millis(200);
+            Self::start_timed(held, mate_mark, own_mark, answers_reads, third, short)
+        }
+
+        /// As [`start_with`](Self::start_with), a member that does not answer waited
+        /// for `timeout`.
+        fn start_timed(
+            held: u64,
+            mate_mark: u64,
+            own_mark: u64,
+            answers_reads: bool,
+            third: bool,
+            timeout: std::time::Duration,
+        ) -> Self {
             use crate::cluster_log::{ReplOp, ReplicaState};
             use crate::peer::PeerMessage;
             use crate::repl_net::PeerReplicaTransport;
             use crate::swim::MemberState;
             use std::sync::Mutex;
-            use std::time::Duration;
             use tokio::sync::mpsc;
 
             let (back, mate) = (NodeId("back".into()), NodeId("mate".into()));
@@ -3243,9 +3860,7 @@ mod tests {
                 assert!(replicas.lock().unwrap().apply(3, &truncate(own_mark)));
             }
 
-            let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_millis(
-                200,
-            )));
+            let transport = Arc::new(PeerReplicaTransport::with_timeout(timeout));
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (served_tx, served_rx) = mpsc::unbounded_channel();
             transport.register(mate, tx);
@@ -3320,6 +3935,714 @@ mod tests {
                 asked.iter().filter(|a| **a == line).count()
             })
         }
+    }
+
+    /// This node "a" with peers, under a lease state the test arms: each peer alive
+    /// in gossip, on the roster, linked, and answering from its copy; what each was
+    /// asked to re-commit is kept.
+    struct ArmedSweep {
+        sweep: super::CatchUp,
+        placement: Arc<RwLock<Placement>>,
+        replicas: Arc<std::sync::Mutex<crate::cluster_log::ReplicaState>>,
+        copies: BTreeMap<NodeId, Arc<std::sync::Mutex<crate::cluster_log::ReplicaState>>>,
+        asked: Arc<std::sync::Mutex<Vec<(NodeId, String)>>>,
+    }
+
+    impl ArmedSweep {
+        fn start(width: usize, peers: &[&str]) -> Self {
+            use crate::cluster_log::ReplicaState;
+            use crate::peer::PeerMessage;
+            use crate::repl_net::PeerReplicaTransport;
+            use crate::swim::MemberState;
+            use std::sync::Mutex;
+            use tokio::sync::mpsc;
+
+            let node = NodeId("a".into());
+            let mut p = Placement::new(node.clone(), width);
+            for peer in ids(peers) {
+                p.observe(&peer, MemberState::Alive, &format!("{}:7000", peer.0), None);
+            }
+            p.set_durable_roster(ids(peers).into_iter().chain([node.clone()]).collect(), 0);
+            let placement = Arc::new(RwLock::new(p));
+            // The default deadline: every peer here answers, and none is waited out.
+            let transport = Arc::new(PeerReplicaTransport::new());
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let mut copies = BTreeMap::new();
+            for peer in ids(peers) {
+                let copy = Arc::new(Mutex::new(ReplicaState::new()));
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let (served_tx, served_rx) = mpsc::unbounded_channel();
+                transport.register(peer.clone(), tx);
+                serve_replica(
+                    transport.clone(),
+                    copy.clone(),
+                    served_rx,
+                    placement.clone(),
+                );
+                let (asked, name) = (asked.clone(), peer.clone());
+                tokio::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        if let PeerMessage::ReplicaCatchUp { key } = &msg {
+                            asked.lock().unwrap().push((name.clone(), key.clone()));
+                        }
+                        let _ = served_tx.send(msg);
+                    }
+                });
+                copies.insert(peer, copy);
+            }
+            let replicas = Arc::new(Mutex::new(ReplicaState::new()));
+            let sweep = super::CatchUp {
+                node,
+                transport,
+                replicas: replicas.clone(),
+                source: Arc::new(NoSource),
+            };
+            Self {
+                sweep,
+                placement,
+                replicas,
+                copies,
+                asked,
+            }
+        }
+
+        /// The lease state's sets, as the driver pushes them.
+        fn agree(&self, groups: Vec<(u64, crate::placement::AgreedGroup)>) {
+            let mut p = self.placement.write().unwrap();
+            p.set_agreed(Some(groups.into_iter().collect()));
+        }
+
+        async fn swept(&self) -> super::Swept {
+            self.sweep.sweep(&self.placement).await
+        }
+
+        fn stamp(&self, group: u64, set: &[&str]) {
+            let mut copy = self.replicas.lock().unwrap();
+            copy.mark_groups_current(&[(group, ids(set))]);
+        }
+
+        /// The set this node's copy of `group` is stamped for: `None` before any
+        /// stamp, an empty set once it was cleared.
+        fn stamped(&self, group: u64) -> Option<Vec<String>> {
+            let copy = self.replicas.lock().unwrap();
+            let names = |set: &BTreeSet<NodeId>| set.iter().map(|n| n.0.clone()).collect();
+            copy.caught_up_set(group).map(names)
+        }
+
+        /// `count` messages of `key` on a peer's copy, from offset 1.
+        fn holds(&self, peer: &str, key: &str, count: u64) {
+            let mut copy = self.copies[&NodeId(peer.into())].lock().unwrap();
+            for offset in 1..=count {
+                let append = crate::cluster_log::ReplOp::Append {
+                    key: key.to_owned(),
+                    offset,
+                    seq: offset,
+                    record: b"message".to_vec(),
+                };
+                assert!(copy.apply(3, &append));
+            }
+        }
+
+        /// Groups by what gossip makes of them: whether its set names this node.
+        fn groups(&self, ours: bool) -> impl Iterator<Item = u64> + '_ {
+            let node = self.sweep.node.clone();
+            (0..crate::placement::NUM_GROUPS).filter(move |group| {
+                let p = self.placement.read().unwrap();
+                p.group_replica_set(*group).contains(&node) == ours
+            })
+        }
+
+        /// The keys `peer` was asked to re-commit so far. A request is a frame on
+        /// the link, which the peer's task reads in its own time: one more is sent
+        /// behind them and waited for.
+        async fn asked(&self, peer: &str) -> Vec<String> {
+            let mark = format!("mark/{}", self.asked.lock().unwrap().len());
+            let transport = &self.sweep.transport;
+            transport.request_catch_up(&NodeId(peer.into()), &mark);
+            for _ in 0..5_000 {
+                let asked = self.asked.lock().unwrap().clone();
+                let of_peer = asked.into_iter().filter(|(node, _)| node.0 == peer);
+                let keys: Vec<String> = of_peer.map(|(_, key)| key).collect();
+                if keys.contains(&mark) {
+                    return (keys.into_iter())
+                        .filter(|key| !key.starts_with("mark/"))
+                        .collect();
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("{peer} never read the frames on its link");
+        }
+    }
+
+    /// A group's sets by the lease state: the present set, its holder first.
+    fn agreed_set(set: &[&str]) -> crate::placement::AgreedGroup {
+        crate::placement::AgreedGroup {
+            epoch: 4,
+            holder: ids(set).into_iter().next(),
+            set: ids(set),
+            ..Default::default()
+        }
+    }
+
+    /// The same while the entry from before the arming stands: its set, and the
+    /// members of it that the present set does not hold.
+    fn agreed_from_before(set: &[&str], before: &[&str]) -> crate::placement::AgreedGroup {
+        let earlier = ids(before)
+            .into_iter()
+            .filter(|node| !ids(set).contains(node));
+        crate::placement::AgreedGroup {
+            earlier: earlier.collect(),
+            legacy: Some(ids(before)),
+            chain: 1,
+            ..agreed_set(set)
+        }
+    }
+
+    fn names(set: &[&str]) -> Vec<String> {
+        set.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// Under agreed sets a copy is stamped for the set the lease state names for
+    /// its group, whatever set gossip forms: the set of the entry from before the
+    /// arming while that entry stands, the present set after. The copies of a set
+    /// are what a takeover reads, and a stamp for gossip's set says nothing of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_armed_sweep_earns_the_stamp_for_the_set_the_chain_names() {
+        let t = ArmedSweep::start(2, &["b", "c"]);
+        let (by_gossip, mut not_by_gossip) = (t.groups(true).next().unwrap(), t.groups(false));
+        let (wider, before) = (not_by_gossip.next().unwrap(), not_by_gossip.next().unwrap());
+        drop(not_by_gossip);
+        t.agree(vec![
+            // Gossip names this node, the lease state does not.
+            (by_gossip, agreed_set(&["b", "c"])),
+            // The lease state names it, gossip does not; and a wider set than gossip's.
+            (wider, agreed_set(&["b", "a", "c"])),
+            // It is in the set from before the arming and not in the present one.
+            (before, agreed_from_before(&["b", "c"], &["c", "a"])),
+        ]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (0, 0), "{swept:?}");
+        assert_eq!(t.stamped(by_gossip), None, "gossip's set earns nothing");
+        assert_eq!(t.stamped(wider), Some(names(&["a", "b", "c"])));
+        assert_eq!(
+            t.stamped(before),
+            Some(names(&["a", "c"])),
+            "the set of the entry from before the arming, while it stands"
+        );
+
+        // That entry is sealed: the present set is the target, and it does not name
+        // this node.
+        t.agree(vec![(before, agreed_set(&["b", "c"]))]);
+        t.swept().await;
+        assert_eq!(t.stamped(before), Some(names(&[])), "custody lapsed");
+        // And a group the lease state has no entry for goes by gossip, as before.
+        let gossips = t.stamped(by_gossip).expect("stamped by gossip's set");
+        assert!(gossips.contains(&"a".to_owned()), "{gossips:?}");
+    }
+
+    /// A first stamp waits for every node its own group's sets name, on the
+    /// roster or not: the lease leader can have dropped a dead member from the lease
+    /// group while the group's chain still names it, and what it holds is history
+    /// only the chain remembers. It waits for no other group's nodes, and a copy
+    /// that holds a stamp already does not wait at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_stamp_waits_for_the_nodes_its_own_group_names_and_for_no_other_groups() {
+        use crate::placement::AgreedGroup;
+        let t = ArmedSweep::start(2, &["b"]);
+        // "d" is dead and gone from the lease group: no link, not in gossip, not on
+        // the roster. One group's chain still names it.
+        let names_dead = || AgreedGroup {
+            earlier: ids(&["d"]).into_iter().collect(),
+            chain: 1,
+            ..agreed_set(&["b", "a"])
+        };
+        let (waits, free, stamped) = (3, 5, 8);
+        t.stamp(stamped, &["a", "d"]);
+        t.agree(vec![
+            (waits, names_dead()),
+            (free, agreed_set(&["b", "a"])),
+            (stamped, names_dead()),
+        ]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (1, 1), "{swept:?}");
+        assert_eq!(
+            swept.waits_for,
+            Some(super::ViewHold::Silent(ids(&["d"]).into_iter().collect()))
+        );
+        assert_eq!(t.stamped(waits), None);
+        assert_eq!(t.stamped(free), Some(names(&["a", "b"])));
+        assert_eq!(
+            t.stamped(stamped),
+            Some(names(&["a", "b"])),
+            "a copy that held a stamp carries the history itself"
+        );
+    }
+
+    /// The set from before the arming is one of the group's sets: a first stamp
+    /// for it waits for its dead member, until the entry is sealed and the chain
+    /// names that member no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_armed_first_stamp_waits_for_a_dead_member_of_the_set_from_before() {
+        let t = ArmedSweep::start(2, &["b"]);
+        let group = 3;
+        t.agree(vec![(
+            group,
+            agreed_from_before(&["b", "a"], &["b", "a", "d"]),
+        )]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (1, 1), "{swept:?}");
+        assert_eq!(
+            swept.waits_for,
+            Some(super::ViewHold::Silent(ids(&["d"]).into_iter().collect()))
+        );
+        assert_eq!(t.stamped(group), None);
+
+        t.agree(vec![(group, agreed_set(&["b", "a"]))]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.waits_for), (0, None));
+        assert_eq!(t.stamped(group), Some(names(&["a", "b"])));
+    }
+
+    /// The stamp a copy holds for the set from before the arming is what lets it
+    /// vouch for that entry in a takeover's read. Gossip burying a member of the set
+    /// does not shrink it, as it shrinks the stamp of a group without agreed sets:
+    /// shrunk, no copy would cover the set, and the entry could be read from all
+    /// members only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stamp_for_the_set_from_before_is_not_shrunk_when_gossip_buries_a_member() {
+        use crate::swim::MemberState;
+        let t = ArmedSweep::start(3, &["b", "c"]);
+        let (agreed, by_gossip) = (3, 5);
+        for group in [agreed, by_gossip] {
+            t.stamp(group, &["a", "b", "c"]);
+        }
+        t.agree(vec![(
+            agreed,
+            agreed_from_before(&["b", "a", "c"], &["b", "a", "c"]),
+        )]);
+        let c = NodeId("c".into());
+        (t.placement.write().unwrap()).observe(&c, MemberState::Dead, "c:7000", None);
+
+        t.swept().await;
+        assert_eq!(
+            t.stamped(by_gossip),
+            Some(names(&["a", "b"])),
+            "gossip's set shrank"
+        );
+        assert_eq!(t.stamped(agreed), Some(names(&["a", "b", "c"])));
+    }
+
+    /// A set the lease state cannot name in full is no set a copy can be current
+    /// for, and no set this node can tell it has left: its stamp is neither laid nor
+    /// cleared. A node that holds a stamp for the group, or that the group's sets
+    /// name, waits and says for which groups; one the group has nothing to do with
+    /// does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_whose_set_cannot_be_named_is_held_and_keeps_its_stamp() {
+        use crate::placement::AgreedGroup;
+        let t = ArmedSweep::start(2, &["b"]);
+        let unnamed = |set: &[&str]| AgreedGroup {
+            unnamed: 1,
+            ..agreed_set(set)
+        };
+        let before_unnamed = AgreedGroup {
+            legacy_unnamed: 1,
+            ..agreed_from_before(&["b", "a"], &["b", "a"])
+        };
+        let (stamped, named, before, other) = (3, 5, 8, 13);
+        t.stamp(stamped, &["a", "b"]);
+        t.agree(vec![
+            // Stamped, and not among the members that can be named.
+            (stamped, unnamed(&["b"])),
+            (named, unnamed(&["b", "a"])),
+            (before, before_unnamed),
+            (other, unnamed(&["b"])),
+        ]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (3, 3), "{swept:?}");
+        assert_eq!(
+            swept.waits_for,
+            Some(super::ViewHold::SetsUnnamed(vec![stamped, named, before]))
+        );
+        assert_eq!(swept.unnamed_sets, vec![stamped, named, before]);
+        assert_eq!(
+            t.stamped(stamped),
+            Some(names(&["a", "b"])),
+            "a good stamp is kept"
+        );
+        for group in [named, before, other] {
+            assert_eq!(t.stamped(group), None, "group {group}");
+        }
+
+        // A member that is silent as well is what the hold names; the groups are
+        // in the sweep's own line.
+        t.agree(vec![
+            (stamped, unnamed(&["b"])),
+            (
+                named,
+                AgreedGroup {
+                    earlier: ids(&["d"]).into_iter().collect(),
+                    ..agreed_set(&["b", "a"])
+                },
+            ),
+        ]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (2, 2), "{swept:?}");
+        assert_eq!(
+            swept.waits_for,
+            Some(super::ViewHold::Silent(ids(&["d"]).into_iter().collect()))
+        );
+        assert_eq!(swept.unnamed_sets, vec![stamped], "for the warning to name");
+    }
+
+    /// A node the lease state's set for a group does not name has left it: the
+    /// stamp is cleared, although gossip's set still names the node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_no_target_names_clears_its_stamp() {
+        let t = ArmedSweep::start(2, &["b", "c"]);
+        let group = t.groups(true).next().unwrap();
+        t.stamp(group, &["a", "b"]);
+        t.agree(vec![(group, agreed_set(&["b", "c"]))]);
+        let swept = t.swept().await;
+        assert_eq!(swept.pending, 0, "{swept:?}");
+        assert_eq!(t.stamped(group), Some(names(&[])));
+    }
+
+    /// Once the entry from before the arming is gone, a node the group's sets do
+    /// not name holds nothing the group needs. What it still lists is rows of an
+    /// epoch that is sealed: a key removed since is among them, and no re-commit
+    /// brings it. Counted, such a key kept this copy hollow and its group unstamped
+    /// for good, with a re-commit asked of the holder at every sweep. While that
+    /// entry stands every node's list counts, as before agreed sets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_only_a_node_nothing_names_lists_holds_no_stamp_back() {
+        use crate::cluster_log::ReplOp;
+        use crate::placement::group_of_key;
+        let t = ArmedSweep::start(2, &["b", "x"]);
+        let [gone, marked] = MarkOnly::two_keys_of_one_group();
+        let group = group_of_key(&gone);
+        // "x" left the group's sets and kept its rows. This copy holds nothing of
+        // the one key, and a truncation mark below x's rows of the other.
+        t.holds("x", &gone, 2);
+        t.holds("x", &marked, 5);
+        let truncate = ReplOp::Truncate {
+            key: marked.clone(),
+            up_to: 3,
+        };
+        assert!(t.replicas.lock().unwrap().apply(3, &truncate));
+
+        // While the entry from before the arming stands, x's rows hold the stamp.
+        t.agree(vec![(group, agreed_from_before(&["b", "a"], &["b", "a"]))]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (1, 0), "{swept:?}");
+        assert_eq!(t.stamped(group), None);
+        let mut asked = t.asked("b").await;
+        asked.sort();
+        let mut both = vec![gone.clone(), marked.clone()];
+        both.sort();
+        assert_eq!(asked, both, "the holder is asked for both");
+
+        t.agree(vec![(group, agreed_set(&["b", "a"]))]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (0, 0), "{swept:?}");
+        assert_eq!(t.stamped(group), Some(names(&["a", "b"])));
+        assert_eq!(t.asked("b").await.len(), 2, "and is asked for nothing more");
+
+        // A key a named member lists counts as ever.
+        t.holds("b", &gone, 2);
+        t.stamp(group, &[]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (1, 0), "{swept:?}");
+        let asked = t.asked("b").await;
+        assert_eq!((asked.len(), asked.last()), (3, Some(&gone)));
+    }
+
+    /// A node the present set dropped can still be in the set of the entry from
+    /// before the arming, which is what its copy is stamped for while that entry
+    /// stands. The owner re-commits a key to the present set, so a re-commit asked
+    /// by that node reaches everyone but itself: it asks for none. Its copy is
+    /// stamped as it stands or not at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_the_present_set_dropped_asks_for_no_re_commit() {
+        use crate::placement::group_of_key;
+        let t = ArmedSweep::start(2, &["b", "c"]);
+        let [key, _] = MarkOnly::two_keys_of_one_group();
+        let group = group_of_key(&key);
+        t.holds("b", &key, 2);
+        t.agree(vec![(group, agreed_from_before(&["b", "c"], &["b", "a"]))]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (1, 0), "{swept:?}");
+        assert_eq!(t.stamped(group), None);
+        assert_eq!(t.asked("b").await, Vec::<String>::new());
+
+        // Named by the present set again, it asks.
+        t.agree(vec![(group, agreed_from_before(&["b", "a"], &["b", "a"]))]);
+        let swept = t.swept().await;
+        assert_eq!((swept.pending, swept.held), (1, 0), "{swept:?}");
+        assert_eq!(t.asked("b").await, vec![key]);
+    }
+
+    /// The driver's tick of the sweep, under agreed sets and with gossip's view
+    /// unchanged throughout. A change of the sets the lease state names brings a
+    /// sweep, which earns the stamp for a group gossip does not give this node. And a
+    /// holder whose carry is pending is swept for as long as it is, past the sweeps
+    /// there are for a copy that does not heal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_drivers_tick_sweeps_on_a_change_of_the_agreed_sets_and_while_a_carry_is_pending() {
+        use super::{
+            sweep_tick, SweepSchedule, CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_EVERY,
+            CATCH_UP_SWEEP_HELD_EVERY,
+        };
+        use crate::placement::group_of_key;
+        use std::sync::atomic::Ordering;
+        let mut t = ArmedSweep::start(2, &["b", "c"]);
+        let source = Carrying::saying(true);
+        t.sweep.source = source.clone();
+        // Two groups gossip does not give this node, so that no sweep by gossip's
+        // sets stamps them, and a key of one of them.
+        let theirs: Vec<u64> = t.groups(false).collect();
+        let key = (0..100_000)
+            .map(|i| format!("q/carried-{i}"))
+            .find(|key| theirs.contains(&group_of_key(key)))
+            .expect("a key of a group that is not this node's");
+        let held = group_of_key(&key);
+        let named = (theirs.iter().copied().find(|group| *group != held)).expect("a second");
+        let same = basis(&[1, 2, 3], 2, &["a", "b", "c"], 0);
+        let mut schedule = SweepSchedule::default();
+
+        // Armed, every group by gossip: the first tick sweeps, and it stands down.
+        t.agree(Vec::new());
+        for _ in 0..=CATCH_UP_SWEEP_HELD_EVERY {
+            sweep_tick(&mut schedule, same.clone(), &t.placement, &t.sweep).await;
+        }
+        assert_eq!(t.stamped(named), None);
+
+        // The lease state names this node in a group gossip does not.
+        t.agree(vec![(named, agreed_set(&["b", "a"]))]);
+        for _ in 0..=CATCH_UP_SWEEP_EVERY {
+            sweep_tick(&mut schedule, same.clone(), &t.placement, &t.sweep).await;
+        }
+        assert_eq!(t.stamped(named), Some(names(&["a", "b"])));
+
+        // It holds a group with a hollow key, and its carry is pending.
+        t.holds("b", &key, 2);
+        t.agree(vec![
+            (named, agreed_set(&["b", "a"])),
+            (held, agreed_set(&["a", "b"])),
+        ]);
+        let before = source.polled.load(Ordering::SeqCst);
+        for _ in 0..CATCH_UP_SWEEP_BUDGET * CATCH_UP_SWEEP_EVERY + 3 * CATCH_UP_SWEEP_HELD_EVERY {
+            sweep_tick(&mut schedule, same.clone(), &t.placement, &t.sweep).await;
+        }
+        let sweeps = source.polled.load(Ordering::SeqCst) - before;
+        assert!(
+            sweeps > CATCH_UP_SWEEP_BUDGET as usize + 1,
+            "{sweeps} sweeps: it stood down"
+        );
+        assert_eq!(t.stamped(held), None);
+    }
+
+    /// The factor-change driver asks the lease store itself whether the state is
+    /// armed, at each call: placement's copy of the sets is a tick behind.
+    #[test]
+    fn the_drivers_probe_reads_the_lease_store() {
+        use crate::lease_raft::LeaseRequest;
+        let leases = crate::lease_store::LeaseStore::new();
+        let armed = super::armed_probe(&leases);
+        assert!(!armed());
+        leases.apply(&LeaseRequest::Arm {
+            at: 0,
+            names: Vec::new(),
+            sets: Vec::new(),
+        });
+        assert!(armed());
+    }
+
+    /// What a holder's own store says of its carry, and what the sweep asked of it.
+    struct Carrying {
+        pending: bool,
+        asked: std::sync::Mutex<Vec<String>>,
+        /// How often the sweep asked whether a carry is pending.
+        polled: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Carrying {
+        fn saying(pending: bool) -> Arc<Self> {
+            Arc::new(Self {
+                pending,
+                asked: std::sync::Mutex::new(Vec::new()),
+                polled: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::durable_plane::CatchUpSource for Carrying {
+        async fn catch_up_key(&self, key: &str) {
+            assert!(!self.pending, "a re-commit of {key} before the carry");
+            self.asked.lock().unwrap().push(key.to_owned());
+        }
+        async fn catch_up_key_to(&self, _key: &str, _target: &NodeId) {}
+        fn carry_pending(&self, _group: u64) -> bool {
+            self.polled
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.pending
+        }
+    }
+
+    impl MarkOnly {
+        /// Wait until the mate has read every frame sent to it so far: one more is
+        /// sent behind them and waited for.
+        async fn settled(&self) {
+            let mark = format!("mark/{}", self.asked.lock().unwrap().len());
+            let transport = &self.sweep.transport;
+            transport.request_catch_up(&NodeId("mate".into()), &mark);
+            let line = format!("catch up {mark}");
+            for _ in 0..5_000 {
+                if self.asked.lock().unwrap().contains(&line) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("the mate never read the frames on its link");
+        }
+
+        /// The lease state names `holder` for the two keys' group, over this node
+        /// and its mate, and this node's store says `pending` of its carry.
+        fn armed(holder: &str, pending: bool) -> (Self, Arc<Carrying>) {
+            // Every member answers here: none is waited out, and a deadline of
+            // 200 ms would only fail a sweep on a loaded machine.
+            let patient = std::time::Duration::from_secs(5);
+            let mut t = Self::start_timed(5, 3, 3, true, false, patient);
+            let source = Carrying::saying(pending);
+            t.sweep.source = source.clone();
+            let group = crate::placement::group_of_key(&t.keys[0]);
+            let other = if holder == "back" { "mate" } else { "back" };
+            let mut p = t.placement.write().unwrap();
+            // Gossip takes this node for the owner; the lease state says who is.
+            p.set_lease_owners(BTreeMap::from([(group, NodeId("back".into()))]));
+            assert_eq!(p.gossip_owner(group), NodeId("back".into()));
+            p.set_agreed(Some(BTreeMap::from([(
+                group,
+                agreed_set(&[holder, other]),
+            )])));
+            drop(p);
+            (t, source)
+        }
+    }
+
+    /// Without agreed sets there is no carry, and the store is not asked about one:
+    /// the owner by gossip heals its hollow keys as it always has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_agreed_sets_no_carry_is_asked_about() {
+        struct NoCarry(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl crate::durable_plane::CatchUpSource for NoCarry {
+            async fn catch_up_key(&self, key: &str) {
+                self.0.lock().unwrap().push(key.to_owned());
+            }
+            async fn catch_up_key_to(&self, _key: &str, _target: &NodeId) {}
+            fn carry_pending(&self, group: u64) -> bool {
+                panic!("asked about a carry of group {group} without agreed sets");
+            }
+        }
+        let mut t = MarkOnly::start(5, 3, 3, true);
+        let source = Arc::new(NoCarry(std::sync::Mutex::new(Vec::new())));
+        t.sweep.source = source.clone();
+        let group = crate::placement::group_of_key(&t.keys[0]);
+        let back = NodeId("back".into());
+        (t.placement.write().unwrap()).set_lease_owners(BTreeMap::from([(group, back)]));
+        let swept = t.sweep.sweep(&t.placement).await;
+        assert_eq!((swept.pending, swept.carrying), (1, 0));
+        assert_eq!(source.0.lock().unwrap().len(), 2);
+    }
+
+    /// What arms the sweep under agreed sets is a number over this node's targets
+    /// and over the groups its copy holds a stamp for: a stamp for a set that does
+    /// not name the node any more is one the sweep has to clear. A cleared stamp is
+    /// no stamp, and without agreed sets there is no number and the copy is not read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_drivers_number_takes_in_the_groups_this_copy_holds_a_stamp_for() {
+        use super::stamp_targets;
+        let t = ArmedSweep::start(2, &["b", "c"]);
+        t.stamp(5, &["a", "b"]);
+        assert_eq!(stamp_targets(&t.placement, &t.sweep), None);
+
+        t.agree(vec![
+            (3, agreed_set(&["b", "a"])),
+            (5, agreed_set(&["b", "c"])),
+        ]);
+        let stamped = stamp_targets(&t.placement, &t.sweep);
+        assert!(stamped.is_some());
+        t.stamp(5, &[]);
+        let cleared = stamp_targets(&t.placement, &t.sweep);
+        assert!(cleared.is_some());
+        assert_ne!(cleared, stamped, "a stamp to clear is something to do");
+        // A stamp for a group that is a target already changes nothing.
+        t.stamp(3, &["a", "b"]);
+        assert_eq!(stamp_targets(&t.placement, &t.sweep), cleared);
+    }
+
+    /// The node asked to re-commit a hollow key is the lease state's holder. What
+    /// gossip takes for the owner may hold no lease, and its store refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_armed_sweep_asks_the_lease_holder() {
+        // The source fails the test if this node is asked.
+        let (t, source) = MarkOnly::armed("mate", true);
+        let swept = t.sweep.sweep(&t.placement).await;
+        assert_eq!((swept.pending, swept.held, swept.carrying), (1, 0, 0));
+        t.settled().await;
+        assert_eq!(t.asked("catch up"), [1, 1]);
+        assert!(source.asked.lock().unwrap().is_empty());
+    }
+
+    /// A holder that still has the group's entries to carry asks its store for no
+    /// re-commit of the group's hollow keys: the carry brings them. The group is
+    /// pending, and the sweep goes on for as long as the carry is: it is not a copy
+    /// that will not heal by asking again, so it does not stand down after the
+    /// sweeps there are for those. Nor is it a wait to warn of.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_holder_with_hollow_keys_waits_while_its_carry_is_pending_and_does_not_stand_down() {
+        use super::{SweepSchedule, CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_HELD_EVERY};
+        let (t, _source) = MarkOnly::armed("back", true);
+        let same = basis(&[1, 2], 2, &["back", "mate"], 0);
+        let mut schedule = SweepSchedule::default();
+        let (mut sweeps, mut warned) = (0, false);
+        let ticks = CATCH_UP_SWEEP_BUDGET * CATCH_UP_SWEEP_HELD_EVERY;
+        for _ in 0..ticks {
+            if !schedule.due(same.clone(), BTreeSet::new(), Some(1)) {
+                continue;
+            }
+            let swept = t.sweep.sweep(&t.placement).await;
+            assert_eq!((swept.pending, swept.held, swept.carrying), (1, 0, 1));
+            assert_eq!(swept.waits_for, None);
+            warned |= schedule.record(&swept);
+            sweeps += 1;
+        }
+        assert!(
+            sweeps > CATCH_UP_SWEEP_BUDGET + 1,
+            "{sweeps} sweeps: it stood down"
+        );
+        assert!(!warned);
+        t.settled().await;
+        assert_eq!(t.asked("catch up"), [0, 0]);
+        assert_eq!(t.stamped(), [false; 2]);
+    }
+
+    /// Once the carry is through, the keys still hollow are healed as before: the
+    /// holder's own store re-commits them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_holder_whose_carry_is_done_heals_as_before() {
+        let (t, source) = MarkOnly::armed("back", false);
+        let swept = t.sweep.sweep(&t.placement).await;
+        assert_eq!((swept.pending, swept.held, swept.carrying), (1, 0, 0));
+        let mut asked = source.asked.lock().unwrap().clone();
+        asked.sort();
+        let mut keys = t.keys.to_vec();
+        keys.sort();
+        assert_eq!(asked, keys);
+        t.settled().await;
+        assert_eq!(t.asked("catch up"), [0, 0]);
     }
 
     /// A copy that holds only a truncation mark for a queue is hollow while a member
@@ -3467,13 +4790,16 @@ mod tests {
         let mut schedule = super::SweepSchedule::default();
         let linked = BTreeSet::new;
         let first = basis(&[1, 2], 2, &["a"], 1);
-        assert!(schedule.due(first.clone(), linked()), "the first tick arms");
+        assert!(
+            schedule.due(first.clone(), linked(), None),
+            "the first tick arms"
+        );
         assert!(
             !schedule.swept(0, false),
             "a clean sweep ends the arming quietly"
         );
         assert!(
-            !schedule.due(first.clone(), linked()),
+            !schedule.due(first.clone(), linked(), None),
             "nothing changed, nothing to do"
         );
 
@@ -3513,12 +4839,12 @@ mod tests {
         ];
         for (what, next) in changes {
             assert!(
-                schedule.due(next.clone(), linked()),
+                schedule.due(next.clone(), linked(), None),
                 "{what}: the sweep runs on that tick"
             );
             assert!(!schedule.swept(0, false));
             assert!(
-                !schedule.due(next, linked()),
+                !schedule.due(next, linked(), None),
                 "{what}: and once is enough when it is clean"
             );
         }
@@ -3540,27 +4866,30 @@ mod tests {
 
         // Spend the budget on a copy that does not heal, with `c` unlinked.
         let mut schedule = SweepSchedule::default();
-        assert!(schedule.due(same.clone(), links(&["b"])));
+        assert!(schedule.due(same.clone(), links(&["b"]), None));
         for _ in 1..CATCH_UP_SWEEP_BUDGET {
             assert!(!schedule.swept(1, false));
-            let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["b"])));
+            let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["b"]), None));
             assert_eq!(next, Some(every));
         }
         assert!(!schedule.swept(1, false));
         for _ in 0..3 * every {
-            assert!(!schedule.due(same.clone(), links(&["b"])), "stood down");
+            assert!(
+                !schedule.due(same.clone(), links(&["b"]), None),
+                "stood down"
+            );
         }
 
         // `b`'s link drops: nothing a sweep could learn from.
         for _ in 0..3 * every {
             assert!(
-                !schedule.due(same.clone(), links(&[])),
+                !schedule.due(same.clone(), links(&[]), None),
                 "a lost link arms nothing"
             );
         }
         // `c`'s link comes up: the next sweep runs within the usual spacing, and
         // the budget is whole again.
-        let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["c"])));
+        let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["c"]), None));
         assert_eq!(
             next,
             Some(every),
@@ -3568,23 +4897,23 @@ mod tests {
         );
         for _ in 1..CATCH_UP_SWEEP_BUDGET {
             assert!(!schedule.swept(1, false));
-            let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["c"])));
+            let next = (0..=every).position(|_| schedule.due(same.clone(), links(&["c"]), None));
             assert_eq!(next, Some(every));
         }
         assert!(!schedule.swept(1, false));
         for _ in 0..3 * every {
-            let due = schedule.due(same.clone(), links(&["c"]));
+            let due = schedule.due(same.clone(), links(&["c"]), None);
             assert!(!due, "a whole budget, spent again");
         }
 
         // Clean: `c` answered and nothing is left waiting. A link that comes up
         // after that has nothing to answer for.
         let mut schedule = SweepSchedule::default();
-        assert!(schedule.due(same.clone(), links(&["b"])));
+        assert!(schedule.due(same.clone(), links(&["b"]), None));
         assert!(!schedule.swept(0, false));
         for _ in 0..3 * every {
             assert!(
-                !schedule.due(same.clone(), links(&["b", "c"])),
+                !schedule.due(same.clone(), links(&["b", "c"]), None),
                 "nothing pending: a new link arms nothing"
             );
         }
@@ -3600,17 +4929,17 @@ mod tests {
         let mut schedule = SweepSchedule::default();
         let same = basis(&[1, 2], 2, &["a", "b"], 0);
 
-        assert!(schedule.due(same.clone(), BTreeSet::new()));
+        assert!(schedule.due(same.clone(), BTreeSet::new(), None));
         for sweep in 1..CATCH_UP_SWEEP_BUDGET {
             assert!(!schedule.swept(1, false), "sweep {sweep} leaves budget");
             for tick in 0..CATCH_UP_SWEEP_EVERY {
                 assert!(
-                    !schedule.due(same.clone(), BTreeSet::new()),
+                    !schedule.due(same.clone(), BTreeSet::new(), None),
                     "sweep {sweep}, tick {tick}: waiting"
                 );
             }
             assert!(
-                schedule.due(same.clone(), BTreeSet::new()),
+                schedule.due(same.clone(), BTreeSet::new(), None),
                 "the next sweep is due"
             );
         }
@@ -3619,21 +4948,24 @@ mod tests {
             "the last sweep, and no wait to report"
         );
         for _ in 0..3 * CATCH_UP_SWEEP_EVERY {
-            assert!(!schedule.due(same.clone(), BTreeSet::new()), "stood down");
+            assert!(
+                !schedule.due(same.clone(), BTreeSet::new(), None),
+                "stood down"
+            );
         }
 
         // A change re-arms it with a whole budget; a clean sweep ends that early.
         let changed = basis(&[1, 2], 2, &["a"], 0);
-        assert!(schedule.due(changed.clone(), BTreeSet::new()));
+        assert!(schedule.due(changed.clone(), BTreeSet::new(), None));
         assert!(!schedule.swept(1, false));
         for _ in 0..CATCH_UP_SWEEP_EVERY {
-            assert!(!schedule.due(changed.clone(), BTreeSet::new()));
+            assert!(!schedule.due(changed.clone(), BTreeSet::new(), None));
         }
-        assert!(schedule.due(changed.clone(), BTreeSet::new()));
+        assert!(schedule.due(changed.clone(), BTreeSet::new(), None));
         assert!(!schedule.swept(0, false));
         for _ in 0..3 * CATCH_UP_SWEEP_EVERY {
             assert!(
-                !schedule.due(changed.clone(), BTreeSet::new()),
+                !schedule.due(changed.clone(), BTreeSet::new(), None),
                 "clean: nothing left to sweep"
             );
         }
@@ -3657,7 +4989,7 @@ mod tests {
             CATCH_UP_SWEEP_HELD_EVERY as usize,
         );
         let next = |schedule: &mut SweepSchedule| {
-            (0..=2 * slow).position(|_| schedule.due(same.clone(), BTreeSet::new()))
+            (0..=2 * slow).position(|_| schedule.due(same.clone(), BTreeSet::new(), None))
         };
 
         let mut schedule = SweepSchedule::default();
@@ -3682,6 +5014,248 @@ mod tests {
         assert_eq!(next(&mut schedule), None, "nothing to wait for: stood down");
     }
 
+    /// A sweep that stood down with nothing pending, and its basis.
+    fn stood_down(same: &super::SweepBasis, targets: Option<u64>) -> super::SweepSchedule {
+        let mut schedule = super::SweepSchedule::default();
+        assert!(schedule.due(same.clone(), BTreeSet::new(), targets));
+        assert!(!schedule.swept(0, false));
+        let slow = super::CATCH_UP_SWEEP_HELD_EVERY;
+        assert!(!(0..=slow).any(|_| schedule.due(same.clone(), BTreeSet::new(), targets)));
+        schedule
+    }
+
+    /// Under agreed sets the sweep is armed by a change of what this node's copies
+    /// are stamped for, and by no other change of the sets: one in a group that does
+    /// not name this node, and that it holds no stamp for, leaves the digest as it
+    /// was, and arms nothing. The arming itself, which gives the state a digest, does.
+    #[test]
+    fn a_change_in_a_group_that_does_not_name_this_node_arms_nothing() {
+        use crate::placement::AgreedGroup;
+        let node = |name: &str| NodeId(name.into());
+        let group = |set: &[&str]| AgreedGroup {
+            epoch: 4,
+            holder: set.first().map(|name| node(name)),
+            set: set.iter().map(|name| node(name)).collect(),
+            ..AgreedGroup::default()
+        };
+        let mut p = Placement::new(node("a"), DEFAULT_REPLICAS);
+        let stamped = BTreeSet::new();
+        let mut digest = |ours: &[&str], other: &[&str]| {
+            p.set_agreed(Some(BTreeMap::from([(7, group(ours)), (9, group(other))])));
+            p.stamp_digest(&stamped)
+        };
+        let same = basis(&[1, 2], 2, &["a", "b"], 0);
+        let every = super::CATCH_UP_SWEEP_EVERY as usize;
+        let first = digest(&["a", "b"], &["c", "d"]);
+        assert!(first.is_some());
+
+        // Armed at this digest already, and stood down.
+        let mut schedule = stood_down(&same, first);
+        let elsewhere = digest(&["a", "b"], &["d", "e"]);
+        assert_eq!(
+            elsewhere, first,
+            "another group's set moved this node's digest"
+        );
+        let due = |schedule: &mut super::SweepSchedule, targets| {
+            (0..=2 * every).position(|_| schedule.due(same.clone(), BTreeSet::new(), targets))
+        };
+        assert_eq!(due(&mut schedule, elsewhere), None);
+        // This node's own group: a sweep, at the usual spacing.
+        let ours = digest(&["a", "c"], &["d", "e"]);
+        assert_ne!(ours, first);
+        assert_eq!(due(&mut schedule, ours), Some(every));
+
+        // The arming gives a state that had none a digest: a sweep.
+        let mut schedule = stood_down(&same, None);
+        assert_eq!(due(&mut schedule, first), Some(every));
+        // And the disarming takes it away again: one more.
+        assert!(!schedule.swept(0, false));
+        assert_eq!(due(&mut schedule, None), Some(every));
+    }
+
+    /// Changes of the targets are spaced: ten of them in ten ticks give one sweep,
+    /// at the usual spacing after the first, and not one each. The lease leader moves
+    /// many groups in a row, and a sweep makes every member list its keys.
+    #[test]
+    fn ten_changes_in_ten_ticks_give_one_sweep() {
+        let same = basis(&[1, 2], 2, &["a", "b"], 0);
+        let every = u64::from(super::CATCH_UP_SWEEP_EVERY);
+        let mut schedule = stood_down(&same, Some(0));
+        let mut sweeps = Vec::new();
+        for tick in 1..=10u64 {
+            if schedule.due(same.clone(), BTreeSet::new(), Some(tick)) {
+                sweeps.push(tick);
+                assert!(!schedule.swept(1, false));
+            }
+        }
+        // The first change at tick 1 brings a sweep `every` ticks later; the changes
+        // after it, the one of that tick included, bring the next no sooner than
+        // `every` ticks after that.
+        assert_eq!(sweeps, [1 + every]);
+        let next = (11..=30u64).find(|_| schedule.due(same.clone(), BTreeSet::new(), Some(10)));
+        assert_eq!(
+            next,
+            Some(sweeps[0] + every + 1),
+            "the spacing after a sweep"
+        );
+    }
+
+    /// A change of the targets renews the sweeps there are for copies to heal, and
+    /// not the ones for a wait. A sweep that has waited out its budget and gone to
+    /// the slow cadence is brought forward once by the change, says nothing a second
+    /// time, and is slow again while the wait lasts.
+    #[test]
+    fn a_change_of_targets_does_not_renew_the_wait_budget() {
+        use super::{CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_EVERY, CATCH_UP_SWEEP_HELD_EVERY};
+        let same = basis(&[1, 2], 2, &["a", "b"], 0);
+        let (every, slow) = (
+            CATCH_UP_SWEEP_EVERY as usize,
+            CATCH_UP_SWEEP_HELD_EVERY as usize,
+        );
+        let next = |schedule: &mut super::SweepSchedule, targets: u64| {
+            (0..=2 * slow).position(|_| schedule.due(same.clone(), BTreeSet::new(), Some(targets)))
+        };
+        let mut schedule = super::SweepSchedule::default();
+        assert_eq!(next(&mut schedule, 1), Some(0));
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.swept(1, true));
+            assert_eq!(next(&mut schedule, 1), Some(every));
+        }
+        assert!(
+            schedule.swept(1, true),
+            "the wait's budget is spent: it says so"
+        );
+        assert_eq!(next(&mut schedule, 1), Some(slow));
+        assert!(!schedule.swept(1, true));
+
+        // The targets change: the next sweep comes within the usual spacing.
+        assert_eq!(next(&mut schedule, 2), Some(every));
+        assert!(!schedule.swept(1, true), "it said so once already");
+        assert_eq!(
+            next(&mut schedule, 2),
+            Some(slow),
+            "and the wait is slow again"
+        );
+
+        // What it renewed is the budget for copies to heal: spent to one before,
+        // whole after.
+        let mut schedule = super::SweepSchedule::default();
+        assert_eq!(next(&mut schedule, 1), Some(0));
+        for _ in 2..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.swept(1, false));
+            assert_eq!(next(&mut schedule, 1), Some(every));
+        }
+        assert!(!schedule.swept(1, false));
+        assert_eq!(next(&mut schedule, 2), Some(every));
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.swept(1, false));
+            assert_eq!(
+                next(&mut schedule, 2),
+                Some(every),
+                "the budget was not renewed"
+            );
+        }
+        assert!(!schedule.swept(1, false));
+        assert_eq!(next(&mut schedule, 2), None, "stood down");
+    }
+
+    /// A schedule that stood down has no wait under way. A change of the targets
+    /// then begins a whole arming: the wait the new sets bring is asked about at the
+    /// usual spacing and warned of, although the arming before had used its waits up
+    /// and said so.
+    #[test]
+    fn a_change_of_targets_after_the_sweep_stood_down_is_a_whole_arming() {
+        use super::{CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_EVERY, CATCH_UP_SWEEP_HELD_EVERY};
+        let same = basis(&[1, 2], 2, &["a", "b"], 0);
+        let (every, slow) = (
+            CATCH_UP_SWEEP_EVERY as usize,
+            CATCH_UP_SWEEP_HELD_EVERY as usize,
+        );
+        let next = |schedule: &mut super::SweepSchedule, targets: u64| {
+            (0..=2 * slow).position(|_| schedule.due(same.clone(), BTreeSet::new(), Some(targets)))
+        };
+        let mut schedule = super::SweepSchedule::default();
+        assert_eq!(next(&mut schedule, 1), Some(0));
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.swept(1, true));
+            assert_eq!(next(&mut schedule, 1), Some(every));
+        }
+        assert!(schedule.swept(1, true), "the first arming's wait: said");
+        // The member answers: a clean sweep, and the schedule stands down.
+        assert_eq!(next(&mut schedule, 1), Some(slow));
+        assert!(!schedule.swept(0, false));
+        assert_eq!(next(&mut schedule, 1), None);
+
+        // New sets, which bring a wait of their own.
+        assert_eq!(next(&mut schedule, 2), Some(every));
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.swept(1, true));
+            assert_eq!(next(&mut schedule, 2), Some(every), "at the usual spacing");
+        }
+        assert!(schedule.swept(1, true), "and warned of");
+        assert_eq!(next(&mut schedule, 2), Some(slow));
+    }
+
+    /// A sweep whose groups wait only for this node's own carry slows as a held one
+    /// does, and says nothing. The one warning of the arming is left for a wait there
+    /// is: a member that goes silent afterwards is warned of at the first sweep that
+    /// waits for it, and once.
+    #[test]
+    fn waiting_for_the_carry_leaves_the_one_warning_for_a_wait_there_is() {
+        use super::{
+            Swept, CATCH_UP_SWEEP_BUDGET, CATCH_UP_SWEEP_EVERY, CATCH_UP_SWEEP_HELD_EVERY,
+        };
+        let same = basis(&[1, 2], 2, &["a", "b"], 0);
+        let (every, slow) = (
+            CATCH_UP_SWEEP_EVERY as usize,
+            CATCH_UP_SWEEP_HELD_EVERY as usize,
+        );
+        let next = |schedule: &mut super::SweepSchedule| {
+            (0..=2 * slow).position(|_| schedule.due(same.clone(), BTreeSet::new(), Some(1)))
+        };
+        let carrying = Swept {
+            pending: 1,
+            held: 0,
+            waits_for: None,
+            carrying: 1,
+            unnamed_sets: Vec::new(),
+        };
+        let held = Swept {
+            pending: 1,
+            held: 1,
+            waits_for: Some(super::ViewHold::Silent(BTreeSet::new())),
+            carrying: 1,
+            unnamed_sets: Vec::new(),
+        };
+        let mut schedule = super::SweepSchedule::default();
+        assert_eq!(next(&mut schedule), Some(0));
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.record(&carrying));
+            assert_eq!(next(&mut schedule), Some(every));
+        }
+        for _ in 0..3 {
+            assert!(!schedule.record(&carrying), "nothing to warn of");
+            assert_eq!(next(&mut schedule), Some(slow), "slow, and it goes on");
+        }
+        assert!(schedule.record(&held), "a member is waited for: said");
+        assert_eq!(next(&mut schedule), Some(slow));
+        assert!(!schedule.record(&held), "once");
+
+        // A carry that is through while copies are left to heal: the sweeps there
+        // are for those, at the usual spacing, and then it stands down.
+        let healing = Swept {
+            carrying: 0,
+            ..carrying
+        };
+        assert_eq!(next(&mut schedule), Some(slow));
+        for _ in 1..CATCH_UP_SWEEP_BUDGET {
+            assert!(!schedule.record(&healing));
+            assert_eq!(next(&mut schedule), Some(every));
+        }
+        assert!(!schedule.record(&healing));
+        assert_eq!(next(&mut schedule), None);
+    }
+
     /// A member that misses an answer now and then must not keep a sweep going for a
     /// copy that never heals: every sweep makes every member list its keys, and asks
     /// the owner again. The two counts are apart so that neither renews the other, and
@@ -3695,7 +5269,7 @@ mod tests {
             let mut schedule = SweepSchedule::default();
             let (mut sweeps, mut reported) = (0, 0);
             while (0..=CATCH_UP_SWEEP_HELD_EVERY)
-                .any(|_| schedule.due(same.clone(), BTreeSet::new()))
+                .any(|_| schedule.due(same.clone(), BTreeSet::new(), None))
             {
                 sweeps += 1;
                 assert!(sweeps < 2 * CATCH_UP_SWEEP_BUDGET, "1 in {one_miss_in}");
@@ -3721,36 +5295,40 @@ mod tests {
         let slow = CATCH_UP_SWEEP_HELD_EVERY as usize;
         let link = || ids(&["b"]).into_iter().collect::<BTreeSet<_>>();
         // Spend a budget held, on `with` and `linked`; the sweep is due on entry.
-        let spend =
-            |schedule: &mut SweepSchedule, with: &super::SweepBasis, linked: BTreeSet<NodeId>| {
-                for _ in 1..CATCH_UP_SWEEP_BUDGET {
-                    assert!(!schedule.swept(1, true));
-                    let at = (0..=slow).position(|_| schedule.due(with.clone(), linked.clone()));
-                    assert_eq!(at, Some(every));
-                }
-                assert!(schedule.swept(1, true), "a new arming says so again");
-            };
+        let spend = |schedule: &mut SweepSchedule,
+                     with: &super::SweepBasis,
+                     linked: BTreeSet<NodeId>| {
+            for _ in 1..CATCH_UP_SWEEP_BUDGET {
+                assert!(!schedule.swept(1, true));
+                let at = (0..=slow).position(|_| schedule.due(with.clone(), linked.clone(), None));
+                assert_eq!(at, Some(every));
+            }
+            assert!(schedule.swept(1, true), "a new arming says so again");
+        };
 
         let mut schedule = SweepSchedule::default();
-        assert!(schedule.due(same.clone(), BTreeSet::new()));
+        assert!(schedule.due(same.clone(), BTreeSet::new(), None));
         spend(&mut schedule, &same, BTreeSet::new());
 
-        let at = (0..=slow).position(|_| schedule.due(same.clone(), link()));
+        let at = (0..=slow).position(|_| schedule.due(same.clone(), link(), None));
         assert_eq!(at, Some(every), "a link came up");
         spend(&mut schedule, &same, link());
 
-        assert!(schedule.due(changed.clone(), link()), "the basis changed");
+        assert!(
+            schedule.due(changed.clone(), link(), None),
+            "the basis changed"
+        );
         spend(&mut schedule, &changed, link());
 
         // A link that comes up just before the next sweep does not put it off.
         for _ in 0..slow - 1 {
-            assert!(!schedule.due(changed.clone(), BTreeSet::new()));
+            assert!(!schedule.due(changed.clone(), BTreeSet::new(), None));
         }
-        assert!(!schedule.due(changed.clone(), link()));
-        assert!(schedule.due(changed.clone(), link()));
+        assert!(!schedule.due(changed.clone(), link(), None));
+        assert!(schedule.due(changed.clone(), link(), None));
 
         assert!(!schedule.swept(0, false));
-        let at = (0..=2 * slow).position(|_| schedule.due(changed.clone(), link()));
+        let at = (0..=2 * slow).position(|_| schedule.due(changed.clone(), link(), None));
         assert_eq!(at, None, "clean: nothing left to ask for");
     }
 

@@ -1532,6 +1532,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> crate::durable_plane
         // this log leads. A node outside it would hold the key at this epoch with no
         // fence, stamp or seal of the group accounting for the copy; whoever asked
         // went by a set the lease state does not name.
+        //
+        // The entry is the one `log_for_key` just kept for this log: a log over an
+        // agreed set has one, and without one the group is not armed here. It is read
+        // and let go before the copy is sent, so a set that changes in between can
+        // still see one key go to a member that has just left. The chain names that
+        // member until the group's seal; after it the copy is one nothing names,
+        // which is emptied once its fence is below the group's present epoch
+        // (ADR 0094, choice 12; the deletion is not built yet).
         let outside = {
             let cache = self.cache();
             let entry = cache.get(&group_of_key(key));

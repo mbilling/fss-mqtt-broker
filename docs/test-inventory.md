@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 733 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 756 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -612,41 +612,62 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `decommission::tests::the_drain_hands_off_and_verifies_a_held_key`
 - `durable_node::tests::a_catch_up_stamp_waits_for_a_view_of_every_committed_member`
 - `durable_node::tests::a_catch_up_stamp_waits_for_every_member_not_only_the_set`
+- `durable_node::tests::a_change_in_a_group_that_does_not_name_this_node_arms_nothing`
+- `durable_node::tests::a_change_of_targets_after_the_sweep_stood_down_is_a_whole_arming`
+- `durable_node::tests::a_change_of_targets_does_not_renew_the_wait_budget`
 - `durable_node::tests::a_committed_member_this_process_never_observed_is_counted_not_named`
 - `durable_node::tests::a_copy_with_only_a_mark_is_hollow_while_a_member_holds_entries_above_it`
 - `durable_node::tests::a_factor_changes_fence_raise_waits_for_the_barrier`
 - `durable_node::tests::a_first_stamp_finds_the_history_once_the_buried_member_answers`
 - `durable_node::tests::a_first_stamp_waits_for_every_committed_member_not_only_the_live_ones`
+- `durable_node::tests::a_first_stamp_waits_for_the_nodes_its_own_group_names_and_for_no_other_groups`
 - `durable_node::tests::a_founded_factor_is_adopted_and_outlives_a_different_setting`
+- `durable_node::tests::a_group_whose_set_cannot_be_named_is_held_and_keeps_its_stamp`
 - `durable_node::tests::a_group_with_a_key_to_heal_and_a_verdict_that_is_out_waits_for_the_member`
 - `durable_node::tests::a_guarded_node_opens_by_itself_and_is_not_barred_after_a_restart`
 - `durable_node::tests::a_held_sweep_goes_on_past_its_budget_and_says_so_once`
 - `durable_node::tests::a_holder_this_process_never_saw_alive_is_named_from_the_lease_state`
+- `durable_node::tests::a_holder_whose_carry_is_done_heals_as_before`
+- `durable_node::tests::a_holder_with_hollow_keys_waits_while_its_carry_is_pending_and_does_not_stand_down`
+- `durable_node::tests::a_key_only_a_node_nothing_names_lists_holds_no_stamp_back`
 - `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`
 - `durable_node::tests::a_member_that_does_not_say_what_it_holds_above_the_mark_holds_the_stamp`
 - `durable_node::tests::a_member_that_holds_nothing_above_does_not_answer_for_one_that_did_not_say`
 - `durable_node::tests::a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going`
+- `durable_node::tests::a_member_the_present_set_dropped_asks_for_no_re_commit`
 - `durable_node::tests::a_members_entries_below_this_copys_mark_hold_no_stamp_back`
 - `durable_node::tests::a_misnamed_holder_is_warned_of_once_and_owns_by_gossip_alone`
 - `durable_node::tests::a_name_that_does_not_hash_to_its_id_names_nobody`
 - `durable_node::tests::a_newcomer_with_a_partial_view_refuses_a_resume_it_cannot_vouch_for`
+- `durable_node::tests::a_node_no_target_names_clears_its_stamp`
 - `durable_node::tests::a_persistent_durable_node_restarts_from_its_data_dir`
 - `durable_node::tests::a_slow_sweep_is_brought_forward_by_a_link_or_a_changed_basis`
+- `durable_node::tests::a_stamp_for_the_set_from_before_is_not_shrunk_when_gossip_buries_a_member`
 - `durable_node::tests::a_stamp_is_cleared_on_leaving_the_set_and_never_revived_by_reentry`
 - `durable_node::tests::a_view_that_is_not_whole_holds_full_catch_ups_and_nothing_else`
 - `durable_node::tests::admit_desired_admits_local_and_reachable_members_only`
 - `durable_node::tests::admit_desired_drops_a_member_evicted_from_placement`
 - `durable_node::tests::admit_desired_keeps_a_current_voter_through_a_link_blip`
+- `durable_node::tests::an_armed_driver_starts_no_round_and_drops_its_collection`
+- `durable_node::tests::an_armed_first_stamp_waits_for_a_dead_member_of_the_set_from_before`
+- `durable_node::tests::an_armed_sweep_asks_the_lease_holder`
+- `durable_node::tests::an_armed_sweep_earns_the_stamp_for_the_set_the_chain_names`
 - `durable_node::tests::an_armed_sweep_repeats_until_clean_or_out_of_budget`
 - `durable_node::tests::an_unarmed_state_pushes_nothing_new`
 - `durable_node::tests::current_and_pure_shrink_still_apply_while_the_node_stays_in_the_set`
 - `durable_node::tests::linked_members_that_do_not_answer_are_what_the_sweep_waits_for`
 - `durable_node::tests::single_node_durable_store_bootstraps_and_serves`
+- `durable_node::tests::ten_changes_in_ten_ticks_give_one_sweep`
 - `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
 - `durable_node::tests::the_driver_pushes_the_sets_the_lease_state_names`
+- `durable_node::tests::the_drivers_number_takes_in_the_groups_this_copy_holds_a_stamp_for`
+- `durable_node::tests::the_drivers_probe_reads_the_lease_store`
+- `durable_node::tests::the_drivers_tick_sweeps_on_a_change_of_the_agreed_sets_and_while_a_carry_is_pending`
 - `durable_node::tests::the_pushed_epoch_moves_with_the_holder_and_not_with_its_set`
 - `durable_node::tests::the_roster_is_the_lease_groups_members_armed_or_not`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
+- `durable_node::tests::waiting_for_the_carry_leaves_the_one_warning_for_a_wait_there_is`
+- `durable_node::tests::without_agreed_sets_no_carry_is_asked_about`
 - `durable_plane::tests::a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group`
 - `durable_plane::tests::a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent`
 - `durable_plane::tests::a_copy_takes_a_write_from_the_start_of_the_tenure_and_none_below_it`
@@ -854,6 +875,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::the_ownership_version_moves_only_on_a_real_committed_change`
 - `placement::tests::the_set_accessors_give_the_gossip_set_with_a_view_or_without`
 - `placement::tests::the_stamp_digest_moves_only_with_this_nodes_targets`
+- `placement::tests::the_stamp_digest_moves_when_the_entry_from_before_the_arming_goes`
 - `placement::tests::the_three_owner_accessors_agree_when_armed`
 - `placement::tests::this_node_is_never_removed`
 - `placement::tests::visiting_the_member_set_never_calls_the_allocating_one`
@@ -888,6 +910,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `replay::tests::reopening_resumes_above_the_last_reserved_block_never_reusing`
 - `replay::tests::reserves_one_block_per_block_of_numbers`
 - `replay::tests::strictly_increasing_sequences_are_all_fresh`
+- `replica_change::tests::a_collection_queued_before_an_arming_deletes_nothing_after_it`
 - `replica_change::tests::a_dropped_copy_is_collected_only_once_the_new_set_holds_it`
 - `replica_change::tests::a_proposal_opens_a_change_only_when_the_cluster_can_take_it`
 - `replica_change::tests::a_round_finds_an_entry_short_of_the_new_set_and_the_recommit_fixes_it`
