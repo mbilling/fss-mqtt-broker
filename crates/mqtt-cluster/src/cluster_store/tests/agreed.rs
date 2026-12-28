@@ -30,6 +30,10 @@ impl LeaseSource for StateLease {
     async fn grant_for(&self, group: GroupId) -> Result<LeaseGrant, ReplError> {
         grant_from_view(&self.state.lock().unwrap().view(group), self.local)
     }
+
+    fn armed(&self) -> bool {
+        self.state.lock().unwrap().is_armed()
+    }
 }
 
 fn id(name: &str) -> u64 {
@@ -660,6 +664,255 @@ async fn a_seal_keeps_the_log() {
     let (set, armed, after) = rig.entry();
     assert!(Arc::ptr_eq(&before, &after));
     assert!(armed && set == ["owner", "f2"]);
+}
+
+impl Rig {
+    /// Gossip, or a push of the lease owners that is behind, names `owner` for the
+    /// rig's group, whatever the lease state says.
+    fn gossip_names(&self, owner: &str) {
+        let mut placement = self.placement.write().unwrap();
+        placement.set_lease_owners(BTreeMap::from([(self.group, nid(owner))]));
+        assert_eq!(placement.group_owner(self.group), nid(owner));
+    }
+}
+
+/// Armed, the lease state says who holds a group, and the store asks it first. Its
+/// holder serves the group whatever gossip says: here placement names another node
+/// for the owner, as it does while a push of the lease owners is behind, or once
+/// gossip has buried a holder that is alive.
+#[tokio::test(start_paused = true)]
+async fn the_lease_states_holder_serves_whatever_gossip_says() {
+    let rig = Rig::armed();
+    rig.place(&["owner", "f1"]);
+    rig.gossip_names("f1");
+    assert_eq!(rig.log.append(&rig.key, b"a".to_vec()).await.unwrap(), 1);
+    assert_eq!(rig.records().await.unwrap(), ["a"]);
+    assert_eq!(refusals(&rig.log), []);
+}
+
+/// And the node gossip names, which the lease state does not, is not the owner: it
+/// answers as for a group another node holds, which a scan takes for a clean skip,
+/// records no refusal, and sends nothing. That held when placement was asked first,
+/// since the lease was asked after it; it is kept here as what must not change.
+#[tokio::test(start_paused = true)]
+async fn gossips_owner_without_the_lease_is_not_the_owner() {
+    let rig = Rig::armed();
+    rig.place(&["f1", "owner"]);
+    rig.gossip_names("owner");
+    let read = rig.log.read(&rig.key, 0, 10).await;
+    assert!(matches!(read, Err(ReplError::NotOwner)), "{read:?}");
+    let write = rig.log.append(&rig.key, b"a".to_vec()).await;
+    assert!(matches!(write, Err(ReplError::NotOwner)), "{write:?}");
+    assert_eq!(refusals(&rig.log), []);
+    for follower in FOLLOWERS {
+        assert_eq!(rig.sent(follower), Vec::<String>::new(), "{follower}");
+    }
+}
+
+/// A store that was not built to read agreed sets asks placement first, as it always
+/// did, also under an armed lease state: a group that gossip gives another node is
+/// that node's, and nothing is refused or recorded for it.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_does_not_read_agreed_sets_asks_placement_first() {
+    let rig = Rig::armed();
+    rig.place(&["owner", "f1"]);
+    rig.gossip_names("f1");
+    let old = rig.store(false);
+    let read = old.read(&rig.key, 0, 10).await;
+    assert!(matches!(read, Err(ReplError::NotOwner)), "{read:?}");
+    assert_eq!(refusals(&old), []);
+}
+
+/// A lease source that counts how often it is asked for a grant, and how often
+/// whether it is armed.
+#[derive(Clone)]
+struct Counting {
+    inner: StateLease,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    asked_armed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl LeaseSource for Counting {
+    async fn epoch_for(&self, group: GroupId) -> Result<Epoch, ReplError> {
+        self.inner.epoch_for(group).await
+    }
+
+    async fn grant_for(&self, group: GroupId) -> Result<LeaseGrant, ReplError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.inner.grant_for(group).await
+    }
+
+    fn armed(&self) -> bool {
+        self.asked_armed.fetch_add(1, Ordering::SeqCst);
+        self.inner.armed()
+    }
+}
+
+/// A lease state that is not armed is asked for the lease once a touch, as before.
+/// A store built to read agreed sets asks it once more, whether it is armed, which is
+/// one flag read; a store that does not read them is never asked that. An armed
+/// state is asked for the lease once a touch too.
+#[tokio::test(start_paused = true)]
+async fn the_lease_state_is_asked_once_a_touch_armed_or_not() {
+    for armed in [false, true] {
+        let rig = if armed {
+            let rig = Rig::armed();
+            rig.place(&["owner", "f1"]);
+            rig
+        } else {
+            let mut state = LeaseMap::new();
+            state.apply(&LeaseRequest::SetReplicas { r: 3 });
+            let rig = Rig::start(Setup {
+                state,
+                ..Setup::armed()
+            });
+            rig.apply(&LeaseRequest::Assign {
+                group: rig.group,
+                node: id("owner"),
+            });
+            rig
+        };
+        let leases = Counting {
+            inner: StateLease {
+                state: rig.state.clone(),
+                local: id("owner"),
+            },
+            asked: Arc::default(),
+            asked_armed: Arc::default(),
+        };
+        let store = GroupRoutedLog::new(
+            nid("owner"),
+            rig.placement.clone(),
+            rig.transport.clone(),
+            leases.clone(),
+            rig.own.clone(),
+        )
+        .with_owner_writer(Arc::new(vec![rig.writer.clone()]))
+        .with_agreed_sets(true);
+        assert_eq!(store.append(&rig.key, b"a".to_vec()).await.unwrap(), 1);
+        assert_eq!(store.read(&rig.key, 0, 10).await.unwrap().len(), 1);
+        let asked = leases.asked.load(Ordering::SeqCst);
+        assert_eq!(
+            asked, 2,
+            "armed {armed}: asked {asked} times for two touches"
+        );
+        assert_eq!(
+            leases.asked_armed.load(Ordering::SeqCst),
+            2,
+            "armed {armed}"
+        );
+
+        // A store that does not read agreed sets never asks whether the state is.
+        let leases = Counting {
+            asked: Arc::default(),
+            asked_armed: Arc::default(),
+            ..leases
+        };
+        let old = GroupRoutedLog::new(
+            nid("owner"),
+            rig.placement.clone(),
+            rig.transport.clone(),
+            leases.clone(),
+            rig.own.clone(),
+        )
+        .with_owner_writer(Arc::new(vec![rig.writer.clone()]));
+        let _ = old.read(&rig.key, 0, 10).await;
+        assert_eq!(
+            leases.asked_armed.load(Ordering::SeqCst),
+            0,
+            "armed {armed}"
+        );
+        assert_eq!(leases.asked.load(Ordering::SeqCst), 1, "armed {armed}");
+    }
+}
+
+/// A lease source over an armed state that gives this node its groups over a set it
+/// cannot use: a member the state has no usable name for.
+struct Unnamed;
+
+#[async_trait]
+impl LeaseSource for Unnamed {
+    async fn epoch_for(&self, _group: GroupId) -> Result<Epoch, ReplError> {
+        Err(ReplError::NoQuorum)
+    }
+
+    async fn grant_for(&self, _group: GroupId) -> Result<LeaseGrant, ReplError> {
+        Err(ReplError::NoQuorum)
+    }
+
+    fn armed(&self) -> bool {
+        true
+    }
+}
+
+/// A group the armed lease state gives this node over a set the store cannot use is
+/// refused with that reason, whatever gossip says of the group: it is this node's,
+/// and a scan must not take it for another's.
+#[tokio::test(start_paused = true)]
+async fn a_set_the_store_cannot_use_is_refused_with_its_reason_whatever_gossip_says() {
+    let rig = Rig::armed();
+    rig.gossip_names("f1");
+    let store = GroupRoutedLog::new(
+        nid("owner"),
+        rig.placement.clone(),
+        rig.transport.clone(),
+        Unnamed,
+        rig.own.clone(),
+    )
+    .with_owner_writer(Arc::new(vec![rig.writer.clone()]))
+    .with_agreed_sets(true);
+    let read = store.read(&rig.key, 0, 10).await;
+    assert!(matches!(read, Err(ReplError::NoQuorum)), "{read:?}");
+    assert_eq!(
+        refusals(&store),
+        vec![(rig.group, RecoveryRefusal::SetUnusable)]
+    );
+}
+
+/// A holder that cannot read its chain reports its sessions unread, whatever gossip
+/// says. Its scan of the sessions is not complete, and names the first of them
+/// (`SessionScan::UNREAD_KEPT`) beside their number. Answering as for a group another
+/// node holds, it would report a complete scan with none of them in it, and the node
+/// would take its view for the whole truth. A node the lease state does not name
+/// skips them cleanly.
+#[tokio::test(start_paused = true)]
+async fn a_holder_that_cannot_read_its_chain_reports_its_sessions_unread() {
+    use mqtt_storage::logged::ReplicatedSessionStore;
+    use mqtt_storage::{SessionScan, SessionStore};
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    rig.gossip_names("f1");
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    // Seventeen sessions of the group, which this node holds a copy of.
+    let sessions: Vec<String> = (0..100_000)
+        .map(|i| format!("m/held-{i}"))
+        .filter(|key| super::super::group_of_key(key) == rig.group)
+        .take(17)
+        .collect();
+    for key in &sessions {
+        let op = ReplOp::Append {
+            key: key.clone(),
+            offset: 1,
+            seq: 1,
+            record: b"meta".to_vec(),
+        };
+        assert!(rig.own.lock().unwrap().apply(1, &op));
+    }
+    let store = ReplicatedSessionStore::new(rig.store(true));
+    let scan = store.all_sessions().await.unwrap();
+    assert!(!scan.complete, "a scan that read none of them is complete");
+    assert!(scan.sessions.is_empty());
+    assert_eq!(scan.unread_total, 17);
+    assert_eq!(scan.unread.len(), SessionScan::UNREAD_KEPT);
+    assert_eq!(SessionScan::UNREAD_KEPT, 16);
+
+    // The lease moves to another node: its sessions are that node's to read.
+    assert!(rig.place(&["f3", "owner"]) > epoch);
+    let scan = store.all_sessions().await.unwrap();
+    assert!(scan.complete && scan.sessions.is_empty());
+    assert_eq!((scan.unread_total, scan.unread.len()), (0, 0));
 }
 
 /// A lease source that grants this node a set that begins with another node. The

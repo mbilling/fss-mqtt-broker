@@ -266,7 +266,9 @@ pub async fn build_durable_node_with(
     }
 
     // --- durable store over the shared transport ---
-    let lease_source = LocalLeaseSource::new(lease_store.clone(), local);
+    // ADR 0094 D2: where the store reads agreed sets it asks an armed lease state for
+    // a group's holder before it asks placement.
+    let lease_source = LocalLeaseSource::new(lease_store.clone(), local).asked_first(guard_copies);
     // One group-routed log, shared: the session store replicates queue/meta keys
     // through it, and the retained keyspace (ADR 0037) commits `r/<topic>` keys through
     // the same leases, epochs, and replica links — one durable plane, two keyspaces.

@@ -173,16 +173,14 @@ impl World {
         }
     }
 
-    /// `node` applies the lease state as far as the lease group has got, and its
-    /// placement is told the holder, as the node's driver tells it.
+    /// `node` applies the lease state as far as the lease group has got. Its
+    /// placement is told nothing: the store asks the lease state who holds the group.
     fn apply(&self, node: usize) {
-        let Some((holder, _)) = self.lease() else {
+        if self.lease().is_none() {
             return;
-        };
+        }
         let member = &self.cluster.members[node];
         *member.lease.lock().unwrap() = Some(self.committed);
-        let owners = BTreeMap::from([(self.cluster.group, nid(NAMES[holder]))]);
-        member.placement.write().unwrap().set_lease_owners(owners);
     }
 
     /// Whether `node` holds the group at the lease's present epoch by the state it

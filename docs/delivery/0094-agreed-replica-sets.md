@@ -212,3 +212,7 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   majority (a copy lost after the arming is not one); a member whose link cannot
   carry the read is fenced once and not read; the chain-shape bound fails closed in
   a release build too.
+- **2026-12-28** — T8, armed, the store asks the lease state who holds a group before
+  it asks placement: the holder serves whatever gossip says, and reports its sessions
+  unread when it cannot read its chain, where it reported a complete scan without
+  them.

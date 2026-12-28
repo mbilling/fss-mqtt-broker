@@ -80,7 +80,9 @@ impl LeaseSource for AppliedLease {
         let present = leases.state.get(group).map_or(0, |lease| lease.epoch);
         if leases.gives_on_demand && applied > present {
             // The lease group gives the group to this node, over the set this node's
-            // gossip gives: one set change, which mints the epoch the test named.
+            // gossip gives: one set change, which mints the epoch the test named. Only
+            // a node its own gossip names is given a lease this way; the store asks
+            // this source before it asks placement, so the test has to see to that.
             let set = self.placement.read().unwrap().group_replica_set(group);
             assert_eq!(set.first(), Some(&self.me), "the taker leads its own set");
             let minted = leases.state.apply(&LeaseRequest::Place {
@@ -103,6 +105,12 @@ impl LeaseSource for AppliedLease {
             .get(&applied)
             .expect("an epoch the lease group minted");
         grant_from_view(&state.view(group), raft_id(&self.me))
+    }
+
+    /// The lease group's state holds agreed sets, whatever this node has applied of
+    /// it: the store asks it who holds a group, and not this node's placement.
+    fn armed(&self) -> bool {
+        self.leases.lock().unwrap().state.is_armed()
     }
 }
 
@@ -300,8 +308,9 @@ impl Cluster {
     }
 
     /// The heal. Every node sees every other again, the old holder learns that the
-    /// lease moved to `taker`, and the copies are caught up for the sets of five nodes.
-    fn heal(&self, old_holder: &Member, taker: &Member) {
+    /// lease moved, and the copies are caught up for the sets of five nodes. No
+    /// placement is told who holds the group: the stores ask the lease state.
+    fn heal(&self, old_holder: &Member) {
         let all: Vec<NodeId> = self.members.iter().map(|m| m.id.clone()).collect();
         for from in &self.members {
             for to in &self.members {
@@ -309,14 +318,12 @@ impl Cluster {
             }
         }
         *old_holder.lease.lock().unwrap() = None;
-        let owners = BTreeMap::from([(self.group, taker.id.clone())]);
         for m in &self.members {
             let mut p = m.placement.write().unwrap();
             for other in self.members.iter().filter(|o| o.id != m.id) {
                 p.observe(&other.id, MemberState::Alive, "", None);
             }
             p.set_durable_roster(all.iter().cloned().collect(), 0);
-            p.set_lease_owners(owners.clone());
             stamp_current(&m.copy, &p);
         }
     }
@@ -528,7 +535,7 @@ async fn an_append_acknowledged_on_the_cut_off_side_survives_the_heal() {
     let during = cluster.served(taker).await;
     assert!(matches!(during, Err(ReplError::NoQuorum)), "{during:?}");
 
-    cluster.heal(holder, taker);
+    cluster.heal(holder);
 
     assert!(
         matches!(cut_off, Ok(2)),
@@ -659,7 +666,7 @@ async fn a_refused_takeover_leaves_no_entry_of_its_epoch() {
     }
     assert_eq!(held, 3, "the three replicas hold the key");
 
-    cluster.heal(holder, taker);
+    cluster.heal(holder);
     assert!(matches!(
         cluster.append(taker, b"after the heal").await,
         Ok(2)

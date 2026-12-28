@@ -309,7 +309,12 @@ verdict by the rules from before. A touch waits for a member only as long as its
 change the outcome, the keys of a group wait together, and a member whose link is up
 and that does not take the fence, because it refuses it or does not answer, is asked
 once and then left alone for a moment: half a second after a refusal that came at
-once, a second after one the link gave up. A removal reaches the
+once, a second after one the link gave up. Armed, a store asks the lease state who
+holds a group before anything else, and placement, which follows gossip, not at all:
+a holder that gossip has buried or does not name yet serves its group, and a node
+that gossip names and the lease state does not answers as for a group another node
+holds, which a scan of the sessions takes for a clean skip (choice 4 of task T8, the
+store's half; placement's own answers follow). A removal reaches the
 members of the earlier sets, which hold the key until the seal. Seeded schedules over
 five real stores (lease moves to any set, cuts, stalled links, restarts, a lost store)
 find no offset acknowledged twice and no acknowledged append missing from what the

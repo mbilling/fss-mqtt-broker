@@ -43,14 +43,18 @@ use mqtt_storage::Offset;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 
-/// Yields the current ownership-lease epoch for a group this node owns.
+/// Yields the current ownership-lease epoch for a group this node holds, and
+/// [`ReplError::NotOwner`] for one it does not hold by the lease state.
 ///
-/// The caller has already confirmed ownership; the source establishes/refreshes the
-/// lease (via the consensus group, step 4f) and returns its epoch. Abstracted so the
-/// store layer is testable without the lease group.
+/// A store asks it after placement has named this node the group's owner, so the
+/// source establishes/refreshes the lease (via the consensus group, step 4f) and
+/// returns its epoch. One exception: a store that reads agreed sets asks an
+/// [armed](Self::armed) source first, for every group it touches, and then the
+/// source is what says whose the group is. Abstracted so the store layer is
+/// testable without the lease group.
 #[async_trait]
 pub trait LeaseSource: Send + Sync {
-    /// The current lease epoch for `group` (this node is the owner).
+    /// The current lease epoch for `group`, which this node holds.
     ///
     /// # Errors
     /// [`ReplError`] if the lease cannot be acquired (no quorum / not owner).
@@ -86,6 +90,14 @@ pub trait LeaseSource: Send + Sync {
             agreed: None,
         })
     }
+
+    /// Whether the lease state this source reads holds agreed replica sets
+    /// (ADR 0094). It then says who holds a group, and a store that reads agreed sets
+    /// asks it before it asks placement, which follows gossip. The default is a
+    /// source without agreed sets.
+    fn armed(&self) -> bool {
+        false
+    }
 }
 
 /// The production [`LeaseSource`]: reads the group's lease epoch from this node's
@@ -106,6 +118,9 @@ pub struct LocalLeaseSource {
     /// state it was made from. Such a grant holds the group's set and chain by name,
     /// and is asked for at every durable operation: it is made once for a version.
     kept: Arc<Mutex<BTreeMap<GroupId, (crate::lease_raft::LeaseVersion, LeaseGrant)>>>,
+    /// Whether the store over this source asks an armed state before it asks
+    /// placement ([`asked_first`](Self::asked_first)).
+    asked_first: bool,
 }
 
 impl LocalLeaseSource {
@@ -116,7 +131,19 @@ impl LocalLeaseSource {
             store,
             local,
             kept: Arc::default(),
+            asked_first: false,
         }
+    }
+
+    /// Say that the store over this source reads agreed sets, and so asks an armed
+    /// lease state for a group's holder before it asks placement. An armed state
+    /// that names another node is then the ordinary answer for most groups, and is
+    /// not logged as a split between the ring and the lease. A store that asks
+    /// placement first keeps that line.
+    #[must_use]
+    pub fn asked_first(mut self, on: bool) -> Self {
+        self.asked_first = on;
+        self
     }
 }
 
@@ -172,27 +199,47 @@ impl LeaseSource for LocalLeaseSource {
         // Only a grant over an agreed set is: the others hold two numbers, and a
         // state that is not armed is read as it always was, under one lock.
         let mut kept_grant = None;
+        // An armed state that gives the group to another node, or to none: answered
+        // from the lease alone. A store that asks an armed state first asks for every
+        // group it touches, and the group's set, chain and names are not copied to
+        // tell it that the group is not this node's.
+        let mut others = None;
         let (version, view) = self.store.lease_view_unless(group, |version| {
+            if version.0.is_none_or(|lease| lease.holder != self.local) {
+                others = Some(version.0);
+                return true;
+            }
             let kept = lock_or_recover(&self.kept);
             let found = kept.get(&group).filter(|(at, _)| at == version);
             kept_grant = found.map(|(_, grant)| grant.clone());
             kept_grant.is_some()
         });
+        // The same line `lease_for` logs: who the lease state names, when it is not
+        // this node (the ring/lease split of the 2026-07-20 post-mortem).
+        let split = |lease: Option<crate::lease_raft::LeaseRecord>| {
+            tracing::debug!(
+                group,
+                local = self.local,
+                lease_holder = ?lease.as_ref().map(|r| r.holder),
+                lease_epoch = ?lease.as_ref().map(|r| r.epoch),
+                "lease store refuses group epoch to its placement-ring owner"
+            );
+        };
+        if let Some(lease) = others {
+            lock_or_recover(&self.kept).remove(&group);
+            // Asked before placement, that the state names another node is no split.
+            if !self.asked_first {
+                split(lease);
+            }
+            return Err(ReplError::NotOwner);
+        }
         let Some(view) = view else {
-            // No view comes back only where the closure found a kept grant.
+            // No view comes back otherwise only where the closure found a kept grant.
             return kept_grant.ok_or(ReplError::NoQuorum);
         };
         let grant = grant_from_view(&view, self.local);
         if matches!(grant, Err(ReplError::NotOwner)) {
-            // The same line `lease_for` logs: who the lease state names, when it is
-            // not this node (the ring/lease split of the 2026-07-20 post-mortem).
-            tracing::debug!(
-                group,
-                local = self.local,
-                lease_holder = ?view.lease.as_ref().map(|r| r.holder),
-                lease_epoch = ?view.lease.as_ref().map(|r| r.epoch),
-                "lease store refuses group epoch to its placement-ring owner"
-            );
+            split(view.lease);
         }
         if version.2.is_some() {
             let mut kept = lock_or_recover(&self.kept);
@@ -206,6 +253,10 @@ impl LeaseSource for LocalLeaseSource {
             }
         }
         grant
+    }
+
+    fn armed(&self) -> bool {
+        self.store.is_armed()
     }
 }
 
@@ -665,57 +716,56 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The `ClusterLog` for `key`'s group, built and recovered lazily. Errors with
-    /// [`ReplError::NotOwner`] if this node does not own the group, or
-    /// [`ReplError::NoQuorum`] if recovery cannot reach a quorum of replicas.
+    /// The entry of `key`'s `group` for a touch: the lease as its source grants it,
+    /// the replica set the log is built over, and the group's entry at that epoch and
+    /// set, built if it is not there. What [`log_for_key`](Self::log_for_key) does
+    /// before it comes to the key itself.
     ///
-    /// `gate_write_floor` applies the min-replicas write floor (issues #167, #239) to the
-    /// replica set this call resolves — set only by [`ReplicatedLog::append`], the one
-    /// operation that makes a NEW durability promise. It lives here, rather than in
-    /// `append`, so the floor is judged against the very set the returned `ClusterLog` is
-    /// built over, read under a SINGLE placement-lock acquisition: checking the floor
-    /// under one guard and rebuilding the set under another let a membership shrink land
-    /// between them and commit the append over the smaller set anyway.
-    async fn log_for_key(
+    /// Who holds the group: a store that reads agreed sets asks an armed lease state
+    /// first ([`armed_grant`](Self::armed_grant)), and placement not at all. In every
+    /// other case placement is asked first and then the lease, as it always was.
+    async fn entry_of(
         &self,
         key: &str,
+        group: GroupId,
         gate_write_floor: bool,
-    ) -> Result<Arc<ClusterLog<T>>, ReplError> {
-        // Keys carry a 2-byte kind prefix (`q/`/`m/`/`r/`) ahead of the placement key.
-        let group = group_of_key(key);
+    ) -> Result<(Arc<GroupEntry<T>>, LeaseGrant, Vec<NodeId>), ReplError> {
+        let grant = if let Some(grant) = self.armed_grant(key, group).await? {
+            grant
+        } else {
+            // Resolve ownership + replica set without holding a lock across an await.
+            //
+            // The owner is resolved ONCE and reused: it gates ownership here and names the
+            // ring owner in the cold diagnostic below. It used to be resolved three times per
+            // durable message (`owns_group`, again inside `group_replica_set`, and again as
+            // the diagnostic's `ring_owner`), each able to fall back to an O(N) HRW pass.
+            // `owner != *placement.local()` is exactly `!placement.owns_group(group)`, minus
+            // the redundant resolution.
+            //
+            // The voter/member snapshots the diagnostic wants are NOT taken here: they are
+            // two N-element `Vec<NodeId>` clones read only inside the rare `Err(e)` arm, so
+            // on the success path they were ~2N `String` allocations per message, allocated
+            // and immediately dropped. They are taken in that arm instead.
+            let ring_owner = {
+                let placement = self
+                    .placement
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ring_owner = placement.group_owner(group);
+                if ring_owner != *placement.local() {
+                    return Err(ReplError::NotOwner);
+                }
+                ring_owner
+            };
 
-        // Resolve ownership + replica set without holding a lock across an await.
-        //
-        // The owner is resolved ONCE and reused: it gates ownership here and names the
-        // ring owner in the cold diagnostic below. It used to be resolved three times per
-        // durable message (`owns_group`, again inside `group_replica_set`, and again as
-        // the diagnostic's `ring_owner`), each able to fall back to an O(N) HRW pass.
-        // `owner != *placement.local()` is exactly `!placement.owns_group(group)`, minus
-        // the redundant resolution.
-        //
-        // The voter/member snapshots the diagnostic wants are NOT taken here: they are
-        // two N-element `Vec<NodeId>` clones read only inside the rare `Err(e)` arm, so
-        // on the success path they were ~2N `String` allocations per message, allocated
-        // and immediately dropped. They are taken in that arm instead.
-        let ring_owner = {
-            let placement = self
-                .placement
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let ring_owner = placement.group_owner(group);
-            if ring_owner != *placement.local() {
-                return Err(ReplError::NotOwner);
-            }
-            ring_owner
+            // Read the group's current lease epoch on every call. A higher epoch than the
+            // cached log's means ownership was lost and regained: the cached log writes at
+            // the old epoch and would be fenced by followers forever, so it must be rebuilt
+            // (and the group's keys re-recovered) against the new lease. The replication
+            // record comes from the same lease state (ADR 0080 §4): the epochs a factor
+            // change mints are only ever seen together with its joint rule.
+            self.lease_of(key, group, &ring_owner).await?
         };
-
-        // Read the group's current lease epoch on every call. A higher epoch than the
-        // cached log's means ownership was lost and regained: the cached log writes at
-        // the old epoch and would be fenced by followers forever, so it must be rebuilt
-        // (and the group's keys re-recovered) against the new lease. The replication
-        // record comes from the same lease state (ADR 0080 §4): the epochs a factor
-        // change mints are only ever seen together with its joint rule.
-        let grant = self.lease_of(key, group, &ring_owner).await?;
         // ADR 0094: the lease's epoch counts over the set the lease state names. This
         // store forms a group's set from gossip, so it serves no such lease.
         if grant.agreed.is_some() && !self.agreed_sets {
@@ -747,6 +797,59 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         // `Arc` and drop the guard before any await (the guard is not `Send`).
         let armed = grant.agreed.is_some();
         let entry = self.group_entry(group, epoch, &replica_set, joint_prefix, armed);
+        Ok((entry, grant, replica_set))
+    }
+
+    /// The group's lease from an armed lease state, for a store that reads agreed
+    /// sets (ADR 0094 D2): the state says who holds the group, and what gossip makes
+    /// of it is not asked. A holder gossip has buried, or does not name yet, serves
+    /// its group; a node gossip names and the lease state does not answers as for a
+    /// group another node holds, which a scan takes for a clean skip.
+    ///
+    /// `None` when the source is not armed, or the store does not read agreed sets,
+    /// or the grant carries no agreed set because a disarming fell in between: then
+    /// the rules from before apply, placement first.
+    async fn armed_grant(
+        &self,
+        key: &str,
+        group: GroupId,
+    ) -> Result<Option<LeaseGrant>, ReplError> {
+        if !(self.agreed_sets && self.leases.armed()) {
+            return Ok(None);
+        }
+        match self.leases.grant_for(group).await {
+            Ok(grant) if grant.agreed.is_some() => Ok(Some(grant)),
+            Ok(_) => Ok(None),
+            // The lease state gives this node the group over a set the store cannot
+            // use: a member it has no name for.
+            Err(ReplError::NoQuorum) => Err(self.refuse(
+                key,
+                RecoveryRefusal::SetUnusable,
+                "the lease state grants this node the group over a set the store cannot use",
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The `ClusterLog` for `key`'s group, built and recovered lazily. Errors with
+    /// [`ReplError::NotOwner`] if this node does not own the group, or
+    /// [`ReplError::NoQuorum`] if recovery cannot reach a quorum of replicas.
+    ///
+    /// `gate_write_floor` applies the min-replicas write floor (issues #167, #239) to the
+    /// replica set this call resolves — set only by [`ReplicatedLog::append`], the one
+    /// operation that makes a NEW durability promise. It lives here, rather than in
+    /// `append`, so the floor is judged against the very set the returned `ClusterLog` is
+    /// built over, read under a SINGLE placement-lock acquisition: checking the floor
+    /// under one guard and rebuilding the set under another let a membership shrink land
+    /// between them and commit the append over the smaller set anyway.
+    async fn log_for_key(
+        &self,
+        key: &str,
+        gate_write_floor: bool,
+    ) -> Result<Arc<ClusterLog<T>>, ReplError> {
+        // Keys carry a 2-byte kind prefix (`q/`/`m/`/`r/`) ahead of the placement key.
+        let group = group_of_key(key);
+        let (entry, grant, replica_set) = self.entry_of(key, group, gate_write_floor).await?;
 
         // Recover this key once per epoch: a new owner was a replica, so the committed
         // log lives in the replica set (its own copy + peers). Seeding it lets the
@@ -876,10 +979,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Ownership may have moved while the lease was read; the log is only
-        // ever built over a set this node leads. Under an agreed set too, for now:
-        // a holder the lease state names that gossip does not name yet answers
-        // NotOwner here until placement is fed from the agreed sets (ADR 0094 T8).
-        if placement.group_owner(group) != *placement.local() {
+        // ever built over a set this node leads. Under an agreed set the lease state
+        // has said that already, with the set, and gossip's owner is not asked.
+        if grant.agreed.is_none() && placement.group_owner(group) != *placement.local() {
             return Err(ReplError::NotOwner);
         }
         let (replica_set, joint_prefix) = if let Some(agreed) = grant.agreed.as_deref() {
@@ -2301,6 +2403,25 @@ mod tests {
             source.grant_for(7).await,
             Err(mqtt_storage::repl::ReplError::NotOwner)
         ));
+    }
+
+    /// The production source says whether its lease state holds agreed sets, as the
+    /// state stands when it is asked: a store asks it before every touch, to know
+    /// whom to ask for a group's holder.
+    #[test]
+    fn the_lease_source_says_whether_its_state_is_armed() {
+        use crate::cluster_store::LocalLeaseSource;
+        use crate::lease_raft::{LeaseMap, LeaseRequest};
+        use crate::lease_store::LeaseStore;
+        let store = LeaseStore::holding(LeaseMap::new());
+        let source = LocalLeaseSource::new(store.clone(), 1);
+        assert!(!source.armed());
+        store.apply(&LeaseRequest::Arm {
+            at: 0,
+            names: Vec::new(),
+            sets: Vec::new(),
+        });
+        assert!(source.armed());
     }
 
     /// A lease source that grants every group to this node at epoch 2, over an agreed

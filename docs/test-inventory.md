@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 707 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 714 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -479,6 +479,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_first_touch_after_a_failed_try_and_a_seal_numbers_above_that_try`
 - `cluster_store::tests::agreed::a_first_touch_after_a_seal_goes_on_above_its_own_mark`
 - `cluster_store::tests::agreed::a_follower_hollow_at_the_arming_does_not_hold_the_group_at_factor_2`
+- `cluster_store::tests::agreed::a_holder_that_cannot_read_its_chain_reports_its_sessions_unread`
 - `cluster_store::tests::agreed::a_holder_that_lost_its_store_reads_its_own_epoch_from_every_other_member`
 - `cluster_store::tests::agreed::a_holder_whose_copy_took_a_later_epoch_is_refused`
 - `cluster_store::tests::agreed::a_member_given_up_after_the_wait_ended_is_asked_again`
@@ -505,7 +506,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_set_in_which_no_copy_vouches_is_refused`
 - `cluster_store::tests::agreed::a_set_that_does_not_begin_with_this_node_is_refused`
 - `cluster_store::tests::agreed::a_set_that_names_a_node_twice_is_refused`
+- `cluster_store::tests::agreed::a_set_the_store_cannot_use_is_refused_with_its_reason_whatever_gossip_says`
 - `cluster_store::tests::agreed::a_start_counted_by_two_copies_that_do_not_vouch_is_honoured`
+- `cluster_store::tests::agreed::a_store_that_does_not_read_agreed_sets_asks_placement_first`
 - `cluster_store::tests::agreed::a_store_that_lost_its_rows_reads_its_own_epoch_once_it_has_its_fences`
 - `cluster_store::tests::agreed::a_takeover_goes_on_above_every_tag_it_read`
 - `cluster_store::tests::agreed::a_takeover_reads_the_old_holder_and_carries_what_it_acknowledged`
@@ -529,11 +532,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::an_old_member_takes_no_old_write_once_the_taker_has_read_it`
 - `cluster_store::tests::agreed::an_unarmed_store_built_for_agreed_sets_sends_what_it_sent_before`
 - `cluster_store::tests::agreed::at_factor_3_one_copy_that_vouches_and_two_that_answer_merge_all_three`
+- `cluster_store::tests::agreed::gossips_owner_without_the_lease_is_not_the_owner`
 - `cluster_store::tests::agreed::only_the_witness_is_merged`
 - `cluster_store::tests::agreed::read_from_all_the_copies_that_stand_from_before_meet_every_majority`
 - `cluster_store::tests::agreed::removals_to_an_earlier_member_do_not_pile_up`
 - `cluster_store::tests::agreed::the_entry_from_before_the_arming_asks_for_a_stamp_that_covers_its_set`
 - `cluster_store::tests::agreed::the_keys_of_a_group_wait_for_a_silent_member_once`
+- `cluster_store::tests::agreed::the_lease_state_is_asked_once_a_touch_armed_or_not`
+- `cluster_store::tests::agreed::the_lease_states_holder_serves_whatever_gossip_says`
 - `cluster_store::tests::agreed::the_own_copy_is_fenced_before_any_member_is_asked`
 - `cluster_store::tests::agreed::the_own_fence_as_first_found_is_kept_for_the_logs_life`
 - `cluster_store::tests::agreed::the_same_with_the_holder_hollow_honours_its_own_lazy_mark`
@@ -585,6 +591,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::takeover_recovers_a_keys_log_from_the_shared_replica_state`
 - `cluster_store::tests::the_lease_source_keeps_a_grant_until_the_lease_state_moves`
 - `cluster_store::tests::the_lease_source_refuses_an_armed_lease_it_holds`
+- `cluster_store::tests::the_lease_source_says_whether_its_state_is_armed`
 - `cluster_store::tests::the_ownership_gate_follows_the_committed_lease_in_both_directions`
 - `custody::tests::a_copy_is_unwanted_only_once_the_group_has_moved_past_it`
 - `custody::tests::a_copy_vouches_for_the_entry_from_before_the_arming_by_its_stamp`

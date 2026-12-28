@@ -71,7 +71,7 @@ caller changes this file and the gate fails until it is regenerated and re-read.
 | `crates/mqttd/tests/cluster_upgrade.rs` | `cleared_topics_can_be_retained_again_at_every_stage_of_a_roll` | `roll-last-handshake` | 3s | in the test itself |
 | `crates/mqttd/tests/cluster_upgrade.rs` | `cleared_topics_can_be_retained_again_at_every_stage_of_a_roll` | `roll-clears-kept` | ? | in the test itself |
 | `crates/mqttd/tests/common/mod.rs` | `send_fragmented` | `wire-fragment-gap` | ? | helper, 1 call site(s) |
-| `crates/mqttd/tests/common/mod.rs` | `all_sessions` | `scan-hold` | 20ms | helper, 7 call site(s) |
+| `crates/mqttd/tests/common/mod.rs` | `all_sessions` | `scan-hold` | 20ms | helper, 9 call site(s) |
 | `crates/mqttd/tests/durable_bench.rs` | `run_arm` | `bench-offline-detach` | 500ms | helper, 1 call site(s) |
 | `crates/mqttd/tests/durable_bench.rs` | `durable_path_floor` | `bench-inter-arm-quiesce` | 2s | in the test itself |
 | `crates/mqttd/tests/durable_sessions.rs` | `lease_group_forms_and_is_stable_under_slow_durable_commits` | `lease-term-stability-window` | 5s | in the test itself |
