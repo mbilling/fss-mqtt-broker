@@ -10,20 +10,92 @@
 //! test (the lease group gives the cut-off holder nothing new, and the other side a new
 //! epoch), gossip verdicts are fed to each placement, and a stamp stands in for the
 //! catch-up sweep.
+//!
+//! The lease state is a real one, holding agreed replica sets (ADR 0094), and each node
+//! reads it as far as the test says the node has applied it. When a test hands a node
+//! an epoch the lease group has not minted yet, the group commits what a leader on
+//! that node's side would propose: the set that node's gossip gives. A real leader
+//! would hold the group while the old set cannot be read (D3). The harness hands the
+//! taker its epoch all the same, and the store is what has to refuse.
 
 use super::*;
+use crate::cluster_store::{grant_from_view, LeaseGrant, RecoveryRefusal};
+use crate::lease_raft::{LeaseMap, LeaseRequest, SetChange};
+use crate::node_registry::raft_id;
 use crate::placement::WriteFloor;
 use mqtt_storage::repl::ReplError;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-/// The lease a node reads from its own copy of the lease map.
-struct AppliedLease(Arc<Mutex<Option<Epoch>>>);
+/// What the lease group has committed, and the lease state as of each epoch.
+struct LeaseGroup {
+    state: LeaseMap,
+    at: BTreeMap<Epoch, LeaseMap>,
+}
+
+impl LeaseGroup {
+    /// A lease state that is armed and holds no lease yet.
+    fn armed() -> Self {
+        let mut state = LeaseMap::new();
+        state.apply(&LeaseRequest::Arm {
+            at: 0,
+            names: Vec::new(),
+            sets: Vec::new(),
+        });
+        assert!(state.is_armed());
+        Self {
+            state,
+            at: BTreeMap::new(),
+        }
+    }
+}
+
+/// The lease a node reads from its own copy of the lease state: the state as of the
+/// epoch the test says the node has applied.
+struct AppliedLease {
+    applied: Arc<Mutex<Option<Epoch>>>,
+    me: NodeId,
+    placement: Arc<RwLock<Placement>>,
+    leases: Arc<Mutex<LeaseGroup>>,
+}
 
 #[async_trait]
 impl LeaseSource for AppliedLease {
-    async fn epoch_for(&self, _group: GroupId) -> Result<Epoch, ReplError> {
-        self.0.lock().unwrap().ok_or(ReplError::NotOwner)
+    async fn epoch_for(&self, group: GroupId) -> Result<Epoch, ReplError> {
+        self.grant_for(group).await.map(|grant| grant.epoch)
+    }
+
+    async fn grant_for(&self, group: GroupId) -> Result<LeaseGrant, ReplError> {
+        let Some(applied) = *self.applied.lock().unwrap() else {
+            return Err(ReplError::NotOwner);
+        };
+        let mut leases = self.leases.lock().unwrap();
+        let present = leases.state.get(group).map_or(0, |lease| lease.epoch);
+        if applied > present {
+            // The lease group gives the group to this node, over the set this node's
+            // gossip gives: one set change, which mints the epoch the test named.
+            let set = self.placement.read().unwrap().group_replica_set(group);
+            assert_eq!(set.first(), Some(&self.me), "the taker leads its own set");
+            let minted = leases.state.apply(&LeaseRequest::Place {
+                names: NAMES
+                    .iter()
+                    .map(|n| (raft_id(&nid(n)), (*n).to_owned()))
+                    .collect(),
+                changes: vec![SetChange {
+                    group,
+                    expect: present,
+                    set: set.iter().map(raft_id).collect(),
+                }],
+            });
+            assert_eq!(minted.map(|lease| lease.epoch), Some(applied));
+            let state = leases.state.clone();
+            leases.at.insert(applied, state);
+        }
+        let state = leases
+            .at
+            .get(&applied)
+            .expect("an epoch the lease group minted");
+        grant_from_view(&state.view(group), raft_id(&self.me))
     }
 }
 
@@ -49,6 +121,7 @@ impl Cluster {
     /// `replicas` is the replication factor. Nobody holds a lease yet.
     fn start(replicas: usize) -> Self {
         let all: BTreeSet<NodeId> = NAMES.iter().map(|n| nid(n)).collect();
+        let leases = Arc::new(Mutex::new(LeaseGroup::armed()));
         let members: Vec<Member> = NAMES
             .iter()
             .map(|name| {
@@ -66,18 +139,28 @@ impl Cluster {
                 p.set_durable_roster(all.clone(), 0);
                 let copy = Arc::new(Mutex::new(ReplicaState::new()));
                 stamp_current(&copy, &p);
+                // The copy of a node whose store is open: it has its fences from the
+                // lease state (ADR 0094 D5), which here holds no lease yet.
+                assert!(copy.lock().unwrap().fill_fences(|_| 0));
                 let placement = Arc::new(RwLock::new(p));
                 let transport = Arc::new(PeerReplicaTransport::with_timeout(
                     Duration::from_millis(200),
                 ));
                 let lease = Arc::new(Mutex::new(None));
+                let source = AppliedLease {
+                    applied: lease.clone(),
+                    me: id.clone(),
+                    placement: placement.clone(),
+                    leases: leases.clone(),
+                };
                 let log = GroupRoutedLog::new(
                     id.clone(),
                     placement.clone(),
                     transport.clone(),
-                    AppliedLease(lease.clone()),
+                    source,
                     copy.clone(),
-                );
+                )
+                .with_agreed_sets(true);
                 Member {
                     id,
                     copy,
@@ -171,6 +254,45 @@ impl Cluster {
         on.log.append(&self.key, record.to_vec()).await
     }
 
+    /// The key's records as `on` serves them, with their offsets.
+    async fn served(&self, on: &Member) -> Result<Vec<(u64, String)>, ReplError> {
+        let entries = on.log.read(&self.key, 0, 10).await?;
+        let text = |record: &[u8]| String::from_utf8_lossy(record).into_owned();
+        Ok(entries
+            .iter()
+            .map(|e| (e.offset, text(&e.record)))
+            .collect())
+    }
+
+    /// The heal. Every node sees every other again, the old holder learns that the
+    /// lease moved to `taker`, and the copies are caught up for the sets of five nodes.
+    fn heal(&self, old_holder: &Member, taker: &Member) {
+        let all: Vec<NodeId> = self.members.iter().map(|m| m.id.clone()).collect();
+        for from in &self.members {
+            for to in &self.members {
+                Cluster::link(from, to);
+            }
+        }
+        *old_holder.lease.lock().unwrap() = None;
+        let owners = BTreeMap::from([(self.group, taker.id.clone())]);
+        for m in &self.members {
+            let mut p = m.placement.write().unwrap();
+            for other in self.members.iter().filter(|o| o.id != m.id) {
+                p.observe(&other.id, MemberState::Alive, "", None);
+            }
+            p.set_durable_roster(all.iter().cloned().collect(), 0);
+            p.set_lease_owners(owners.clone());
+            stamp_current(&m.copy, &p);
+        }
+    }
+
+    /// Why `taker` refused the group, by the refusals it has recorded.
+    fn refused_for(&self, taker: &Member) -> Vec<RecoveryRefusal> {
+        let seen = refusals(&taker.log);
+        assert!(seen.iter().all(|(group, _)| *group == self.group));
+        seen.into_iter().map(|(_, why)| why).collect()
+    }
+
     /// Every replica of the group holds what `holder` holds of the key. An append is done
     /// once a quorum has it, and these followers answer so fast that the delivery to the
     /// last copy can be dropped before it is sent; the layouts here need the copy on the
@@ -229,11 +351,13 @@ impl Cluster {
 ///
 /// The holder has its write quorum and goes on. The other side cannot read what the holder
 /// may have acknowledged, so it has to refuse: `NoQuorum`, as for any recovery that cannot
-/// reach the copies it needs (ADR 0094 D4).
+/// reach the copies it needs (ADR 0094 D4). The taker is the replica on its side and its
+/// copy vouches: one of the two others is not enough to read an epoch whose holder is
+/// gone.
 #[tokio::test]
-#[ignore = "known defect #1030: both sides of a partition acknowledge"]
 async fn two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three() {
     let cluster = Cluster::start(3);
+    let replicas = cluster.replicas();
     let sides = cluster.sides();
     let holder = cluster.member(&sides.holder[0]);
     *holder.lease.lock().unwrap() = Some(1);
@@ -259,15 +383,20 @@ async fn two_sides_of_a_partition_do_not_both_acknowledge_at_factor_three() {
         "the side that took over answered {taken_over:?} where it has to refuse with \
          NoQuorum; the cut-off holder was acknowledged at {cut_off:?}"
     );
+    assert!(
+        replicas.contains(&taker.id),
+        "the taker is the replica on its side"
+    );
+    assert_eq!(cluster.refused_for(taker), [RecoveryRefusal::ChainUnread]);
 }
 
 /// Replication factor 2, the default. Both replicas are on the smaller side, so the
 /// larger side has no copy at all. It must not serve the group as if it were empty: an
 /// append acknowledged there shares its offset with one acknowledged before the cut.
 #[tokio::test]
-#[ignore = "known defect #1030: a side without a copy starts the log over"]
 async fn a_side_without_a_copy_does_not_start_the_log_over() {
     let cluster = Cluster::start(2);
+    let replicas = cluster.replicas();
     let sides = cluster.sides();
     let holder = cluster.member(&sides.holder[0]);
     *holder.lease.lock().unwrap() = Some(1);
@@ -285,12 +414,17 @@ async fn a_side_without_a_copy_does_not_start_the_log_over() {
         "the side that holds no copy of the log answered {taken_over:?}; offset 1 was \
          acknowledged before the cut, and the group has to wait for a copy (ADR 0094 D6)"
     );
+    assert!(!replicas.contains(&taker.id), "the taker holds no copy");
+    assert_eq!(cluster.refused_for(taker), [RecoveryRefusal::ChainUnread]);
 }
 
-/// What the heal makes of it, for the record of the defect: the append the cut-off
-/// holder acknowledged is gone once the new owner has read the log back.
+/// What the heal makes of it. During the cut the holder is acknowledged for one more
+/// append, and the other side's takeover is refused and writes nothing. After the heal
+/// the taker reads the old set, and serves what the cut-off holder was acknowledged
+/// for. (Without agreed sets, as the broker runs until they are turned on, the taker
+/// reads the copy on its side during the cut, and that append is gone after the heal:
+/// issue 1030.)
 #[tokio::test]
-#[ignore = "known defect #1030: an acknowledged append is lost at the heal"]
 async fn an_append_acknowledged_on_the_cut_off_side_survives_the_heal() {
     let cluster = Cluster::start(3);
     let sides = cluster.sides();
@@ -304,41 +438,148 @@ async fn an_append_acknowledged_on_the_cut_off_side_survives_the_heal() {
     cluster.bury_the_rest(&sides.other, &sides.other);
     let taker = cluster.owner_on(&sides.other);
     *taker.lease.lock().unwrap() = Some(2);
-    // Reading is enough: the takeover re-commits what it recovered at its own epoch.
-    let _ = taker.log.read(&cluster.key, 0, 10).await;
+    // A read is a first touch like any other, and is refused during the cut.
+    let during = cluster.served(taker).await;
+    assert!(matches!(during, Err(ReplError::NoQuorum)), "{during:?}");
 
-    // The heal. Every node sees every other again, the old holder learns that the lease
-    // moved, and the copies are caught up for the sets of five nodes.
-    let all: Vec<NodeId> = cluster.members.iter().map(|m| m.id.clone()).collect();
-    for from in &cluster.members {
-        for to in &cluster.members {
-            Cluster::link(from, to);
-        }
-    }
-    *holder.lease.lock().unwrap() = None;
-    let owners = std::collections::BTreeMap::from([(cluster.group, taker.id.clone())]);
-    for m in &cluster.members {
-        let mut p = m.placement.write().unwrap();
-        for other in cluster.members.iter().filter(|o| o.id != m.id) {
-            p.observe(&other.id, MemberState::Alive, "", None);
-        }
-        p.set_durable_roster(all.iter().cloned().collect(), 0);
-        p.set_lease_owners(owners.clone());
-        stamp_current(&m.copy, &p);
-    }
+    cluster.heal(holder, taker);
 
     assert!(
         matches!(cut_off, Ok(2)),
         "the holder has two of its three copies and was not acknowledged: {cut_off:?}"
     );
-    let after = taker.log.read(&cluster.key, 0, 10).await.unwrap();
-    let records: Vec<_> = after
-        .iter()
-        .map(|e| (e.offset, String::from_utf8_lossy(&e.record).into_owned()))
-        .collect();
     assert_eq!(
-        records,
+        cluster.served(taker).await.unwrap(),
         [(1, "before".to_string()), (2, "cut-off side".to_string())],
         "what the cut-off holder acknowledged is not in the log after the heal"
+    );
+}
+
+/// The control for the refusals above: a side that takes the group over and does reach
+/// enough of the old set serves what was acknowledged, and goes on from there. Here
+/// the cut leaves the old holder alone, and the larger side holds the two other
+/// replicas: between them they hold everything the old epoch acknowledged.
+#[tokio::test]
+async fn a_taker_that_reaches_enough_of_the_old_set_serves_what_was_acknowledged() {
+    let cluster = Cluster::start(3);
+    let replicas = cluster.replicas();
+    let holder = cluster.member(&replicas[0]);
+    *holder.lease.lock().unwrap() = Some(1);
+    assert!(matches!(cluster.append(holder, b"before").await, Ok(1)));
+    cluster.level(holder);
+
+    // The old holder is cut off alone: it has one copy of three, and no write quorum.
+    let alone = [holder.id.clone()];
+    cluster.cut(&alone);
+    let cut_off = cluster.append(holder, b"cut-off side").await;
+    assert!(
+        matches!(cut_off, Err(ReplError::NoQuorum)),
+        "a holder with one copy of three was acknowledged: {cut_off:?}"
+    );
+
+    let others: Vec<NodeId> = cluster
+        .members
+        .iter()
+        .map(|m| m.id.clone())
+        .filter(|id| *id != holder.id)
+        .collect();
+    cluster.bury_the_rest(&others, &others);
+    let taker = cluster.owner_on(&others);
+    *taker.lease.lock().unwrap() = Some(2);
+    let taken_over = cluster.append(taker, b"larger side").await;
+    assert!(
+        matches!(taken_over, Ok(2)),
+        "the side that holds both other replicas answered {taken_over:?}"
+    );
+    assert_eq!(
+        cluster.served(taker).await.unwrap(),
+        [(1, "before".to_string()), (2, "larger side".to_string())]
+    );
+}
+
+/// The same cut, and the taker's own copy lacks the last record the old epoch
+/// acknowledged: the holder and the third replica had it, which is a quorum. The
+/// taker's copy vouches all the same, for a copy does not know what it was not sent.
+/// With the holder gone both others are read, and the record is on one of them.
+#[tokio::test]
+async fn a_taker_that_lacks_the_last_record_reads_it_from_the_other_member() {
+    let cluster = Cluster::start(3);
+    let replicas = cluster.replicas();
+    let holder = cluster.member(&replicas[0]);
+    *holder.lease.lock().unwrap() = Some(1);
+    assert!(matches!(cluster.append(holder, b"before").await, Ok(1)));
+    cluster.level(holder);
+
+    // The holder loses its link to the second replica, and is acknowledged by the third.
+    holder.transport.fail_node(&replicas[1]);
+    assert!(matches!(cluster.append(holder, b"last").await, Ok(2)));
+    let on = |id: &NodeId| {
+        cluster
+            .member(id)
+            .copy
+            .lock()
+            .unwrap()
+            .epoch_entries(&cluster.key)
+    };
+    assert_eq!((on(&replicas[1]).len(), on(&replicas[2]).len()), (1, 2));
+
+    let alone = [holder.id.clone()];
+    cluster.cut(&alone);
+    let others: Vec<NodeId> = (cluster.members.iter())
+        .map(|m| m.id.clone())
+        .filter(|id| *id != holder.id)
+        .collect();
+    cluster.bury_the_rest(&others, &others);
+    let taker = cluster.owner_on(&others);
+    assert_eq!(
+        taker.id, replicas[1],
+        "the taker is the replica that lacks the record"
+    );
+    *taker.lease.lock().unwrap() = Some(2);
+    assert_eq!(
+        cluster.served(taker).await.unwrap(),
+        [(1, "before".to_string()), (2, "last".to_string())]
+    );
+}
+
+/// A takeover that is refused leaves nothing of its epoch behind for the key: no copy
+/// on its side holds an entry of the new epoch, and when the old set answers after
+/// the heal the key goes on above what was acknowledged, not from offset 1.
+#[tokio::test]
+async fn a_refused_takeover_leaves_no_entry_of_its_epoch() {
+    let cluster = Cluster::start(3);
+    let sides = cluster.sides();
+    let holder = cluster.member(&sides.holder[0]);
+    *holder.lease.lock().unwrap() = Some(1);
+    assert!(matches!(cluster.append(holder, b"before").await, Ok(1)));
+    cluster.level(holder);
+    cluster.cut(&sides.holder);
+    cluster.bury_the_rest(&sides.other, &sides.other);
+    let taker = cluster.owner_on(&sides.other);
+    *taker.lease.lock().unwrap() = Some(2);
+    for _ in 0..3 {
+        let refused = cluster.append(taker, b"larger side").await;
+        assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+    }
+    let mut held = 0;
+    for m in &cluster.members {
+        let entries = m.copy.lock().unwrap().epoch_entries(&cluster.key);
+        held += usize::from(!entries.is_empty());
+        assert!(
+            entries.iter().all(|e| e.epoch < 2),
+            "{:?} holds an entry of the refused epoch",
+            m.id
+        );
+    }
+    assert_eq!(held, 3, "the three replicas hold the key");
+
+    cluster.heal(holder, taker);
+    assert!(matches!(
+        cluster.append(taker, b"after the heal").await,
+        Ok(2)
+    ));
+    assert_eq!(
+        cluster.served(taker).await.unwrap(),
+        [(1, "before".to_string()), (2, "after the heal".to_string())]
     );
 }

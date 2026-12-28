@@ -24,15 +24,9 @@
 //!   without standing up the consensus group; the openraft-backed source is wired in
 //!   at step 4f.
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the takeover over agreed sets, which comes next"
-    )
-)]
 mod agreed;
 mod grant;
+mod takeover;
 pub use grant::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
 
 use crate::cluster_log::{
@@ -166,7 +160,20 @@ impl LeaseSource for LocalLeaseSource {
     }
 
     async fn grant_for(&self, group: GroupId) -> Result<LeaseGrant, ReplError> {
-        grant_from_view(&self.store.lease_view(group), self.local)
+        let view = self.store.lease_view(group);
+        let grant = grant_from_view(&view, self.local);
+        if matches!(grant, Err(ReplError::NotOwner)) {
+            // The same line `lease_for` logs: who the lease state names, when it is
+            // not this node (the ring/lease split of the 2026-07-20 post-mortem).
+            tracing::debug!(
+                group,
+                local = self.local,
+                lease_holder = ?view.lease.as_ref().map(|r| r.holder),
+                lease_epoch = ?view.lease.as_ref().map(|r| r.epoch),
+                "lease store refuses group epoch to its placement-ring owner"
+            );
+        }
+        grant
     }
 }
 
@@ -190,6 +197,8 @@ struct GroupEntry<T: ReplicaTransport> {
     /// the epoch, and the set gossip then gives can be the very same nodes: the log
     /// is still another one, counted and recovered by the other rules.
     armed: bool,
+    /// The fence round of this log, when it is over an agreed set (ADR 0094 D4).
+    round: tokio::sync::Mutex<takeover::Round>,
     /// The logs this one replaced that still had appends under way. Before a key is
     /// recovered here, each of them settles it ([`ClusterLog::settle`]); one with
     /// nothing under way any more is let go of.
@@ -321,6 +330,14 @@ enum RecoveryRefusal {
     AgreedSetsOff,
     /// The agreed set the lease grants is not one this node can lead a log over.
     SetUnusable,
+    /// This node's own copy did not take the fence at the group's epoch (ADR 0094 D4):
+    /// it has taken a later one, it could not store it, or it has not been given its
+    /// fences from the lease state yet (D5) and so cannot say what it took before.
+    OwnCopyRefused,
+    /// This node held the group at this epoch before, in an earlier life, and what it
+    /// acknowledged then cannot be read: its own copy does not vouch, and not every
+    /// other member of the set answered.
+    OwnEpochUnread,
     /// An earlier epoch of the group that is not sealed could not be read from enough
     /// of its set (ADR 0094 D4).
     ChainUnread,
@@ -338,6 +355,8 @@ impl RecoveryRefusal {
             Self::RecommitShort => "recommit-short",
             Self::AgreedSetsOff => "agreed-sets-off",
             Self::SetUnusable => "agreed-set-unusable",
+            Self::OwnCopyRefused => "own-copy-refused-fence",
+            Self::OwnEpochUnread => "own-epoch-unread",
             Self::ChainUnread => "chain-unread",
         }
     }
@@ -569,7 +588,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     /// For a node whose copies are guarded (ADR 0094 D5), and only there. What a
     /// holder reads of its own epoch after a restart goes by whether its own copy was
     /// fenced at that epoch already, and a store that lost its rows shows a fence
-    /// there only once D5's fill has given it one.
+    /// there only once D5's fill has given it one. The takeover checks it: a copy
+    /// that has not been filled is refused. A log built over an agreed set counts a
+    /// write only with this node's own copy
+    /// ([`ClusterLog::with_holder_copy`](crate::cluster_log::ClusterLog::with_holder_copy)).
     #[must_use]
     pub fn with_agreed_sets(mut self, on: bool) -> Self {
         self.agreed_sets = on;
@@ -698,59 +720,89 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         }
         let _turn = RecoveryTurn::take(&self.recovering, key).await;
         if !recovered(&entry) {
-            // What the logs this one replaced still have under way for the key
-            // resolves first, or is refused: this read has to find every append they
-            // acknowledge (ADR 0094 D8).
-            let replaced = lock_or_recover(&entry.replaced).clone();
-            for old in &replaced {
-                old.settle(key, REPLACED_LOG_SETTLES).await;
-            }
-            lock_or_recover(&entry.replaced).retain(|old| old.busy());
-            if armed {
-                return Err(self.refuse(
-                    key,
-                    RecoveryRefusal::ChainUnread,
-                    "the takeover over agreed sets is not built",
-                ));
-            }
-            let (recovered, floor, reads_high) = self
-                .recover_key(key, &replica_set, entry.log.quorum_rule())
+            self.recover_into(key, group, &entry, &grant, &replica_set)
                 .await?;
-            // Re-commit the recovered base to a write quorum at the new epoch
-            // BEFORE serving or appending (ADR 0042 T6, exhibit ②): a merge can
-            // adopt a single-replica orphan, and building on it un-replicated lets
-            // the next takeover gap out the acked tail above it. A NoQuorum here
-            // leaves the recovery marker unset, so the next touch retries. The
-            // floor keeps the offset space above every read replica's durable
-            // truncation watermark (the exhibit's second face: an empty merge
-            // must not restart a truncated queue's offsets at 1).
-            let recovered = match entry.log.recommit_tagged(key, &recovered).await {
-                Ok(r) => r,
-                Err(ReplError::NoQuorum) => {
-                    return Err(self.refuse(
-                        key,
-                        RecoveryRefusal::RecommitShort,
-                        "the recovered history could not be re-committed to a write quorum",
-                    ));
-                }
-                Err(e) => return Err(e),
-            };
-            // Continue above every seq this epoch has already used for the key, in
-            // ANY read — including a tail the merge dropped (#634). Under a new
-            // epoch nothing qualifies and the counter continues from the re-commit
-            // as before; under the same epoch (a replica-set rebuild) this is what
-            // keeps the next append from being stamped below tags already on disk.
-            let seq_floor = reads_high
-                .filter(|(e, _)| *e == epoch)
-                .map_or(0, |(_, s)| s);
-            entry.log.seed_key(key, recovered, floor, seq_floor).await;
-            entry
-                .recovered
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key.to_string());
         }
         Ok(entry.log.clone())
+    }
+
+    /// Recover `key` into `entry`'s log, under the key's recovery turn: settle what the
+    /// replaced logs have under way for it, read it from the copies, re-commit what
+    /// was read at this epoch, seed the log and set the key's marker. An error leaves
+    /// the marker unset, and the next touch tries again.
+    async fn recover_into(
+        &self,
+        key: &str,
+        group: GroupId,
+        entry: &GroupEntry<T>,
+        grant: &LeaseGrant,
+        replica_set: &[NodeId],
+    ) -> Result<(), ReplError> {
+        // What the logs this one replaced still have under way for the key
+        // resolves first, or is refused: this read has to find every append they
+        // acknowledge (ADR 0094 D8).
+        let replaced = lock_or_recover(&entry.replaced).clone();
+        for old in &replaced {
+            old.settle(key, REPLACED_LOG_SETTLES).await;
+        }
+        lock_or_recover(&entry.replaced).retain(|old| old.busy());
+        // Under an agreed set the key is read from the sets the lease state names, each
+        // fenced first (ADR 0094 D4). Else from the log's own set, as it always was.
+        let (recovered, floor, reads_high) = match grant.agreed.as_deref() {
+            Some(agreed) => self.take_over_key(key, group, entry, agreed).await?,
+            None => {
+                self.recover_key(key, replica_set, entry.log.quorum_rule())
+                    .await?
+            }
+        };
+        // Re-commit the recovered base to a write quorum at the new epoch
+        // BEFORE serving or appending (ADR 0042 T6, exhibit ②): a merge can
+        // adopt a single-replica orphan, and building on it un-replicated lets
+        // the next takeover gap out the acked tail above it. A NoQuorum here
+        // leaves the recovery marker unset, so the next touch retries. The
+        // floor keeps the offset space above every read replica's durable
+        // truncation watermark (the exhibit's second face: an empty merge
+        // must not restart a truncated queue's offsets at 1).
+        //
+        // The highest seq this epoch has already used for the key, in ANY read,
+        // including a tail the merge dropped (#634). Under a new epoch that no copy
+        // has seen there is none.
+        let seq_floor = reads_high
+            .filter(|(e, _)| *e == grant.epoch)
+            .map_or(0, |(_, s)| s);
+        // Under an agreed set the truncation mark is re-committed too: a holder may come
+        // back by its own copy alone, and that copy has to hold the mark. And the
+        // entries are numbered above that seq: an earlier try of this takeover may have
+        // merged other copies, and its tags are on the copies it reached.
+        let recommitted = if grant.agreed.is_some() {
+            (entry.log)
+                .recommit_with_floor(key, &recovered, floor, seq_floor)
+                .await
+        } else {
+            entry.log.recommit_tagged(key, &recovered).await
+        };
+        let recovered = match recommitted {
+            Ok(r) => r,
+            Err(ReplError::NoQuorum) => {
+                return Err(self.refuse(
+                    key,
+                    RecoveryRefusal::RecommitShort,
+                    "the recovered history could not be re-committed to a write quorum",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        // Continue above every seq this epoch has already used for the key. Under a
+        // new epoch nothing qualifies and the counter continues from the re-commit
+        // as before; under the same epoch (a replica-set rebuild) this is what
+        // keeps the next append from being stamped below tags already on disk.
+        entry.log.seed_key(key, recovered, floor, seq_floor).await;
+        entry
+            .recovered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.to_string());
+        Ok(())
     }
 
     /// The replica set a log for `group` is built over under `grant`, with the joint
@@ -770,7 +822,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Ownership may have moved while the lease was read; the log is only
-        // ever built over a set this node leads.
+        // ever built over a set this node leads. Under an agreed set too, for now:
+        // a holder the lease state names that gossip does not name yet answers
+        // NotOwner here until placement is fed from the agreed sets (ADR 0094 T8).
         if placement.group_owner(group) != *placement.local() {
             return Err(ReplError::NotOwner);
         }
@@ -778,6 +832,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // ADR 0094 D2 rule 1: the set is the one the lease state names for
             // this epoch, whatever gossip shows this node. No factor change is
             // ever open in a lease state that holds agreed sets.
+            debug_assert!(
+                replication.is_none_or(|record| record.change.is_none()),
+                "a factor change is open in a lease state that holds agreed sets"
+            );
             (agreed.set.clone(), None)
         } else {
             // The set's width and joint prefix follow the record read WITH the
@@ -869,7 +927,11 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             self.transport.clone(),
         )
         .with_seq_base(seq_base)
-        .with_top_alone(self.top_alone);
+        .with_top_alone(self.top_alone)
+        // A log over an agreed set counts a write only with this node's own copy,
+        // and sends no follower a write that copy did not take (ADR 0094 D2): the
+        // takeover reads the holder's copy alone on the strength of it.
+        .with_holder_copy(armed);
         if let Some(prefix) = joint_prefix {
             log = log.with_joint_prefix(replica_set, prefix);
         }
@@ -889,6 +951,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             replica_set: replica_set.to_vec(),
             joint_prefix,
             armed,
+            round: tokio::sync::Mutex::default(),
             replaced: Mutex::new(replaced),
         });
         cache.insert(group, entry.clone());
@@ -905,6 +968,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     ) -> Result<LeaseGrant, ReplError> {
         match self.leases.grant_for(group).await {
             Ok(grant) => Ok(grant),
+            // The lease state gives this node the group and the store cannot use what
+            // it gives: an armed lease whose set has a member it cannot name. That is
+            // a refusal with its reason, not a split between the ring and the lease.
+            Err(ReplError::NoQuorum) => Err(self.refuse(
+                key,
+                RecoveryRefusal::SetUnusable,
+                "the lease state grants this node the group over a set the store cannot use",
+            )),
             // This node OWNS the group by the placement ring (it passed `owns_group`
             // above) yet the lease store refuses the epoch — the ring and the
             // lease-assigner disagree about who holds `group`. Steady-state this must not

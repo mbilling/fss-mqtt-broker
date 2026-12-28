@@ -241,8 +241,9 @@ mod tests {
     /// The rule is safe, for every set of up to seven: whatever an epoch
     /// acknowledged was accepted by a set of members that every set of readers the
     /// rule admits shares a member with. An agreed epoch and the own epoch
-    /// acknowledge with the holder and a majority; the epoch from before the arming
-    /// with any majority.
+    /// acknowledge with the holder and a majority, which is what a log over an
+    /// agreed set counts by (`ClusterLog::with_holder_copy`); the epoch from before
+    /// the arming with any majority.
     #[test]
     fn the_read_rule_meets_every_acknowledgement() {
         for kind in [Kind::Agreed, Kind::Own, Kind::Legacy] {
@@ -300,7 +301,6 @@ mod tests {
     fn a_member_without_a_name_never_counts() {
         let mut agreed = entry(Kind::Agreed, 3);
         agreed.set[0] = None;
-        assert!(!readable(&agreed, |_| true) || readable(&agreed, |n| *n != node(0)));
         // The holder is unnamed: both others are needed, and are enough.
         assert!(reads(&agreed, &[1, 2]) && !reads(&agreed, &[0, 1]));
         // One of the others is unnamed: only the holder reads it.
