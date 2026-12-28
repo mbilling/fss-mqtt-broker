@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 572 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 578 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -442,6 +442,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::a_stale_epoch_retained_write_is_fenced_not_committed`
 - `cluster_store::tests::a_store_not_built_for_agreed_sets_refuses_an_armed_grant`
 - `cluster_store::tests::a_takeover_recovers_the_retained_value_and_its_token`
+- `cluster_store::tests::agreed::a_disarming_at_the_same_epoch_replaces_the_log`
+- `cluster_store::tests::agreed::a_seal_keeps_the_log`
+- `cluster_store::tests::agreed::a_set_that_does_not_begin_with_this_node_is_refused`
+- `cluster_store::tests::agreed::an_agreed_set_below_the_write_floor_takes_no_append`
+- `cluster_store::tests::agreed::an_armed_group_is_built_over_the_set_the_lease_state_names`
+- `cluster_store::tests::agreed::an_unarmed_store_built_for_agreed_sets_sends_what_it_sent_before`
 - `cluster_store::tests::an_acked_append_survives_owner_restart_via_its_durable_self_copy`
 - `cluster_store::tests::an_unarmed_lease_reads_as_before`
 - `cluster_store::tests::an_unstamped_owner_cannot_fabricate_an_empty_log`
