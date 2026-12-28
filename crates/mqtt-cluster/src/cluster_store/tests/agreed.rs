@@ -1826,6 +1826,12 @@ async fn removals_to_an_earlier_member_do_not_pile_up() {
     rig.until(|| rig.removals("f1") > most).await;
     assert_eq!(rig.removals("f1"), most + 1);
     assert_eq!(rig.log.removals_not_sent(), 20);
+    // The member that answered has nothing on its way, and no entry is kept for it.
+    let kept: Vec<String> = {
+        let places = rig.log.earlier_removals.lock().unwrap();
+        places.keys().map(|node| node.0.clone()).collect()
+    };
+    assert_eq!(kept, ["f1"]);
 }
 
 /// A set that names a node twice is refused like one that begins with another node:

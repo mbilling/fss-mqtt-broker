@@ -1391,12 +1391,28 @@ mod tests {
             log_id: log_id(3, 1, 301),
             payload: EntryPayload::Blank,
         };
-        for entry in [&entries[0], &small] {
+        // And where a length or a number goes from one byte to two: a name of 127
+        // and of 128 bytes, a log index of 127 and of 128.
+        let at_a_boundary = |index: u64, name: usize| Entry {
+            log_id: log_id(3, 1, index),
+            payload: EntryPayload::Normal(LeaseRequest::Place {
+                names: vec![(1, "n".repeat(name))],
+                changes: Vec::new(),
+            }),
+        };
+        let edges = [at_a_boundary(127, 127), at_a_boundary(128, 128)];
+        for entry in [&entries[0], &small, &edges[0], &edges[1]] {
             assert_eq!(
                 postcard::experimental::serialized_size(entry).unwrap(),
                 postcard::to_allocvec(entry).unwrap().len()
             );
         }
+        let length = |entry: &Entry| postcard::to_allocvec(entry).unwrap().len();
+        assert_eq!(
+            length(&edges[1]),
+            length(&edges[0]) + 3,
+            "one more byte each, and the name's"
+        );
 
         let mut next = 1;
         let mut read = Vec::new();

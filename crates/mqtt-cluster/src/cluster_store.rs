@@ -334,7 +334,7 @@ pub struct GroupRoutedLog<S: LeaseSource, T: ReplicaTransport + Clone + 'static>
     agreed_sets: bool,
     /// The places for removals on their way to each member of an earlier set
     /// ([`EARLIER_REMOVALS_AT_ONCE`]).
-    earlier_removals: Mutex<HashMap<NodeId, Arc<tokio::sync::Semaphore>>>,
+    earlier_removals: Arc<Mutex<HashMap<NodeId, Arc<tokio::sync::Semaphore>>>>,
     /// How many removals were not sent to a member of an earlier set, because it had
     /// its share on their way; and when that was last warned about.
     removals_not_sent: std::sync::atomic::AtomicU64,
@@ -489,7 +489,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             owner_writer: None,
             top_alone: false,
             agreed_sets: false,
-            earlier_removals: Mutex::new(HashMap::new()),
+            earlier_removals: Arc::default(),
             removals_not_sent: std::sync::atomic::AtomicU64::new(0),
             removals_not_sent_warned: Mutex::new(None),
             refusals_warned: Mutex::new(HashMap::new()),
@@ -1038,11 +1038,11 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         };
         if warn {
             tracing::warn!(
-                key,
+                for_example = key,
                 member = %member.0,
                 so_far,
-                "a removal was not sent to a member of the group's earlier sets, which has \
-                 too many on their way; until the group is sealed the key can come back from it"
+                "removals are not sent to a member of a group's earlier sets, which has too \
+                 many on their way; until the group is sealed such a key can come back from it"
             );
         }
     }
@@ -1503,20 +1503,30 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
             // removal that finds no place is not sent to that member, which leaves it
             // what a lost frame leaves it.
             for member in self.chain_members(group_of_key(key)).await {
-                let places = lock_or_recover(&self.earlier_removals)
-                    .entry(member.clone())
-                    .or_insert_with(|| {
+                let places = {
+                    let mut all = lock_or_recover(&self.earlier_removals);
+                    let places = all.entry(member.clone()).or_insert_with(|| {
                         Arc::new(tokio::sync::Semaphore::new(EARLIER_REMOVALS_AT_ONCE))
-                    })
-                    .clone();
+                    });
+                    places.clone()
+                };
                 let Ok(place) = places.try_acquire_owned() else {
                     self.note_removal_not_sent(key, &member);
                     continue;
                 };
                 let (log, key) = (log.clone(), key.clone());
+                let all = self.earlier_removals.clone();
                 tokio::spawn(async move {
                     log.remove_on(std::slice::from_ref(&member), &key).await;
                     drop(place);
+                    // A member with nothing on its way needs no entry: the map holds
+                    // the members removals are going to, not every one there ever
+                    // was. Nobody else holds its places when the map alone does, and
+                    // they are handed out under the map's lock.
+                    let mut all = lock_or_recover(&all);
+                    if all.get(&member).is_some_and(|p| Arc::strong_count(p) == 1) {
+                        all.remove(&member);
+                    }
                 });
             }
             if !log.is_closed() {
