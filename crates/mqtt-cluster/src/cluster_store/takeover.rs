@@ -173,12 +173,16 @@ impl Members {
         targets: &BTreeSet<NodeId>,
         reads_facts: impl Fn(&NodeId) -> bool,
     ) -> BTreeSet<NodeId> {
+        // The transport is asked before the answers are locked: it has locks of its
+        // own, and nothing here should depend on it never calling back.
+        let cannot: BTreeSet<NodeId> = (targets.iter())
+            .filter(|node| !reads_facts(node))
+            .cloned()
+            .collect();
         let mut answers = lock_or_recover(&self.answers);
-        let mut cannot = BTreeSet::new();
         for node in targets {
-            if !reads_facts(node) {
+            if cannot.contains(node) {
                 answers.old_link.insert(node.clone());
-                cannot.insert(node.clone());
             } else if answers.old_link.remove(node) {
                 answers.fenced.remove(node);
             }

@@ -203,6 +203,8 @@ impl LeaseSource for LocalLeaseSource {
         // from the lease alone. A store that asks an armed state first asks for every
         // group it touches, and the group's set, chain and names are not copied to
         // tell it that the group is not this node's.
+        // The closure is asked for an armed state only: an unarmed one comes back as
+        // a view, and its "not this node's" is logged below as it always was.
         let mut others = None;
         let (version, view) = self.store.lease_view_unless(group, |version| {
             if version.0.is_none_or(|lease| lease.holder != self.local) {

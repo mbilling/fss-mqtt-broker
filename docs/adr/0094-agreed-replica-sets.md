@@ -303,9 +303,9 @@ cleared by the sweep, which goes by gossip until T8 turns it to the agreed sets.
 link below 17 gives no such read and does not count. It is sent the fence once, which
 stops its old holder there as on any member, and is asked for no read: a read that
 fails takes a member off the fenced ones, and it would be fenced again at every
-touch. When its link carries the read it is fenced once more before it is read: on
-the older build a node that lost its store took writes before it had its fences
-back. The read frames from before are
+touch. The first touch that finds it on a link that carries the read, having found
+it on one that does not, fences it once more before it reads it: on the older build
+a node that lost its store took writes before it had its fences back. The read frames from before are
 answered as before, also by an armed node, for a reader that is not armed trusts their
 verdict by the rules from before. A touch waits for a member only as long as its answer can
 change the outcome, the keys of a group wait together, and a member whose link is up
@@ -316,6 +316,11 @@ holds a group before anything else, and placement, which follows gossip, not at 
 a holder that gossip has buried or does not name yet serves its group, and a node
 that gossip names and the lease state does not answers as for a group another node
 holds, which a scan of the sessions takes for a clean skip (choice 4 of task T8).
+What that gives up is gossip as a second witness: a holder that is cut off and has
+not applied a move of its group goes on answering as holder, from what it holds,
+until its lease state catches up, where gossip naming another owner used to stop it
+sooner. Its writes are refused by the members, which are fenced; its reads are as
+old as its copy, as a cut-off holder's reads are under any lease.
 Placement holds a copy of the agreed sets, which the node's driver pushes from the
 lease state every tick beside the lease owners, every node named by the name the
 state holds for it and checked against its id. The owner placement gives is then
