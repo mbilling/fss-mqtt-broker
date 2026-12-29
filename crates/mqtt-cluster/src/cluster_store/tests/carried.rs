@@ -374,8 +374,8 @@ enum What {
 #[derive(Default, Debug)]
 struct Counts(BTreeMap<What, usize>);
 
-/// Where a run is: in its schedule, or past it with the group healed. What is
-/// written and read from then on is in every seed, and is counted apart.
+/// Where a run is: in its schedule, or past it, at the heal. What is written and
+/// read from the heal on is in every seed, and is counted apart.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Schedule,
@@ -965,7 +965,9 @@ impl World {
     /// epoch's set, tagged at that epoch or later: its carry took each of them over,
     /// and its record says so. A copy that starts at that epoch or later, or that
     /// has no fences yet, was lost or emptied since: it is not asked, and counts as
-    /// one that held them.
+    /// one that held them. That goes for the holder's own copy too. A record that is
+    /// held only with such a copy counted is counted apart
+    /// ([`What::RecordsSealedShort`]).
     fn sealed_holds(&mut self, epoch: Epoch) {
         let Some(set) = self.sets.get(&epoch) else {
             return;
@@ -1328,7 +1330,7 @@ impl World {
             key.name,
             key.gone
         );
-        // The reads around the writes at the end are in every seed: not counted.
+        // The reads of the heal and after it are in every seed: not counted.
         if self.phase == Phase::Schedule {
             self.counts.add(What::Served, 1);
             self.counts.add(What::RecordsServed, held_to);
@@ -1676,6 +1678,8 @@ impl World {
     /// lease group takes the exit from that hold, and the new holder reads. A holder
     /// that serves then takes a write to every key, and serves that too.
     async fn heal_and_read(&mut self) -> bool {
+        // The reads and writes from here on are in every seed: counted apart.
+        self.phase = Phase::Healed;
         for from in 0..NAMES.len() {
             for to in 0..NAMES.len() {
                 self.join(from, to);
@@ -1706,7 +1710,6 @@ impl World {
     /// has just served every key takes an append to each, and serves it: a group
     /// that reads and takes no write is not healed.
     async fn write_at_the_end(&mut self, holder: usize) {
-        self.phase = Phase::Healed;
         for k in 0..self.keys.len() {
             self.appends += 1;
             let record = format!("s{}-{}-last", self.seed, self.appends).into_bytes();
@@ -1977,6 +1980,9 @@ async fn run(seed: u64, steps: usize) -> (Counts, bool) {
     }
     world.reap();
     let served = world.heal_and_read().await;
+    // A task that answers a link's write is given its turn before the last look, so
+    // that one which panics at the very end is seen too.
+    tokio::task::yield_now().await;
     world.reap();
     if !served {
         println!(
@@ -2055,8 +2061,9 @@ fn holds_the_floors(total: &Counts, n: usize) {
         (What::AcknowledgedUngated, 2, 1),
         (What::Refused, 10, 1),
         (What::Attempts, 2, 5),
-        (What::Served, 9, 2),
-        (What::RecordsServed, 7, 1),
+        // Within the schedule too: the reads of the heal are not in these.
+        (What::Served, 10, 3),
+        (What::RecordsServed, 5, 1),
         (What::Moves, 6, 1),
         // A seal is owed for a step, and read by a drawn node over links that may be
         // cut; some land after the group has moved on from the epoch they name.

@@ -603,6 +603,20 @@ def sleep_re(files: list[RustFile]) -> re.Pattern[str]:
     return re.compile(WAIT.pattern + rf"|\b(?:{alt})\s*\(")
 
 
+def reach(home: str) -> str:
+    """The path prefix under which a method written in `home` is called without leaving its
+    module: the directory of a `mod.rs`, `lib.rs` or `main.rs` (its child modules live
+    there), the `<stem>/` directory of any other file, and for a module shared by a crate's
+    integration tests (`<crate>/tests/<name>/mod.rs`, which every test binary beside it
+    mounts with `mod <name>;`) the whole `tests/` directory."""
+    p = Path(home)
+    if p.name in ("mod.rs", "lib.rs", "main.rs"):
+        if p.parent.parent.name == "tests":
+            return str(p.parent.parent) + "/"
+        return str(p.parent) + "/"
+    return str(p.with_suffix("")) + "/"
+
+
 def call_sites(files: list[RustFile], name: str, home: str = "", method: bool = False) -> int:
     """How many times `name(` is called in test code, not counting its own definition.
 
@@ -615,31 +629,25 @@ def call_sites(files: list[RustFile], name: str, home: str = "", method: bool = 
     called `get` was counted at every `.get(` of the test tree, so its count moved with
     files that never call it. A free function is therefore counted wherever a call is not
     a method call. A method (a helper that takes `self`) is counted where it is written
-    `.name(` in its own file `home`; one its own file never calls is a shared module's,
-    and is counted in every file. That is the nearest a scan without types gets: a method
-    called from its own file and from others is counted in its own only, and a same-named
-    method in the helper's file is counted with it.
+    `.name(` in its own file `home` and in the files its module reaches ([`reach`]). That
+    is the nearest a scan without types gets: a same-named method of another type in those
+    files is counted with it, and a call from outside them is not.
     """
-    pat = re.compile(rf"\b{re.escape(name)}\s*\(")
-
-    def count(only: str | None) -> int:
-        n = 0
-        for f in files:
-            if only is not None and f.rel != only:
+    pat = re.compile(rf"\b{re.escape(name)}\s*(?:::\s*<[^<>()]*>\s*)?\(")
+    within = reach(home) if method else ""
+    n = 0
+    for f in files:
+        if method and f.rel != home and not f.rel.startswith(within):
+            continue
+        for m in pat.finditer(f.code):
+            before = f.code[max(0, m.start() - 12) : m.start()]
+            if re.search(r"\bfn\s+$", before):
                 continue
-            for m in pat.finditer(f.code):
-                before = f.code[max(0, m.start() - 12) : m.start()]
-                if re.search(r"\bfn\s+$", before):
-                    continue
-                if bool(re.search(r"\.\s*$", before)) != method:
-                    continue
-                if is_test_code(f, f.chain(m.start())):
-                    n += 1
-        return n
-
-    if not method:
-        return count(None)
-    return count(home) or count(None)
+            if bool(re.search(r"\.\s*$", before)) != method:
+                continue
+            if is_test_code(f, f.chain(m.start())):
+                n += 1
+    return n
 
 
 def scan_waits(files: list[RustFile]) -> list[Site]:
@@ -694,7 +702,12 @@ def scan_waits(files: list[RustFile]) -> list[Site]:
             host = fns[-1] if fns else None
             callers = -1
             if host is None or not host.is_test_fn:
-                takes_self = bool(host and re.search(r"\(\s*&?\s*(?:mut\s+)?self\b", host.header))
+                takes_self = bool(
+                    host
+                    and re.search(
+                        r"\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b", host.header
+                    )
+                )
                 callers = call_sites(
                     files, (host.fn_name if host else None) or fn or "", f.rel, takes_self
                 )

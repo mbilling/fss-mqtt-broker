@@ -42,6 +42,8 @@ pub struct Founding {
     capable: Arc<AtomicBool>,
     wait: Duration,
     held_since: Arc<Mutex<Option<Instant>>>,
+    /// Whether it was said that a state with agreed sets waits for its factor.
+    said_waiting: Arc<AtomicBool>,
 }
 
 impl Founding {
@@ -59,6 +61,7 @@ impl Founding {
             capable,
             wait,
             held_since: Arc::new(Mutex::new(None)),
+            said_waiting: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -146,18 +149,30 @@ impl LeaseAssigner {
             );
             return Ok(true);
         }
-        // A state that holds agreed sets takes a factor only while it has no lease
-        // (ADR 0094), and nothing is assigned on it here: it is not founded without
-        // one, and this does not say so in the log at every tick.
-        if founding.waited_out() && !store.is_armed() {
-            tracing::warn!(
-                wanted = founding.replicas,
-                "founding WITHOUT a replication factor: a member cannot apply the command \
-                 (an older build?). This cluster runs at the legacy 3 (ADR 0080)"
-            );
-            return Ok(true);
+        if !founding.waited_out() {
+            return Ok(false);
         }
-        Ok(false)
+        // A state that holds agreed sets takes a factor only while it has no lease
+        // (ADR 0094), so it cannot be founded without one and given one later: it
+        // goes on waiting for the capability. It says so once, since nothing is
+        // assigned on it and the log would otherwise show nothing.
+        if store.is_armed() {
+            if !founding.said_waiting.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    wanted = founding.replicas,
+                    "a lease state with agreed sets has no replication factor and waits \
+                     for one: a member cannot apply the command (an older build?). No \
+                     lease is assigned until every member can (ADR 0094)"
+                );
+            }
+            return Ok(false);
+        }
+        tracing::warn!(
+            wanted = founding.replicas,
+            "founding WITHOUT a replication factor: a member cannot apply the command \
+             (an older build?). This cluster runs at the legacy 3 (ADR 0080)"
+        );
+        Ok(true)
     }
 
     /// The `(group, desired-holder)` pairs whose committed lease holder differs from
@@ -550,6 +565,26 @@ mod tests {
         capable.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(assigner.reconcile(&raft, &store).await.unwrap(), 0);
         assert_eq!(store.replication().replicas, Some(2));
+        raft.shutdown().await.unwrap();
+    }
+
+    /// An assignment that reaches a state after its arming is refused by the state
+    /// and is no error: an arming that commits between the assigner's look and its
+    /// proposal costs one entry that changes nothing, and the tick reports nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_assignment_an_armed_state_refuses_is_no_error() {
+        let (raft, store, placement) = leading("crossed-node").await;
+        let assigner = LeaseAssigner::new(placement);
+        assigner.reconcile(&raft, &store).await.unwrap();
+        arm(&raft, &store, "crossed-node").await;
+        let before = store.state();
+        let late = crate::lease_raft::LeaseRequest::AssignMany {
+            assignments: vec![(0, raft_id(&nid("another-node")))],
+        };
+        crate::lease_group::propose(&raft, late)
+            .await
+            .expect("a refused assignment is an entry, not an error");
+        assert_eq!(store.state(), before, "and it changed nothing");
         raft.shutdown().await.unwrap();
     }
 
