@@ -511,3 +511,29 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   whoever that entry names, and for the sets to move off the node. The planner has
   to seal what was carried and move the sets of a draining node, or a drain never
   finishes.
+- **2026-12-29** — T8, a second seeded world (step 20 of the design, its first two
+  parts; `cluster_store/tests/carried.rs`). A map of the code first (three readers:
+  what the world has to call, where each of the 39 rules lives with a mutation that
+  takes it out, and how each check can be made). The world: the five real stores of
+  the first one, three client keys of one group (a queue acknowledged in part, a
+  queue that is drained, a session key removed and written again) and the carry's
+  record. Steps beside the first world's: an append left half way; a counted and a
+  lazy acknowledgement; a removal, only under an unsealed chain; a carry and the
+  read of its record as steps of their own, the reader drawn; a node's links keeping
+  their frames and handing them over late as one batch; an append that reaches a
+  node the lease state does not name. In two seeds of three every write passes the
+  gate a broker's writer puts it to, the holder's own too, and copies are emptied by
+  a step; in the third the copies go by their fence alone, as in the first world.
+  Checks: no offset acknowledged twice across a key's lives; an acknowledged offset
+  above the acknowledging node's own mark; the present holder serves every record
+  acknowledged and not let go and none a counted truncation let go; a node that
+  answers "carried" holds every such record itself; a seal that takes effect finds
+  them on the copy of the node that held the group at that epoch, tagged there or
+  later; no copy is emptied that the lease state names at an epoch it stood for.
+  2,500 seeds pass both worlds. Tried against the first part of the world alone,
+  with 23 rules taken out one at a time: ten fail a seed (five of the first world's
+  six among them). The full pass over all rules, on the finished world and with the
+  named unit tests, is the next part. Not in the world, and why: a removal under a
+  sealed chain (a limit the decision record names); a rule that needs a write to
+  land in the middle of a carry (the steps run one after the other); the real
+  catch-up sweep (private to the node's driver).

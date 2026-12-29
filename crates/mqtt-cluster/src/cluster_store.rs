@@ -1893,6 +1893,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
 #[cfg(test)]
 mod tests {
     mod agreed;
+    mod carried;
     mod partition;
     mod rebuild;
     mod restart;

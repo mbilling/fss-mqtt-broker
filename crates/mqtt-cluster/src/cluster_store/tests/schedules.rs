@@ -21,7 +21,7 @@ use mqtt_storage::repl::ReplError;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -31,17 +31,17 @@ impl Rng {
         self.0
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         usize::try_from(self.next() % (n as u64)).expect("below a usize")
     }
 }
 
 /// One direction of a link.
-struct Wire {
+pub(super) struct Wire {
     /// It takes frames and does nothing with them.
-    stalled: AtomicBool,
+    pub(super) stalled: AtomicBool,
     /// How many frames it still carries before it stalls.
-    budget: AtomicU32,
+    pub(super) budget: AtomicU32,
 }
 
 /// What a run counts, to show that the schedules do what they are meant to.
