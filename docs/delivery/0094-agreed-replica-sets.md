@@ -1006,3 +1006,24 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   starts again; the ring's order holds every live member, so a spare is the next
   node in it that may be named, not the next one; and what is known of a copy is
   what the copy said, whoever may use the node now.
+- **2026-12-29** — From the review of 4252cf7.
+  The reconcile that completes a change of voters waited for its entry without a
+  bound, inside the driver's tick: with most of the new voters silent the entry
+  cannot commit, and the catch-up sweep behind it stood still, where before the fix
+  it went on. It now waits two seconds (`COMPLETE_WAIT`) and comes back. The entry
+  is written or it is not. Written, it commits when the voters answer, and until
+  then the view says a change is in flight, which it now also does while the last
+  committed membership is one between two sets (a written second entry reads as
+  settled otherwise, and the next reconcile would propose into it and be refused
+  each tick). Not written, because this leader's own lease has run out, the next
+  tick finds the change unfinished again; the log line says which of the two it
+  was. And the driver proposes no lease in a tick that finds a change in flight:
+  the lease group takes such a write while the leader's lease lasts and then holds
+  it for the same voters with no bound, so the tick would stand still after all.
+  None could commit, so nothing is lost by it. This last line has no test of its
+  own; the multi-node harness of T9 gets the case. Test of the wait:
+  `completing_a_change_does_not_hold_the_tick_while_the_new_voters_are_silent`, on
+  the group of the first test with its one answering voter silenced again. Three
+  mutations, each caught. The review's other point stands as it was: a new leader
+  that finds the group between two sets is not played by a test, and goes to the
+  same harness.

@@ -1634,10 +1634,20 @@ async fn run_driver(
             if let Err(e) = apply_action(&raft, &action).await {
                 warn!(error = %e, "lease-group membership reconcile failed");
             }
-            match assigner.reconcile(&raft, &lease_store).await {
-                Ok(n) if n > 0 => debug!(assigned = n, "lease assignments reconciled"),
-                Ok(_) => {}
-                Err(e) => warn!(error = %e, "lease assignment reconcile failed"),
+            // A change of the group's voters that has not settled waits for a
+            // majority of the new voters, and a lease write behind it waits for
+            // the same nodes. The lease group takes that write while this
+            // leader's own lease lasts and then holds it with no bound, and the
+            // rest of the tick with it. So no lease is proposed in such a tick:
+            // none could commit.
+            if raft_view(&raft).changing {
+                debug!("lease assignments wait: a change of the lease group's voters is in flight");
+            } else {
+                match assigner.reconcile(&raft, &lease_store).await {
+                    Ok(n) if n > 0 => debug!(assigned = n, "lease assignments reconciled"),
+                    Ok(_) => {}
+                    Err(e) => warn!(error = %e, "lease assignment reconcile failed"),
+                }
             }
         }
         prev_desired = desired;
