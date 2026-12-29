@@ -19,7 +19,7 @@
 > **Written 2026-12-27** from three failing tests and from reading. Three designs were
 > written independently, each was attacked by a reviewer who looked for a schedule that
 > breaks it, and this record is the one that held, with the repairs the attacks found.
-> **Of the design, the node's side is built, and but for the fixes of D8 none of it
+> **Of the design, the node's side is built; apart from the fixes of D8, none of it
 > runs in the broker:** the fixes of D8, the rules of D5, the lease state of D1, and
 > the store's and the copies' side of D2 and D4, which is the write rule, the
 > takeover, what vouches for a copy, the writer's gate, the carry with its record and
@@ -840,8 +840,8 @@ get no acknowledgement, and the group is named on `/statusz` and counted by a ga
 A publish that matches no session the node knows is another matter. While the holder
 cannot read the group its scans of the sessions are incomplete, and such a publish is
 held. The hub's quarantine (issue 1049) ends that after about two minutes where the
-node has up to 16 unread sessions: the publish is then acknowledged and stored nowhere.
-With more than 16 it is held without end. And a group whose holder gossip has buried,
+node has up to `SessionScan::UNREAD_KEPT` (16) unread sessions: the publish is then
+acknowledged and stored nowhere. With more than that it is held without end. And a group whose holder gossip has buried,
 and which the leader cannot move, is reported by nobody: every live node takes it for
 another node's, its scan is complete, and such a publish is acknowledged and stored
 nowhere. The hub gets one unit for each held group, for both cases, from the operations

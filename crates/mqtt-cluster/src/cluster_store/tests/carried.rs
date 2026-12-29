@@ -83,15 +83,23 @@
 //! the entry from before the arming stands, so what a member that lost its rows
 //! after the arming may answer is left to the tests of the takeover.
 //!
-//! What this world cannot show. Its steps run one after the other, and nothing is
-//! under way when a step begins: so no write lands between a carry's fence and its
-//! listing, no log is busy when it is replaced, no two touches of one key overlap,
-//! and no client touches a key while a carry is at it. The tests of the store show
-//! those. Its copies are in memory: nothing lies between a write's decision and its
+//! What this world cannot show. Its steps run one after the other. Only a write
+//! that a link or a late hand-over has queued for a node's writer may be decided
+//! inside a later step, under the lease state the node has applied by then, and no
+//! schedule aims one at a moment. So no write is placed between a carry's fence and
+//! its listing, no log is busy when it is replaced, no two touches of one key
+//! overlap, and no client touches a key while a carry is at it. The tests of the
+//! store show those. Its copies are in memory: nothing lies between a write's decision and its
 //! commit. It has no catch-up sweep, so no stamp is laid after the arming. No node
 //! runs by the earlier rules: the holder from before the arming does not go on
 //! acknowledging at its old epoch while the arming is on its way to it. And it does
 //! not end with a disarming.
+//!
+//! A store that is lost keeps its node's lease state, though a broker keeps both in
+//! one directory. A node whose lease log is gone gets it again from the lease group,
+//! which is that group's matter; until it has it the node holds no lease and its
+//! store takes nothing. What the store has to stand is a lease state that is behind,
+//! and every node here is behind at times.
 //!
 //! The lease group here does not hold a group back while its old set cannot be read,
 //! as a real leader would (D3): the store is what has to refuse.
@@ -135,6 +143,20 @@ struct Tally {
     /// The nodes whose store was lost and has no fences yet: such a store takes no
     /// write until its node's lease state is current and has given it its fences.
     barred: Mutex<BTreeSet<usize>>,
+    /// A task that the world's set does not hold panicked.
+    died: AtomicBool,
+}
+
+/// Held by a task that the world's set of tasks does not hold: if the task panics,
+/// it says so, and the run fails at the next step ([`World::reap`]).
+struct Tripwire(Arc<Tally>);
+
+impl Drop for Tripwire {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.died.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// How a node takes a write: as a broker does, by what the node's own copy of the
@@ -280,7 +302,11 @@ struct Key {
 /// What a run counts, to show that the schedules do what they are meant to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum What {
+    /// Appends acknowledged within the schedule.
     Acknowledged,
+    /// Appends acknowledged after the heal, one to each key in every seed: counted
+    /// apart, so that the floors speak of the schedules.
+    WrittenAtTheEnd,
     /// Appends acknowledged on a set of one, where the floor lets one copy do.
     AcknowledgedAlone,
     /// Appends acknowledged where the copies go by their fence alone.
@@ -298,6 +324,10 @@ enum What {
     SealsBehind,
     /// Records a seal was held to on the copy of the node that held the group then.
     RecordsSealed,
+    /// Records a seal was held to with a copy of the epoch's set lost or emptied
+    /// since: the copies still asked do not make a write quorum by themselves, and
+    /// the check leans on the one that is gone.
+    RecordsSealedShort,
     Restarts,
     StoresLost,
     TruncationsCounted,
@@ -343,6 +373,14 @@ enum What {
 
 #[derive(Default, Debug)]
 struct Counts(BTreeMap<What, usize>);
+
+/// Where a run is: in its schedule, or past it with the group healed. What is
+/// written and read from then on is in every seed, and is counted apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Schedule,
+    Healed,
+}
 
 impl Counts {
     fn add(&mut self, what: What, n: usize) {
@@ -396,6 +434,8 @@ struct World {
     writing: Vec<Option<tokio::task::AbortHandle>>,
     /// The links' and the writers' tasks: one that panicked fails the run.
     tasks: tokio::task::JoinSet<()>,
+    /// Whether the schedule still runs.
+    phase: Phase,
     /// The group's set at each epoch, its holder first.
     sets: BTreeMap<Epoch, Vec<usize>>,
     /// The epochs a read of the records allowed a seal at, which the lease group has
@@ -490,6 +530,7 @@ impl World {
                 .collect(),
             writing: (0..nodes).map(|_| None).collect(),
             tasks: tokio::task::JoinSet::new(),
+            phase: Phase::Schedule,
             stores: Vec::new(),
             lives: vec![0; nodes],
             wires: BTreeMap::new(),
@@ -556,7 +597,7 @@ impl World {
         for request in &requests {
             state.apply(request);
         }
-        let before = state.high_epoch();
+        let (before, planted) = (state.high_epoch(), requests.len());
         requests.push(LeaseRequest::Arm {
             at: before,
             names: (0..NAMES.len())
@@ -564,7 +605,7 @@ impl World {
                 .collect(),
             sets: vec![(group, set.iter().map(|n| id(*n)).collect())],
         });
-        state.apply(&requests[2]);
+        state.apply(&requests[planted]);
         assert!(
             state.is_armed() && state.chain_len(group) == 1,
             "seed {}: the arming was refused",
@@ -578,10 +619,10 @@ impl World {
         // Every node has the lease from before the arming: that state was the
         // cluster's while it acknowledged what is planted. None has the arming yet.
         for node in 0..NAMES.len() {
-            for request in &self.requests[..2] {
+            for request in &self.requests[..planted] {
                 self.leases[node].apply(request);
             }
-            self.fed[node] = 2;
+            self.fed[node] = planted;
         }
         // In half of these worlds the copies stand from the lease's epoch: stores
         // that ran by the earlier rules and were opened with these rules on, their
@@ -847,7 +888,7 @@ impl World {
             let answers: Vec<(u64, oneshot::Receiver<bool>)> = (kept.into_iter())
                 .map(|(req_id, epoch, op)| (req_id, gate.enqueue(epoch, op)))
                 .collect();
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 for (req_id, answer) in answers {
                     if let Ok(taken) = answer.await {
                         links.complete_ack(req_id, taken);
@@ -942,7 +983,7 @@ impl World {
                 stands.then(|| self.keys.iter().map(rows).collect())
             })
             .collect();
-        let mut held_to = 0;
+        let (mut held_to, mut short) = (0, 0);
         for (k, key) in self.keys.iter().enumerate() {
             let live = key.acked.range(key.maybe_gone + 1..);
             for (offset, (record, at)) in live.filter(|(_, (_, at))| *at < epoch) {
@@ -965,10 +1006,17 @@ impl World {
                     NAMES[set[0]],
                     holds(&copies[0])
                 );
-                held_to += 1;
+                // Shown by the copies that were asked, or only with one that is gone.
+                let asked = copies.iter().filter(|copy| copy.is_some());
+                if asked.filter(|copy| holds(copy)).count() > set.len() / 2 {
+                    held_to += 1;
+                } else {
+                    short += 1;
+                }
             }
         }
         self.counts.add(What::RecordsSealed, held_to);
+        self.counts.add(What::RecordsSealedShort, short);
     }
 
     /// `node` applies the lease state as far as the lease group has got. Its
@@ -1107,6 +1155,10 @@ impl World {
         if let Some(removed) = counted {
             key.gone = key.gone.max(removed.top);
             self.counts.add(What::RemovalsCounted, 1);
+        }
+        if self.phase == Phase::Healed {
+            self.counts.add(What::WrittenAtTheEnd, 1);
+            return;
         }
         self.counts.add(What::Acknowledged, 1);
         self.counts
@@ -1276,8 +1328,11 @@ impl World {
             key.name,
             key.gone
         );
-        self.counts.add(What::Served, 1);
-        self.counts.add(What::RecordsServed, held_to);
+        // The reads around the writes at the end are in every seed: not counted.
+        if self.phase == Phase::Schedule {
+            self.counts.add(What::Served, 1);
+            self.counts.add(What::RecordsServed, held_to);
+        }
     }
 
     /// Read every key at `node`. Whether it served them all.
@@ -1477,6 +1532,11 @@ impl World {
     /// A task of the world that panicked fails the run: a link or a writer that
     /// died would otherwise pass for a node that refuses.
     fn reap(&mut self) {
+        assert!(
+            !self.tally.died.load(Ordering::Acquire),
+            "seed {}: a task that answers a link's write panicked",
+            self.seed
+        );
         while let Some(ended) = self.tasks.try_join_next() {
             if let Err(fault) = ended {
                 if fault.is_panic() {
@@ -1646,6 +1706,7 @@ impl World {
     /// has just served every key takes an append to each, and serves it: a group
     /// that reads and takes no write is not healed.
     async fn write_at_the_end(&mut self, holder: usize) {
+        self.phase = Phase::Healed;
         for k in 0..self.keys.len() {
             self.appends += 1;
             let record = format!("s{}-{}-last", self.seed, self.appends).into_bytes();
@@ -1687,10 +1748,14 @@ impl World {
         // Only that hold: the node with rows from before holds the group, or is the
         // other one of a pair, whose holder then reaches no write quorum. Any other
         // refusal with every link joined is no hold of the design's, and stands.
-        let present = self.state.view(self.cluster.group).agreed;
-        let members = present.map_or(Vec::new(), |agreed| agreed.set);
+        let group = self.cluster.group;
+        let members = (self.state.view(group).agreed).map_or(Vec::new(), |agreed| agreed.set);
         let me = raft_id(&nid(NAMES[outsider]));
-        let held = members.first() == Some(&me) || (members.len() == 2 && members.contains(&me));
+        let holds = self
+            .state
+            .get(group)
+            .is_some_and(|lease| lease.holder == me);
+        let held = holds || (members.len() == 2 && members.contains(&me));
         if !self.gated || !held || !self.the_entry_from_before_stands() {
             return;
         }
@@ -1707,6 +1772,8 @@ impl World {
             return;
         };
         self.carry(holder).await;
+        // The reader is the next node in order, in the set or not: a lease leader
+        // reads the records from wherever it is.
         self.report((holder + 1) % NAMES.len()).await;
         for epoch in std::mem::take(&mut self.owed) {
             self.seal(epoch);
@@ -1714,7 +1781,10 @@ impl World {
         for node in 0..NAMES.len() {
             self.apply(node);
         }
-        self.counts.add(What::Exits, 1);
+        // An exit is one that ended the hold: the entry from before is sealed off.
+        if !self.the_entry_from_before_stands() {
+            self.counts.add(What::Exits, 1);
+        }
     }
 
     /// Why the holder does not serve: the refusals its store has recorded, the
@@ -1857,7 +1927,9 @@ async fn link(
                 // else was queued: the link goes on meanwhile. A writer that is gone
                 // by then answers nothing, as a process that died.
                 let (taken, from) = (to.enqueue(epoch, op), from.clone());
+                let held = Tripwire(to.tally.clone());
                 tokio::spawn(async move {
+                    let _held = held;
                     if let Ok(taken) = taken.await {
                         from.complete_ack(req_id, taken);
                     }
@@ -1918,8 +1990,8 @@ async fn run(seed: u64, steps: usize) -> (Counts, bool) {
 }
 
 /// How many seeds a run sweeps, from 1 up. `MQTTD_SIM_SEEDS=N` widens it, as for
-/// the other seeded sweeps, and `MQTTD_SIM_FROM=M` begins it at seed M, to look at
-/// one seed.
+/// the other seeded sweeps, and `MQTTD_SIM_FROM=M` begins it at seed M. To look at
+/// one seed, set both to it.
 const SEED_SWEEP: u64 = 500;
 
 /// Across seeded schedules over three keys of one group, with acknowledgements,
@@ -1939,6 +2011,11 @@ async fn nothing_is_lost_or_served_again_across_seeded_schedules_over_several_ke
         .ok()
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(1);
+    assert!(
+        (1..=sweep).contains(&from),
+        "MQTTD_SIM_FROM={from} is not a seed of a sweep up to {sweep}: to look at one \
+         seed, set MQTTD_SIM_SEEDS to it as well"
+    );
     let mut total = Counts::default();
     let mut unserved = Vec::new();
     for seed in from..=sweep {
@@ -1948,7 +2025,7 @@ async fn nothing_is_lost_or_served_again_across_seeded_schedules_over_several_ke
         }
         total.take_in(&counts);
     }
-    println!("{sweep} seeds: {total:?}");
+    println!("seeds {from} to {sweep}: {total:?}");
     // With every link joined the holder serves every key and takes a write to each,
     // in every seed: each that does not is printed with its reason above.
     assert!(
@@ -1972,19 +2049,21 @@ async fn nothing_is_lost_or_served_again_across_seeded_schedules_over_several_ke
 fn holds_the_floors(total: &Counts, n: usize) {
     // How many of each a seed makes at the least: a number, over a number of seeds.
     let floors = [
-        (What::Acknowledged, 5, 1),
-        (What::AcknowledgedAlone, 4, 5),
-        (What::AcknowledgedUngated, 5, 2),
+        // Within the schedule: the three writes after every heal are not in these.
+        (What::Acknowledged, 7, 2),
+        (What::AcknowledgedAlone, 3, 5),
+        (What::AcknowledgedUngated, 2, 1),
         (What::Refused, 10, 1),
         (What::Attempts, 2, 5),
-        (What::Served, 6, 1),
-        (What::RecordsServed, 11, 1),
+        (What::Served, 9, 2),
+        (What::RecordsServed, 7, 1),
         (What::Moves, 6, 1),
         // A seal is owed for a step, and read by a drawn node over links that may be
         // cut; some land after the group has moved on from the epoch they name.
         (What::Seals, 1, 2),
         (What::SealsBehind, 1, 4),
-        (What::RecordsSealed, 3, 2),
+        // Shown by the copies that were asked alone.
+        (What::RecordsSealed, 4, 3),
         (What::Restarts, 2, 1),
         (What::StoresLost, 1, 6),
         (What::TruncationsCounted, 2, 5),

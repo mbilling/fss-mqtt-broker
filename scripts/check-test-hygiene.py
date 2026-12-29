@@ -603,23 +603,43 @@ def sleep_re(files: list[RustFile]) -> re.Pattern[str]:
     return re.compile(WAIT.pattern + rf"|\b(?:{alt})\s*\(")
 
 
-def call_sites(files: list[RustFile], name: str) -> int:
+def call_sites(files: list[RustFile], name: str, home: str = "", method: bool = False) -> int:
     """How many times `name(` is called in test code, not counting its own definition.
 
     A helper that sleeps is one marker vouching for however many callers it has, and the
     census cannot even state the magnitude when the duration is a parameter. Counting the
     callers is what turns "add a third call site" into a regenerated, reviewable diff line
     (issue #260 round 2, finding 4c: one marker licensed three naked waits).
+
+    A name alone does not say whose call it is: `get` is on every map, and a helper method
+    called `get` was counted at every `.get(` of the test tree, so its count moved with
+    files that never call it. A free function is therefore counted wherever a call is not
+    a method call. A method (a helper that takes `self`) is counted where it is written
+    `.name(` in its own file `home`; one its own file never calls is a shared module's,
+    and is counted in every file. That is the nearest a scan without types gets: a method
+    called from its own file and from others is counted in its own only, and a same-named
+    method in the helper's file is counted with it.
     """
-    n = 0
     pat = re.compile(rf"\b{re.escape(name)}\s*\(")
-    for f in files:
-        for m in pat.finditer(f.code):
-            if re.search(r"\bfn\s+$", f.code[max(0, m.start() - 12) : m.start()]):
+
+    def count(only: str | None) -> int:
+        n = 0
+        for f in files:
+            if only is not None and f.rel != only:
                 continue
-            if is_test_code(f, f.chain(m.start())):
-                n += 1
-    return n
+            for m in pat.finditer(f.code):
+                before = f.code[max(0, m.start() - 12) : m.start()]
+                if re.search(r"\bfn\s+$", before):
+                    continue
+                if bool(re.search(r"\.\s*$", before)) != method:
+                    continue
+                if is_test_code(f, f.chain(m.start())):
+                    n += 1
+        return n
+
+    if not method:
+        return count(None)
+    return count(home) or count(None)
 
 
 def scan_waits(files: list[RustFile]) -> list[Site]:
@@ -674,7 +694,10 @@ def scan_waits(files: list[RustFile]) -> list[Site]:
             host = fns[-1] if fns else None
             callers = -1
             if host is None or not host.is_test_fn:
-                callers = call_sites(files, (host.fn_name if host else None) or fn or "")
+                takes_self = bool(host and re.search(r"\(\s*&?\s*(?:mut\s+)?self\b", host.header))
+                callers = call_sites(
+                    files, (host.fn_name if host else None) or fn or "", f.rel, takes_self
+                )
 
             marker = settle_marker(f, line, chain[-1] if chain else None)
             if marker:

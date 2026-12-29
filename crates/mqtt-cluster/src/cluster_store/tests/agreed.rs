@@ -1576,7 +1576,8 @@ async fn the_record_names_the_epoch_of_the_log_that_wrote_it() {
     let rig = Rig::armed();
     let first = rig.taken_from_f1();
     let record_key = super::super::carry::carried_key(rig.group);
-    // The record's key is taken over under the first epoch, as a carry does first.
+    // This read is what takes the record's key over, under the first epoch, as a
+    // carry does first: it is not only a look at an empty key.
     assert!(rig
         .log
         .read(&record_key.to_owned(), 0, 10)
@@ -1594,6 +1595,10 @@ async fn the_record_names_the_epoch_of_the_log_that_wrote_it() {
         "{written:?}"
     );
     assert_eq!(rig.records_on("owner"), [Some(first)]);
+    // It went out at the write quorum of the old log's set, [owner, f3], and not to
+    // the member that only the new set names.
+    assert_eq!(rig.records_on("f3"), [Some(first)]);
+    assert_eq!(rig.records_on("f2"), Vec::<Option<Epoch>>::new());
 }
 
 /// The record is a new promise: its seal moves what the earlier sets acknowledged
