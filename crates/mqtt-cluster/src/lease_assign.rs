@@ -18,12 +18,12 @@
 //! and on membership/leadership change.
 
 use crate::lease_group::{propose, LeaseRaft};
-use crate::lease_membership::raft_view;
+use crate::lease_membership::{raft_view, RaftView};
 use crate::lease_raft::{GroupId, LeaseRequest, RaftNodeId};
 use crate::lease_store::LeaseStore;
 use crate::node_registry::raft_id;
 use crate::placement::{Placement, NUM_GROUPS};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,8 @@ pub enum AssignError {
 pub struct LeaseAssigner {
     placement: Arc<RwLock<Placement>>,
     founding: Option<Founding>,
+    /// How many leases the last pass held back, to say so when it changes.
+    held: Arc<AtomicUsize>,
 }
 
 impl LeaseAssigner {
@@ -97,6 +99,7 @@ impl LeaseAssigner {
         Self {
             placement,
             founding: None,
+            held: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -198,14 +201,35 @@ impl LeaseAssigner {
             .collect()
     }
 
+    /// The pending assignments this leader may make, and how many it holds back.
+    ///
+    /// A group is given only to a node that follows this leader's log
+    /// ([`RaftView::fed`]). One that has acknowledged nothing does not learn of the
+    /// lease: it would refuse the group as not its own while every other node routed
+    /// to it. Such a group stays where it is and is assigned by a later pass, once
+    /// the node follows. It asks less than a seat among the voters does
+    /// ([`RaftView::caught_up`]): a learner that has not yet acknowledged the newest
+    /// membership is given leases.
+    #[must_use]
+    pub fn assignable(
+        &self,
+        store: &LeaseStore,
+        view: &RaftView,
+    ) -> (Vec<(GroupId, RaftNodeId)>, usize) {
+        let mut assignments = self.pending(store);
+        let wanted = assignments.len();
+        assignments.retain(|(_, node)| view.fed.contains(node));
+        let held = wanted - assignments.len();
+        (assignments, held)
+    }
+
     /// As the lease-group leader, assign every pending group to its placement owner
     /// in a **single** batched consensus write. Returns how many were assigned. A
     /// **no-op on a follower** (only the leader can `client_write`), when nothing
     /// is pending (so reconcile stays idempotent — no empty entries appended), and
     /// on a lease state that holds agreed sets, after its factor is founded. A group
-    /// whose placement owner the leader's replication has not reached
-    /// ([`RaftView::caught_up`](crate::lease_membership::RaftView::caught_up)) is
-    /// left with its holder until it has.
+    /// whose placement owner does not follow the leader's log
+    /// ([`assignable`](Self::assignable)) is left with its holder until it does.
     ///
     /// Batching matters at scale: a fresh leader sees every group unassigned, and a
     /// membership change moves many groups at once. One `AssignMany` entry replaces
@@ -232,17 +256,13 @@ impl LeaseAssigner {
         if store.is_armed() {
             return Ok(0);
         }
-        // A group is given only to a node this leader's replication has reached. One
-        // it has not reached does not learn of the lease: it would refuse the group as
-        // not its own while every other node routed to it. The group stays where it is
-        // and is assigned by a later pass, once the node has the lease log.
-        let mut assignments = self.pending(store);
-        let wanted = assignments.len();
-        assignments.retain(|(_, node)| view.caught_up.contains(node));
-        if assignments.len() < wanted {
-            tracing::debug!(
-                held = wanted - assignments.len(),
-                "leases for nodes that have not caught up on the lease log are held"
+        let (assignments, held) = self.assignable(store, &view);
+        if self.held.swap(held, Ordering::AcqRel) != held {
+            tracing::info!(
+                held,
+                "leases held back for placement owners that do not follow the lease log \
+                 (a node that answers nothing on the lease group); their groups stay \
+                 with their holders"
             );
         }
         if assignments.is_empty() {
@@ -450,6 +470,43 @@ mod tests {
         };
         crate::lease_group::propose(raft, arm).await.unwrap();
         assert!(store.is_armed(), "the arming was refused");
+    }
+
+    /// A lease asks less than a seat among the voters: a learner that follows the log
+    /// and has not acknowledged the newest membership yet, as right after a change of
+    /// voters, is given its groups. Held to the voters' rule, the groups of a failed
+    /// node would wait a tick for their new holders. A node that follows nothing is
+    /// given none, and its groups are counted as held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_follows_the_log_is_given_leases_before_it_has_caught_up() {
+        use crate::lease_membership::raft_view;
+        use crate::swim::MemberState;
+        let (raft, store, placement) = leading("leading-node").await;
+        let (learner, silent) = (nid("learner-node"), nid("silent-node"));
+        for node in [&learner, &silent] {
+            (placement.write().unwrap()).observe(node, MemberState::Alive, "x:7000", None);
+        }
+        let assigner = LeaseAssigner::new(placement);
+        let of = |node: &NodeId, pairs: &[(u64, u64)]| {
+            (pairs.iter().filter(|(_, to)| *to == raft_id(node))).count()
+        };
+        let pending = assigner.pending(&store);
+        let (learners, silents) = (of(&learner, &pending), of(&silent, &pending));
+        assert!(
+            learners > 0 && silents > 0,
+            "{learners} and {silents} groups"
+        );
+
+        // The leader's replication has reached itself alone; the learner follows.
+        let mut view = raft_view(&raft);
+        assert!(view.is_leader && view.caught_up.len() == 1);
+        view.fed.insert(raft_id(&learner));
+        let (assignments, held) = assigner.assignable(&store, &view);
+        assert_eq!(of(&learner, &assignments), learners);
+        assert_eq!(of(&silent, &assignments), 0);
+        assert_eq!(held, silents);
+        assert_eq!(assignments.len() + held, pending.len());
+        raft.shutdown().await.unwrap();
     }
 
     /// A node the lease log has not reached is given no lease, though the ring names

@@ -592,6 +592,7 @@ class Site:
     duration: str = ""
     note: str = ""
     callers: int = -1  # -1: the wait is inside a test fn, so it has exactly one caller
+    via: str = ""  # the trait a helper method implements: it is called through the trait
 
 
 def sleep_re(files: list[RustFile]) -> re.Pattern[str]:
@@ -629,25 +630,32 @@ def call_sites(files: list[RustFile], name: str, home: str = "", method: bool = 
     called `get` was counted at every `.get(` of the test tree, so its count moved with
     files that never call it. A free function is therefore counted wherever a call is not
     a method call. A method (a helper that takes `self`) is counted where it is written
-    `.name(` in its own file `home` and in the files its module reaches ([`reach`]). That
-    is the nearest a scan without types gets: a same-named method of another type in those
-    files is counted with it, and a call from outside them is not.
+    `.name(` in its own file `home` and in the files its module reaches ([`reach`]); where
+    none of those calls it, as a method of a plain file that its sibling files use, in
+    every file. That is the nearest a scan without types gets. It errs both ways: a
+    same-named method of another type in the files counted is counted with it, and a call
+    from outside them is missed unless nothing inside them calls the method at all.
     """
-    pat = re.compile(rf"\b{re.escape(name)}\s*(?:::\s*<[^<>()]*>\s*)?\(")
-    within = reach(home) if method else ""
-    n = 0
-    for f in files:
-        if method and f.rel != home and not f.rel.startswith(within):
-            continue
-        for m in pat.finditer(f.code):
-            before = f.code[max(0, m.start() - 12) : m.start()]
-            if re.search(r"\bfn\s+$", before):
+    pat = re.compile(rf"\b{re.escape(name)}\s*(?:::\s*<(?:[^<>()]|<[^<>()]*>)*>\s*)?\(")
+
+    def count(prefix: str | None) -> int:
+        n = 0
+        for f in files:
+            if prefix is not None and f.rel != home and not f.rel.startswith(prefix):
                 continue
-            if bool(re.search(r"\.\s*$", before)) != method:
-                continue
-            if is_test_code(f, f.chain(m.start())):
-                n += 1
-    return n
+            for m in pat.finditer(f.code):
+                before = f.code[max(0, m.start() - 12) : m.start()]
+                if re.search(r"\bfn\s+$", before):
+                    continue
+                if bool(re.search(r"\.\s*$", before)) != method:
+                    continue
+                if is_test_code(f, f.chain(m.start())):
+                    n += 1
+        return n
+
+    if not method:
+        return count(None)
+    return count(reach(home)) or count(None)
 
 
 def scan_waits(files: list[RustFile]) -> list[Site]:
@@ -711,6 +719,18 @@ def scan_waits(files: list[RustFile]) -> list[Site]:
                 callers = call_sites(
                     files, (host.fn_name if host else None) or fn or "", f.rel, takes_self
                 )
+            # A method of an `impl Trait for Type` is reached through the trait, by the
+            # code under test as much as by a test: its callers by name say little.
+            via = ""
+            if host is not None and not host.is_test_fn and takes_self:
+                outer = [b for b in chain[: chain.index(host)] if not b.fn_name]
+                # A `where` clause can hold a `for<'a>` of its own: it is cut off first.
+                head = re.split(r"\bwhere\b", outer[-1].header)[0] if outer else ""
+                found = re.search(
+                    r"\bimpl\b(?:\s*<[^{]*?>)?\s+(?:[\w:]+::)?(\w+)(?:\s*<[^{]*?>)?\s+for\s+(?!<)",
+                    head,
+                )
+                via = found.group(1) if found else ""
 
             marker = settle_marker(f, line, chain[-1] if chain else None)
             if marker:
@@ -726,11 +746,21 @@ def scan_waits(files: list[RustFile]) -> list[Site]:
                         duration=dur,
                         note=note,
                         callers=callers,
+                        via=via,
                     )
                 )
             else:
                 sites.append(
-                    Site(f.rel, line, fn or "<file>", "c", duration=dur, note=note, callers=callers)
+                    Site(
+                        f.rel,
+                        line,
+                        fn or "<file>",
+                        "c",
+                        duration=dur,
+                        note=note,
+                        callers=callers,
+                        via=via,
+                    )
                 )
     return sites
 
@@ -823,10 +853,17 @@ def check_a(files: list[RustFile], sites: list[Site]) -> list[str]:
     return errs
 
 
+def reach_of(s: Site) -> str:
+    if s.callers < 0:
+        return "in the test itself"
+    if s.via:
+        return f"helper, a method of `{s.via}`, reached through the trait; {s.callers} call site(s) by name"
+    return f"helper, {s.callers} call site(s)"
+
+
 def census_rows(bs: list[Site]) -> list[str]:
     return [
-        f"| `{s.rel}` | `{s.fn}` | `{s.slug}` | {s.duration} | "
-        f"{'in the test itself' if s.callers < 0 else f'helper, {s.callers} call site(s)'} |"
+        f"| `{s.rel}` | `{s.fn}` | `{s.slug}` | {s.duration} | {reach_of(s)} |"
         for s in sorted(bs, key=lambda s: (s.rel, s.line))
     ]
 
@@ -863,7 +900,10 @@ Regenerate with `scripts/check-test-hygiene.py --write`.
 The **reach** column is why a helper cannot launder a wait: a `settle(ms)` helper with one
 marker would otherwise vouch for any number of waits at any number of call sites, and the
 census could not even state their magnitudes. The call-site count is derived, so adding a
-caller changes this file and the gate fails until it is regenerated and re-read.
+caller changes this file and the gate fails until it is regenerated and re-read. A helper
+that is a method of a trait implementation is named with its trait: where the trait is the
+broker's, the code under test calls it in every test that mounts the type, and the count
+beside it is only of the tests that call it by name.
 
 | site | test | slug | wait | reach |
 | --- | --- | --- | --- | --- |

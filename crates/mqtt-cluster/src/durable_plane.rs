@@ -23,7 +23,7 @@
 use crate::cluster_log::{op_key, CustodyGate, Gated, ReplicaState};
 use crate::lease::Epoch;
 use crate::lease_group::LeaseRaft;
-use crate::lease_raft::GroupId;
+use crate::lease_raft::{GroupId, RaftNodeId};
 use crate::node_registry::raft_id;
 use crate::peer::PeerMessage;
 use crate::placement::{group_of_key, Placement};
@@ -32,7 +32,7 @@ use crate::repl_net::PeerReplicaTransport;
 use crate::NodeId;
 use async_trait::async_trait;
 use openraft::async_runtime::WatchReceiver;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot};
 
@@ -878,17 +878,22 @@ impl DurablePlane {
         (is_leader, m.current_term)
     }
 
-    /// The number of voters currently configured in the lease group, read from the
-    /// raft metrics. A readiness signal: a failover is only safe once the group has
-    /// grown to enough voters that losing one still leaves a quorum.
+    /// The number of voters the lease group decides with, read from the raft
+    /// metrics. A readiness signal: a failover is only safe once the group has grown
+    /// to enough voters that losing one still leaves a quorum.
+    ///
+    /// While a change of voters is in flight the group decides by a majority of the
+    /// old voters AND a majority of the new, and the smaller of the two sets is
+    /// counted ([`settled_voters`]). A group growing from one voter to three is one
+    /// voter until the change has settled: until then it cannot lose that one. The
+    /// union of the two sets, which this gave before, reads three in that moment,
+    /// and a test that waited for three and then stopped the first node wedged the
+    /// group for good.
     #[must_use]
     pub fn voter_count(&self) -> usize {
-        self.raft
-            .metrics()
-            .borrow_watched()
-            .membership_config
-            .voter_ids()
-            .count()
+        let watched = self.raft.metrics();
+        let metrics = watched.borrow_watched();
+        settled_voters(metrics.membership_config.membership().get_joint_config())
     }
 
     /// Milliseconds since the lease-group **leader** last had a quorum ack, from the
@@ -917,7 +922,10 @@ impl DurablePlane {
     /// founding a cluster has a leader and is a voter a second or two before its driver
     /// assigns any group, and every durable write in between fails `NotOwner`: a
     /// retained set queues, a persistent session is not kept. A restart, or a joiner
-    /// that has caught up, already has the minted leases in its applied state.
+    /// that has caught up, already has minted leases in its applied state. Those need
+    /// not be its own yet: the leader gives a joiner its groups only once the joiner
+    /// follows the lease log, which is a pass or two after it sees the first lease,
+    /// and a write to one of them fails `NotOwner` in between.
     #[must_use]
     pub fn lease_group_ready(&self) -> bool {
         // A store behind its barrier takes no write, the node's own included (ADR 0094
@@ -1669,9 +1677,16 @@ fn linger_fraction() -> f64 {
     }
 }
 
+/// How many voters a group with the voter sets `configs` decides with: of a settled
+/// group its one set, and during a change, when a decision takes a majority of each
+/// set, the smallest. None at all for a group that is not formed.
+fn settled_voters(configs: &[BTreeSet<RaftNodeId>]) -> usize {
+    configs.iter().map(BTreeSet::len).min().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{linger_fraction, Admission, DurablePlane};
+    use super::{linger_fraction, settled_voters, Admission, DurablePlane};
     use crate::cluster_log::{ReplOp, ReplicaState, ReplicaTransport};
     use crate::lease_group::{config, LeaseRaft};
     use crate::lease_raft::GroupId;
@@ -1690,6 +1705,26 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc;
+
+    /// A group in the middle of a change of voters counts as the smaller of its two
+    /// sets: growing from one voter to three it still needs the one, and it is three
+    /// only once the change has settled.
+    #[test]
+    fn a_group_changing_its_voters_counts_as_the_smaller_set() {
+        let set = |ids: &[u64]| {
+            ids.iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<u64>>()
+        };
+        assert_eq!(settled_voters(&[]), 0, "not formed");
+        assert_eq!(settled_voters(&[set(&[1, 2, 3])]), 3, "settled");
+        assert_eq!(settled_voters(&[set(&[1]), set(&[1, 2, 3])]), 1, "growing");
+        assert_eq!(
+            settled_voters(&[set(&[1, 2, 3]), set(&[2, 3])]),
+            2,
+            "shrinking"
+        );
+    }
 
     /// ADR 0076 T3: the group-commit linger is OFF unless an operator asks for
     /// it, and nonsense is ignored rather than guessed at. Off is not a

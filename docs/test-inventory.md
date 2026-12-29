@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 939 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 943 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -817,6 +817,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent`
 - `durable_plane::tests::a_copy_takes_a_write_from_the_start_of_the_tenure_and_none_below_it`
 - `durable_plane::tests::a_fence_raise_does_not_open_a_store_that_came_up_without_its_fences`
+- `durable_plane::tests::a_group_changing_its_voters_counts_as_the_smaller_set`
 - `durable_plane::tests::a_group_listing_crosses_a_real_link_in_pages_with_the_copys_facts`
 - `durable_plane::tests::a_group_that_is_held_back_does_not_hold_the_others`
 - `durable_plane::tests::a_group_whose_set_cannot_be_named_is_not_current_and_not_outside_custody`
@@ -877,6 +878,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease::tests::quorum_is_a_majority`
 - `lease::tests::superseded_holder_is_fenced`
 - `lease_assign::tests::a_fresh_cluster_is_founded_at_the_configured_factor_before_any_lease`
+- `lease_assign::tests::a_node_that_follows_the_log_is_given_leases_before_it_has_caught_up`
 - `lease_assign::tests::a_node_the_lease_log_has_not_reached_gets_no_lease`
 - `lease_assign::tests::an_armed_empty_store_is_founded_before_anything_is_placed`
 - `lease_assign::tests::an_armed_empty_store_waits_for_its_factor_and_gets_no_lease_meanwhile`
@@ -897,10 +899,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_membership::tests::a_departed_learner_is_dropped`
 - `lease_membership::tests::a_high_id_join_becomes_a_learner_without_changing_voters`
 - `lease_membership::tests::a_leader_does_not_re_propose_while_a_change_is_in_flight`
+- `lease_membership::tests::a_learner_behind_on_the_membership_follows_the_log_and_has_not_caught_up`
 - `lease_membership::tests::a_learner_that_has_not_caught_up_fills_no_vacancy`
 - `lease_membership::tests::a_live_voter_is_never_demoted_just_because_a_node_joins`
 - `lease_membership::tests::a_live_voter_stays_even_if_its_domain_is_over_represented`
 - `lease_membership::tests::a_member_that_does_not_answer_does_not_hold_the_reconcile`
+- `lease_membership::tests::a_node_follows_the_log_once_it_has_acknowledged_some_of_it`
 - `lease_membership::tests::a_non_founder_never_bootstraps`
 - `lease_membership::tests::a_steady_bounded_group_is_a_noop`
 - `lease_membership::tests::a_voter_that_is_behind_keeps_its_seat`

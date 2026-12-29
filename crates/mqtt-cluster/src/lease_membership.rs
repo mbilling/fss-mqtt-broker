@@ -80,8 +80,22 @@ pub struct RaftView {
     /// every other whose acknowledgement covers the membership the group has now
     /// and is within the configured lag of the leader's last entry. Empty on a node
     /// that does not lead. A member of the group that is not among them is not made
-    /// a voter, and is given no lease.
+    /// a voter. It is what this leader has recorded, and no proof of what a node
+    /// holds now: the record of a node that lost its log under the same leader
+    /// stands as it was.
     pub caught_up: BTreeSet<RaftNodeId>,
+    /// The nodes that follow this leader's log: this node, and every other that has
+    /// acknowledged an entry of it and is within the configured lag. Empty on a node
+    /// that does not lead. A lease is given only to one of these. It asks less than
+    /// [`caught_up`](Self::caught_up): right after a membership change the voters
+    /// have acknowledged the new membership and most learners have not yet, and a
+    /// learner that follows the log gets to a lease committed now as it gets to that
+    /// membership. Held to the stricter rule, the groups of a failed node would wait
+    /// a tick for their new holders. Like `caught_up` it is this leader's record of
+    /// past acknowledgements and no proof that a node answers now: one that
+    /// acknowledged and then went silent stays in it until the log has grown past
+    /// the lag, and is given leases meanwhile, as every member was before.
+    pub fed: BTreeSet<RaftNodeId>,
 }
 
 /// A node's **failure domain** — an operator-supplied rack / zone / availability-zone label
@@ -295,8 +309,10 @@ pub fn raft_view(raft: &LeaseRaft) -> RaftView {
     let membership = metrics.membership_config.membership();
     let voters: BTreeSet<RaftNodeId> = membership.voter_ids().collect();
     let nodes: BTreeSet<RaftNodeId> = membership.nodes().map(|(id, _)| *id).collect();
+    let (caught_up, fed) = reached(&metrics, raft.config().replication_lag_threshold);
     RaftView {
-        caught_up: reached(&metrics, raft.config().replication_lag_threshold),
+        caught_up,
+        fed,
         initialized: !voters.is_empty(),
         is_leader: metrics.state == ServerState::Leader,
         // A joint (transitional) config carries >1 config set; a settled uniform one carries
@@ -307,38 +323,53 @@ pub fn raft_view(raft: &LeaseRaft) -> RaftView {
     }
 }
 
-/// How long one reconcile waits for the members it has just added to catch up on
-/// the lease log. A member that answers has the log within a round trip or two, and
-/// the voter change then follows in the same reconcile. One that does not answer is
-/// left a learner, and a later reconcile that adds nobody does not wait for it.
+/// How long one reconcile that adds a member waits for the lease log to reach the
+/// members it added and those it is about to make voters. A member that answers has
+/// the log within a round trip or two, and the voter change then follows in the same
+/// reconcile. One that does not answer is left a learner, and a later reconcile that
+/// adds nobody does not wait for it.
 pub const LEARNER_WAIT: Duration = Duration::from_secs(2);
 
 /// How often that wait looks.
 const LEARNER_POLL: Duration = Duration::from_millis(20);
 
-/// Whether an acknowledgement up to `matched` has caught up: it covers the entry at
-/// `named_at`, which holds the membership the group has now, and is within `lag`
-/// entries of the leader's `last` one. A node that has acknowledged nothing has not.
-fn near(matched: Option<u64>, named_at: u64, last: u64, lag: u64) -> bool {
-    matched.is_some_and(|index| index >= named_at && last.saturating_sub(index) <= lag)
+/// Whether a node that has acknowledged up to `matched` follows the log: it has
+/// acknowledged an entry, and is within `lag` entries of the leader's `last` one.
+fn follows(matched: Option<u64>, last: u64, lag: u64) -> bool {
+    matched.is_some_and(|index| last.saturating_sub(index) <= lag)
 }
 
-/// The nodes a leader's replication has reached, by its metrics: itself, and every
-/// node whose acknowledgement has caught up ([`near`]). Empty on a node that does not
-/// lead. It is what this leader has recorded, and no proof of what a node holds now:
-/// the record of a node that lost its log under the same leader stands as it was.
-fn reached(metrics: &openraft::RaftMetrics<LeaseConfig>, lag: u64) -> BTreeSet<RaftNodeId> {
+/// Whether an acknowledgement up to `matched` has caught up: the node follows the
+/// log ([`follows`]) and its acknowledgement covers the entry at `named_at`, which
+/// holds the membership the group has now.
+fn near(matched: Option<u64>, named_at: u64, last: u64, lag: u64) -> bool {
+    follows(matched, last, lag) && matched.is_some_and(|index| index >= named_at)
+}
+
+/// The nodes a leader's replication has reached, by its metrics, and those that
+/// follow its log ([`RaftView::caught_up`], [`RaftView::fed`]): itself in both, and
+/// every other node by its acknowledgement ([`near`], [`follows`]). Both empty on a
+/// node that does not lead.
+fn reached(
+    metrics: &openraft::RaftMetrics<LeaseConfig>,
+    lag: u64,
+) -> (BTreeSet<RaftNodeId>, BTreeSet<RaftNodeId>) {
     let Some(replication) = &metrics.replication else {
-        return BTreeSet::new();
+        return (BTreeSet::new(), BTreeSet::new());
     };
     let last = metrics.last_log_index.unwrap_or(0);
     let named_at = (metrics.membership_config.log_id().as_ref()).map_or(0, |id| id.index);
-    let mut nodes: BTreeSet<RaftNodeId> = (replication.iter())
-        .filter(|(_, matched)| near(matched.as_ref().map(|id| id.index), named_at, last, lag))
-        .map(|(node, _)| *node)
-        .collect();
-    nodes.insert(metrics.id);
-    nodes
+    let (mut caught_up, mut fed) = (BTreeSet::from([metrics.id]), BTreeSet::from([metrics.id]));
+    for (node, matched) in replication {
+        let matched = matched.as_ref().map(|id| id.index);
+        if follows(matched, last, lag) {
+            fed.insert(*node);
+        }
+        if near(matched, named_at, last, lag) {
+            caught_up.insert(*node);
+        }
+    }
+    (caught_up, fed)
 }
 
 /// Whether this node leads and its replication has reached every node of `nodes`.
@@ -346,8 +377,9 @@ fn caught_up(raft: &LeaseRaft, nodes: &BTreeSet<RaftNodeId>) -> bool {
     nodes.is_subset(&raft_view(raft).caught_up)
 }
 
-/// Wait up to [`LEARNER_WAIT`] for the nodes just added to have caught up. A node
-/// that does not lead any more has nothing to wait for.
+/// Wait up to [`LEARNER_WAIT`] for `added`, the nodes just taken into the group and
+/// those to be made voters, to have caught up: the entry that adds a member is new
+/// to every one of them. A node that does not lead any more has nothing to wait for.
 async fn wait_for_added(raft: &LeaseRaft, added: &BTreeSet<RaftNodeId>) {
     let deadline = tokio::time::Instant::now() + LEARNER_WAIT;
     loop {
@@ -364,7 +396,9 @@ async fn wait_for_added(raft: &LeaseRaft, added: &BTreeSet<RaftNodeId>) {
 ///
 /// - `Initialize` bootstraps the group.
 /// - `Reconcile` adds each new eligible member as a learner and waits up to
-///   [`LEARNER_WAIT`] for the lease log to reach it. Then, **only if the voter set
+///   [`LEARNER_WAIT`] for the lease log to reach it, and the members it is about to
+///   make voters, to whom the entry that adds a member is new as well. Then, **only
+///   if the voter set
 ///   actually differs**, it replaces the voters with `target_voters` using
 ///   `retain = true` — so any voter dropped from the set becomes a *learner* (it keeps
 ///   the log, ADR 0021 §3), not removed. A pure learner addition (target unchanged) thus
@@ -407,9 +441,6 @@ pub async fn apply_action(
                     .await
                     .map_err(|e| MembershipError::Raft(e.to_string()))?;
             }
-            if !add_as_learner.is_empty() {
-                wait_for_added(raft, add_as_learner).await;
-            }
             // Skip a no-op voter change (a pure learner join leaves the voter set at
             // target): openraft would otherwise propose a redundant joint config.
             let current: BTreeSet<RaftNodeId> = raft
@@ -419,9 +450,14 @@ pub async fn apply_action(
                 .membership()
                 .voter_ids()
                 .collect();
+            let promoted: BTreeSet<RaftNodeId> =
+                target_voters.difference(&current).copied().collect();
+            if !add_as_learner.is_empty() {
+                // The entry that added a member is new to those to be promoted too.
+                let awaited = add_as_learner.union(&promoted).copied().collect();
+                wait_for_added(raft, &awaited).await;
+            }
             if &current != target_voters {
-                let promoted: BTreeSet<RaftNodeId> =
-                    target_voters.difference(&current).copied().collect();
                 if !promoted.is_empty() && !caught_up(raft, &promoted) {
                     tracing::info!(
                         ?promoted,
@@ -469,8 +505,8 @@ mod tests {
     use bytes::BytesMut;
     use openraft::async_runtime::WatchReceiver;
     use openraft::{Raft, ServerState};
-    use std::collections::BTreeSet;
-    use std::sync::{Arc, Mutex};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc;
@@ -492,6 +528,7 @@ mod tests {
             voters: set(&[]),
             nodes: set(&[]),
             caught_up: set(&[]),
+            fed: set(&[]),
         }
     }
 
@@ -505,6 +542,7 @@ mod tests {
             voters: set(voters),
             nodes: set(nodes),
             caught_up: set(nodes),
+            fed: set(nodes),
         }
     }
 
@@ -741,6 +779,49 @@ mod tests {
         assert!(near(Some(15), 10, 20, 5), "at the lag");
         assert!(near(Some(10), 10, 10, 5), "at the membership's entry");
         assert!(near(Some(20), 10, 20, 0));
+    }
+
+    /// Both sets from one leader's metrics. The leader is in both. A node that has
+    /// acknowledged the present membership is in both. A node that follows the log
+    /// and has not got to the present membership yet, as a learner right after a
+    /// change of voters, is given leases and is not yet made a voter. One that has
+    /// acknowledged nothing, or is beyond the lag, is in neither. A node that does
+    /// not lead knows of none.
+    #[test]
+    fn a_learner_behind_on_the_membership_follows_the_log_and_has_not_caught_up() {
+        use super::reached;
+        use crate::lease_raft::testing::{log_id, membership};
+        use crate::lease_raft::LeaseConfig;
+        use openraft::{RaftMetrics, StoredMembership};
+        let mut metrics = RaftMetrics::<LeaseConfig>::new_initial(1);
+        assert_eq!(reached(&metrics, 5), (set(&[]), set(&[])), "no leader");
+        // The membership is at entry 10 and the leader's last entry is 12.
+        metrics.last_log_index = Some(12);
+        metrics.membership_config =
+            Arc::new(StoredMembership::new(Some(log_id(1, 1, 10)), membership()));
+        metrics.replication = Some(BTreeMap::from([
+            (2, Some(log_id(1, 1, 12))),
+            (3, Some(log_id(1, 1, 9))),
+            (4, None),
+            (5, Some(log_id(1, 1, 6))),
+        ]));
+        let (caught_up, fed) = reached(&metrics, 5);
+        assert_eq!(caught_up, set(&[1, 2]));
+        assert_eq!(fed, set(&[1, 2, 3]));
+    }
+
+    /// What it takes to be given a lease is less: an acknowledgement of some entry,
+    /// within the lag. Right after a membership change a learner has not acknowledged
+    /// the new membership yet, and follows the log all the same.
+    #[test]
+    fn a_node_follows_the_log_once_it_has_acknowledged_some_of_it() {
+        use super::{follows, near};
+        assert!(!follows(None, 20, 5), "nothing acknowledged");
+        assert!(!follows(Some(14), 20, 5), "one entry beyond the lag");
+        assert!(follows(Some(15), 20, 5), "at the lag");
+        // Below the membership's entry at 10: it follows, and has not caught up.
+        assert!(follows(Some(9), 12, 5) && !near(Some(9), 10, 12, 5));
+        assert!(follows(Some(0), 0, 0));
     }
 
     #[test]
@@ -1127,7 +1208,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_member_that_does_not_answer_does_not_hold_the_reconcile() {
         let (p1, s1) = node("q-node-1").await;
-        let (p2, _s2) = node("q-node-2").await;
+        let (p2, s2) = node("q-node-2").await;
         let (r1, r2) = (raft_id(&n("q-node-1")), raft_id(&n("q-node-2")));
         let recon = MembershipReconciler::new(r1, true, 5);
         let alone = set(&[r1]);
@@ -1152,21 +1233,49 @@ mod tests {
             "a member with nothing of the log is no voter"
         );
         assert_eq!(view.caught_up, alone, "the leader has reached itself alone");
+        assert_eq!(view.fed, alone, "and no other node follows its log");
+        // A learner that has acknowledged nothing is given no lease, though the ring
+        // names it the owner of some groups: the others are assigned.
+        let mut ring = crate::placement::Placement::new(n("q-node-1"), 2);
+        ring.observe(&n("q-node-2"), crate::swim::MemberState::Alive, "q:2", None);
+        let assigner = crate::lease_assign::LeaseAssigner::new(Arc::new(RwLock::new(ring)));
+        let its = (assigner.pending(&s1).iter())
+            .filter(|(_, node)| *node == r2)
+            .count();
+        let all = usize::try_from(crate::placement::NUM_GROUPS).unwrap();
+        assert!(its > 0 && its < all, "{its} groups are the learner's");
+        let made =
+            tokio::time::timeout(Duration::from_secs(10), assigner.reconcile(p1.raft(), &s1))
+                .await
+                .expect("the leader lost its quorum to a silent member");
+        assert_eq!(made.unwrap(), all - its);
+        assert_eq!(assigner.pending(&s1).len(), its, "the learner's are held");
         // The next tick has nothing to do: the member is in the group, and it fills
         // no seat while the leader's replication has not reached it.
         let again = tick(&recon, &p1, &desired, Duration::from_secs(1)).await;
         assert_eq!(again, MembershipAction::None);
         assert_eq!(raft_view(p1.raft()).voters, alone);
         // The leader still commits.
-        let assign = LeaseRequest::Assign { group: 1, node: r1 };
-        tokio::time::timeout(
+        let mine = (0..crate::placement::NUM_GROUPS)
+            .find(|group| {
+                s1.current_lease(*group)
+                    .is_some_and(|lease| lease.holder == r1)
+            })
+            .expect("a group of the leader's own");
+        let assign = LeaseRequest::Assign {
+            group: mine,
+            node: r1,
+        };
+        let last = p1.raft().metrics().borrow_watched().last_log_index;
+        let committed = tokio::time::timeout(
             Duration::from_secs(10),
             crate::lease_group::propose(p1.raft(), assign),
         )
         .await
         .expect("the leader lost its quorum to a silent voter")
         .unwrap();
-        assert_eq!(s1.current_lease(1).map(|lease| lease.holder), Some(r1));
+        assert!(Some(committed.log_id.index) > last, "a new entry committed");
+        assert_eq!(s1.current_lease(mine).map(|lease| lease.holder), Some(r1));
 
         // A new link replaces the silent one, and nothing fails what was sent on the
         // old: the node answers from here on, and a later tick makes it a voter.
@@ -1187,6 +1296,23 @@ mod tests {
             tick(&recon, &p1, &desired, Duration::from_secs(20)).await;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // It follows the log now, and gets the groups that were held for it, from
+        // whichever of the two leads by then.
+        while !assigner.pending(&s1).is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the member follows the log and its groups were never assigned"
+            );
+            for (plane, store) in [(&p1, &s1), (&p2, &s2)] {
+                let pass = assigner.reconcile(plane.raft(), store);
+                let _ = tokio::time::timeout(Duration::from_secs(10), pass).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let holders: BTreeSet<RaftNodeId> = (0..crate::placement::NUM_GROUPS)
+            .filter_map(|group| s1.current_lease(group).map(|lease| lease.holder))
+            .collect();
+        assert_eq!(holders, desired, "both nodes hold groups");
 
         p1.raft().shutdown().await.unwrap();
         p2.raft().shutdown().await.unwrap();

@@ -819,3 +819,72 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   promises nothing: the copies decide when they are fenced and read.
   Eight tests, one of them over every part of every set of one to five members for
   both kinds of entry. Nine mutations, each caught.
+- **2026-12-29** — The reviews of the two fixes and of the review answers (a rule
+  of the broker changes: which node may be given a lease).
+  The review of the fix for a member the lease log has not reached showed that it
+  cost a tick of failover. The assigner held a lease back from every node whose
+  acknowledgement did not cover the present membership; it runs in the same tick
+  as the change of voters, when the voters have acknowledged the new membership
+  and most learners have not yet. Most members are learners (ADR 0021), so most
+  groups of a failed node waited a second for their new holders. A lease now asks
+  less than a seat: the node follows the leader's log, which is an acknowledgement
+  of some entry within the configured lag (`RaftView::fed`). A node that has
+  acknowledged nothing still gets none. A seat is still given only to a node whose
+  acknowledgement covers the present membership (`RaftView::caught_up`), and the
+  executor's wait of up to two seconds now covers the members it is about to
+  promote beside those it added, since the entry that adds a member is new to them
+  as well.
+  The review's second point is not closed and is said here: a learner that has not
+  acknowledged a membership entry written a tick or more before is passed over when
+  a seat is filled, and since voters keep their seats the choice stays when it
+  catches up. The spread over failure domains can be worse for it. The other way,
+  waiting for such a learner, is what the fix's own review showed to hold every
+  healthy promotion back behind one silent member.
+  Tests. `a_learner_behind_on_the_membership_follows_the_log_and_has_not_caught_up`
+  builds a leader's metrics by hand: a node behind on the membership is given
+  leases and is not promoted, one that acknowledged nothing or is beyond the lag
+  gets neither. The two-node test now also runs the assigner: the learner that
+  answers nothing gets no lease while the leader's groups are assigned, and gets
+  its share once it follows. Sixteen mutations over the two fixes, each caught.
+  This follow-up was itself reviewed by two readers before it was pushed (ten
+  findings, all minor, each confirmed by a second reader). Taken from it: what the
+  assigner may assign is a function of its own (`assignable`), tested with a view
+  in which a learner follows the log and has not caught up; a pass that holds
+  leases back says so at info when the number changes, where it said it at debug
+  in the words of the other rule; the comment on a late reply said the library
+  tries again at its next heartbeat, and it sends again at once and backs off only
+  after more than ten failures in a row; the readiness check's comment said a
+  joiner that has caught up has its leases, and it has minted leases in its state
+  that need not be its own yet; the two-node test's last steps could not fail or
+  failed if the leadership moved. Said here and not changed: `fed` is a record of
+  past acknowledgements, so a node that acknowledged and then went silent is given
+  leases until the log has grown past the lag, as every member was before; a first
+  assignment on a fresh cluster can now come in more than one entry, a node's
+  groups following when it follows the log; and no test holds the wait for a
+  member about to be promoted: in both tests that run the executor the member
+  promoted is the one that was added.
+  One failure on the way, and what was done about it. On the first run of the
+  multi-node suites over this follow-up,
+  `a_replica_serves_the_session_after_the_owner_dies` failed: the surviving nodes
+  never took the session over in two minutes. Its output was not kept, and it did
+  not fail again in 130 further runs of that test or its binary, with and without
+  load on the machine. The likely cause is in the test's own wait and is older
+  than this work. It waits until every node counts three lease voters and then
+  stops the session's owner, and `voter_count` gave the union of the old and the
+  new voters while a change of voters was in flight: a group growing from one
+  voter to three read three in the moment in which it still could not lose the
+  first one. Stopped then, the first node leaves a group that can elect nobody.
+  That is not shown to be what happened; it is a way the test could fail, the only
+  one found, and it fits a failure that needs the stop to fall into a few
+  milliseconds. `voter_count` now gives the smaller of the two sets during a
+  change, which is what its use as a readiness signal and the alert on fewer than
+  three voters mean; every test that waits on it before it stops a node waits for
+  the settled group with it. The suites' script keeps the full output from here
+  on.
+  The table of settling delays. A helper that is a method of a trait
+  implementation is named with its trait beside its count: where the trait is the
+  broker's, the code under test calls it in every test that mounts the type. A
+  method that neither its own file nor the files its module reaches call is
+  counted in every file, so the count errs high and not to nothing. A nested
+  turbofish is read, and a `where` clause is cut off before the trait is looked
+  for.

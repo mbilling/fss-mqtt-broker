@@ -1980,8 +1980,9 @@ async fn run(seed: u64, steps: usize) -> (Counts, bool) {
     }
     world.reap();
     let served = world.heal_and_read().await;
-    // A task that answers a link's write is given its turn before the last look, so
-    // that one which panics at the very end is seen too.
+    // A task that answers a link's write and is ready to run gets its turn before
+    // the last look. One that becomes ready later can still panic unseen: the look
+    // at the end is as good as one turn makes it.
     tokio::task::yield_now().await;
     world.reap();
     if !served {

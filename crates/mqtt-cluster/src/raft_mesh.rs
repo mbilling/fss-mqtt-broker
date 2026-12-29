@@ -367,6 +367,10 @@ fn map_fail<E: std::error::Error>(target: RaftNodeId, fail: SendFail) -> RPCErro
     match fail {
         SendFail::Unreachable => unreachable(target),
         SendFail::Codec(m) => net_err(&m),
+        // A network error and not `Unreachable`: the library sends again at once, and
+        // backs off ([`RETRY_BACKOFF`]) only after more than ten failures in a row.
+        // The deadline itself paces the retries to a peer that answers nothing,
+        // beside the heartbeat's own request.
         SendFail::Late(deadline) => net_err(&format!(
             "raft node {target} gave no reply within {deadline:?}"
         )),
