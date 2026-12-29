@@ -70,8 +70,8 @@ pub fn group_of(client: &str) -> GroupId {
 }
 
 /// The placement group a durable **log key** belongs to. Log keys carry a 2-byte
-/// kind prefix (`q/`/`m/` session keys, `r/` retained keys) ahead of the placement
-/// key; this strips it and hashes what follows. The single derivation shared by the
+/// kind prefix (`q/`/`m/` session keys, `r/` retained keys, `f/` and `c/` for a
+/// group's floor and its carry record) ahead of the placement key; this strips it and hashes what follows. The single derivation shared by the
 /// group router and the replica fence, so they can never disagree about a key's
 /// group (a prefix-less key hashes as itself).
 #[must_use]

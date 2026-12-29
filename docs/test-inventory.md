@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 834 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 837 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -479,6 +479,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::agreed::tests::the_witness_is_the_holder_or_the_fewest_others_the_present_set_first`
 - `cluster_store::agreed::tests::under_the_second_half_every_member_is_chosen`
 - `cluster_store::agreed::tests::what_is_chosen_for_the_entry_from_before_meets_every_acknowledgement`
+- `cluster_store::carry::tests::the_carried_record_is_eight_bytes_big_endian`
 - `cluster_store::grant::tests::a_member_without_a_name_cannot_answer_and_cannot_be_counted_over`
 - `cluster_store::grant::tests::a_name_that_does_not_hash_to_its_id_names_nobody`
 - `cluster_store::grant::tests::an_armed_view_grants_the_set_and_the_chain_by_name`
@@ -532,6 +533,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_read_from_a_member_that_is_no_longer_fenced_does_not_count`
 - `cluster_store::tests::agreed::a_read_that_is_not_needed_is_not_waited_for`
 - `cluster_store::tests::agreed::a_recommit_that_stopped_half_way_still_merges_whole`
+- `cluster_store::tests::agreed::a_refusal_says_which_rule_refused`
 - `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
 - `cluster_store::tests::agreed::a_removal_does_not_wait_for_an_earlier_member_that_is_gone`
 - `cluster_store::tests::agreed::a_removal_reaches_the_members_of_earlier_sets`
@@ -623,6 +625,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::retire::a_start_that_only_the_owner_has_is_not_taken_as_given`
 - `cluster_store::tests::retire::a_topic_retained_again_after_its_reap_gets_a_higher_token`
 - `cluster_store::tests::retire::an_unnameable_member_keeps_the_record`
+- `cluster_store::tests::retire::every_carried_key_is_in_its_own_group`
 - `cluster_store::tests::retire::every_floor_key_is_in_its_own_group`
 - `cluster_store::tests::retire::only_the_named_clear_is_let_go_of`
 - `cluster_store::tests::retire::the_floor_applies_to_writes_of_topics_without_a_record_only`

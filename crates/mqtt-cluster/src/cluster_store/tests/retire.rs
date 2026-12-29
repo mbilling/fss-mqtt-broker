@@ -630,6 +630,24 @@ async fn a_first_write_without_a_quorum_does_not_start_the_offsets_over() {
     assert!(again > clear, "{again:?} must beat the clear at {clear:?}");
 }
 
+/// Every group's carry record is written under a key of that group, one for each
+/// group and none of them another group's floor key: the group's own lease and
+/// replicas hold it, and the keys are part of the stored format and may not move.
+#[test]
+fn every_carried_key_is_in_its_own_group() {
+    use crate::cluster_store::carry::carried_key;
+    let mut seen = BTreeSet::new();
+    for group in 0..NUM_GROUPS {
+        let key = carried_key(group);
+        assert_eq!(crate::placement::group_of_key(key), group, "{key}");
+        assert!(
+            key.starts_with("c/") && seen.insert(key.to_string()),
+            "{key}"
+        );
+        assert_eq!(key[2..], floor_key(group)[2..], "the floor key's number");
+    }
+}
+
 /// Every group's floor key is in that group, so the group's own lease and replicas
 /// carry it; the keys are part of the stored format and may not move.
 #[test]

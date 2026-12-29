@@ -1946,6 +1946,28 @@ async fn a_newcomer_with_rows_named_holder_before_the_first_seal_holds_the_group
     );
 }
 
+/// A refusal keeps the name of the rule that refused on its way through the store,
+/// for a caller inside it that has to say why it waits. At the store's edge it is
+/// the error alone, which says what it always said. An error that no rule of the
+/// recovery made is named by itself.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_says_which_rule_refused() {
+    let rig = armed_at_one("f1", &["f1", "f2"], false);
+    rig.holds("owner", 1, &["from before"]);
+    rig.place(&["owner", "f1"]);
+    rig.own_refuses.store(true, Ordering::SeqCst);
+    let inside = rig.log.log_and_grant(&rig.key, false).await;
+    let why = inside.err().map(|refused| refused.why);
+    assert_eq!(why, Some("own-copy-held"));
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+
+    rig.place(&["f1", "f2"]);
+    let inside = rig.log.log_and_grant(&rig.key, false).await;
+    let why = inside.err().map(|refused| refused.why);
+    assert_eq!(why, Some("not-owner"));
+    assert!(matches!(rig.records().await, Err(ReplError::NotOwner)));
+}
+
 /// At factor 2 a follower that was hollow at the arming does not hold the group for
 /// good. It has no stamp and lacks a key, so it does not vouch, and it can never make
 /// up more than half with the holder. Every member answered after its fence, and the

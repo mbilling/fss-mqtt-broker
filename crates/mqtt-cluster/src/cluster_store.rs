@@ -25,6 +25,7 @@
 //!   at step 4f.
 
 mod agreed;
+mod carry;
 mod grant;
 mod takeover;
 pub use grant::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
@@ -273,6 +274,43 @@ impl LeaseSource for LocalLeaseSource {
 
     fn naming(&self, group: GroupId) -> Option<crate::lease_raft::Naming> {
         Some(self.store.naming(group, self.local))
+    }
+}
+
+/// Why the store did not serve a key or a group: the error its caller gets, and the
+/// name of the rule that refused. Inside the store the name travels with the error,
+/// for a caller that has to say why it waits ([`GroupRoutedLog::carry_group`]). At the
+/// store's edge it becomes the error alone, which says no more than it ever did.
+#[derive(Debug)]
+pub(crate) struct NotServed {
+    /// What the store's caller is answered.
+    pub(crate) error: ReplError,
+    /// The rule that refused: a [`RecoveryRefusal`]'s name, or the error's own.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the carry, which comes in the next commits of this step"
+        )
+    )]
+    pub(crate) why: &'static str,
+}
+
+impl From<NotServed> for ReplError {
+    fn from(refused: NotServed) -> Self {
+        refused.error
+    }
+}
+
+impl From<ReplError> for NotServed {
+    fn from(error: ReplError) -> Self {
+        let why = match &error {
+            ReplError::NotOwner => "not-owner",
+            ReplError::NoQuorum => "no-quorum",
+            ReplError::UnderReplicated { .. } => "under-replicated",
+            ReplError::Backend(_) => "backend",
+        };
+        Self { error, why }
     }
 }
 
@@ -689,7 +727,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     /// log line that names the group and the invariant — at WARN at most once a
     /// minute per group and reason, at DEBUG otherwise. A transient refusal during
     /// churn therefore costs one WARN; one that never clears keeps saying why.
-    fn refuse(&self, key: &str, why: RecoveryRefusal, detail: &str) -> ReplError {
+    fn refuse(&self, key: &str, why: RecoveryRefusal, detail: &str) -> NotServed {
         let group = group_of_key(key);
         let now = std::time::Instant::now();
         let warn = {
@@ -722,7 +760,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                 "durable key recovery refused (NoQuorum)"
             );
         }
-        ReplError::NoQuorum
+        NotServed {
+            error: ReplError::NoQuorum,
+            why: why.as_str(),
+        }
     }
 
     /// Route every group's owner-side local acks through the node-wide
@@ -790,7 +831,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         key: &str,
         group: GroupId,
         gate_write_floor: bool,
-    ) -> Result<(Arc<GroupEntry<T>>, LeaseGrant, Vec<NodeId>), ReplError> {
+    ) -> Result<(Arc<GroupEntry<T>>, LeaseGrant, Vec<NodeId>), NotServed> {
         let grant = if let Some(grant) = self.armed_grant(key, group).await? {
             grant
         } else {
@@ -818,7 +859,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                 // copy of some: this is the path of a lease without one.
                 let ring_owner = placement.gossip_owner(group);
                 if ring_owner != *placement.local() {
-                    return Err(ReplError::NotOwner);
+                    return Err(ReplError::NotOwner.into());
                 }
                 ring_owner
             };
@@ -878,7 +919,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         &self,
         key: &str,
         group: GroupId,
-    ) -> Result<Option<LeaseGrant>, ReplError> {
+    ) -> Result<Option<LeaseGrant>, NotServed> {
         if !(self.agreed_sets && self.leases.armed()) {
             return Ok(None);
         }
@@ -892,7 +933,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                 RecoveryRefusal::SetUnusable,
                 "the lease state grants this node the group over a set the store cannot use",
             )),
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -913,7 +954,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         gate_write_floor: bool,
     ) -> Result<Arc<ClusterLog<T>>, ReplError> {
         let found = self.log_and_grant(key, gate_write_floor).await;
-        found.map(|(log, _)| log)
+        Ok(found?.0)
     }
 
     /// [`log_for_key`](Self::log_for_key), with the lease the log was found under:
@@ -922,7 +963,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         &self,
         key: &str,
         gate_write_floor: bool,
-    ) -> Result<(Arc<ClusterLog<T>>, LeaseGrant), ReplError> {
+    ) -> Result<(Arc<ClusterLog<T>>, LeaseGrant), NotServed> {
         // Keys carry a 2-byte kind prefix (`q/`/`m/`/`r/`) ahead of the placement key.
         let group = group_of_key(key);
         let (entry, grant, replica_set) = self.entry_of(key, group, gate_write_floor).await?;
@@ -970,7 +1011,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         entry: &GroupEntry<T>,
         grant: &LeaseGrant,
         replica_set: &[NodeId],
-    ) -> Result<(), ReplError> {
+    ) -> Result<(), NotServed> {
         // What the logs this one replaced still have under way for the key
         // resolves first, or is refused: this read has to find every append they
         // acknowledge (ADR 0094 D8).
@@ -1023,7 +1064,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                     "the recovered history could not be re-committed to a write quorum",
                 ));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         // Continue above every seq this epoch has already used for the key. Under a
         // new epoch nothing qualifies and the counter continues from the re-commit
@@ -1252,7 +1293,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         key: &str,
         group: GroupId,
         ring_owner: &NodeId,
-    ) -> Result<LeaseGrant, ReplError> {
+    ) -> Result<LeaseGrant, NotServed> {
         match self.leases.grant_for(group).await {
             Ok(grant) => Ok(grant),
             // The lease state gives this node the group and the store cannot use what
@@ -1294,7 +1335,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                     error = ?e,
                     "durable ownership split: placement ring owns this group but the lease store refuses its epoch"
                 );
-                Err(e)
+                Err(e.into())
             }
         }
     }
@@ -1318,7 +1359,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         key: &str,
         replica_set: &[NodeId],
         quorum: &Quorum,
-    ) -> Result<(Vec<EpochEntry>, Offset, Option<(Epoch, u64)>), ReplError> {
+    ) -> Result<(Vec<EpochEntry>, Offset, Option<(Epoch, u64)>), NotServed> {
         // Reads are counted by position in the ordered set, so a joint rule (ADR
         // 0080 §4) can ask for a majority of the prefix as well as of the whole.
         let position = |node: &NodeId| replica_set.iter().position(|n| n == node);
@@ -1444,7 +1485,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         key: &str,
         replica_set: &[NodeId],
         mut reads: Vec<crate::cluster_log::ReplicaRead>,
-    ) -> Result<(Vec<EpochEntry>, Offset, Option<(Epoch, u64)>), ReplError> {
+    ) -> Result<(Vec<EpochEntry>, Offset, Option<(Epoch, u64)>), NotServed> {
         let Some((known, unknown)) = self
             .placement
             .read()

@@ -62,7 +62,7 @@
 use super::agreed::{self, Answer, Kind, ReadEntry};
 use super::{
     floor_key, highest_tag, lock_or_recover, AgreedGrant, GroupEntry, GroupRoutedLog, LeaseSource,
-    RecoveryRefusal, REPLACED_LOG_SETTLES,
+    NotServed, RecoveryRefusal, REPLACED_LOG_SETTLES,
 };
 use crate::cluster_log::{
     merge_replica_logs_tagged, CopyFacts, EpochEntry, ReplOp, ReplicaRead, ReplicaTransport,
@@ -71,7 +71,6 @@ use crate::custody;
 use crate::lease::Epoch;
 use crate::lease_raft::GroupId;
 use crate::NodeId;
-use mqtt_storage::repl::ReplError;
 use mqtt_storage::Offset;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -444,7 +443,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         key: &str,
         group: GroupId,
         entry: &GroupEntry<T>,
-    ) -> Result<Epoch, ReplError> {
+    ) -> Result<Epoch, NotServed> {
         let mut begun = entry.round.begun.lock().await;
         if !begun.quiesced {
             let replaced = lock_or_recover(&entry.replaced).clone();
@@ -621,7 +620,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         group: GroupId,
         entry: &GroupEntry<T>,
         agreed: &AgreedGrant,
-    ) -> Result<Recovered, ReplError> {
+    ) -> Result<Recovered, NotServed> {
         let own_before = self.begin_round(key, group, entry).await?;
         let required = agreed::required(agreed, entry.log.epoch(), own_before);
         if required.is_empty() {
