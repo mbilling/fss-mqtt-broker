@@ -736,9 +736,12 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
 /// A truncation mark carries no epoch, so a witness's mark is taken whenever it is
 /// from. One left from an earlier time the node was named can stand above a key that
 /// was removed and begun again meanwhile, and hide that key's entries here. Nothing
-/// in this module prevents it. What does is not built yet (task T8): a copy that is
-/// named again after a gap takes no write before it is emptied, and a key removed
-/// under an unsealed chain keeps a mark so that it does not begin again below one.
+/// in this module prevents it. What does (task T8): a copy that is named again after
+/// a gap takes no write before it is emptied ([`custody`]), and a key removed under a
+/// chain that is not sealed keeps a mark at its committed top, so that it does not
+/// begin again below one ([`ClusterLog::let_go`]). A key removed under a sealed chain
+/// keeps none, and a member of the set that missed that removal still hides what the
+/// key is acknowledged next, below its mark.
 ///
 /// A mark on a copy that is no witness is left out with the copy. A truncation that
 /// was counted is on a witness of its epoch, as every counted write is. One that was

@@ -291,3 +291,20 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   ended. Two existing tests were re-cut: a member of the present set is sent the
   mark, not the removal. Not built from the design's list: the reader other than the
   holder in the factor 2 test, which asserts on the follower's copy instead.
+- **2026-12-29** — T8, from the review of the removal's mark (three readers, each
+  with a second reader; no build or test run by them). The mark as first built stood
+  at the highest offset the key reached, a failed attempt's included, as choice 7 and
+  the design say. On the holder's copy alone, before a write quorum had it, that mark
+  hid what the next holder acknowledged at those offsets when the old holder's copy
+  was read again: an acknowledged write lost, which the removal from before did not
+  lose. The mark is now the key's committed top, the next life is numbered above
+  that, and an attempt above it is left for the next life to write over. Also from
+  the review: a key the log has let go keeps a mark at every later removal by that
+  log, so that a truncation still on its way cannot land above a key begun again at
+  1; the removal to earlier members goes by the lease the mark was chosen by, where
+  a lease read again could name a member that was just sent the mark; a log replaced
+  while it counts a mark hands the record to the present log; the plain removal
+  wakes the waits of the key it removes. Not closed, and now named in the ADR: an
+  attempt that was never acknowledged, above the mark, can be read back where no next
+  life wrote over it; and under a sealed chain a member that misses a removal still
+  hides what the key is acknowledged next below its old mark, as before.

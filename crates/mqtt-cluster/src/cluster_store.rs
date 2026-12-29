@@ -282,7 +282,10 @@ impl LeaseSource for LocalLeaseSource {
 /// ([`ClusterLog::count_start`]), and the record is handed in again.
 ///
 /// # Errors
-/// [`ReplError::NoQuorum`]: the mark could not be counted, and the key gets no offset.
+/// [`ReplError::NoQuorum`]: the mark could not be counted on a log that is still the
+/// group's, and the key gets no offset. A log that was replaced while it counted is
+/// not the one to count on: the record goes to the present one, which read the mark
+/// when it read the key.
 async fn taken_back<T: ReplicaTransport + Clone + 'static>(
     log: &ClusterLog<T>,
     key: &str,
@@ -290,8 +293,24 @@ async fn taken_back<T: ReplicaTransport + Clone + 'static>(
 ) -> Result<Vec<u8>, ReplError> {
     match refused {
         Refused::Closed(record) => Ok(record),
-        Refused::StartNotCounted(record) => log.count_start(key).await.map(|()| record),
+        Refused::StartNotCounted(record) => match log.count_start(key).await {
+            Err(_) if log.is_closed() => Ok(record),
+            counted => counted.map(|()| record),
+        },
     }
+}
+
+/// The members of the earlier sets in `grant`'s chain that its present set does not
+/// name. None for a lease without an agreed set, and for a sealed chain.
+fn earlier_members(grant: &LeaseGrant) -> Vec<NodeId> {
+    let Some(agreed) = grant.agreed.as_deref() else {
+        return Vec::new();
+    };
+    let earlier: BTreeSet<&NodeId> = (agreed.chain.iter())
+        .flat_map(|entry| entry.set.iter().flatten())
+        .filter(|node| !agreed.set.contains(node))
+        .collect();
+    earlier.into_iter().cloned().collect()
 }
 
 /// A group's cached `ClusterLog` together with the keys already recovered against
@@ -1223,14 +1242,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                 return Vec::new();
             }
         };
-        let Some(agreed) = grant.agreed.as_deref() else {
-            return Vec::new();
-        };
-        let earlier: BTreeSet<&NodeId> = (agreed.chain.iter())
-            .flat_map(|entry| entry.set.iter().flatten())
-            .filter(|node| !agreed.set.contains(node))
-            .collect();
-        earlier.into_iter().cloned().collect()
+        earlier_members(&grant)
     }
 
     /// The group's lease as its source grants it (see [`LeaseSource::grant_for`]), with
@@ -1697,7 +1709,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
             // for the link's timeout, and a clear of many topics would pile them up. A
             // removal that finds no place is not sent to that member, which leaves it
             // what a lost frame leaves it.
-            for member in self.chain_members(group_of_key(key)).await {
+            // By the lease the log was found under, the one the mark was chosen by.
+            // Read again, a lease that moved meanwhile can name as earlier a member
+            // that was just sent the mark, and the removal would take the mark away.
+            for member in earlier_members(&grant) {
                 let places = {
                     let mut all = lock_or_recover(&self.earlier_removals);
                     let places = all.entry(member.clone()).or_insert_with(|| {

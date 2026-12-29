@@ -3430,19 +3430,23 @@ async fn a_removal_reaches_the_members_of_earlier_sets() {
         assert_eq!(rig.held(member), [], "{member} still holds the key");
     }
     assert_eq!(rig.copy_of("f2").lock().unwrap().watermark(&rig.key), 2);
-    // After a seal no earlier set is left: nobody outside the set is sent the
-    // removal, and it is the removal from before, which keeps no mark.
+    // After a seal no earlier set is left: nobody outside the set is sent a removal.
+    // A key this log has not let go is removed as before, which keeps no mark. The
+    // key it has let go keeps one this time too.
+    let other = rig.other_key();
+    assert_eq!(rig.log.append(&other, b"x".to_vec()).await.unwrap(), 1);
     assert_eq!(rig.log.append(&rig.key, b"c".to_vec()).await.unwrap(), 3);
     rig.apply(&LeaseRequest::Seal {
         seals: vec![(rig.group, epoch)],
     });
     let before = rig.sent("f1").len();
+    rig.log.remove(&other).await.unwrap();
     rig.log.remove(&rig.key).await.unwrap();
-    // The member of the present set has it when the removal returns; a task for the
-    // earlier one, had there been one, has had its turns by then too.
-    rig.until(|| rig.removals("f2") == 1).await;
-    assert_eq!(rig.removals("f2"), 1);
-    assert_eq!(rig.copy_of("f2").lock().unwrap().watermark(&rig.key), 0);
+    // The member of the present set has both when the removals return; a task for
+    // the earlier one, had there been one, has had its turns by then too.
+    let plain = frame(ReplOp::Remove { key: other });
+    assert_eq!((sent("f2", &plain), rig.removals("f2")), (1, 1));
+    assert_eq!(rig.copy_of("f2").lock().unwrap().watermark(&rig.key), 3);
     // More turns than a task needs: a removal to the earlier member would have gone.
     for _ in 0..100 {
         tokio::task::yield_now().await;
@@ -3519,11 +3523,13 @@ async fn a_follower_that_missed_the_removals_mark_holds_it_before_the_next_life_
     }
 }
 
-/// The mark is above an attempt that failed and is on the holder's copy: a mark at
-/// the committed top would leave the attempt above it, and the next first touch would
-/// read it back as the key's.
+/// The mark is the key's committed top, also where an attempt failed above it and is
+/// on the holder's copy, and also while no write quorum holds the mark. Above the top
+/// it would hide what the next holder acknowledges: that holder numbers on from what
+/// it reads, which is the top. The attempt is left where it is, and the key's next
+/// life writes over it.
 #[tokio::test(start_paused = true)]
-async fn a_removals_mark_is_above_a_failed_attempt_on_the_holders_copy() {
+async fn a_removals_mark_is_the_committed_top_and_the_next_life_writes_over_a_failed_attempt() {
     let rig = Rig::armed();
     rig.taken_from_f1();
     assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
@@ -3531,14 +3537,71 @@ async fn a_removals_mark_is_above_a_failed_attempt_on_the_holders_copy() {
     let failed = rig.log.append(&rig.key, b"x".to_vec()).await;
     assert!(matches!(failed, Err(ReplError::NoQuorum)));
     assert_eq!(rig.held("owner").len(), 3, "the attempt is on the copy");
-    rig.set_silent("f3", false);
     rig.log.remove(&rig.key).await.unwrap();
-    assert_eq!(rig.log.append(&rig.key, b"c".to_vec()).await.unwrap(), 4);
+    let left = mark_and_records(&rig, "owner");
+    assert_eq!(
+        left,
+        (2, vec![(3, "x".to_owned())]),
+        "the mark, not counted"
+    );
+
+    rig.set_silent("f3", false);
+    assert_eq!(rig.log.append(&rig.key, b"c".to_vec()).await.unwrap(), 3);
     for node in ["owner", "f3"] {
         let held = mark_and_records(&rig, node);
-        assert_eq!(held, (3, vec![(4, "c".to_owned())]), "{node}");
+        assert_eq!(held, (2, vec![(3, "c".to_owned())]), "{node}");
     }
     assert_eq!(rig.records().await.unwrap(), ["c"]);
+}
+
+/// The removal to the members of earlier sets goes by the lease the log was found
+/// under, the one the mark was chosen by. A set change that lands while the removal
+/// is under way names a member of the log's own set as an earlier one; sent the
+/// removal then, it would lose the mark it was just sent.
+#[tokio::test(start_paused = true)]
+async fn a_set_change_during_a_removal_takes_the_mark_from_nobody() {
+    let rig = Arc::new(Rig::armed());
+    rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    // The removal waits for this node's own copy, and the set changes meanwhile.
+    rig.own_hold.send(true).unwrap();
+    let removal = {
+        let rig = rig.clone();
+        tokio::spawn(async move { rig.log.remove(&rig.key).await })
+    };
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    rig.place(&["owner", "f1"]);
+    rig.own_hold.send(false).unwrap();
+    removal.await.unwrap().unwrap();
+    rig.until(|| rig.removals("f1") == 1 && rig.removals("f2") == 1)
+        .await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.removals("f3"), 0, "sent the mark, and then the removal");
+    assert_eq!(mark_and_records(&rig, "f3"), (2, vec![]));
+}
+
+/// A log that is replaced while it counts a removal's mark is not the one to count on.
+/// The record it did not take goes to the group's present log, and is refused only by
+/// a log that is still the group's.
+#[tokio::test(start_paused = true)]
+async fn a_log_replaced_while_it_counts_a_mark_hands_the_record_on() {
+    use crate::cluster_log::Refused;
+    let rig = Rig::armed();
+    rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    rig.set_silent("f3", true);
+    rig.log.remove(&rig.key).await.unwrap();
+    let log = rig.log.log_for_key(&rig.key, false).await.unwrap();
+    let refused = || Refused::StartNotCounted(b"c".to_vec());
+    let open = super::super::taken_back(&log, &rig.key, refused()).await;
+    assert!(matches!(open, Err(ReplError::NoQuorum)));
+    log.close();
+    let closed = super::super::taken_back(&log, &rig.key, refused()).await;
+    assert_eq!(closed.unwrap(), b"c");
 }
 
 /// A holder that restarts with a mark it had not counted counts it at its first
@@ -3564,6 +3627,7 @@ async fn a_restarted_holder_counts_the_mark_at_its_first_touch() {
 
 /// The epoch a position is stored with never falls: a retained write's token and an
 /// export's take the lease's epoch, and a change of the holder's own set raises it.
+/// The lease state has always done so; this pins it for the two readers.
 #[tokio::test(start_paused = true)]
 async fn a_token_taken_after_a_set_change_under_one_holder_is_above_one_taken_before() {
     let rig = Rig::armed();

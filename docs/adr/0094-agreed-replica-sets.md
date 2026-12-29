@@ -258,10 +258,10 @@ Before a holder at epoch `e` serves anything in a group:
 
    A truncation mark carries no epoch and is taken from a witness whenever it is from.
    A mark from an earlier time the node was named can so stand above a key that was
-   removed and begun again meanwhile, and hide its entries. Two things close that
-   (task T8, both built): a copy that is named again after a gap takes no write before
-   it is emptied, and a removal under a chain that is not sealed leaves a mark the
-   key's next life starts above.
+   removed and begun again meanwhile, and hide its entries. Two things stand against
+   that (task T8, both built): a copy that is named again after a gap takes no write
+   before it is emptied, and a removal under a chain that is not sealed leaves a mark
+   the key's next life starts above. What stays open is under "What it does not fix".
 
    When there is nothing to read (the group's first lease, or a sealed chain), the key
    goes on above the truncation mark the holder's own copy holds for it, and takes no
@@ -473,12 +473,22 @@ ended (choice 7). A plain removal leaves nothing, and the key's next life begins
 offset 1; a member of an earlier set that missed the removal still holds the old
 life's mark, and the takeover that reads it drops every offset of the new life at or
 below that mark and serves the removed life. So the holder truncates the key up to
-the highest offset it ever reached, on its log or on its own copy, an attempt that
-failed included, keeps that as the key's start, and sends the same truncation to its
-followers. Its own copy has the mark first, behind every write still queued for the
-key, and holds no entry above it. The key's next life is numbered above the mark.
-The members of earlier sets are sent the removal as before, from tasks of their own;
-whether it arrives no longer decides what a new life keeps.
+its committed top, keeps that as the key's start, and sends the same truncation to
+its followers, its own copy first. The key's next life is numbered above the mark.
+The members of earlier sets are sent the removal as before, from tasks of their own,
+by the lease the mark was chosen by; whether it arrives no longer decides what a new
+life keeps.
+
+The mark is the committed top and never above it. Choice 7 says the highest offset
+the key reached; that was built first and taken back after its review. A mark above
+what a write quorum holds, on the holder's copy alone, hides what the next holder
+acknowledges there: the next holder numbers on from what it reads, which is the
+committed top, and when the old holder's copy is read again its mark drops those
+offsets. A mark at the top hides nothing a later holder can number. The price is
+that an attempt above the top, one that failed or was under way and was never
+acknowledged, stays on the copies that took it. The key's next life writes over it
+at a higher tag; where no next life comes, a takeover that reads such a copy can
+read the attempt back as the key's.
 
 The mark is counted like a write. When a write quorum holds it the key may live
 again at once. When not, the removal answers as before, and the key is given no
@@ -489,10 +499,12 @@ holder that restarts needs no memory of this: its copy holds the mark, and its f
 touch re-commits it counted.
 
 An append that was under way at the removal belongs to the life that ended and is
-refused. A key that never reached an offset has nothing to keep a mark at, and is
-removed as before. With a sealed chain, and on a cluster that is not armed, a removal
-is the removal from before. The mark stays after the seal: the key is a mark from
-then on, as a queue that was read to its end is.
+refused. A key nothing was committed to has nothing to keep a mark at, and is removed
+as before. With a sealed chain, and on a cluster that is not armed, a removal is the
+removal from before, but for a key the group's log has let go already: that key keeps
+a mark at every later removal by the same log, because a truncation up to its first
+mark can still be on its way to a follower. The mark stays after the seal: the key
+is a mark from then on, as a queue that was read to its end is.
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
@@ -757,8 +769,9 @@ window closes with the group's first seal.
   cleared topic's record, and is let go after the seal. A removal is sent to them
   without waiting.
 - A key removed while its group's chain is not sealed stays on every copy of the set
-  as a mark, a few dozen bytes, until the key is removed again under a sealed chain.
-  The holder keeps its start in memory until the group's log is replaced.
+  as a mark, a few dozen bytes, until a later log of the group removes it again under
+  a sealed chain. The holder keeps its start in memory until the group's log is
+  replaced.
 - When the mark of such a removal reached no write quorum, the first append to the key
   afterwards sends the mark again and waits for every follower's answer, a silent
   one's for its link's timeout.
@@ -809,11 +822,16 @@ window closes with the group's first seal.
 - A holder that has not learned it lost its lease still serves reads of keys it had
   recovered, and a client can be attached on both sides of a cut.
 - A key that is removed and created again: a removal is best effort and a truncation
-  mark carries no epoch. Under a sealed chain, and unarmed, that is as it was. Under
-  a chain that is not sealed, nothing of the new life is lost; but a removal whose
-  mark reached no write quorum, with the holder lost before the key's next life,
-  leaves a follower that missed the mark with the removed life, and the next holder
-  serves it.
+  mark carries no epoch. Under a sealed chain, and unarmed, that is as it was: a
+  member of the set that misses the removal keeps the old life's mark, and a takeover
+  that reads it drops what the key was acknowledged next, below that mark. Under a
+  chain that is not sealed the next life is numbered above the mark and is not lost
+  that way. Two things stay open there. A removal whose mark reached no write quorum,
+  with the holder lost before the key's next life, leaves a follower that missed the
+  mark with the removed life, and the next holder serves it. And an attempt that was
+  never acknowledged, above the mark on a copy, can be read back as the key's where
+  no next life wrote over it; the removal from before cleared it on the copies it
+  reached.
 - A data directory restored from an old backup.
 - A store that lost its fences and has heard only a lease leader that has lost its
   quorum, by the time it has applied that leader's commit. That leader goes on reporting
@@ -893,7 +911,9 @@ maintainer took the recommended one in all twelve.
 7. **Removals.** Under an unsealed chain a removal keeps a mark at the highest offset
    the key reached, and the key's next life gets no offset before a write quorum holds
    the mark. Not closed by it: with that count short and the holder lost before the next
-   life, a follower that missed the mark hands the removed life back.
+   life, a follower that missed the mark hands the removed life back. (Built with the
+   mark at the key's committed top, not above it: see "A removal under a chain that is
+   not sealed" under D4 for why the higher mark was taken back.)
 8. **Gauges and the drain on an armed node.** They go by the agreed sets; a
    decommission drain waits until no set and no chain names the node.
 9. **Where a copy's start is stored.** As rows of the fence kind, with no schema step,

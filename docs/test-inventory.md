@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 815 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 819 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -365,6 +365,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_groups_fence_does_not_reject_another_groups_older_epoch`
 - `cluster_log::tests::a_joint_append_needs_a_quorum_of_the_new_set_too`
 - `cluster_log::tests::a_joint_recommit_and_fence_need_a_quorum_of_the_new_set_too`
+- `cluster_log::tests::a_key_let_go_once_keeps_a_mark_at_every_later_removal_on_the_log`
 - `cluster_log::tests::a_key_let_go_with_a_quorum_may_live_again_at_once`
 - `cluster_log::tests::a_key_let_go_without_a_quorum_gets_no_offset_before_its_mark_is_counted`
 - `cluster_log::tests::a_key_lives_in_exactly_one_shard`
@@ -374,16 +375,16 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_log_is_paged_from_an_offset_within_a_byte_budget`
 - `cluster_log::tests::a_log_that_puts_the_holders_copy_first_does_not_overlap`
 - `cluster_log::tests::a_log_that_replaces_another_retags_above_its_recommit`
+- `cluster_log::tests::a_mark_above_the_committed_top_would_hide_what_the_next_holder_acknowledged`
 - `cluster_log::tests::a_mark_of_zero_alone_is_no_row`
 - `cluster_log::tests::a_mark_that_no_quorum_took_refuses_the_takeover`
 - `cluster_log::tests::a_missing_shard_fails_the_open_closed`
 - `cluster_log::tests::a_move_a_restart_and_a_failover_keep_what_was_appended`
 - `cluster_log::tests::a_page_walks_no_further_than_its_budget_over_rows_that_are_no_keys`
-- `cluster_log::tests::a_pending_dropped_while_its_own_write_is_queued_leaves_nothing_above_the_removals_mark`
 - `cluster_log::tests::a_purge_raises_no_start_above_its_own_and_leaves_an_unfilled_store_alone`
 - `cluster_log::tests::a_purged_group_is_gone_with_its_marks_and_its_stamp_and_keeps_its_fence`
 - `cluster_log::tests::a_removal_reaches_a_node_that_is_no_follower`
-- `cluster_log::tests::a_removals_mark_is_above_what_this_nodes_own_copy_holds`
+- `cluster_log::tests::a_removals_mark_is_never_above_what_was_committed`
 - `cluster_log::tests::a_replica_keeps_the_newer_version_of_an_offset`
 - `cluster_log::tests::a_sharded_store_round_trips_every_key_and_survives_reopen`
 - `cluster_log::tests::a_start_never_falls`
@@ -454,6 +455,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::the_holders_copy_rules_by_themselves`
 - `cluster_log::tests::the_joint_rule_needs_both_majorities`
 - `cluster_log::tests::the_migration_registry_covers_the_contract_range`
+- `cluster_log::tests::the_next_life_writes_over_an_attempt_the_removal_left_above_its_mark`
 - `cluster_log::tests::the_row_counts_equal_a_recount_after_seeded_ops_and_after_a_reopen`
 - `cluster_log::tests::the_start_rows_change_nothing_the_fences_are_read_for`
 - `cluster_log::tests::the_unlocked_shard_writer_matches_apply_batch`
@@ -508,6 +510,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_holder_that_lost_its_store_reads_its_own_epoch_from_every_other_member`
 - `cluster_store::tests::agreed::a_holder_whose_copy_took_a_later_epoch_is_refused`
 - `cluster_store::tests::agreed::a_key_removed_and_created_again_before_the_seal_keeps_what_it_then_acknowledges`
+- `cluster_store::tests::agreed::a_log_replaced_while_it_counts_a_mark_hands_the_record_on`
 - `cluster_store::tests::agreed::a_member_given_up_after_the_wait_ended_is_asked_again`
 - `cluster_store::tests::agreed::a_member_is_read_only_after_its_fence_was_answered`
 - `cluster_store::tests::agreed::a_member_its_own_gossip_leaves_out_still_counts`
@@ -527,11 +530,12 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
 - `cluster_store::tests::agreed::a_removal_does_not_wait_for_an_earlier_member_that_is_gone`
 - `cluster_store::tests::agreed::a_removal_reaches_the_members_of_earlier_sets`
-- `cluster_store::tests::agreed::a_removals_mark_is_above_a_failed_attempt_on_the_holders_copy`
+- `cluster_store::tests::agreed::a_removals_mark_is_the_committed_top_and_the_next_life_writes_over_a_failed_attempt`
 - `cluster_store::tests::agreed::a_restarted_holder_counts_the_mark_at_its_first_touch`
 - `cluster_store::tests::agreed::a_retirement_waits_for_the_members_of_earlier_sets`
 - `cluster_store::tests::agreed::a_seal_keeps_the_log`
 - `cluster_store::tests::agreed::a_seal_shortens_what_the_next_key_reads`
+- `cluster_store::tests::agreed::a_set_change_during_a_removal_takes_the_mark_from_nobody`
 - `cluster_store::tests::agreed::a_set_in_which_no_copy_vouches_is_refused`
 - `cluster_store::tests::agreed::a_set_that_does_not_begin_with_this_node_is_refused`
 - `cluster_store::tests::agreed::a_set_that_names_a_node_twice_is_refused`

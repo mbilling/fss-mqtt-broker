@@ -2489,6 +2489,11 @@ mod tests {
         assert_eq!(p2.admission().refused(), (0, 1));
         let key = crate::cluster_log::op_key(&op);
         assert_eq!(p2.replicas.lock().unwrap().fence_for_key(key), 0);
+        // The barrier stands before the custody rules: a store that is not filled is
+        // not put to them, counts no refusal of theirs and is asked for no purge.
+        assert!(p2.admission().custody().is_some());
+        assert_eq!(p2.admission().refused_by_gate(), [0; 5]);
+        assert!(p2.admission().purges_waiting().is_empty());
     }
 
     /// ADR 0094 D5, the barrier. A store that comes up without a fence for every
