@@ -28,7 +28,9 @@ mod agreed;
 mod carry;
 mod grant;
 mod takeover;
-pub use carry::Carry;
+#[cfg(test)]
+pub(crate) use carry::{carried_key, encode_carried};
+pub use carry::{read_carried, seals_for, Carried, Carry, CopyReport, Report};
 pub use grant::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
 
 use crate::cluster_log::{

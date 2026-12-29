@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 881 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 889 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -507,6 +507,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_carry_whose_own_copy_refuses_the_fence_waits_and_says_so`
 - `cluster_store::tests::agreed::a_change_under_the_same_holder_is_carried_from_its_own_copy_and_fences_nobody`
 - `cluster_store::tests::agreed::a_copy_filled_at_the_first_agreed_epoch_does_not_count_for_the_entry_from_before`
+- `cluster_store::tests::agreed::a_copy_filled_at_the_groups_epoch_is_reported_as_one_that_does_not_vouch`
 - `cluster_store::tests::agreed::a_copy_is_handed_only_to_a_member_of_the_agreed_set`
 - `cluster_store::tests::agreed::a_copy_that_does_not_vouch_does_not_count`
 - `cluster_store::tests::agreed::a_copy_with_a_hole_is_no_vote_for_the_entry_from_before_the_arming`
@@ -556,7 +557,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_record_is_not_written_to_a_closed_log`
 - `cluster_store::tests::agreed::a_record_of_another_epoch_shortens_nothing`
 - `cluster_store::tests::agreed::a_record_on_a_copy_that_does_not_vouch_shortens_nothing`
+- `cluster_store::tests::agreed::a_record_taken_over_by_the_next_holder_still_names_its_own_epoch`
 - `cluster_store::tests::agreed::a_record_that_reached_no_quorum_is_true_and_is_found`
+- `cluster_store::tests::agreed::a_record_under_an_epoch_below_the_one_it_names_is_no_report`
 - `cluster_store::tests::agreed::a_refusal_says_which_rule_refused`
 - `cluster_store::tests::agreed::a_refused_key_holds_the_record_back`
 - `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
@@ -616,15 +619,18 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::gossips_owner_without_the_lease_is_not_the_owner`
 - `cluster_store::tests::agreed::no_more_than_16_keys_are_under_way`
 - `cluster_store::tests::agreed::only_the_witness_is_merged`
+- `cluster_store::tests::agreed::over_a_link_without_the_facts_the_record_is_read_alone`
 - `cluster_store::tests::agreed::read_from_all_the_copies_that_stand_from_before_meet_every_majority`
 - `cluster_store::tests::agreed::removals_to_an_earlier_member_do_not_pile_up`
 - `cluster_store::tests::agreed::the_answer_for_a_group_this_node_lost_goes_when_the_caller_says_so`
 - `cluster_store::tests::agreed::the_entry_from_before_the_arming_asks_for_a_stamp_that_covers_its_set`
+- `cluster_store::tests::agreed::the_holder_gone_a_member_that_holds_the_record_still_reports_it`
 - `cluster_store::tests::agreed::the_keys_of_a_group_wait_for_a_silent_member_once`
 - `cluster_store::tests::agreed::the_lease_state_is_asked_once_a_touch_armed_or_not`
 - `cluster_store::tests::agreed::the_lease_states_holder_serves_whatever_gossip_says`
 - `cluster_store::tests::agreed::the_own_copy_is_fenced_before_any_member_is_asked`
 - `cluster_store::tests::agreed::the_own_fence_as_first_found_is_kept_for_the_logs_life`
+- `cluster_store::tests::agreed::the_record_is_read_from_every_copy_and_allows_its_seal`
 - `cluster_store::tests::agreed::the_rigs_followers_list_a_group_in_pages_with_their_facts`
 - `cluster_store::tests::agreed::the_same_with_the_holder_hollow_honours_its_own_lazy_mark`
 - `cluster_store::tests::agreed::the_tick_after_a_disarming_builds_no_log_over_an_agreed_set`
@@ -809,6 +815,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::replica_writer_group_commits_a_concurrent_burst`
 - `durable_plane::tests::the_linger_is_off_unless_asked_for_and_rejects_nonsense`
 - `durable_plane::tests::the_purge_task_takes_one_group_at_a_time_and_a_group_once`
+- `durable_plane::tests::the_record_is_read_over_a_real_link_and_its_seal_empties_the_chain`
 - `durable_plane::tests::the_writer_asks_for_the_purge_before_it_answers`
 - `hrw::tests::adding_a_node_moves_only_a_minority_of_keys`
 - `hrw::tests::distribution_is_roughly_even`
@@ -872,6 +879,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_raft::agreed::tests::a_refusal_is_given_exactly_when_a_request_changes_nothing`
 - `lease_raft::agreed::tests::a_release_without_agreed_sets_fails_on_an_armed_state_and_reads_the_others`
 - `lease_raft::agreed::tests::a_seal_drops_what_lies_below_it_and_nothing_at_or_above`
+- `lease_raft::agreed::tests::a_seal_is_allowed_only_for_the_epoch_the_record_names`
 - `lease_raft::agreed::tests::a_set_change_mints_an_epoch_and_chains_what_it_replaces`
 - `lease_raft::agreed::tests::a_set_change_that_does_not_fit_is_skipped_and_the_rest_applies`
 - `lease_raft::agreed::tests::a_view_is_of_one_state_and_says_when_it_cannot_tell`

@@ -1033,6 +1033,21 @@ fn agreed_sets_keep_their_rules_across_seeded_schedules() {
                 }
             }
 
+            // What a record allows is the seal that would change the state, pair by
+            // pair, in every state the schedule reaches.
+            if let LeaseRequest::Seal { seals } = &req {
+                for (group, carried) in seals {
+                    let alone = LeaseRequest::Seal {
+                        seals: vec![(*group, *carried)],
+                    };
+                    assert_eq!(
+                        before.seal_for(*group, *carried).is_some(),
+                        before.refusal(&alone).is_none(),
+                        "seed {seed}: the seal of group {group} at {carried}"
+                    );
+                }
+            }
+
             let moved = map != before;
             armings += usize::from(!before.is_armed() && map.is_armed());
             disarmings += usize::from(before.is_armed() && !map.is_armed());

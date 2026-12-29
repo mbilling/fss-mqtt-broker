@@ -614,6 +614,30 @@ copies while the group moved, and is true. The store keeps the last answer for e
 group a carry was asked for; the caller says which groups it still holds, and the
 others' answers go.
 
+**The record read, and the seal it allows. As built, 2026-12-29, called by nothing
+yet.** The lease leader does not take the holder's word that a group is carried; it
+reads the record. `read_carried` asks every copy the lease state names for a group,
+of its present set and of every set of its chain, for the record's key, all at once,
+and reads its own copy directly. A copy reports the epoch its last record names.
+One copy's word is enough: the record says what was done before it was written, so
+it is true wherever it is found, with the holder gone too. A record under an epoch
+below the one it names is no report; no writer leaves one. Over a link that does not
+carry a copy's facts the record is read alone.
+
+A record allows one seal: the one that names its epoch (`LeaseMap::seal_for`), and
+that only where it takes an entry off the group's chain. Where the group has moved
+on since, the record of the epoch it left still allows the seal at that epoch, which
+keeps that epoch's own entry and everything after it; nothing makes a seal at the
+later epoch of it, whose holder has carried nothing yet. Of the seals several
+reports allow for one group the highest is asked for (`seals_for`). A later holder
+takes the record over like any key and writes it again under its own epoch with the
+body as it was, so a record keeps naming the epoch whose log carried.
+
+With every answer comes what the member's copy is, for a group whose chain is empty
+too: from that the lease leader sees which copy does not vouch for the group's
+epoch, a store that was lost and filled again, before it lets the group rest on it.
+Nothing proposes a seal yet. The leader's planner does (task T9).
+
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
 - A replica's fence for a group only rises. Today one path assigns it and can put an

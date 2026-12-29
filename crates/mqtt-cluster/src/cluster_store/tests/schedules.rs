@@ -14,6 +14,7 @@
 
 use super::partition::{Cluster, Store, NAMES};
 use super::*;
+use crate::cluster_store::{read_carried, seals_for};
 use crate::lease_raft::{LeaseRequest, SetChange};
 use crate::node_registry::raft_id;
 use mqtt_storage::repl::ReplError;
@@ -210,7 +211,7 @@ impl World {
                     NAMES[node]
                 );
                 self.counts.acknowledged += 1;
-                self.carried(node);
+                self.carried(node).await;
             }
             Err(ReplError::NoQuorum | ReplError::UnderReplicated { .. }) => {
                 self.counts.refused += 1;
@@ -245,18 +246,27 @@ impl World {
                 );
             }
             self.counts.served_by_the_present_holder += 1;
-            self.carried(node);
+            self.carried(node).await;
         }
         true
     }
 
-    /// `node` has served the key. If it holds the group at the present epoch it has
-    /// carried the only key there is, and the lease group may seal.
-    fn carried(&mut self, node: usize) {
+    /// `node` has served the key. If it holds the group at the present epoch it
+    /// carries the group, and the lease group seals what the records on the copies
+    /// then allow: read from that node, over its links as they are, and judged by
+    /// the rule the lease leader goes by. A carry that could not write its record
+    /// seals nothing.
+    async fn carried(&mut self, node: usize) {
         if !self.is_the_present_holder(node) || self.seed.is_multiple_of(2) {
             return;
         }
-        if let Some((_, epoch)) = self.lease() {
+        let group = self.cluster.group;
+        let _ = self.stores[node].carry_group(group).await;
+        let state = self.cluster.leases.lock().unwrap().state.clone();
+        let member = &self.cluster.members[node];
+        let (links, copy, me) = (&member.transport, &member.copy, &member.id);
+        let read = read_carried(links, copy, me, &state, &[group]).await;
+        for (_, epoch) in seals_for(&state, &read.reports) {
             self.seal(epoch);
         }
     }
@@ -442,6 +452,13 @@ const SEED_SWEEP: u64 = 400;
 /// does not vouch counts; 1551, a write that the holder's own copy refused goes to
 /// the followers. A change to the steps a seed draws moves these, and they have to be
 /// found again.
+///
+/// Checked again when the schedules began to carry for real (ADR 0094 T8, step 17),
+/// with each rule taken out as it could be reconstructed: every rule but the last is
+/// still caught by one of the six, though not always by the seed named for it (the
+/// second by 33, the fifth by 21), and the last by no seed up to 2,500. That was so
+/// before that change too. The list stands until each rule is taken out again and
+/// its seed found anew (step 20 of that task).
 const SEEDS_THAT_CAUGHT_A_RULE: [u64; 6] = [1, 21, 24, 33, 228, 1551];
 
 /// Across seeded schedules of lease moves, cuts, stalls, restarts and one lost store:

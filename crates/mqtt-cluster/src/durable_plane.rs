@@ -2782,6 +2782,88 @@ mod tests {
         }
     }
 
+    /// Two nodes on a real link carrying protocol `proto`, a lease state in which
+    /// `group` went from node-2 alone to node-2 and node-1, and on node-2's copy the
+    /// record of the group's carry at the present epoch. What node-1 then reads of
+    /// the carry, and the lease state.
+    async fn carried_read_over(
+        proto: u32,
+        group: GroupId,
+    ) -> (crate::cluster_store::Carried, crate::lease_raft::LeaseMap) {
+        use crate::cluster_store::{carried_key, encode_carried, read_carried};
+        use crate::lease_raft::{LeaseMap, SetChange};
+        let (p1, p2) = (node("node-1").await, node("node-2").await);
+        let ids = [raft_id(&n("node-1")), raft_id(&n("node-2"))];
+        let names = || vec![(ids[0], "node-1".to_owned()), (ids[1], "node-2".to_owned())];
+        let mut state = LeaseMap::new();
+        state.apply(&LeaseRequest::Assign {
+            group,
+            node: ids[1],
+        });
+        state.apply(&LeaseRequest::Arm {
+            at: 1,
+            names: names(),
+            sets: vec![(group, vec![ids[1]])],
+        });
+        let expect = state.get(group).expect("a lease").epoch;
+        state.apply(&LeaseRequest::Place {
+            names: names(),
+            changes: vec![SetChange {
+                group,
+                expect,
+                set: vec![ids[1], ids[0]],
+            }],
+        });
+        let epoch = state.get(group).expect("a lease").epoch;
+        assert!(epoch > expect && state.chain_len(group) > 0);
+        {
+            let mut copy = p2.replicas.lock().unwrap();
+            assert!(copy.fill_fences(|_| 0));
+            let record = ReplOp::Append {
+                key: carried_key(group).to_owned(),
+                offset: 1,
+                seq: 1,
+                record: encode_carried(epoch),
+            };
+            assert!(copy.apply(epoch, &record));
+        }
+        link_at(&p1, &p2, proto);
+        let me = n("node-1");
+        let links = p1.transport();
+        let read = read_carried(links, &p1.replicas, &me, &state, &[group]).await;
+        (read, state)
+    }
+
+    /// The record of a carry is read over a real link, with what the copy is, and the
+    /// seal it allows empties the group's chain. Over a link of the version before,
+    /// the record is read alone: the report stands and allows the same seal, and the
+    /// copy comes without its facts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_record_is_read_over_a_real_link_and_its_seal_empties_the_chain() {
+        use crate::cluster_store::seals_for;
+        let group = 3;
+        for (proto, with_facts) in [
+            (peer::PROTO_AGREED_SETS, true),
+            (peer::PROTO_AGREED_SETS - 1, false),
+        ] {
+            let (read, mut state) = carried_read_over(proto, group).await;
+            let epoch = state.get(group).expect("a lease").epoch;
+            let from: Vec<_> = read
+                .reports
+                .iter()
+                .map(|r| (r.from.clone(), r.epoch))
+                .collect();
+            assert_eq!(from, [(n("node-2"), epoch)], "protocol {proto}");
+            let theirs = read.copies.iter().find(|copy| copy.from == n("node-2"));
+            let facts = theirs.expect("node-2 was asked").facts.as_ref();
+            assert_eq!(facts.map(|facts| facts.filled), with_facts.then_some(true));
+            let seals = seals_for(&state, &read.reports);
+            assert_eq!(seals, [(group, epoch)], "protocol {proto}");
+            state.apply(&LeaseRequest::Seal { seals });
+            assert_eq!(state.chain_len(group), 0, "protocol {proto}");
+        }
+    }
+
     /// A copy that is emptied between two pages of a listing shows in what the
     /// listing says of it: its start is at its fence and it has no stamp. The keys
     /// an earlier page gave are still in the listing, and the copy vouches for none

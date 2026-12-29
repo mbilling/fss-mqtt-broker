@@ -380,3 +380,21 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   from appends handed in together when one batch could not be stored; a change under
   the same holder asks nobody only where nothing older is unsealed. Not built: a
   schedule with clients appending and removing while a carry runs.
+- **2026-12-29** — T8, the record read and the seal it allows (step 17 of the
+  design): `LeaseMap::seal_for`, and in the store `read_carried` over the present set
+  and the chain's sets with `seals_for`. No caller in the broker; T9's planner calls
+  both. The seeded schedules now seal only by what a real carry's record allows, read
+  over the links as the schedule has them: 2,500 seeds, 3,577 seals, nothing
+  acknowledged missing. The lease-state simulation checks, for every seal it draws,
+  that `seal_for` answers exactly where the seal would change the state. Where the
+  build leaves the design's list: the test over a real link applies the seal to a
+  lease state in the test and not through a lease group of two nodes; the case of a
+  newcomer with rows as the present holder is not built. On the six seeds the
+  schedules name as each catching one removed rule: with each rule taken out as
+  reconstructed here, five are caught by one of the six, and one (a write the
+  holder's own copy refused goes to the followers) by no seed up to 2,500, before
+  this change and after it alike. So either the seeds had moved already or the
+  reconstruction differs; step 20 takes each rule out again and finds them anew.
+  From the review bot: the seal is tied to the epoch the record names, never to the
+  group's present one; the reason of a waiting carry stays a label, as the gauges
+  will show it.

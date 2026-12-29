@@ -5,6 +5,7 @@
 use super::*;
 use crate::cluster_log::{ClusterLog, DurableWrite, ReplicaTransport};
 use crate::cluster_store::{grant_from_view, AgreedGrant, Carry, LeaseGrant, RecoveryRefusal};
+use crate::cluster_store::{read_carried, seals_for, Carried};
 use crate::lease_raft::{LeaseMap, LeaseRequest, SetChange};
 use crate::node_registry::raft_id;
 use mqtt_storage::repl::ReplError;
@@ -1695,6 +1696,171 @@ async fn no_more_than_16_keys_are_under_way() {
     rig.followers["f3"].hold.send(false).unwrap();
     assert_eq!(carry.await.unwrap(), Carry::Carried(epoch));
     assert_eq!(appended_to(&rig, "f3", &keys), 40);
+}
+
+/// What the copies say of the carry of the rig's group, read from this node as the
+/// lease leader reads it, and the seals that allows in the rig's lease state.
+async fn carried_by(rig: &Rig) -> (Carried, Vec<(GroupId, Epoch)>) {
+    let state = rig.state.lock().unwrap().clone();
+    let local = nid("owner");
+    let read = read_carried(&rig.transport, &rig.own, &local, &state, &[rig.group]).await;
+    let seals = seals_for(&state, &read.reports);
+    (read, seals)
+}
+
+/// Who reported a record, by name, in order.
+fn reporters(read: &Carried) -> Vec<String> {
+    let mut from: Vec<String> = read.reports.iter().map(|r| r.from.0.clone()).collect();
+    from.sort();
+    from
+}
+
+/// The record of a carry is read from every copy the lease state names for the
+/// group, of the present set and of the chain's sets, and allows the seal at its
+/// epoch: applied, the chain is empty. Before the carry no copy reports, and nothing
+/// is allowed.
+#[tokio::test(start_paused = true)]
+async fn the_record_is_read_from_every_copy_and_allows_its_seal() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    let (before, nothing) = carried_by(&rig).await;
+    assert!(before.reports.is_empty() && nothing.is_empty());
+    assert_eq!(
+        before.copies.len(),
+        4,
+        "every member of both sets was asked"
+    );
+
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
+    let (read, seals) = carried_by(&rig).await;
+    assert_eq!(reporters(&read), ["f3", "owner"]);
+    assert!(read.reports.iter().all(|r| r.epoch == epoch));
+    assert!(read.copies.iter().all(|copy| copy.facts.is_some()));
+    assert_eq!(seals, [(rig.group, epoch)]);
+    rig.apply(&LeaseRequest::Seal { seals });
+    assert_eq!(rig.state.lock().unwrap().chain_len(rig.group), 0);
+    // The same record read again allows nothing more.
+    assert!(carried_by(&rig).await.1.is_empty());
+}
+
+/// A record the next holder took over still names its own epoch: it is written again
+/// under the later epoch's tag with the body as it was. So it allows the seal at the
+/// epoch it names, which keeps that epoch's own entry, and none at the epoch the
+/// group has moved to, whose holder has carried nothing.
+#[tokio::test(start_paused = true)]
+async fn a_record_taken_over_by_the_next_holder_still_names_its_own_epoch() {
+    let rig = Rig::armed();
+    let first = rig.taken_from_f1();
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(first));
+    let second = rig.place(&["owner", "f2"]);
+    let record_key = super::super::carry::carried_key(rig.group);
+    assert_eq!(
+        rig.log
+            .read(&record_key.to_owned(), 0, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(rig.epochs_of("f2", record_key), [second], "written again");
+
+    let (read, seals) = carried_by(&rig).await;
+    assert_eq!(reporters(&read), ["f2", "f3", "owner"]);
+    assert!(read.reports.iter().all(|r| r.epoch == first), "{read:?}");
+    assert_eq!(seals, [(rig.group, first)]);
+
+    // The next holder carries too. The member it left behind still reports the
+    // earlier epoch, and of the two seals the reports allow the higher is asked for:
+    // it takes what the lower would, and that epoch's own entry.
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(second));
+    let (read, seals) = carried_by(&rig).await;
+    let named = |name: &str| {
+        let by = read.reports.iter().find(|r| r.from == nid(name));
+        by.map(|r| r.epoch)
+    };
+    assert_eq!((named("f3"), named("owner")), (Some(first), Some(second)));
+    assert_eq!(seals, [(rig.group, second)]);
+    rig.apply(&LeaseRequest::Seal { seals });
+    assert_eq!(rig.state.lock().unwrap().chain_len(rig.group), 0);
+}
+
+/// With the holder gone, a member that holds the record still reports it, and its
+/// word allows the seal: the record says what was done before it was written, so it
+/// is true on whichever copy it is found. Read here from a node that is in no set of
+/// the group, over links alone; the holder does not answer.
+#[tokio::test(start_paused = true)]
+async fn the_holder_gone_a_member_that_holds_the_record_still_reports_it() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
+    let state = rig.state.lock().unwrap().clone();
+    let (elsewhere, nobody) = (Mutex::new(ReplicaState::new()), nid("leader"));
+    let groups = [rig.group];
+    let read = read_carried(&rig.transport, &elsewhere, &nobody, &state, &groups).await;
+    assert_eq!(reporters(&read), ["f3"]);
+    let holder = read.copies.iter().find(|copy| copy.from == nid("owner"));
+    assert_eq!(holder.map(|copy| copy.facts.clone()), Some(None));
+    assert_eq!(seals_for(&state, &read.reports), [(rig.group, epoch)]);
+}
+
+/// A copy's facts are reported for a group with an empty chain too. A copy that was
+/// lost and filled again at the group's epoch shows as one that does not vouch for
+/// that epoch, which is what the lease leader has to see before it lets the group
+/// rest on it. A member that does not answer is reported without facts.
+#[tokio::test(start_paused = true)]
+async fn a_copy_filled_at_the_groups_epoch_is_reported_as_one_that_does_not_vouch() {
+    let rig = Rig::armed();
+    let epoch = rig.place(&["owner", "f1", "f2"]);
+    rig.lost("f1", epoch);
+    rig.set_silent("f2", true);
+    let (read, seals) = carried_by(&rig).await;
+    assert!(read.reports.is_empty() && seals.is_empty());
+    let vouches = |name: &str| {
+        let copy = read.copies.iter().find(|copy| copy.from == nid(name));
+        let facts = copy.expect("asked").facts.as_ref();
+        facts.map(|facts| crate::custody::vouches_for(facts, epoch))
+    };
+    assert_eq!(vouches("owner"), Some(true));
+    assert_eq!(vouches("f1"), Some(false));
+    assert_eq!(vouches("f2"), None);
+}
+
+/// Over a link that does not carry a copy's facts the record is still read, alone:
+/// the report stands, and the copy is reported without facts.
+#[tokio::test(start_paused = true)]
+async fn over_a_link_without_the_facts_the_record_is_read_alone() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
+    rig.unlink("f3");
+    let (tx, rx) = mpsc::unbounded_channel();
+    link_to(&rig.transport, "f3", tx, false);
+    let known = &rig.followers["f3"];
+    let parts = (known.copy.clone(), known.frames.clone(), known.ways.clone());
+    tokio::spawn(follow(
+        rig.transport.clone(),
+        parts,
+        known.hold.subscribe(),
+        rx,
+    ));
+    let (read, seals) = carried_by(&rig).await;
+    assert_eq!(reporters(&read), ["f3", "owner"]);
+    let member = read.copies.iter().find(|copy| copy.from == nid("f3"));
+    assert_eq!(member.map(|copy| copy.facts.clone()), Some(None));
+    assert_eq!(seals, [(rig.group, epoch)]);
+}
+
+/// A record written under an epoch below the one it names is no report: no writer
+/// leaves one, and a copy that shows one is not believed.
+#[tokio::test(start_paused = true)]
+async fn a_record_under_an_epoch_below_the_one_it_names_is_no_report() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    rig.plants_record("owner", epoch, epoch + 1);
+    rig.plants_record("f3", epoch, epoch);
+    let (read, seals) = carried_by(&rig).await;
+    assert_eq!(reporters(&read), ["f3"]);
+    assert_eq!(seals, [(rig.group, epoch)]);
 }
 
 /// A group's log is built over the set the lease state names for the epoch, and not

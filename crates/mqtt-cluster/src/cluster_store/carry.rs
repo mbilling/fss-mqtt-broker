@@ -12,15 +12,16 @@
 use super::takeover::Work;
 use super::{floor_key, lock_or_recover, AgreedGrant, GroupEntry, GroupRoutedLog, LeaseSource};
 use super::{NotServed, Refused};
-use crate::cluster_log::ReplicaTransport;
+use crate::cluster_log::{CopyFacts, EpochEntry, ReplicaState, ReplicaTransport};
 use crate::lease::Epoch;
-use crate::lease_raft::GroupId;
+use crate::lease_raft::{GroupId, LeaseMap};
 use crate::placement::NUM_GROUPS;
+use crate::NodeId;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use mqtt_storage::repl::{DurabilityTier, ReplError, ReplicatedLog};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The prefix of the key a group's carry record is written under.
 const CARRIED_PREFIX: &str = "c/";
@@ -51,6 +52,122 @@ pub(crate) fn encode_carried(epoch: Epoch) -> Vec<u8> {
 /// not read; a body shorter than eight bytes names none.
 pub(crate) fn decode_carried(body: &[u8]) -> Option<Epoch> {
     body.first_chunk().map(|epoch| Epoch::from_be_bytes(*epoch))
+}
+
+/// A copy's word that a group was carried: the epoch the last record on it names
+/// ([`read_carried`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The group.
+    pub group: GroupId,
+    /// The epoch the record names: the one of the log that carried.
+    pub epoch: Epoch,
+    /// Whose copy held the record. For the log line: a seal goes by the epoch.
+    pub from: NodeId,
+}
+
+/// What a member's copy of a group is ([`read_carried`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyReport {
+    /// The group.
+    pub group: GroupId,
+    /// The member.
+    pub from: NodeId,
+    /// What its copy is. `None` where the member gave no answer, or one over a link
+    /// that does not carry the facts.
+    pub facts: Option<CopyFacts>,
+}
+
+/// What the copies of some groups say of their carries ([`read_carried`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Carried {
+    /// The records found, one for each copy that holds one.
+    pub reports: Vec<Report>,
+    /// What each member's copy is, for every member that was asked.
+    pub copies: Vec<CopyReport>,
+}
+
+/// Read the record of each of `groups`' carries from every copy the lease state
+/// names for the group: the members of its present set and of every set of its
+/// chain, all at once. This node's own copy is read directly, where `state` names
+/// `local`. A member is asked for the record with what its copy is; over a link that
+/// does not carry that, for the record alone.
+///
+/// A report is the epoch the last record on a copy names. It is kept only where the
+/// record was written at that epoch or a later one: a later holder takes the record
+/// over and writes it again under its own epoch with the body as it was, and no
+/// writer puts a record under an epoch below the one it names. One copy's word is
+/// enough: the record says what was done before it was written, so it is true
+/// wherever it is found.
+///
+/// A copy's facts are reported for a group whose chain is empty too: from them the
+/// lease leader sees which copy does not vouch for the group's epoch.
+///
+/// Nothing is proposed here ([`seals_for`] says what the reports allow), and nothing
+/// in the broker calls this yet.
+pub async fn read_carried<T: ReplicaTransport>(
+    transport: &T,
+    own: &Mutex<ReplicaState>,
+    local: &NodeId,
+    state: &LeaseMap,
+    groups: &[GroupId],
+) -> Carried {
+    let mut asked = Vec::new();
+    for group in groups {
+        let Some(agreed) = state.view(*group).agreed else {
+            continue;
+        };
+        for id in agreed.members() {
+            let name = agreed.names.get(&id);
+            if let Some(member) = name.and_then(|name| crate::node_registry::named(id, name)) {
+                asked.push((*group, member));
+            }
+        }
+    }
+    let reads = asked.into_iter().map(|(group, member)| async move {
+        let key = carried_key(group);
+        let (record, facts) = if member == *local {
+            let copy = lock_or_recover(own);
+            (copy.epoch_entries(key).pop(), Some(copy.facts(group)))
+        } else if let Some(vouched) = transport.read_vouched(&member, key).await {
+            (vouched.read.entries.last().cloned(), Some(vouched.facts))
+        } else {
+            let plain = transport.read_replica(&member, key).await;
+            (plain.and_then(|read| read.entries.last().cloned()), None)
+        };
+        (group, member, record.as_ref().and_then(named_by), facts)
+    });
+    let mut carried = Carried::default();
+    for (group, from, epoch, facts) in futures_util::future::join_all(reads).await {
+        if let Some(epoch) = epoch {
+            let from = from.clone();
+            carried.reports.push(Report { group, epoch, from });
+        }
+        carried.copies.push(CopyReport { group, from, facts });
+    }
+    carried
+}
+
+/// The epoch a record names, where it was written at that epoch or a later one.
+fn named_by(record: &EpochEntry) -> Option<Epoch> {
+    decode_carried(&record.record).filter(|named| record.epoch >= *named)
+}
+
+/// The seals `reports` allow in `state`: for each group the highest epoch a report
+/// names for which the state allows a seal ([`LeaseMap::seal_for`]). A record of an
+/// epoch the group has left behind still allows the seal at that epoch, which keeps
+/// what came after it; a record of an epoch the state does not have for the group
+/// allows none.
+#[must_use]
+pub fn seals_for(state: &LeaseMap, reports: &[Report]) -> Vec<(GroupId, Epoch)> {
+    let mut seals = BTreeMap::new();
+    for report in reports {
+        if let Some((group, epoch)) = state.seal_for(report.group, report.epoch) {
+            let highest: &mut Epoch = seals.entry(group).or_insert(epoch);
+            *highest = (*highest).max(epoch);
+        }
+    }
+    seals.into_iter().collect()
 }
 
 /// How many keys a carry takes over at a time.
@@ -227,7 +344,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         // record alone. Nothing below this epoch was acknowledged since its listing:
         // the copies that stood for each entry were fenced before they were listed.
         // So the earlier sets are not asked again. They may be gone by now, and a
-        // carry that waited for them would wait for good.
+        // carry that waited for them would wait for good. Only a carry leaves an
+        // entry taken over under a chain without its record: a refill runs under an
+        // empty chain or with the record on the copy, and an entry's chain never
+        // grows, since a set change makes a new entry.
         let (carries, listed) = if chained && taken {
             (true, None)
         } else {

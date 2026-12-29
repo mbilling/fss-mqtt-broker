@@ -541,6 +541,24 @@ impl LeaseMap {
         }
     }
 
+    /// The seal that a record of `group`'s carry at the epoch `carried` allows: the
+    /// pair itself, where a seal naming it would take an entry off the group's chain,
+    /// and `None` where it would do nothing. That is where the state is armed,
+    /// `carried` is the group's present epoch or the epoch of an entry of its chain,
+    /// and an entry lies below it.
+    ///
+    /// A record names one epoch, the one of the log that carried, and it allows this
+    /// seal and no other: not one at a later epoch the group has moved to since,
+    /// whose holder has carried nothing yet.
+    #[must_use]
+    pub fn seal_for(&self, group: GroupId, carried: Epoch) -> Option<(GroupId, Epoch)> {
+        let lease = self.leases.get(&group)?;
+        let chain = &self.agreed.as_ref()?.groups.get(&group)?.chain;
+        let named = lease.epoch == carried || chain.iter().any(|entry| entry.epoch == carried);
+        let below = chain.iter().any(|entry| entry.epoch < carried);
+        (named && below).then_some((group, carried))
+    }
+
     /// Why an arming with these fields would do nothing.
     fn arm_refusal(
         &self,
@@ -1595,6 +1613,46 @@ mod tests {
         // The present epoch empties the chain.
         map.apply(&seal(&[(9, 7)]));
         assert_eq!(chain(&map, 9), []);
+    }
+
+    /// What a record allows: the one seal that names the record's epoch, and that only
+    /// where it takes an entry off the chain. `seal_for` answers exactly where such a
+    /// seal would change the state.
+    #[test]
+    fn a_seal_is_allowed_only_for_the_epoch_the_record_names() {
+        // The holder of group 9 at epoch 5 carried. Read before any move, its record
+        // allows the seal at 5.
+        let mut map = armed();
+        assert_eq!(map.seal_for(9, 5), Some((9, 5)));
+
+        // The group moves on to epoch 7 first. The record of 5 still allows the seal at
+        // 5, which keeps 5's own entry; nothing makes a seal at 7 of it.
+        map.apply(&moved(&[(9, 5, &[1, 5])]));
+        assert_eq!(map.seal_for(9, 5), Some((9, 5)));
+        map.apply(&seal(&[(9, 5)]));
+        assert_eq!(chain(&map, 9), [(5, vec![1, 2])]);
+
+        // The same record read again; an epoch the group never had, one of another
+        // group, one sealed away; a group without a lease.
+        for epoch in [5, 0, 1, 4, 6, 8, u64::MAX] {
+            assert_eq!(map.seal_for(9, epoch), None, "epoch {epoch}");
+        }
+        assert_eq!(map.seal_for(4, 5), None);
+        // The record of the present epoch empties the chain.
+        assert_eq!(map.seal_for(9, 7), Some((9, 7)));
+        // A state that is not armed seals nothing.
+        assert_eq!(table().seal_for(9, 5), None);
+
+        // It answers where the seal would change the state, and nowhere else.
+        for state in [armed(), map, table()] {
+            for group in [3, 4, 9, 200] {
+                for epoch in 0..=9 {
+                    let allowed = state.seal_for(group, epoch).is_some();
+                    let changes = state.refusal(&seal(&[(group, epoch)])).is_none();
+                    assert_eq!(allowed, changes, "group {group}, epoch {epoch}");
+                }
+            }
+        }
     }
 
     /// A chain takes sixteen entries from changes that keep the holder and thirty-two
