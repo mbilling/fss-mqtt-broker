@@ -179,7 +179,8 @@ impl World {
             leases.at.insert(self.committed, state);
             self.counts.seals += 1;
             let present = before.get(self.cluster.group).map(|lease| lease.epoch);
-            self.counts.seals_behind += usize::from(present != Some(epoch));
+            let behind = present.is_some_and(|present| present != epoch);
+            self.counts.seals_behind += usize::from(behind);
         }
     }
 
@@ -456,6 +457,11 @@ async fn run(seed: u64, steps: usize) -> (Counts, bool) {
     for _ in 0..steps {
         world.step(&mut rng).await;
     }
+    // What the last step's read allowed is sealed before the end: a seal that lands
+    // right before the last read is held to the same as any other.
+    for epoch in std::mem::take(&mut world.owed) {
+        world.seal(epoch);
+    }
     let served = world.heal_and_read().await;
     if !served {
         println!(
@@ -482,8 +488,10 @@ const SEED_SWEEP: u64 = 400;
 /// with each rule taken out as it could be reconstructed: every rule but the last is
 /// still caught by one of the six, though not always by the seed named for it (the
 /// second by 33, the fifth by 21), and the last by no seed up to 2,500. That was so
-/// before that change too. The list stands until each rule is taken out again and
-/// its seed found anew (step 20 of that task).
+/// before that change too. The last rule is held by unit tests of the log, which
+/// fail with it taken out (`a_write_the_holders_copy_did_not_take_is_not_counted_
+/// and_goes_to_nobody` among them). The list stands until each rule is taken out
+/// again and its seed found anew (step 20 of that task).
 const SEEDS_THAT_CAUGHT_A_RULE: [u64; 6] = [1, 21, 24, 33, 228, 1551];
 
 /// Across seeded schedules of lease moves, cuts, stalls, restarts and one lost store:

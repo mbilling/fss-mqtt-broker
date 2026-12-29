@@ -638,6 +638,45 @@ too: from that the lease leader sees which copy does not vouch for the group's
 epoch, a store that was lost and filled again, before it lets the group rest on it.
 Nothing proposes a seal yet. The leader's planner does (task T9).
 
+**The task that carries. As built, 2026-12-29, in the store; the driver does not
+start it yet.** Nobody asks a holder to carry: the lease state changes, and a task of
+the store that reads it once a second sees the work. It asks the lease state, for
+each group, whether this node holds it under agreed sets, at which lease version,
+and whether earlier sets are left. A group has work where earlier sets are left, or
+where the node's own copy does not vouch for the group's epoch. Four groups are
+carried at a time, each taking sixteen keys over at a time. A carry under way is not
+waited for before the next look, so a group that waits for a member holds no other
+group. A group that was refused waits a second before its next try and twice as long
+each time after, up to thirty seconds; a set change or a seal ends the wait, since it
+can have taken away what refused. A store that has not got its fences from the lease
+state carries nothing: its copy can neither vouch nor take the fence.
+
+With each answer the store keeps the lease version it was asked under, read before
+the carry began. The lease state only goes forward, so the carry ran under that
+version or a later one; kept for the earlier of the two, an answer can cost a group
+one more carry, which finds its record and asks nobody, and can never stand for a
+version that was not carried. Carried, filled again and nothing-to-do are done at
+their version: a refill runs once for a group and epoch in the life of a process,
+though the copy never comes to vouch for the epoch it was filled at. A carry asked
+for by hand is kept the same way.
+
+The catch-up sweep asks whether a carry is pending before it heals a group's hollow
+keys one by one: the carry brings them, and a re-commit of each before it would read
+the earlier sets once per key. A carry is pending from the moment a group has work
+at a lease version until a carry has answered at that version. Any answer ends it, a
+refusal too, and that is where the build leaves the design, which kept the group
+pending until it was carried: with the members of an earlier set gone for good the
+carry is refused for good, and a pending that stood would hold the sweep's heal for
+good, of the keys it can still heal as well. So the sweep stands back for a group's
+first carry at a version and then goes on as it does without one, while the task
+tries again. Without the task nothing is pending.
+
+The index a copy answers group listings from is let go by the driver, every sixty
+ticks where the copies are guarded, once nothing has read it between two checks: a
+listing, a carry and a purge build and use it, and it holds every key's text a second
+time. The purge task still lets it go at the end of a pass of its own; a carry that
+runs beside a purge builds it once more and misses no key.
+
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
 - A replica's fence for a group only rises. Today one path assigns it and can put an
@@ -981,6 +1020,11 @@ window closes with the group's first seal.
   under way at the removal is refused to its caller and can still reach a write
   quorum afterwards. The removal from before cleared such attempts on the copies it
   reached.
+- A carry begins no further key once sixteen of a group's keys were refused, and
+  takes the keys in the same order at every try. Keys it could take over, behind
+  sixteen it cannot, are not begun by it; the sweep heals those it knows to be
+  hollow, key by key, once the group's first carry has answered, and a later carry
+  skips what was taken over that way.
 - What the carry's record does not cover. Content acknowledged at the `Local` tier
   on the old holder alone: the listing stops once enough copies stand for an entry,
   and a key only that holder has may not be among them. After the record such a key

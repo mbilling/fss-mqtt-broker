@@ -352,6 +352,14 @@ impl LeaseStore {
         self.lock().sm.naming(group, node)
     }
 
+    /// `node`'s hold of `group` under agreed sets ([`LeaseMap::held`]), from ONE
+    /// applied state. It clones no set and no name: the carry's task asks it of every
+    /// group once a second.
+    #[must_use]
+    pub fn held(&self, group: GroupId, node: RaftNodeId) -> Option<crate::lease_raft::Held> {
+        self.lock().sm.held(group, node)
+    }
+
     /// Every leased group with its agreed set, tenure and chain
     /// ([`LeaseMap::agreed_groups`]), from ONE applied state; `None` when it is not
     /// armed.

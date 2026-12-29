@@ -496,6 +496,9 @@ pub struct ReplicaState {
     /// copy that never lists a group pays one branch an op. One that has pays, an op,
     /// the key's hash and a lookup, and holds every key's text a second time.
     by_group: Option<BTreeMap<GroupId, BTreeSet<String>>>,
+    /// Whether a listing, a carry or a purge read `by_group` since it was last asked
+    /// ([`drop_group_index_if_unused`](Self::drop_group_index_if_unused)).
+    index_used: bool,
     /// Per group, how many keys this copy holds: an entry, or a truncation mark above
     /// 0 ([`holds_key`](Self::holds_key)). A group without one has no entry. `None`
     /// until [`count_rows`](Self::count_rows); from then on every apply keeps it, for
@@ -828,6 +831,7 @@ impl ReplicaState {
                         .collect(),
                     gate: Arc::default(),
                     by_group: None,
+                    index_used: false,
                     counts: None,
                     purged: BTreeMap::new(),
                     purges_stored: 0,
@@ -1499,9 +1503,23 @@ impl ReplicaState {
         self.by_group = None;
     }
 
+    /// Let go of that index if nothing read it since this was last asked; whether it
+    /// went. Asked at an interval, an index that a listing, a carry or a purge still
+    /// uses stands, and one nobody used for two askings in a row is gone: the first
+    /// finds the mark of its last use and clears it, the second finds none.
+    pub fn drop_group_index_if_unused(&mut self) -> bool {
+        if std::mem::take(&mut self.index_used) {
+            return false;
+        }
+        self.by_group.take().is_some()
+    }
+
     /// The keys of `group` this copy holds a row for. The first call builds the index,
     /// for every group, in one pass over what the copy holds.
     fn group_rows(&mut self, group: GroupId) -> Option<&BTreeSet<String>> {
+        // Marked at every use, not only where the index is built: one that stands
+        // and is read is in use.
+        self.index_used = true;
         if self.by_group.is_none() {
             let mut index: BTreeMap<GroupId, BTreeSet<String>> = BTreeMap::new();
             for key in self.logs.keys().chain(self.truncated.keys()) {
@@ -6706,6 +6724,16 @@ mod tests {
         assert!(r.apply(1, &append_at(&keys[1], 1)));
         r.drop_group_index();
         assert!(r.by_group.is_none());
+
+        // Asked at an interval, the index goes two askings after its last use: the
+        // first clears the mark of that use, the second lets the index go. A use in
+        // between keeps it, also one that only read an index that stood.
+        assert_eq!(r.keys_of_group(group), keys[1..]);
+        assert!(!r.drop_group_index_if_unused() && r.has_group_index());
+        assert_eq!(r.keys_of_group(group), keys[1..]);
+        assert!(!r.drop_group_index_if_unused() && r.has_group_index());
+        assert!(r.drop_group_index_if_unused() && !r.has_group_index());
+        assert!(!r.drop_group_index_if_unused(), "there was none to let go");
         assert!(r.apply(1, &append_at(&other, 1)));
         assert_eq!(r.keys_of_group(group), keys[1..]);
         assert_eq!(

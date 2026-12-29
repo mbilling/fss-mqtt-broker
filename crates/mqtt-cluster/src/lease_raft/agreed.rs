@@ -204,6 +204,19 @@ pub struct LeaseView {
     pub agreed: Option<AgreedLease>,
 }
 
+/// A node's hold of a group under agreed sets ([`LeaseMap::held`]): what the task
+/// that carries a holder's groups picks them by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// What the group's view changes with: it moves at every set change and at every
+    /// seal that takes an entry off the chain, and never comes back to a value it had.
+    pub version: LeaseVersion,
+    /// The group's present epoch.
+    pub epoch: Epoch,
+    /// Whether the group has earlier sets that are not sealed.
+    pub chained: bool,
+}
+
 /// What one state says of a node and a group ([`LeaseMap::naming`]): what a copy's
 /// custody is judged by ([`crate::custody`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -431,6 +444,24 @@ impl LeaseMap {
             self.armed_at(),
             self.chain_len(group),
         )
+    }
+
+    /// `node`'s hold of `group` under agreed sets, all of it from the one state: where
+    /// the state is armed and `node` holds the group's lease. A member of the set that
+    /// is not its holder holds nothing by this, and nor does anybody in a state that
+    /// is not armed.
+    #[must_use]
+    pub fn held(&self, group: GroupId, node: RaftNodeId) -> Option<Held> {
+        let lease = self
+            .leases
+            .get(&group)
+            .filter(|lease| lease.holder == node)?;
+        let sets = self.agreed.as_ref()?.groups.get(&group)?;
+        Some(Held {
+            version: self.version(group),
+            epoch: lease.epoch,
+            chained: !sets.chain.is_empty(),
+        })
     }
 
     /// What this state says of `node` in `group` ([`Naming`]), all of it from the one
@@ -1613,6 +1644,40 @@ mod tests {
         // The present epoch empties the chain.
         map.apply(&seal(&[(9, 7)]));
         assert_eq!(chain(&map, 9), []);
+    }
+
+    /// A node is told what it holds: nothing in a state that is not armed, nothing as
+    /// a follower of a set or of a group without a lease; as the holder, the group's
+    /// epoch and whether earlier sets are left. The version moves at a set change and
+    /// at a seal that takes an entry away, and at no seal that takes none.
+    #[test]
+    fn a_node_is_told_what_it_holds() {
+        assert_eq!(table().held(9, 1), None, "not armed");
+        let mut map = armed();
+        // Group 9 is held by node 1 at epoch 5 over [1, 2], with the entry from
+        // before the arming on its chain.
+        assert_eq!(lease(&map, 9), (1, 5));
+        let first = map.held(9, 1).expect("the holder");
+        assert_eq!((first.epoch, first.chained), (5, true));
+        assert_eq!(first.version, map.version(9));
+        assert_eq!(map.held(9, 2), None, "a follower");
+        assert_eq!(map.held(4, 1), None, "no lease");
+
+        map.apply(&seal(&[(9, 5)]));
+        let sealed = map.held(9, 1).expect("the holder");
+        assert_eq!((sealed.epoch, sealed.chained), (5, false));
+        assert_ne!(sealed.version, first.version, "a seal moves the version");
+        map.apply(&seal(&[(9, 5)]));
+        assert_eq!(
+            map.held(9, 1),
+            Some(sealed.clone()),
+            "a seal of nothing does not"
+        );
+
+        map.apply(&moved(&[(9, 5, &[1, 5])]));
+        let changed = map.held(9, 1).expect("the holder");
+        assert_eq!((changed.epoch, changed.chained), (7, true));
+        assert_ne!(changed.version, sealed.version);
     }
 
     /// What a record allows: the one seal that names the record's epoch, and that only

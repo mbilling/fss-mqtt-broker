@@ -414,3 +414,26 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   keys belong. Texts corrected: a carry whose record reached no quorum can still be
   followed by a seal; a member the lease state has no name for is asked nothing and
   is not among the copies reported.
+- **2026-12-29** — T8, the task that carries (step 18 of the design, first part: in
+  the store, not started by the driver yet). The plan was written from a map of the
+  driver, the sweep's hook and the test harnesses (three readers) and attacked by
+  two more before anything was built: seventeen findings, one a blocker for the
+  driver wiring that comes next. Where the build leaves the design: the task and the
+  pending answer read the lease state through one new method of the store's lease
+  source (what this node holds of a group: its lease version, its epoch, whether
+  earlier sets are left), since the store holds no lease store and the test rig's
+  source is none; the answers are kept with the lease version read before the
+  carry, by `carry_group` for every caller; a carry is pending until its first
+  answer at a version, a refusal too, where the design kept it pending until
+  carried (the attack showed a group refused for good holding the sweep's heal for
+  good); the task keeps its carries across its looks, so a group that waits holds no
+  other; the task says that it runs through a guard that takes the word back when it
+  ends. The copy's key index gets a mark of its last use and the driver a check
+  every sixty ticks. From the review bot's notes on the commit before: the record
+  read asks sixty-four copies at a time; the seeded schedules apply the last owed
+  seal before their last read. On the sixth rule seed: the rule no seed catches as
+  reconstructed, "a write the holder's own copy refused goes to the followers", is
+  held by unit tests of the log
+  (`a_write_the_holders_copy_did_not_take_is_not_counted_and_goes_to_nobody` and
+  four more fail with it taken out); the seed list now says so, and finding a seed
+  for it stays with step 20. Not built: a rotating start for the carry's keys.

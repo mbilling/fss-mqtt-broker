@@ -479,10 +479,12 @@ async fn purge_when_asked(replicas: Arc<Mutex<ReplicaState>>, admission: Arc<Adm
             let stuck = go_on() && crate::custody::wants_emptying(&copy, &*custody, group);
             // A purge lists the group's rows from an index of every key the copy
             // holds, which costs every write a lookup while it stands. It goes here,
-            // when no group waits, and nowhere else: a group listing over the wire
-            // builds it too and leaves it standing. Where it went between two pages
-            // of a listing, the next page builds it again, a pass over the copy's
-            // keys, and misses no key, since its cursor is a key.
+            // when no group waits. A group listing over the wire and a carry build it
+            // too and leave it standing; the driver lets it go once nobody has used it
+            // for a while (`ReplicaState::drop_group_index_if_unused`). Where it went
+            // between two pages of a listing, or under a carry, the next use builds
+            // it again, a pass over the copy's keys, and misses no key, since a
+            // listing's cursor is a key.
             if asked.purges_waiting().is_empty() {
                 copy.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -535,11 +537,14 @@ pub trait CatchUpSource: Send + Sync {
     /// the requesting drain verifies by reading the target back.
     async fn catch_up_key_to(&self, key: &str, target: &NodeId);
 
-    /// Whether this node, as `group`'s holder under agreed sets, still has the
-    /// group's entries from the sets before to carry to the present one (ADR 0094
-    /// D4). While it has, the catch-up sweep asks for no re-commit of the group's
-    /// keys: the carry brings them, and a re-commit before it would read the sets
-    /// before as a takeover does, once per key. A source without a carry has none
+    /// Whether this node, as `group`'s holder under agreed sets, is about to carry
+    /// the group: it has the group's entries from the sets before to bring to the
+    /// present one, or its own copy to fill again, and its first carry at the
+    /// group's present lease version has not answered yet (ADR 0094 D4). While that
+    /// is so, the catch-up sweep asks for no re-commit of the group's keys: the
+    /// carry brings them, and a re-commit before it would read the sets before as a
+    /// takeover does, once per key. Once the carry has answered, a refusal too, the
+    /// sweep heals as it does without one. A source without a carry has none
     /// pending.
     fn carry_pending(&self, _group: GroupId) -> bool {
         false

@@ -26,11 +26,13 @@
 
 mod agreed;
 mod carry;
+mod carry_task;
 mod grant;
 mod takeover;
 #[cfg(test)]
 pub(crate) use carry::{carried_key, encode_carried};
 pub use carry::{read_carried, seals_for, Carried, Carry, CopyReport, Report};
+pub use carry_task::run_carry;
 pub use grant::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
 
 use crate::cluster_log::{
@@ -110,6 +112,15 @@ pub trait LeaseSource: Send + Sync {
     /// did not take the fence asks it, to say why. The default is a source that does
     /// not say.
     fn naming(&self, _group: GroupId) -> Option<crate::lease_raft::Naming> {
+        None
+    }
+
+    /// This node's hold of `group` under agreed sets, as the source has it now and
+    /// without waiting ([`LeaseMap::held`](crate::lease_raft::LeaseMap::held)): what
+    /// the task that carries this node's groups picks them by, and what tells the
+    /// catch-up sweep that a carry is pending. The default is a source that holds
+    /// nothing under agreed sets: nothing is carried over it, and nothing pends.
+    fn held(&self, _group: GroupId) -> Option<crate::lease_raft::Held> {
         None
     }
 }
@@ -277,6 +288,10 @@ impl LeaseSource for LocalLeaseSource {
 
     fn naming(&self, group: GroupId) -> Option<crate::lease_raft::Naming> {
         Some(self.store.naming(group, self.local))
+    }
+
+    fn held(&self, group: GroupId) -> Option<crate::lease_raft::Held> {
+        self.store.held(group, self.local)
     }
 }
 
@@ -489,7 +504,11 @@ pub struct GroupRoutedLog<S: LeaseSource, T: ReplicaTransport + Clone + 'static>
     refusals_warned: Mutex<HashMap<(GroupId, RecoveryRefusal), std::time::Instant>>,
     /// What the last carry asked for of each group did or found
     /// ([`carry_group`](Self::carry_group)).
-    carries: Mutex<BTreeMap<GroupId, Carry>>,
+    carries: Mutex<BTreeMap<GroupId, carry::Kept>>,
+    /// Whether the task that carries this store's groups runs
+    /// ([`run_carry`]). Without it no carry is pending, and the catch-up sweep heals
+    /// as it does without agreed sets.
+    carry_task: std::sync::atomic::AtomicBool,
     /// Per group, whose turn it is to carry it: one carry of a group at a time.
     carry_turns: Vec<tokio::sync::Mutex<()>>,
     /// Per group, whose turn it is with the group's [floor](floor_key): to raise it, or
@@ -651,6 +670,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             removals_not_sent_warned: Mutex::new(None),
             refusals_warned: Mutex::new(HashMap::new()),
             carries: Mutex::new(BTreeMap::new()),
+            carry_task: std::sync::atomic::AtomicBool::new(false),
             carry_turns: (0..NUM_GROUPS)
                 .map(|_| tokio::sync::Mutex::default())
                 .collect(),
@@ -1631,6 +1651,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> crate::durable_plane
         if floor > 0 {
             let _ = log.truncate(&key.to_string(), floor).await;
         }
+    }
+
+    fn carry_pending(&self, group: GroupId) -> bool {
+        GroupRoutedLog::carry_pending(self, group)
     }
 
     async fn catch_up_key_to(&self, key: &str, target: &NodeId) {

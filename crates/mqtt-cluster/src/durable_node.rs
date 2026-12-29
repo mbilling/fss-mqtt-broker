@@ -1317,6 +1317,7 @@ async fn run_driver(
     let mut sweep_schedule = SweepSchedule::default();
     // The pass for the copies this node's lease state no longer wants (ADR 0094 D4).
     let mut unwanted = UnwantedPass::default();
+    let mut index_check = IndexCheck::default();
     // Static-seed overrides already warned about, so the mismatch is loud once per
     // (node, label) rather than per tick (ADR 0016 T6 loudness rule).
     let mut warned_overrides: BTreeSet<(RaftNodeId, FailureDomain)> = BTreeSet::new();
@@ -1557,6 +1558,8 @@ async fn run_driver(
         unwanted
             .tick(armed, &change.admission, &catch_up.replicas)
             .await;
+        let guarded = change.admission.custody().is_some();
+        index_check.tick(guarded, &catch_up.replicas);
     }
 }
 
@@ -1963,6 +1966,47 @@ impl UnwantedPass {
         let copy = replicas.clone();
         self.running = Some(tokio::task::spawn_blocking(move || {
             crate::custody::sweep_unwanted(&copy, &*custody)
+        }));
+    }
+}
+
+/// How many driver ticks lie between two checks of the copy's key index.
+const INDEX_CHECK_EVERY: u32 = 60;
+
+/// The driver's check of the index a copy answers group listings from
+/// ([`ReplicaState::drop_group_index_if_unused`]): every [`INDEX_CHECK_EVERY`] ticks
+/// where the copies are guarded, on a blocking thread, one at a time. The index
+/// holds every key's text a second time and costs every write a lookup; a listing, a
+/// carry and a purge build it, and it goes when none of them used it between two
+/// checks.
+///
+/// Letting it go frees that text under the copy's lock, which is why it is not done
+/// on the driver's own thread.
+#[derive(Default)]
+struct IndexCheck {
+    /// The check under way.
+    running: Option<tokio::task::JoinHandle<bool>>,
+    ticks_to_check: u32,
+}
+
+impl IndexCheck {
+    fn tick(&mut self, guarded: bool, replicas: &Arc<Mutex<ReplicaState>>) {
+        let done = (self.running.as_ref()).is_some_and(tokio::task::JoinHandle::is_finished);
+        self.running.take_if(|_| done);
+        if self.running.is_some() || !guarded {
+            return;
+        }
+        if self.ticks_to_check > 0 {
+            self.ticks_to_check -= 1;
+            return;
+        }
+        self.ticks_to_check = INDEX_CHECK_EVERY - 1;
+        let copy = replicas.clone();
+        self.running = Some(tokio::task::spawn_blocking(move || {
+            let mut copy = copy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            copy.drop_group_index_if_unused()
         }));
     }
 }
@@ -4742,6 +4786,46 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert!(ended(pass), "the pass did not end");
+    }
+
+    /// The driver's check of the copy's key index: none where the copies are not
+    /// guarded; where they are, every sixty ticks, and the index goes at the second
+    /// check after its last use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_drivers_check_lets_an_unused_key_index_go() {
+        use super::{IndexCheck, Mutex, ReplicaState, INDEX_CHECK_EVERY};
+        let key = (0..100_000)
+            .map(|i| format!("q/k{i}"))
+            .find(|key| crate::placement::group_of_key(key) == 7)
+            .unwrap();
+        let mut copy = ReplicaState::new();
+        let wrote = crate::cluster_log::ReplOp::Append {
+            key: key.clone(),
+            offset: 1,
+            seq: 1,
+            record: b"m".to_vec(),
+        };
+        assert!(copy.apply(1, &wrote));
+        assert_eq!(copy.keys_of_group(7), [key]);
+        let copy = Arc::new(Mutex::new(copy));
+        let stands = || copy.lock().unwrap().has_group_index();
+        let mut check = IndexCheck::default();
+        // One round of ticks, and the check it began run to its end.
+        let round = async |check: &mut IndexCheck, guarded: bool| {
+            for _ in 0..INDEX_CHECK_EVERY {
+                check.tick(guarded, &copy);
+                if let Some(running) = check.running.take() {
+                    running.await.unwrap();
+                }
+            }
+        };
+        round(&mut check, false).await;
+        round(&mut check, false).await;
+        assert!(stands(), "the copies are not guarded: nothing checks");
+        round(&mut check, true).await;
+        assert!(stands(), "the first check clears the mark of the last use");
+        round(&mut check, true).await;
+        assert!(!stands(), "the second lets the index go");
     }
 
     /// The driver's pass for the copies this node's lease state no longer wants:

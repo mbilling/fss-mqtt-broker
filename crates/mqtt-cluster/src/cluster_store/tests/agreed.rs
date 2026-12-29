@@ -39,6 +39,10 @@ impl LeaseSource for StateLease {
     fn naming(&self, group: GroupId) -> Option<crate::lease_raft::Naming> {
         Some(self.state.lock().unwrap().naming(group, self.local))
     }
+
+    fn held(&self, group: GroupId) -> Option<crate::lease_raft::Held> {
+        self.state.lock().unwrap().held(group, self.local)
+    }
 }
 
 fn id(name: &str) -> u64 {
@@ -1696,6 +1700,233 @@ async fn no_more_than_16_keys_are_under_way() {
     rig.followers["f3"].hold.send(false).unwrap();
     assert_eq!(carry.await.unwrap(), Carry::Carried(epoch));
     assert_eq!(appended_to(&rig, "f3", &keys), 40);
+}
+
+/// The store says that its carry task runs, as the task itself does when it starts.
+fn task_runs(store: &GroupRoutedLog<StateLease, Arc<PeerReplicaTransport>>) {
+    store.carry_task.store(true, Ordering::SeqCst);
+}
+
+/// How many groups the task would pick now.
+fn picked(rig: &Rig, waits: &mut super::super::carry_task::Waits) -> usize {
+    let nothing_under_way = std::collections::BTreeSet::new();
+    let room = super::super::carry_task::GROUPS_AT_ONCE;
+    rig.log.picks(waits, &nothing_under_way, room).len()
+}
+
+/// Without its task a store says of no group that a carry is pending: the sweep
+/// then heals as it does without agreed sets, and nothing would ever end the wait.
+#[tokio::test(start_paused = true)]
+async fn without_its_task_no_carry_is_pending() {
+    let rig = Rig::armed();
+    rig.taken_from_f1();
+    assert!(!rig.log.carry_pending(rig.group));
+    task_runs(&rig.log);
+    assert!(rig.log.carry_pending(rig.group));
+    // And that is what the catch-up sweep is answered with.
+    let asked: &dyn crate::durable_plane::CatchUpSource = &rig.log;
+    assert!(asked.carry_pending(rig.group));
+}
+
+/// A carry is pending from the moment the group has work until a pass over it has
+/// ended; then the sweep goes on. A seal leaves a carried group with no work. A set
+/// change gives it work again, at a new version of its lease, and the next pass
+/// carries it there.
+#[tokio::test(start_paused = true)]
+async fn the_carry_is_pending_until_its_pass_has_ended() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    task_runs(&rig.log);
+    let mut waits = super::super::carry_task::Waits::default();
+    assert!(rig.log.carry_pending(rig.group));
+    let carried = rig.log.carry_pass(&mut waits).await;
+    assert_eq!(carried, [(rig.group, Carry::Carried(epoch))]);
+    assert!(!rig.log.carry_pending(rig.group));
+    assert!(
+        rig.log.carry_pass(&mut waits).await.is_empty(),
+        "done there"
+    );
+
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, epoch)],
+    });
+    assert!(
+        !rig.log.carry_pending(rig.group),
+        "sealed, and the copy vouches"
+    );
+    assert!(rig.log.carry_pass(&mut waits).await.is_empty());
+
+    let next = rig.place(&["owner", "f2"]);
+    assert!(rig.log.carry_pending(rig.group));
+    let carried = rig.log.carry_pass(&mut waits).await;
+    assert_eq!(carried, [(rig.group, Carry::Carried(next))]);
+    assert!(!rig.log.carry_pending(rig.group));
+}
+
+/// A copy that lost its store is work too, under a sealed chain: pending until the
+/// pass that fills it has ended, and not picked again after it, though the copy
+/// still does not vouch for the epoch it was filled at.
+#[tokio::test(start_paused = true)]
+async fn a_refill_is_pending_until_its_pass_has_ended() {
+    let rig = Rig::armed();
+    let epoch = rig.place(&["owner", "f1"]);
+    (rig.log.append(&rig.key, b"a".to_vec()).await).unwrap();
+    rig.lost("owner", epoch);
+    let back = rig.store(true);
+    task_runs(&back);
+    let mut waits = super::super::carry_task::Waits::default();
+    assert!(back.carry_pending(rig.group));
+    let filled = back.carry_pass(&mut waits).await;
+    assert_eq!(filled, [(rig.group, Carry::Refilled(epoch))]);
+    assert!(!back.carry_pending(rig.group));
+    assert!(back.carry_pass(&mut waits).await.is_empty(), "filled once");
+}
+
+/// A carry that was refused ends the pending as well: the sweep goes on as it does
+/// without a carry, and heals what it can key by key, while the task tries again.
+/// Held for good, it would hold the sweep for good. The group waits a second before
+/// its next try and twice as long each time after; a set change ends the wait, since
+/// it can have taken away what refused.
+#[tokio::test(start_paused = true)]
+async fn a_carry_that_waits_is_tried_again_after_one_second_then_two() {
+    let rig = Rig::armed();
+    rig.taken_from_f1();
+    task_runs(&rig.log);
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    let mut waits = super::super::carry_task::Waits::default();
+    let refused = |answers: Vec<(GroupId, Carry)>| {
+        matches!(
+            answers[..],
+            [(
+                _,
+                Carry::Waiting {
+                    why: "chain-unread",
+                    ..
+                }
+            )]
+        )
+    };
+    assert!(refused(rig.log.carry_pass(&mut waits).await));
+    assert!(!rig.log.carry_pending(rig.group), "the sweep goes on");
+
+    for wait in [1000, 2000, 4000] {
+        tokio::time::sleep(Duration::from_millis(wait - 100)).await;
+        assert_eq!(picked(&rig, &mut waits), 0, "before {wait} ms are over");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(picked(&rig, &mut waits), 1, "after {wait} ms");
+        assert!(refused(rig.log.carry_pass(&mut waits).await));
+    }
+    assert_eq!(picked(&rig, &mut waits), 0);
+    rig.place(&["owner", "f2"]);
+    assert_eq!(
+        picked(&rig, &mut waits),
+        1,
+        "a new version waits for nothing"
+    );
+}
+
+/// A place that founds a group leaves nothing to carry: no earlier set, and a copy
+/// that stands from before. The task does not pick it, nobody is asked, and a carry
+/// asked for by hand answers that there is nothing and leaves no record.
+#[tokio::test(start_paused = true)]
+async fn a_place_that_founds_a_group_has_nothing_to_carry() {
+    let rig = Rig::armed();
+    rig.place(&["owner", "f1"]);
+    task_runs(&rig.log);
+    let mut waits = super::super::carry_task::Waits::default();
+    assert!(!rig.log.carry_pending(rig.group));
+    assert!(rig.log.carry_pass(&mut waits).await.is_empty());
+    assert_eq!(rig.frames(), 0);
+    assert!(rig.log.carry_status().is_empty());
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Nothing);
+    assert_eq!(rig.records_on("owner"), Vec::<Option<Epoch>>::new());
+}
+
+/// A pass lets go of the answer of a group this node no longer holds: nobody asks
+/// for a carry of it again, and its last answer would stand for good.
+#[tokio::test(start_paused = true)]
+async fn a_pass_drops_the_answer_of_a_group_this_node_lost() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    task_runs(&rig.log);
+    let mut waits = super::super::carry_task::Waits::default();
+    let carried = rig.log.carry_pass(&mut waits).await;
+    assert_eq!(carried, [(rig.group, Carry::Carried(epoch))]);
+    rig.place(&["f1", "f2"]);
+    assert!(rig.log.carry_pass(&mut waits).await.is_empty());
+    assert!(rig.log.carry_status().is_empty());
+}
+
+/// A carry asked for by hand is remembered like the task's: the group is no longer
+/// pending, and the task does not carry it a second time.
+#[tokio::test(start_paused = true)]
+async fn a_carry_called_by_hand_is_remembered_like_the_tasks() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    task_runs(&rig.log);
+    assert!(rig.log.carry_pending(rig.group));
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
+    assert!(!rig.log.carry_pending(rig.group));
+    let mut waits = super::super::carry_task::Waits::default();
+    assert_eq!(picked(&rig, &mut waits), 0);
+}
+
+/// A store that has not got its fences from the lease state yet carries nothing: its
+/// copy can neither vouch nor take the fence. No carry is tried, so none is refused
+/// and none waits: filled, the store is carried by the very next pass.
+#[tokio::test(start_paused = true)]
+async fn an_unfilled_store_is_carried_once_it_is_filled() {
+    let rig = Rig::start(Setup {
+        stamped: false,
+        filled: false,
+        ..Setup::armed()
+    });
+    let epoch = rig.taken_from_f1();
+    task_runs(&rig.log);
+    let mut waits = super::super::carry_task::Waits::default();
+    assert!(rig.log.carry_pass(&mut waits).await.is_empty());
+    assert!(rig.log.carry_status().is_empty(), "a carry was tried");
+    assert!(rig.own.lock().unwrap().fill_fences(|_| 0));
+    let carried = rig.log.carry_pass(&mut waits).await;
+    assert_eq!(carried, [(rig.group, Carry::Carried(epoch))]);
+}
+
+/// No more groups are picked than there is room for: what is under way counts, and a
+/// group under way is not picked a second time.
+#[tokio::test(start_paused = true)]
+async fn a_pick_keeps_to_its_room_and_leaves_what_is_under_way() {
+    let rig = Rig::armed();
+    rig.taken_from_f1();
+    task_runs(&rig.log);
+    let mut waits = super::super::carry_task::Waits::default();
+    let none = std::collections::BTreeSet::new();
+    let under_way = std::collections::BTreeSet::from([rig.group]);
+    assert_eq!(rig.log.picks(&mut waits, &none, 0).len(), 0);
+    assert_eq!(rig.log.picks(&mut waits, &under_way, 4).len(), 0);
+    assert_eq!(rig.log.picks(&mut waits, &none, 4).len(), 1);
+}
+
+/// The task itself, run as the driver runs it: it says that it runs, carries the
+/// group within its first looks, and takes its word back when it is stopped.
+#[tokio::test(start_paused = true)]
+async fn the_task_carries_and_says_while_it_lives_that_it_runs() {
+    let rig = Arc::new(Rig::armed());
+    let epoch = rig.taken_from_f1();
+    let store = Arc::new(rig.store(true));
+    assert!(!store.carry_task_runs());
+    let task = tokio::spawn(crate::cluster_store::run_carry(store.clone()));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(store.carry_task_runs());
+    let status = store.carry_status();
+    assert_eq!(status, BTreeMap::from([(rig.group, Carry::Carried(epoch))]));
+    assert_eq!(rig.records_on("owner"), [Some(epoch)]);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(
+        !store.carry_task_runs(),
+        "a task that is gone leaves nothing pending"
+    );
 }
 
 /// What the copies say of the carry of the rig's group, read from this node as the

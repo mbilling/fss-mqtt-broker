@@ -14,7 +14,7 @@ use super::{floor_key, lock_or_recover, AgreedGrant, GroupEntry, GroupRoutedLog,
 use super::{NotServed, Refused};
 use crate::cluster_log::{CopyFacts, EpochEntry, ReplicaState, ReplicaTransport};
 use crate::lease::Epoch;
-use crate::lease_raft::{GroupId, LeaseMap};
+use crate::lease_raft::{GroupId, LeaseMap, LeaseVersion};
 use crate::placement::NUM_GROUPS;
 use crate::NodeId;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -89,9 +89,9 @@ pub struct Carried {
 
 /// Read the record of each of `groups`' carries from every copy the lease state
 /// names for the group: the members of its present set and of every set of its
-/// chain, all at once. This node's own copy is read directly, where `state` names
-/// `local`. A member is asked for the record with what its copy is; over a link that
-/// does not carry that, for the record alone. It is asked once: a member that gives
+/// chain, sixty-four at a time. This node's own copy is read directly, where `state`
+/// names `local`. A member is asked for the record with what its copy is; over a
+/// link that does not carry that, for the record alone. It is asked once: a member that gives
 /// no answer over a link that carries the facts is not asked again for less, so a
 /// copy reported without facts is one that did not answer or one that cannot say.
 ///
@@ -146,8 +146,14 @@ pub async fn read_carried<T: ReplicaTransport>(
         };
         (group, member, record.as_ref().and_then(named_by), facts)
     });
+    // Not all at once: asked of every group of a large state, that is a few thousand
+    // requests, each a frame on a link and a place in the link's table of answers
+    // awaited.
+    let answers = futures_util::stream::iter(reads).buffer_unordered(READS_AT_ONCE);
+    let mut answers: Vec<_> = answers.collect().await;
+    answers.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut carried = Carried::default();
-    for (group, from, epoch, facts) in futures_util::future::join_all(reads).await {
+    for (group, from, epoch, facts) in answers {
         if let Some(epoch) = epoch {
             let from = from.clone();
             carried.reports.push(Report { group, epoch, from });
@@ -156,6 +162,9 @@ pub async fn read_carried<T: ReplicaTransport>(
     }
     carried
 }
+
+/// How many copies [`read_carried`] asks at a time.
+const READS_AT_ONCE: usize = 64;
 
 /// The epoch a record names, where it was written at that epoch or a later one.
 fn named_by(record: &EpochEntry) -> Option<Epoch> {
@@ -215,6 +224,32 @@ pub enum Carry {
     Moved,
 }
 
+/// What the store keeps of a group's last carry.
+#[derive(Debug, Clone)]
+pub(super) struct Kept {
+    /// What it answered.
+    pub(super) answer: Carry,
+    /// The version of the group's lease as the source had it before the carry
+    /// began; `None` where the source could not say. The lease state only goes
+    /// forward, so the carry ran under this version or a later one: kept for the
+    /// earlier of the two, an answer can cost the group one more carry, which finds
+    /// its record and asks nobody, and can never stand for a version that was not
+    /// carried.
+    pub(super) version: Option<LeaseVersion>,
+}
+
+impl Kept {
+    /// Whether the group is done at `version`: its carry ended there, and not in a
+    /// refusal or a move.
+    pub(super) fn done_at(&self, version: &LeaseVersion) -> bool {
+        let ended = matches!(
+            self.answer,
+            Carry::Carried(_) | Carry::Refilled(_) | Carry::Nothing
+        );
+        ended && self.version.as_ref() == Some(version)
+    }
+}
+
 /// Why a carry stopped before its end.
 #[derive(Debug)]
 pub(super) enum Stopped {
@@ -255,12 +290,16 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         }
         let turn = &self.carry_turns[usize::try_from(group % NUM_GROUPS).unwrap_or(0)];
         let _turn = turn.lock().await;
+        // Read after the turn is taken and before the carry: an older call that ends
+        // late then never stands over a newer one's answer.
+        let version = self.leases.held(group).map(|held| held.version);
         let carry = self.carry_once(group).await;
         let mut carries = lock_or_recover(&self.carries);
         if carry == Carry::NotHolder {
             carries.remove(&group);
         } else {
-            carries.insert(group, carry.clone());
+            let answer = carry.clone();
+            carries.insert(group, Kept { answer, version });
         }
         carry
     }
@@ -271,7 +310,11 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     /// ([`keep_carry_status`](Self::keep_carry_status)).
     #[must_use]
     pub fn carry_status(&self) -> BTreeMap<GroupId, Carry> {
-        lock_or_recover(&self.carries).clone()
+        let carries = lock_or_recover(&self.carries);
+        let answers = carries
+            .iter()
+            .map(|(group, kept)| (*group, kept.answer.clone()));
+        answers.collect()
     }
 
     /// Forget the answer for every group `held` does not name. Whoever calls
