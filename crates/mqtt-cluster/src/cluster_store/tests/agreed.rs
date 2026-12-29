@@ -34,6 +34,10 @@ impl LeaseSource for StateLease {
     fn armed(&self) -> bool {
         self.state.lock().unwrap().is_armed()
     }
+
+    fn naming(&self, group: GroupId) -> Option<crate::lease_raft::Naming> {
+        Some(self.state.lock().unwrap().naming(group, self.local))
+    }
 }
 
 fn id(name: &str) -> u64 {
@@ -1292,6 +1296,12 @@ async fn a_holder_whose_copy_took_a_later_epoch_is_refused() {
         refusals(&rig.log),
         vec![(rig.group, RecoveryRefusal::OwnCopyRefused)]
     );
+    // The custody rules give no reason for it: the words are the ones from before.
+    let (_, said) = rig.log.own_copy_refusal(rig.group, epoch);
+    assert_eq!(
+        said,
+        "this node's own copy did not take the fence at the group's epoch"
+    );
     for follower in FOLLOWERS {
         assert_eq!(
             rig.sent(follower),
@@ -1807,6 +1817,59 @@ fn armed_at_one(holder: &str, set: &[&str], own_stamped: bool) -> Rig {
         rig.lost(follower, 0);
     }
     rig
+}
+
+/// A node that is named holder before the group's first seal, outside the set from
+/// before the arming, with rows on its own copy: the copy can be neither written, for
+/// what it holds is not what the group holds, nor emptied, for until the seal it may
+/// be the only copy of what an earlier holder acknowledged. Its writer refuses the
+/// fence, and the takeover says why: the group is refused whole, and what ends that is
+/// the seal of an earlier holder's record, or another holder. Once that entry is
+/// sealed the copy is one to empty, and the reason says so.
+#[tokio::test(start_paused = true)]
+async fn a_newcomer_with_rows_named_holder_before_the_first_seal_holds_the_group_and_says_why() {
+    let rig = armed_at_one("f1", &["f1", "f2"], false);
+    rig.holds("owner", 1, &["from before"]);
+    let epoch = rig.place(&["owner", "f1"]);
+    // The copy's writer refuses the fence, as the gate does for such a copy.
+    rig.own_refuses.store(true, Ordering::SeqCst);
+
+    assert!(matches!(rig.records().await, Err(ReplError::NoQuorum)));
+    assert_eq!(
+        refusals(&rig.log),
+        vec![(rig.group, RecoveryRefusal::OwnCopyHeld)]
+    );
+    let (why, said) = rig.log.own_copy_refusal(rig.group, epoch);
+    assert_eq!(why, RecoveryRefusal::OwnCopyHeld);
+    assert!(
+        said.contains("no seal yet") && said.contains("another holder"),
+        "{said}"
+    );
+    for follower in FOLLOWERS {
+        assert_eq!(rig.sent(follower), Vec::<String>::new(), "{follower}");
+    }
+
+    // The entry from before the arming is sealed: the copy is to be emptied.
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, epoch)],
+    });
+    let (why, said) = rig.log.own_copy_refusal(rig.group, epoch);
+    assert_eq!(why, RecoveryRefusal::OwnCopyRefused);
+    assert!(said.contains("emptied first"), "{said}");
+
+    // Emptied, the same question has no reason of its own left: whatever refuses
+    // the fence then is said in the words from before.
+    let naming = |group| rig.state.lock().unwrap().naming(group, id("owner"));
+    assert_eq!(
+        crate::custody::purge(&rig.own, &naming, rig.group, &|| true),
+        1
+    );
+    let (why, said) = rig.log.own_copy_refusal(rig.group, epoch);
+    assert_eq!(why, RecoveryRefusal::OwnCopyRefused);
+    assert!(
+        !said.contains("emptied") && !said.contains("seal"),
+        "{said}"
+    );
 }
 
 /// At factor 2 a follower that was hollow at the arming does not hold the group for

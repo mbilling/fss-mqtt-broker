@@ -477,15 +477,52 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         };
         if !begun.own_fenced {
             if !entry.log.fence_own_copy(floor_key(group)).await {
-                return Err(self.refuse(
-                    key,
-                    RecoveryRefusal::OwnCopyRefused,
-                    "this node's own copy did not take the fence at the group's epoch",
-                ));
+                let (why, detail) = self.own_copy_refusal(group, entry.log.epoch());
+                return Err(self.refuse(key, why, detail));
             }
             begun.own_fenced = true;
         }
         Ok(own_before)
+    }
+
+    /// Why this node's own copy did not take the fence at `epoch`, for the refusal
+    /// and its text. The copy's writer put the fence to the custody rules, and its
+    /// verdict is the one that counted; it reaches the takeover as a bare no. So the
+    /// same question is put again here, for the words only: to the lease state this
+    /// store reads, and to the copy as it stands now, which can have moved since.
+    /// Where the rules give no reason of their own, the text is the one from before.
+    pub(super) fn own_copy_refusal(
+        &self,
+        group: GroupId,
+        epoch: Epoch,
+    ) -> (RecoveryRefusal, &'static str) {
+        use custody::{Verdict, Why};
+        let as_built = (
+            RecoveryRefusal::OwnCopyRefused,
+            "this node's own copy did not take the fence at the group's epoch",
+        );
+        // The lease state first and the copy after, neither lock inside the other.
+        let Some(naming) = self.leases.naming(group) else {
+            return as_built;
+        };
+        let copy = lock_or_recover(&self.local_replicas);
+        let rows = || copy.rows_held(group);
+        match custody::judge(&naming, epoch, false, copy.group_fence(group), rows, false) {
+            Verdict::Refuse(Why::HeldUntilSeal) => (
+                RecoveryRefusal::OwnCopyHeld,
+                "this node's own copy holds rows from before the node was named for the \
+                 group, and the group has no seal yet: the copy can be neither emptied nor \
+                 written. The group needs the seal of an earlier holder's record, or \
+                 another holder",
+            ),
+            Verdict::Empty => (
+                RecoveryRefusal::OwnCopyRefused,
+                "this node's own copy did not take the fence at the group's epoch: it \
+                 holds rows from before the node was named for the group, and is being \
+                 emptied first",
+            ),
+            _ => as_built,
+        }
     }
 
     /// Steps 4 and 5: fence the members of the entries, read each after its answer,

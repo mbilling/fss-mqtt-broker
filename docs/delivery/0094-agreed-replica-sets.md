@@ -273,3 +273,9 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   one batch among them. Still to write, from the step's list: the tests that count how
   often the copy is asked for its rows, the one of a node that is behind at a
   disarming, and the ones over a real two-node lease group.
+- **2026-12-29** — T8, what the holder says when its own copy is held: the lease
+  source says what the state names this node, and a takeover whose own copy did not
+  take the fence asks the custody rules why, for the words. A newcomer holder with
+  rows before the first seal is refused with `own-copy-held`; a copy that is being
+  emptied first says so. The seeded five-node harness still applies its followers'
+  writes without the gate; that goes with the second seeded world.

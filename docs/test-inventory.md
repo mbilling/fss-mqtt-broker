@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 798 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 800 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -508,6 +508,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_member_whose_link_came_back_without_the_facts_is_not_fenced_again`
 - `cluster_store::tests::agreed::a_member_whose_start_lies_between_two_entries_counts_for_the_later_one`
 - `cluster_store::tests::agreed::a_member_with_no_link_is_asked_again_at_once`
+- `cluster_store::tests::agreed::a_newcomer_with_rows_named_holder_before_the_first_seal_holds_the_group_and_says_why`
 - `cluster_store::tests::agreed::a_read_from_a_member_that_is_no_longer_fenced_does_not_count`
 - `cluster_store::tests::agreed::a_read_that_is_not_needed_is_not_waited_for`
 - `cluster_store::tests::agreed::a_recommit_that_stopped_half_way_still_merges_whole`
@@ -606,6 +607,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::takeover_recovers_a_keys_log_from_the_shared_replica_state`
 - `cluster_store::tests::the_lease_source_keeps_a_grant_until_the_lease_state_moves`
 - `cluster_store::tests::the_lease_source_refuses_an_armed_lease_it_holds`
+- `cluster_store::tests::the_lease_source_says_what_its_state_names_this_node`
 - `cluster_store::tests::the_lease_source_says_whether_its_state_is_armed`
 - `cluster_store::tests::the_ownership_gate_follows_the_committed_lease_in_both_directions`
 - `custody::tests::a_copy_a_chain_names_at_its_fence_keeps_its_rows`

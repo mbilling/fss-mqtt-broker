@@ -98,6 +98,15 @@ pub trait LeaseSource: Send + Sync {
     fn armed(&self) -> bool {
         false
     }
+
+    /// What the lease state this source reads says of this node in `group`
+    /// ([`LeaseMap::naming`](crate::lease_raft::LeaseMap::naming)): what the custody
+    /// rules judge the node's own copy by (ADR 0094 D4). A takeover whose own copy
+    /// did not take the fence asks it, to say why. The default is a source that does
+    /// not say.
+    fn naming(&self, _group: GroupId) -> Option<crate::lease_raft::Naming> {
+        None
+    }
 }
 
 /// The production [`LeaseSource`]: reads the group's lease epoch from this node's
@@ -259,6 +268,10 @@ impl LeaseSource for LocalLeaseSource {
 
     fn armed(&self) -> bool {
         self.store.is_armed()
+    }
+
+    fn naming(&self, group: GroupId) -> Option<crate::lease_raft::Naming> {
+        Some(self.store.naming(group, self.local))
     }
 }
 
@@ -429,8 +442,15 @@ enum RecoveryRefusal {
     /// The agreed set the lease grants is not one this node can lead a log over.
     SetUnusable,
     /// This node's own copy did not take the fence at the group's epoch (ADR 0094 D4):
-    /// it has taken a later one, or it could not store it.
+    /// it has taken a later one, it could not store it, or it holds rows from before
+    /// the node was named and is being emptied first.
     OwnCopyRefused,
+    /// This node's own copy holds rows from before the node was named for the group,
+    /// and the group's entry from before the arming is not sealed: the copy can be
+    /// neither emptied nor written (ADR 0094 D4, choice 12). The group is refused
+    /// whole until an earlier holder's record is sealed, or the lease goes to
+    /// another holder.
+    OwnCopyHeld,
     /// This node's own copy has not been given its fences from the lease state yet
     /// (ADR 0094 D5), and so cannot say what an earlier life of the node took.
     OwnCopyUnfilled,
@@ -456,6 +476,7 @@ impl RecoveryRefusal {
             Self::AgreedSetsOff => "agreed-sets-off",
             Self::SetUnusable => "agreed-set-unusable",
             Self::OwnCopyRefused => "own-copy-refused-fence",
+            Self::OwnCopyHeld => "own-copy-held",
             Self::OwnCopyUnfilled => "own-copy-not-filled",
             Self::OwnEpochUnread => "own-epoch-unread",
             Self::ChainUnread => "chain-unread",
@@ -2453,6 +2474,36 @@ mod tests {
             sets: Vec::new(),
         });
         assert!(source.armed());
+    }
+
+    /// The production source says what its lease state names this node for a group,
+    /// which is what the custody rules judge the node's own copy by: read from the
+    /// state as it stands, for this node and no other.
+    #[test]
+    fn the_lease_source_says_what_its_state_names_this_node() {
+        use crate::cluster_store::LocalLeaseSource;
+        use crate::lease_raft::{LeaseMap, LeaseRequest};
+        use crate::lease_store::LeaseStore;
+        let store = LeaseStore::holding(LeaseMap::new());
+        let (ours, theirs) = (
+            LocalLeaseSource::new(store.clone(), 1),
+            LocalLeaseSource::new(store.clone(), 2),
+        );
+        let naming = ours.naming(7).expect("the production source says");
+        assert!(!naming.armed && naming.named_at.is_empty());
+        store.apply(&LeaseRequest::Assign { group: 7, node: 1 });
+        store.apply(&LeaseRequest::Arm {
+            at: 1,
+            names: vec![(1, "one".into()), (2, "two".into())],
+            sets: vec![(7, vec![1])],
+        });
+        let naming = ours.naming(7).unwrap();
+        assert!(naming.armed && naming.leased);
+        assert_eq!(naming.named_at.last(), Some(&naming.present));
+        assert!(
+            theirs.naming(7).unwrap().named_at.is_empty(),
+            "another node"
+        );
     }
 
     /// A lease source that grants every group to this node at epoch 2, over an agreed

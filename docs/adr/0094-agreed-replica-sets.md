@@ -456,6 +456,17 @@ The gate sits in the writer, so it covers what goes through the writer: every wr
 of a broker node, its own copy's included. A store built without a writer applies
 its own copy's writes directly and is not gated; no broker node is built so.
 
+The holder's own copy passes the same gate, and a refusal reaches the takeover as a
+bare no. So the takeover puts the question again for the words: to the lease state it
+reads, and to the copy as it stands then. A node named holder before the group's first
+seal, outside the set from before the arming, with rows on its copy, is refused with
+`own-copy-held`: the copy can be neither emptied nor written, the group is refused
+whole at any factor, and what ends it is the seal of an earlier holder's record or
+another holder. A copy that is being emptied first is refused with the fence's code
+and says so. Anything else is said in the words from before. The verdict that counts
+is the writer's; the words are read after it and can differ where the copy or the
+lease state has moved in between.
+
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
 - A replica's fence for a group only rises. Today one path assigns it and can put an
