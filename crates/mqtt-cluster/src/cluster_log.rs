@@ -2107,6 +2107,14 @@ impl ReplicaState {
         self.truncated.get(key).copied().unwrap_or(0)
     }
 
+    /// The highest offset this copy holds anything of `key` at: its last entry or its
+    /// truncation mark, whichever is higher. `0` for a key it holds nothing of.
+    #[must_use]
+    pub fn top(&self, key: &str) -> Offset {
+        let last = self.logs.get(key).and_then(|log| log.keys().next_back());
+        last.copied().unwrap_or(0).max(self.watermark(key))
+    }
+
     /// Whether this replica's copy of `key` is **complete**: its stored offsets
     /// run contiguously from just above its truncation low-water to its highest
     /// entry, with no gap ([ADR 0043](../../../docs/adr/0043-elastic-cluster-resize.md) P1).
@@ -2366,6 +2374,15 @@ impl KeyState {
     /// taken back, and it counts as resolved. The watermark does not move; the retries
     /// reuse these offsets at a higher seq (ADR 0042 T7), superseding any replica that
     /// stored a failed attempt.
+    /// A write quorum holds this key's truncation up to `mark`. A mark a removal left
+    /// ([`ClusterLog::let_go`]) is counted by it when it is not above: a later removal
+    /// can have left a higher one while this count was under way.
+    fn counted_to(&mut self, mark: Offset) {
+        if self.truncated <= mark {
+            self.uncounted = false;
+        }
+    }
+
     fn fail_from(&mut self, offset: Offset) {
         self.abort_floor = Some(self.abort_floor.map_or(offset, |f| f.min(offset)));
         let doomed: Vec<Offset> = self
@@ -2572,6 +2589,28 @@ struct KeyState {
     /// created again by the next one; the wait of the first then finds this state under
     /// its key's name, and must leave it alone.
     incarnation: u64,
+    /// The highest offset handed out by this state, which nothing takes back; what the
+    /// key was seeded with is in `committed`. A failed append gives its offset up for
+    /// the next try
+    /// ([`resolved`](Self::resolved)), and its attempt can still be on this node's own
+    /// copy, or queued for it. A removal that keeps a mark puts the mark at or above
+    /// it ([`ClusterLog::let_go`]).
+    reached: Offset,
+    /// The key was removed under a chain that is not sealed
+    /// ([`ClusterLog::let_go`]), and the mark that removal left, `truncated`, is not
+    /// known to be held by a write quorum: no offset is handed out until one holds it
+    /// ([`ClusterLog::count_start`]).
+    uncounted: bool,
+}
+
+/// Why [`ClusterLog::submit_open`] took nothing. The record comes back.
+#[derive(Debug)]
+pub enum Refused {
+    /// The log is [closed](ClusterLog::close): the group has a newer one.
+    Closed(Vec<u8>),
+    /// The key was removed under a chain that is not sealed, and the mark that removal
+    /// left is not held by a write quorum yet ([`ClusterLog::count_start`]).
+    StartNotCounted(Vec<u8>),
 }
 
 /// The source of [`KeyState::incarnation`].
@@ -3411,6 +3450,8 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         sends.detach_all(); // the rest still get theirs
         let mut state = self.state.lock().await;
         let ks = state.entry(key.to_string()).or_default();
+        // A removal's mark at or below this floor was counted with it (`let_go`).
+        ks.counted_to(floor);
         ks.committed = ks.committed.max(floor);
         ks.truncated = ks.truncated.max(floor);
         ks.assigned = ks.assigned.max(floor);
@@ -3579,6 +3620,103 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             }
         }
         counted(&self.quorum, self.write_rule, local, acks)
+    }
+
+    /// Remove `key` and keep a mark where it ended: the removal of a group whose
+    /// chain is not sealed (ADR 0094, task T8, choice 7). A plain removal leaves
+    /// nothing, and the key's next life starts at offset 1; a member of an earlier set
+    /// that missed the removal still holds the old life's mark, and the takeover that
+    /// reads it drops every offset of the new life at or below that mark.
+    ///
+    /// The mark is put at the highest offset the key ever reached on this log or on
+    /// this node's own copy, a failed attempt's included: the copy holds no entry
+    /// above it afterwards, and the next life is numbered above it. It goes to this
+    /// node's own copy through the writer, behind every write the writer has queued
+    /// for the key, and then to every follower, all awaited. When the write rule
+    /// counts it the key may live again at once. When not, the key is given no offset
+    /// until [`count_start`](Self::count_start) has put the mark on a write quorum:
+    /// a follower that missed the mark and took the next life's appends would hold
+    /// the old life, a gap and the new life, and as the next holder serve the old.
+    ///
+    /// What was under way for the key belongs to the life that ended, and is refused.
+    /// A key that never reached an offset has nothing to keep a mark at, and is
+    /// removed as [`remove`](ReplicatedLog::remove) removes it.
+    ///
+    /// # Errors
+    /// None of its own: the removal answers as `remove` does, counted or not.
+    pub async fn let_go(&self, key: &str) -> Result<(), ReplError> {
+        let up = {
+            let mut state = self.state.lock().await;
+            let known = state.get(key).map_or(0, |ks| {
+                (ks.assigned.max(ks.committed)).max(ks.truncated.max(ks.reached))
+            });
+            // Read under the state lock: no append of this log is handed to the
+            // writer between this and the new state. What the writer has queued and
+            // not applied yet is in `reached`.
+            let up = known.max(self.own_top(key));
+            if up > 0 {
+                let left = KeyState {
+                    committed: up,
+                    truncated: up,
+                    assigned: up,
+                    reached: up,
+                    seq: state.get(key).map_or(0, |ks| ks.seq),
+                    uncounted: true,
+                    ..KeyState::default()
+                };
+                state.insert(key.to_owned(), left);
+            }
+            up
+        };
+        if up == 0 {
+            return ReplicatedLog::remove(self, &key.to_owned()).await;
+        }
+        // A wait parked behind an earlier offset of the old life looks again, and
+        // finds that its key is not the one it was staged in.
+        self.commit_notify.notify_waiters();
+        if self.truncate_counted(key, up).await {
+            self.start_counted(key, up).await;
+        }
+        Ok(())
+    }
+
+    /// Put the mark a removal left for `key` ([`let_go`](Self::let_go)) on a write
+    /// quorum, at this log's epoch, so that the key may be given offsets again. A key
+    /// whose mark is counted, or that holds none, needs nothing.
+    ///
+    /// # Errors
+    /// [`ReplError::NoQuorum`]: no write quorum holds the mark, and the key stays
+    /// without offsets, as an append without a quorum is refused.
+    pub async fn count_start(&self, key: &str) -> Result<(), ReplError> {
+        let mark = match self.state.lock().await.get(key) {
+            Some(ks) if ks.uncounted => ks.truncated,
+            // Counted by another caller, or removed for good since.
+            _ => return Ok(()),
+        };
+        if !self.truncate_counted(key, mark).await {
+            return Err(ReplError::NoQuorum);
+        }
+        self.start_counted(key, mark).await;
+        Ok(())
+    }
+
+    /// A write quorum holds `key`'s mark up to `mark`: the key may live again,
+    /// unless a later removal has left a higher mark meanwhile.
+    async fn start_counted(&self, key: &str, mark: Offset) {
+        if let Some(ks) = self.state.lock().await.get_mut(key) {
+            ks.counted_to(mark);
+        }
+    }
+
+    /// The highest offset this node's own copy holds anything of `key` at
+    /// ([`ReplicaState::top`]); `0` for a log without a copy.
+    fn own_top(&self, key: &str) -> Offset {
+        self.local_store.as_ref().map_or(0, |store| {
+            let copy = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            copy.top(key)
+        })
     }
 
     /// Put `key`'s truncation mark, `floor`, on a write quorum of this log's set, at
@@ -3955,22 +4093,23 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
     // splitting it would scatter the ordering invariants it exists to keep
     // adjacent (ADR 0075).
     //
-    /// [`ReplicatedLog::submit_tiered`], unless this log was [closed](Self::close):
-    /// then nothing is staged or sent, and the record comes back for the group's
-    /// newer log.
+    /// [`ReplicatedLog::submit_tiered`], unless this log was [closed](Self::close) or
+    /// the key was [let go](Self::let_go) and its mark is not counted: then nothing is
+    /// staged or sent, and the record comes back, for the group's newer log or for
+    /// another try once the mark is counted.
     ///
     /// Whoever holds the pending has to drive it: the group's newer log waits for it
     /// before it reads the key ([`settle`](Self::settle)).
     ///
     /// # Errors
-    /// The record, when the log is closed.
+    /// [`Refused`], with the record.
     #[allow(clippy::too_many_lines)]
     pub async fn submit_open(
         &self,
         key: &str,
         record: Vec<u8>,
         tier: DurabilityTier,
-    ) -> Result<PendingAppend, Vec<u8>> {
+    ) -> Result<PendingAppend, Refused> {
         // ADR 0072: `Local` returns once the owner's OWN durable copy has the
         // op (required acks = 1, and the local ack only counts when durable —
         // ADR 0042 T8 — so this is single-copy durability, not zero-copy);
@@ -3992,8 +4131,12 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             // high-water after this has it, and one that came before is seen here.
             let seq = ks.seq.max(self.seq_base) + 1;
             self.note_seq(seq);
+            // A closed log first: its mark is not this log's to count any more.
             if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(record);
+                return Err(Refused::Closed(record));
+            }
+            if ks.uncounted {
+                return Err(Refused::StartNotCounted(record));
             }
             if ks.incarnation == 0 {
                 ks.incarnation =
@@ -4005,6 +4148,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             }
             let offset = ks.assigned + 1;
             ks.assigned = offset;
+            ks.reached = ks.reached.max(offset);
             ks.pending += 1;
             ks.entries.insert(offset, record.clone());
             // Every attempt gets a fresh seq (ADR 0042 T7) — a retry that
@@ -4222,14 +4366,21 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
     async fn submit_tiered(
         &self,
         key: &String,
-        record: Vec<u8>,
+        mut record: Vec<u8>,
         tier: DurabilityTier,
     ) -> PendingAppend {
-        match self.submit_open(key, record, tier).await {
-            Ok(pending) => pending,
-            // The group has a newer log. Whoever routes by group asks for it and
-            // submits there; a caller that holds this one is refused.
-            Err(_) => PendingAppend::ready(Err(ReplError::NoQuorum)),
+        loop {
+            match self.submit_open(key, record, tier).await {
+                Ok(pending) => return pending,
+                // The key was let go: its mark is counted first, and without a
+                // quorum for it the append is refused as one without a quorum is.
+                Err(Refused::StartNotCounted(back)) if self.count_start(key).await.is_ok() => {
+                    record = back;
+                }
+                // Or the group has a newer log. Whoever routes by group asks for it
+                // and submits there; a caller that holds this one is refused.
+                Err(_) => return PendingAppend::ready(Err(ReplError::NoQuorum)),
+            }
         }
     }
 
@@ -7909,8 +8060,8 @@ mod tests {
     /// The two lives of a key, all under way at once: an append, the key's removal,
     /// and the next append, which creates the key again at the same offset. Every
     /// delivery waits for `open`.
-    struct TwoLives {
-        log: Arc<ClusterLog<Held>>,
+    struct TwoLives<T: ReplicaTransport = Held> {
+        log: Arc<ClusterLog<T>>,
         key: String,
         old: tokio::task::JoinHandle<Result<Offset, ReplError>>,
         removal: tokio::task::JoinHandle<Result<(), ReplError>>,
@@ -8007,6 +8158,396 @@ mod tests {
             1
         );
         lives.removal.await.unwrap().unwrap();
+    }
+
+    /// A transport whose appends wait until the test opens it. Everything else, a
+    /// removal's mark among it, goes straight through.
+    #[derive(Clone)]
+    struct HeldAppends(Held);
+
+    #[async_trait]
+    impl ReplicaTransport for HeldAppends {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            if matches!(op, ReplOp::Append { .. }) {
+                return self.0.deliver(replica, epoch, op).await;
+            }
+            self.0.to.deliver(replica, epoch, op).await
+        }
+    }
+
+    /// The two lives of a key around a removal that keeps a mark: an append under way,
+    /// the removal, which has returned, and the next append, numbered above the mark.
+    /// The appends' deliveries wait for `open`; the mark's do not.
+    async fn two_lives_around_a_mark() -> TwoLives<HeldAppends> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b, c];
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let transport = HeldAppends(Held {
+            to: SimCluster::new(&[n("b"), n("c")]),
+            open: opened,
+            waiting: waiting.clone(),
+        });
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let key = "q/x".to_string();
+        let held = |deliveries: usize| {
+            let waiting = waiting.clone();
+            async move {
+                for _ in 0..1000 {
+                    if waiting.load(Ordering::SeqCst) >= deliveries {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(waiting.load(Ordering::SeqCst) >= deliveries);
+            }
+        };
+        let append = |record: &'static [u8]| {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, record.to_vec()).await })
+        };
+        let old = append(b"old");
+        held(2).await;
+        let removal = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.let_go(&key).await })
+        };
+        for _ in 0..1000 {
+            if removal.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(removal.is_finished(), "the mark waited for an append");
+        let new = append(b"new");
+        held(4).await;
+        TwoLives {
+            log,
+            key,
+            old,
+            removal,
+            new,
+            open,
+        }
+    }
+
+    /// An append under way at a removal that keeps a mark belongs to the life that
+    /// ended. Its wait, dropped, leaves the next life alone: the append staged there is
+    /// not its own.
+    #[tokio::test]
+    async fn a_dropped_wait_leaves_the_life_after_a_removals_mark_alone() {
+        let lives = two_lives_around_a_mark().await;
+        lives.old.abort();
+        assert!(lives.old.await.is_err_and(|e| e.is_cancelled()));
+        assert!(
+            lives.log.busy(),
+            "the old wait's guard took the new append back"
+        );
+        lives.open.send(true).unwrap();
+        assert_eq!(lives.new.await.unwrap().unwrap(), 2, "above the mark");
+        lives.removal.await.unwrap().unwrap();
+        let read = lives.log.read(&lives.key, 0, 10).await.unwrap();
+        let records: Vec<_> = (read.iter())
+            .map(|e| (e.offset, e.record.as_slice()))
+            .collect();
+        assert_eq!(records, [(2, b"new".as_slice())]);
+    }
+
+    /// The same when the old wait runs to its end: it is refused, for its key is not
+    /// the one it was staged in, and it commits nothing into the next life.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_under_way_at_a_removal_belongs_to_the_life_that_ended() {
+        let lives = two_lives_around_a_mark().await;
+        lives.open.send(true).unwrap();
+        assert!(lives.old.await.unwrap().is_err(), "it has no key any more");
+        let new = tokio::time::timeout(std::time::Duration::from_secs(5), lives.new).await;
+        assert_eq!(
+            new.expect("the new append never resolved")
+                .unwrap()
+                .unwrap(),
+            2
+        );
+        lives.removal.await.unwrap().unwrap();
+        let range = lives.log.live_range(&lives.key).await.unwrap();
+        assert_eq!(range, Some((2, 2)));
+    }
+
+    /// A transport that holds the append at one offset until the test opens it.
+    #[derive(Clone)]
+    struct HeldAt {
+        to: Arc<SimCluster>,
+        offset: Offset,
+        open: tokio::sync::watch::Receiver<bool>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for HeldAt {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            if matches!(op, ReplOp::Append { offset, .. } if *offset == self.offset) {
+                let mut open = self.open.clone();
+                if open.wait_for(|open| *open).await.is_err() {
+                    return false;
+                }
+            }
+            self.to.deliver(replica, epoch, op).await
+        }
+    }
+
+    /// An append whose own deliveries are in, and which waits behind an earlier offset
+    /// that is still under way, is woken by the removal and refused then: not when
+    /// some other append of the log happens to resolve.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_behind_an_earlier_offset_is_woken_by_the_removal() {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b, c];
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let transport = HeldAt {
+            to: SimCluster::new(&[n("b"), n("c")]),
+            offset: 1,
+            open: opened,
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let key = "q/x".to_string();
+        let append = |record: &'static [u8]| {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, record.to_vec()).await })
+        };
+        let first = append(b"one");
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let second = append(b"two");
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!second.is_finished(), "it waits behind the first");
+        log.let_go(&key).await.unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(1), second).await;
+        assert!(second.expect("nothing woke it").unwrap().is_err());
+        open.send(true).unwrap();
+        assert!(first.await.unwrap().is_err());
+    }
+
+    /// A removal's mark covers an attempt that is still queued for this node's own
+    /// copy. The attempt's offset was taken back when its wait was dropped, and the
+    /// copy does not show it yet; a mark at the committed top would leave it above the
+    /// mark, for the next first touch to read back.
+    #[tokio::test]
+    async fn a_pending_dropped_while_its_own_write_is_queued_leaves_nothing_above_the_removals_mark(
+    ) {
+        let copy = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let (writer, mut queued) = tokio::sync::mpsc::unbounded_channel::<super::DurableWrite>();
+        let (park, mut parked) = tokio::sync::watch::channel(false);
+        let store = copy.clone();
+        tokio::spawn(async move {
+            while let Some((epoch, op, reply)) = queued.recv().await {
+                let _ = parked.wait_for(|parked| !*parked).await;
+                reply.send(store.lock().unwrap().apply(epoch, &op));
+            }
+        });
+        let set = vec![n("a"), n("b"), n("c")];
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let followers = SimCluster::new(&[n("b"), n("c")]);
+        let log = ClusterLog::new(n("a"), lease, &set, followers)
+            .with_local_store(copy.clone())
+            .with_owner_writer(writer);
+        let log = Arc::new(log);
+        let key = "q/x".to_string();
+        for _ in 0..5 {
+            log.append(&key, b"r".to_vec()).await.unwrap();
+        }
+        // A sixth is handed to the writer, which is held back, and given up.
+        park.send(true).unwrap();
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        drop(log.submit_tiered(&key, b"six".to_vec(), tier).await);
+        let removal = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.let_go(&key).await })
+        };
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(copy.lock().unwrap().top(&key), 5, "not on the copy yet");
+        park.send(false).unwrap();
+        removal.await.unwrap().unwrap();
+        let copy = copy.lock().unwrap();
+        assert_eq!(copy.watermark(&key), 6, "the mark is at the attempt");
+        assert!(copy.entries(&key).is_empty(), "an entry above the mark");
+    }
+
+    /// A key let go while no write quorum takes the mark is removed all the same, and
+    /// is given no offset until a write quorum holds the mark. The follower that
+    /// missed it holds it before it holds the first record of the key's next life.
+    #[tokio::test]
+    async fn a_key_let_go_without_a_quorum_gets_no_offset_before_its_mark_is_counted() {
+        let (log, sim, followers) = group(1);
+        let key = "q/x".to_string();
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        log.let_go(&key).await.unwrap();
+        assert_eq!(log.live_range(&key).await.unwrap(), None, "removed");
+        // No offset: the record comes back, and an append is refused as one without
+        // a quorum is.
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        match log.submit_open(&key, b"new".to_vec(), tier).await {
+            Err(super::Refused::StartNotCounted(record)) => assert_eq!(record, b"new"),
+            other => panic!("not refused for its start: {:?}", other.map(|_| ())),
+        }
+        assert!(matches!(
+            log.count_start(&key).await,
+            Err(ReplError::NoQuorum)
+        ));
+        let refused = log.append(&key, b"new".to_vec()).await;
+        assert!(matches!(refused, Err(ReplError::NoQuorum)));
+        // One follower back makes a write quorum with this node.
+        sim.up(&followers[0]);
+        assert_eq!(log.append(&key, b"new".to_vec()).await.unwrap(), 4);
+        let read = sim.read(&followers[0], &key);
+        let held: Vec<Offset> = read.entries.iter().map(|e| e.offset).collect();
+        assert_eq!((read.watermark, held), (3, vec![4]));
+    }
+
+    /// A key let go while a write quorum takes the mark may live again at once: the
+    /// removal's own count is the count, and nothing is asked a second time. And a log
+    /// that was closed hands a record back for the group's newer log whatever its key's
+    /// mark: that mark is not this log's to count any more.
+    #[tokio::test]
+    async fn a_key_let_go_with_a_quorum_may_live_again_at_once() {
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        let (log, sim, followers) = group(1);
+        let (counted, short) = ("q/counted".to_string(), "q/short".to_string());
+        for key in [&counted, &short] {
+            log.append(key, b"old".to_vec()).await.unwrap();
+        }
+        log.let_go(&counted).await.unwrap();
+        // Nothing reaches the followers from here on: an offset now needs no count.
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        assert!(log
+            .submit_open(&counted, b"new".to_vec(), tier)
+            .await
+            .is_ok());
+
+        log.let_go(&short).await.unwrap();
+        log.close();
+        let refused = log.submit_open(&short, b"new".to_vec(), tier).await;
+        assert!(matches!(refused, Err(super::Refused::Closed(_))));
+    }
+
+    /// A count frees the key only when it reached the mark: a later removal can have
+    /// left a higher one while the count was under way.
+    #[tokio::test]
+    async fn a_count_below_the_mark_does_not_free_the_key() {
+        let (log, sim, followers) = group(1);
+        let key = "q/x".to_string();
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        log.let_go(&key).await.unwrap();
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        log.start_counted(&key, 2).await;
+        let refused = log.submit_open(&key, b"new".to_vec(), tier).await;
+        assert!(matches!(refused, Err(super::Refused::StartNotCounted(_))));
+        log.start_counted(&key, 3).await;
+        assert!(log.submit_open(&key, b"new".to_vec(), tier).await.is_ok());
+    }
+
+    /// A key that starts above a floor has its removal's mark counted with the floor:
+    /// the truncation the floor is put with reaches the mark.
+    #[tokio::test]
+    async fn starting_above_a_floor_counts_a_removals_mark_with_it() {
+        let (log, sim, followers) = group(1);
+        let key = "r/x".to_string();
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        log.let_go(&key).await.unwrap();
+        sim.up(&followers[0]);
+        sim.up(&followers[1]);
+        log.start_above(&key, 0).await.unwrap();
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        let pending = log.submit_open(&key, b"new".to_vec(), tier).await;
+        let pending = pending.expect("the floor's count was the mark's");
+        assert_eq!(pending.await.unwrap(), 4);
+        assert_eq!(sim.read(&followers[1], &key).watermark, 3);
+    }
+
+    /// A key that never reached an offset has nothing to keep a mark at. It is removed
+    /// as before, from the followers too: one of them can hold what this log never
+    /// read.
+    #[tokio::test]
+    async fn a_key_that_never_reached_an_offset_is_removed_as_before() {
+        let (log, sim, followers) = group(1);
+        let key = "q/x".to_string();
+        let stray = ReplOp::Append {
+            key: key.clone(),
+            offset: 5,
+            seq: 1,
+            record: b"stray".to_vec(),
+        };
+        assert!(sim.plant(&followers[0], 1, &stray));
+        log.let_go(&key).await.unwrap();
+        assert_eq!(sim.entries(&followers[0], &key), Vec::<u64>::new());
+        assert_eq!(log.append(&key, b"new".to_vec()).await.unwrap(), 1);
+    }
+
+    /// The mark is at or above everything this node's own copy holds of the key, what
+    /// this log never handed out included: an entry, or a mark alone.
+    #[tokio::test]
+    async fn a_removals_mark_is_above_what_this_nodes_own_copy_holds() {
+        let copy = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let (entry, marked) = ("q/entry".to_string(), "q/marked".to_string());
+        {
+            let mut copy = copy.lock().unwrap();
+            let stray = ReplOp::Append {
+                key: entry.clone(),
+                offset: 7,
+                seq: 1,
+                record: b"stray".to_vec(),
+            };
+            let mark = ReplOp::Truncate {
+                key: marked.clone(),
+                up_to: 9,
+            };
+            assert!(copy.apply(1, &stray) && copy.apply(1, &mark));
+            assert_eq!((copy.top(&entry), copy.top(&marked)), (7, 9));
+            assert_eq!(copy.top("q/neither"), 0);
+        }
+        let set = vec![n("a"), n("b"), n("c")];
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let followers = SimCluster::new(&[n("b"), n("c")]);
+        let log = ClusterLog::new(n("a"), lease, &set, followers).with_local_store(copy.clone());
+        for (key, next) in [(&entry, 8), (&marked, 10)] {
+            log.let_go(key).await.unwrap();
+            {
+                let copy = copy.lock().unwrap();
+                assert_eq!(copy.watermark(key), next - 1, "{key}");
+                assert!(copy.entries(key).is_empty(), "{key}");
+            }
+            assert_eq!(log.append(key, b"new".to_vec()).await.unwrap(), next);
+        }
     }
 
     /// A transport that refuses the first delivery to `refuser`, without passing it on,

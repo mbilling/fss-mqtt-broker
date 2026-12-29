@@ -258,10 +258,10 @@ Before a holder at epoch `e` serves anything in a group:
 
    A truncation mark carries no epoch and is taken from a witness whenever it is from.
    A mark from an earlier time the node was named can so stand above a key that was
-   removed and begun again meanwhile, and hide its entries. That is not closed yet. It
-   is closed by a copy that is named again after a gap taking no write before it is
-   emptied, and by a removal under an unsealed chain leaving a mark the key's next
-   life starts above (task T8, both among its open choices).
+   removed and begun again meanwhile, and hide its entries. Two things close that
+   (task T8, both built): a copy that is named again after a gap takes no write before
+   it is emptied, and a removal under a chain that is not sealed leaves a mark the
+   key's next life starts above.
 
    When there is nothing to read (the group's first lease, or a sealed chain), the key
    goes on above the truncation mark the holder's own copy holds for it, and takes no
@@ -466,6 +466,33 @@ another holder. A copy that is being emptied first is refused with the fence's c
 and says so. Anything else is said in the words from before. The verdict that counts
 is the writer's; the words are read after it and can differ where the copy or the
 lease state has moved in between.
+
+**A removal under a chain that is not sealed. As built, 2026-12-29.** While a
+group's chain holds an earlier set, the removal of a key keeps a mark where the key
+ended (choice 7). A plain removal leaves nothing, and the key's next life begins at
+offset 1; a member of an earlier set that missed the removal still holds the old
+life's mark, and the takeover that reads it drops every offset of the new life at or
+below that mark and serves the removed life. So the holder truncates the key up to
+the highest offset it ever reached, on its log or on its own copy, an attempt that
+failed included, keeps that as the key's start, and sends the same truncation to its
+followers. Its own copy has the mark first, behind every write still queued for the
+key, and holds no entry above it. The key's next life is numbered above the mark.
+The members of earlier sets are sent the removal as before, from tasks of their own;
+whether it arrives no longer decides what a new life keeps.
+
+The mark is counted like a write. When a write quorum holds it the key may live
+again at once. When not, the removal answers as before, and the key is given no
+offset until a write quorum holds the mark: the first append that comes puts the mark
+out again, and is refused like an append without a quorum while that falls short. At
+factor 2 the follower so holds the mark before it holds a record of the next life. A
+holder that restarts needs no memory of this: its copy holds the mark, and its first
+touch re-commits it counted.
+
+An append that was under way at the removal belongs to the life that ended and is
+refused. A key that never reached an offset has nothing to keep a mark at, and is
+removed as before. With a sealed chain, and on a cluster that is not armed, a removal
+is the removal from before. The mark stays after the seal: the key is a mark from
+then on, as a queue that was read to its end is.
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
@@ -729,6 +756,12 @@ window closes with the group's first seal.
   members of the group's earlier sets, also one that is dead: the record stays, as a
   cleared topic's record, and is let go after the seal. A removal is sent to them
   without waiting.
+- A key removed while its group's chain is not sealed stays on every copy of the set
+  as a mark, a few dozen bytes, until the key is removed again under a sealed chain.
+  The holder keeps its start in memory until the group's log is replaced.
+- When the mark of such a removal reached no write quorum, the first append to the key
+  afterwards sends the mark again and waits for every follower's answer, a silent
+  one's for its link's timeout.
 - Every set change needs a lease leader. A replica's death at factor 2 pauses its groups
   until the leader has committed a new set.
 - With D2 rule 3, a slow or failing disk on a holder stalls its groups at factor 3.
@@ -776,7 +809,11 @@ window closes with the group's first seal.
 - A holder that has not learned it lost its lease still serves reads of keys it had
   recovered, and a client can be attached on both sides of a cut.
 - A key that is removed and created again: a removal is best effort and a truncation
-  mark carries no epoch.
+  mark carries no epoch. Under a sealed chain, and unarmed, that is as it was. Under
+  a chain that is not sealed, nothing of the new life is lost; but a removal whose
+  mark reached no write quorum, with the holder lost before the key's next life,
+  leaves a follower that missed the mark with the removed life, and the next holder
+  serves it.
 - A data directory restored from an old backup.
 - A store that lost its fences and has heard only a lease leader that has lost its
   quorum, by the time it has applied that leader's commit. That leader goes on reporting

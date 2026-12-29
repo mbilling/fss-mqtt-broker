@@ -279,3 +279,15 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   rows before the first seal is refused with `own-copy-held`; a copy that is being
   emptied first says so. The seeded five-node harness still applies its followers'
   writes without the gate; that goes with the second seeded world.
+- **2026-12-29** — T8, a removal under a chain that is not sealed keeps a mark
+  (choice 7): the holder truncates the key up to the highest offset it ever reached,
+  keeps that as the key's start, and gives the key no offset before a write quorum
+  holds the mark. Where the design's text and the code differed, the code was
+  followed and the difference is named here. A key that never reached an offset is
+  removed as before, where the design sent nothing: a follower can hold what the
+  log never read. Whether the chain is sealed is read from the lease the log was
+  found under, not from the list of earlier members, which is empty also when every
+  earlier member is in the present set. The removal wakes the waits of the life that
+  ended. Two existing tests were re-cut: a member of the present set is sent the
+  mark, not the removal. Not built from the design's list: the reader other than the
+  holder in the factor 2 test, which asserts on the follower's copy instead.

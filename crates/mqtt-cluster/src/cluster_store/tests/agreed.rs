@@ -3408,17 +3408,31 @@ async fn a_removal_reaches_the_members_of_earlier_sets() {
     // The earlier member is sent it from a task of its own.
     rig.until(|| rig.removals("f1") == 1 && rig.held("f1").is_empty())
         .await;
-    let removal = ReplOp::Remove {
+    // The member of the earlier set alone is sent the removal. The member of the
+    // present set, which is in the earlier one too, is sent the mark the removal
+    // keeps while the chain is not sealed, and no removal, which would take the mark
+    // away again.
+    let frame = |op: ReplOp| format!("{epoch} {op:?}");
+    let removal = frame(ReplOp::Remove {
         key: rig.key.clone(),
+    });
+    let mark = frame(ReplOp::Truncate {
+        key: rig.key.clone(),
+        up_to: 2,
+    });
+    let sent = |member: &str, frame: &String| {
+        let all = rig.sent(member);
+        all.iter().filter(|f| *f == frame).count()
     };
-    let removal = format!("{epoch} {removal:?}");
+    assert_eq!((sent("f1", &removal), sent("f1", &mark)), (1, 0));
+    assert_eq!((sent("f2", &removal), sent("f2", &mark)), (0, 1));
     for member in ["f1", "f2"] {
-        let sent = rig.sent(member).iter().filter(|f| **f == removal).count();
-        assert_eq!(sent, 1, "{member} was sent the removal {sent} times");
         assert_eq!(rig.held(member), [], "{member} still holds the key");
     }
-    // After a seal no earlier set is left, and nobody outside the set is sent it.
-    rig.log.append(&rig.key, b"c".to_vec()).await.unwrap();
+    assert_eq!(rig.copy_of("f2").lock().unwrap().watermark(&rig.key), 2);
+    // After a seal no earlier set is left: nobody outside the set is sent the
+    // removal, and it is the removal from before, which keeps no mark.
+    assert_eq!(rig.log.append(&rig.key, b"c".to_vec()).await.unwrap(), 3);
     rig.apply(&LeaseRequest::Seal {
         seals: vec![(rig.group, epoch)],
     });
@@ -3426,12 +3440,138 @@ async fn a_removal_reaches_the_members_of_earlier_sets() {
     rig.log.remove(&rig.key).await.unwrap();
     // The member of the present set has it when the removal returns; a task for the
     // earlier one, had there been one, has had its turns by then too.
-    rig.until(|| rig.removals("f2") == 2).await;
+    rig.until(|| rig.removals("f2") == 1).await;
+    assert_eq!(rig.removals("f2"), 1);
+    assert_eq!(rig.copy_of("f2").lock().unwrap().watermark(&rig.key), 0);
     // More turns than a task needs: a removal to the earlier member would have gone.
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }
     assert_eq!(rig.sent("f1").len(), before);
+}
+
+/// What `node`'s copy holds of the rig's key: its mark, and its entries by offset.
+fn mark_and_records(rig: &Rig, node: &str) -> (u64, Vec<(u64, String)>) {
+    let mark = rig.copy_of(node).lock().unwrap().watermark(&rig.key);
+    let held = rig.held(node);
+    (
+        mark,
+        held.into_iter()
+            .map(|(at, _, record)| (at, record))
+            .collect(),
+    )
+}
+
+/// A key removed and created again before the seal keeps what its next life
+/// acknowledges. The key was a queue drained up to 9, and a member of the earlier set
+/// misses the removal: it keeps the old life, its mark included. A next life that
+/// began at 1 again lay below that mark, and the takeover that read the member dropped
+/// it and served the removed life. The removal keeps a mark where the key ended, and
+/// the next life is numbered above it.
+#[tokio::test(start_paused = true)]
+async fn a_key_removed_and_created_again_before_the_seal_keeps_what_it_then_acknowledges() {
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    for member in ["f1", "f2"] {
+        rig.mark(member, 1, 9);
+        rig.puts(member, 1, &[(10, "a"), (11, "b")]);
+    }
+    rig.place(&["owner", "f3"]);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    rig.set_silent("f1", true);
+    rig.log.remove(&rig.key).await.unwrap();
+    rig.until(|| rig.removals("f2") == 1).await;
+    assert_eq!(rig.removals("f2"), 1, "the earlier member that answers");
+    // The key's next life, acknowledged by this node and f3.
+    let c = rig.log.append(&rig.key, b"c".to_vec()).await.unwrap();
+    let d = rig.log.append(&rig.key, b"d".to_vec()).await.unwrap();
+    assert_eq!((c, d), (12, 13), "above everything the key reached");
+    rig.set_silent("f1", false);
+    // The next takeover reads the earlier set again, f1 with its mark among it.
+    rig.place(&["owner", "f2"]);
+    assert_eq!(rig.records().await.unwrap(), ["c", "d"]);
+}
+
+/// At factor 2 the follower holds the removal's mark before the key's next life is
+/// acknowledged. It missed the removal; had the next life been given offsets all the
+/// same, it would hold the old life with the new one written over its start, and as
+/// the next holder serve that. So the key is given no offset while the mark is on
+/// this node alone, and the first append that finds the follower puts the mark there
+/// first.
+#[tokio::test(start_paused = true)]
+async fn a_follower_that_missed_the_removals_mark_holds_it_before_the_next_life_is_acknowledged() {
+    let rig = Rig::armed();
+    rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    rig.set_silent("f3", true);
+    rig.log.remove(&rig.key).await.unwrap();
+    assert_eq!(rig.records().await.unwrap(), Vec::<String>::new());
+    let refused = rig.log.append(&rig.key, b"c".to_vec()).await;
+    assert!(matches!(refused, Err(ReplError::NoQuorum)));
+    assert_eq!(mark_and_records(&rig, "owner"), (2, vec![]), "no offset");
+    assert_eq!(mark_and_records(&rig, "f3").0, 0, "it missed the mark");
+
+    rig.set_silent("f3", false);
+    assert_eq!(rig.log.append(&rig.key, b"c".to_vec()).await.unwrap(), 3);
+    for node in ["owner", "f3"] {
+        let held = mark_and_records(&rig, node);
+        assert_eq!(held, (2, vec![(3, "c".to_owned())]), "{node}");
+    }
+}
+
+/// The mark is above an attempt that failed and is on the holder's copy: a mark at
+/// the committed top would leave the attempt above it, and the next first touch would
+/// read it back as the key's.
+#[tokio::test(start_paused = true)]
+async fn a_removals_mark_is_above_a_failed_attempt_on_the_holders_copy() {
+    let rig = Rig::armed();
+    rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    rig.set_silent("f3", true);
+    let failed = rig.log.append(&rig.key, b"x".to_vec()).await;
+    assert!(matches!(failed, Err(ReplError::NoQuorum)));
+    assert_eq!(rig.held("owner").len(), 3, "the attempt is on the copy");
+    rig.set_silent("f3", false);
+    rig.log.remove(&rig.key).await.unwrap();
+    assert_eq!(rig.log.append(&rig.key, b"c".to_vec()).await.unwrap(), 4);
+    for node in ["owner", "f3"] {
+        let held = mark_and_records(&rig, node);
+        assert_eq!(held, (3, vec![(4, "c".to_owned())]), "{node}");
+    }
+    assert_eq!(rig.records().await.unwrap(), ["c"]);
+}
+
+/// A holder that restarts with a mark it had not counted counts it at its first
+/// touch: its own copy holds the mark, and the takeover re-commits it to a write
+/// quorum before the key is given an offset. The process needs no memory of the
+/// removal.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_holder_counts_the_mark_at_its_first_touch() {
+    let rig = Rig::armed();
+    rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    rig.set_silent("f3", true);
+    rig.log.remove(&rig.key).await.unwrap();
+    rig.set_silent("f3", false);
+    assert_eq!(mark_and_records(&rig, "f3").0, 0, "it missed the mark");
+
+    let restarted = rig.store(true);
+    let c = restarted.append(&rig.key, b"c".to_vec()).await.unwrap();
+    assert_eq!(c, 3);
+    let held = mark_and_records(&rig, "f3");
+    assert_eq!(held, (2, vec![(3, "c".to_owned())]));
+}
+
+/// The epoch a position is stored with never falls: a retained write's token and an
+/// export's take the lease's epoch, and a change of the holder's own set raises it.
+#[tokio::test(start_paused = true)]
+async fn a_token_taken_after_a_set_change_under_one_holder_is_above_one_taken_before() {
+    let rig = Rig::armed();
+    rig.place(&["owner", "f1"]);
+    let before = rig.log.epoch_for(&rig.key).await.unwrap();
+    rig.place(&["owner", "f2"]);
+    let after = rig.log.epoch_for(&rig.key).await.unwrap();
+    assert!(after > before, "{after} after {before}");
 }
 
 /// A removal does not wait for a member of an earlier set that does not answer: it is

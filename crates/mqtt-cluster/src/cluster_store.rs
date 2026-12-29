@@ -30,7 +30,8 @@ mod takeover;
 pub use grant::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
 
 use crate::cluster_log::{
-    merge_replica_logs_tagged, ClusterLog, EpochEntry, Quorum, ReplicaState, ReplicaTransport,
+    merge_replica_logs_tagged, ClusterLog, EpochEntry, Quorum, Refused, ReplicaState,
+    ReplicaTransport,
 };
 use crate::lease::{Epoch, OwnershipLease};
 use crate::lease_raft::{GroupId, RaftNodeId, ReplicationRecord};
@@ -272,6 +273,24 @@ impl LeaseSource for LocalLeaseSource {
 
     fn naming(&self, group: GroupId) -> Option<crate::lease_raft::Naming> {
         Some(self.store.naming(group, self.local))
+    }
+}
+
+/// What becomes of a record a log did not take. A log that was closed hands it back for
+/// the group's present log. One whose key was removed under a chain that is not sealed
+/// first puts the mark that removal left on a write quorum
+/// ([`ClusterLog::count_start`]), and the record is handed in again.
+///
+/// # Errors
+/// [`ReplError::NoQuorum`]: the mark could not be counted, and the key gets no offset.
+async fn taken_back<T: ReplicaTransport + Clone + 'static>(
+    log: &ClusterLog<T>,
+    key: &str,
+    refused: Refused,
+) -> Result<Vec<u8>, ReplError> {
+    match refused {
+        Refused::Closed(record) => Ok(record),
+        Refused::StartNotCounted(record) => log.count_start(key).await.map(|()| record),
     }
 }
 
@@ -627,7 +646,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             }
             match log.submit_open(key, record, tier).await {
                 Ok(pending) => return Ok(pending),
-                Err(back) => record = back,
+                Err(refused) => record = taken_back(&log, key, refused).await?,
             }
         }
         let group = group_of_key(key);
@@ -642,7 +661,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // The offset is given out when this returns; only the wait is left.
             match log.submit_open(key, record, tier).await {
                 Ok(pending) => return Ok(pending),
-                Err(back) => record = back,
+                Err(refused) => record = taken_back(&log, key, refused).await?,
             }
         }
     }
@@ -874,6 +893,17 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         key: &str,
         gate_write_floor: bool,
     ) -> Result<Arc<ClusterLog<T>>, ReplError> {
+        let found = self.log_and_grant(key, gate_write_floor).await;
+        found.map(|(log, _)| log)
+    }
+
+    /// [`log_for_key`](Self::log_for_key), with the lease the log was found under:
+    /// for a caller that goes by the group's chain.
+    async fn log_and_grant(
+        &self,
+        key: &str,
+        gate_write_floor: bool,
+    ) -> Result<(Arc<ClusterLog<T>>, LeaseGrant), ReplError> {
         // Keys carry a 2-byte kind prefix (`q/`/`m/`/`r/`) ahead of the placement key.
         let group = group_of_key(key);
         let (entry, grant, replica_set) = self.entry_of(key, group, gate_write_floor).await?;
@@ -900,14 +930,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                 .contains(key)
         };
         if recovered(&entry) {
-            return Ok(entry.log.clone());
+            return Ok((entry.log.clone(), grant));
         }
         let _turn = RecoveryTurn::take(&self.recovering, key).await;
         if !recovered(&entry) {
             self.recover_into(key, group, &entry, &grant, &replica_set)
                 .await?;
         }
-        Ok(entry.log.clone())
+        Ok((entry.log.clone(), grant))
     }
 
     /// Recover `key` into `entry`'s log, under the key's recovery turn: settle what the
@@ -1645,8 +1675,19 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
         // removal is made again on the group's present log, whatever the replaced one
         // answered; it can be made twice.
         loop {
-            let log = self.log_for_key(key, false).await?;
-            let removed = log.remove(key).await;
+            let (log, grant) = self.log_and_grant(key, false).await?;
+            // Under a chain that is not sealed the removal keeps a mark where the key
+            // ended, and the key's next life is numbered above it (ADR 0094, task T8,
+            // choice 7): a member of an earlier set that misses the removal below
+            // keeps the old life's mark, and would hide a life that began at 1 again.
+            // The chain is the one of the lease this log was found under. Sealed
+            // since, the key is left a mark it did not need.
+            let chain = grant.agreed.as_deref().map(|agreed| &agreed.chain);
+            let removed = if chain.is_some_and(|chain| !chain.is_empty()) {
+                log.let_go(key).await
+            } else {
+                log.remove(key).await
+            };
             // The members of the group's earlier sets hold the key too, until the
             // group is carried and sealed, and a later takeover reads them (ADR 0094
             // D4). Their answers are not judged, as a follower's are not.
