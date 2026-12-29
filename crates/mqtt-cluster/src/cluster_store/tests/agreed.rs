@@ -70,6 +70,8 @@ struct Ways {
     silent: AtomicBool,
     /// It takes its writes and does not answer them.
     mute: AtomicBool,
+    /// It answers everything but a group listing.
+    no_listing: AtomicBool,
 }
 
 /// An owner and three followers that gossip shows alive, over a lease state the test
@@ -177,6 +179,7 @@ async fn follow(
                 format!("read {key}")
             }
             PeerMessage::ReplicaReadVouched { key, .. } => facts_read(key),
+            PeerMessage::ReplicaGroupKeys { group, .. } => format!("list {group}"),
             _ => "other".to_owned(),
         };
         frames.lock().unwrap().push(line);
@@ -227,6 +230,19 @@ async fn follow(
                 let mut page = vouched_page(&copy.lock().unwrap(), &key, after);
                 page.filled &= !ways.hollow.load(Ordering::SeqCst);
                 transport.complete_read_vouched(req_id, page);
+            }
+            PeerMessage::ReplicaGroupKeys {
+                req_id,
+                group,
+                after,
+                max_bytes,
+            } if !ways.no_listing.load(Ordering::SeqCst) => {
+                let mut page = {
+                    let mut copy = copy.lock().unwrap();
+                    listing_page(&mut copy, group, &after, max_bytes)
+                };
+                page.filled &= !ways.hollow.load(Ordering::SeqCst);
+                transport.complete_group_keys(req_id, page);
             }
             _ => {}
         }
@@ -436,10 +452,15 @@ impl Rig {
     /// The copy of `node` holds `records` of the rig's key at the offsets given, as
     /// `epoch` wrote them.
     fn puts(&self, node: &str, epoch: Epoch, records: &[(u64, &str)]) {
+        self.puts_key(node, epoch, &self.key, records);
+    }
+
+    /// The same of `key`, another key of the rig's group.
+    fn puts_key(&self, node: &str, epoch: Epoch, key: &str, records: &[(u64, &str)]) {
         let mut copy = self.copy_of(node).lock().unwrap();
         for (offset, record) in records {
             let op = ReplOp::Append {
-                key: self.key.clone(),
+                key: key.to_owned(),
                 offset: *offset,
                 seq: *offset,
                 record: record.as_bytes().to_vec(),
@@ -450,8 +471,13 @@ impl Rig {
 
     /// The copy of `node` has let go of the rig's key up to `up_to`, at `epoch`.
     fn mark(&self, node: &str, epoch: Epoch, up_to: u64) {
+        self.mark_key(node, epoch, &self.key, up_to);
+    }
+
+    /// The same of `key`, another key of the rig's group.
+    fn mark_key(&self, node: &str, epoch: Epoch, key: &str, up_to: u64) {
         let op = ReplOp::Truncate {
-            key: self.key.clone(),
+            key: key.to_owned(),
             up_to,
         };
         assert!(self.copy_of(node).lock().unwrap().apply(epoch, &op));
@@ -506,6 +532,27 @@ impl Rig {
     fn set_hollow(&self, follower: &str) {
         let ways = &self.followers[follower].ways;
         ways.hollow.store(true, Ordering::SeqCst);
+    }
+
+    /// `follower` answers its fence and its reads, and no group listing.
+    fn set_no_listing(&self, follower: &str, none: bool) {
+        let ways = &self.followers[follower].ways;
+        ways.no_listing.store(none, Ordering::SeqCst);
+    }
+
+    /// How many pages of a group listing `follower` was asked for.
+    fn listings(&self, follower: &str) -> usize {
+        let sent = self.sent(follower);
+        sent.iter()
+            .filter(|frame| frame.starts_with("list "))
+            .count()
+    }
+
+    /// `count` further keys of the rig's group.
+    fn keys(&self, count: usize) -> Vec<String> {
+        let candidates = (0..1_000_000).map(|i| format!("q/more-{i}"));
+        let ours = candidates.filter(|key| super::super::group_of_key(key) == self.group);
+        ours.take(count).collect()
     }
 
     /// The link to `follower` is gone: a frame for it is refused at once.
@@ -587,6 +634,33 @@ impl Rig {
         self.holds("f2", 1, &["a", "b"]);
         self.place(&["owner", "f3"])
     }
+}
+
+/// The rig's followers answer a group listing as a node does: in pages, every key
+/// with an entry or a mark, with what the copy is. One told not to list answers its
+/// other frames and no listing, and the listing is none.
+#[tokio::test(start_paused = true)]
+async fn the_rigs_followers_list_a_group_in_pages_with_their_facts() {
+    let rig = Rig::armed();
+    let mut keys = rig.keys(3);
+    for (key, record) in keys.iter().zip(["a", "b", "c"]) {
+        rig.puts_key("f1", 1, key, &[(1, record)]);
+    }
+    // One of them is a mark alone.
+    rig.mark_key("f1", 1, &keys[1], 1);
+    keys.sort();
+    let facts = rig.copy_of("f1").lock().unwrap().facts(rig.group);
+    // A page walks one key.
+    rig.transport.set_listing_page_bytes(1);
+    let listing = rig.transport.list_group(&nid("f1"), rig.group).await;
+    let listing = listing.expect("a listing");
+    assert_eq!((listing.keys, listing.facts), (keys, facts));
+    assert_eq!(rig.listings("f1"), 3, "a page for each key");
+
+    rig.set_no_listing("f1", true);
+    let none = rig.transport.list_group(&nid("f1"), rig.group).await;
+    assert!(none.is_none(), "{none:?}");
+    assert_eq!(rig.listings("f1"), 4, "it was asked");
 }
 
 /// A group's log is built over the set the lease state names for the epoch, and not
@@ -3828,6 +3902,14 @@ impl ReplicaTransport for PanicsFor {
         key: &str,
     ) -> Option<crate::cluster_log::VouchedRead> {
         self.links.read_vouched(replica, key).await
+    }
+
+    async fn list_group(
+        &self,
+        replica: &NodeId,
+        group: GroupId,
+    ) -> Option<crate::cluster_log::GroupListing> {
+        self.links.list_group(replica, group).await
     }
 
     fn linked(&self, replica: &NodeId) -> bool {

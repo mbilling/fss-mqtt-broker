@@ -1912,6 +1912,17 @@ mod tests {
                         let page = vouched_page(&state.lock().unwrap(), &key, after);
                         transport.complete_read_vouched(req_id, page);
                     }
+                    // A page of a group's keys, with what the copy is.
+                    PeerMessage::ReplicaGroupKeys {
+                        req_id,
+                        group,
+                        after,
+                        max_bytes,
+                    } => {
+                        let mut copy = state.lock().unwrap();
+                        let page = listing_page(&mut copy, group, &after, max_bytes);
+                        transport.complete_group_keys(req_id, page);
+                    }
                     _ => {}
                 }
             }
@@ -1937,6 +1948,27 @@ mod tests {
                 })
                 .collect(),
             more: false,
+            filled: facts.filled,
+            start: facts.start,
+            stamp: facts.stamp.into_iter().map(|node| node.0).collect(),
+        }
+    }
+
+    /// What a node answers a group listing with (`DurablePlane::handle`): the page
+    /// after `after` within `max_bytes` of key text, and what the copy is, both under
+    /// the caller's one lock of the copy.
+    fn listing_page(
+        state: &mut ReplicaState,
+        group: GroupId,
+        after: &str,
+        max_bytes: u32,
+    ) -> crate::repl_net::ListingPage {
+        let budget = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        let page = state.group_keys_page(group, after, budget);
+        let facts = state.facts(group);
+        crate::repl_net::ListingPage {
+            keys: page.keys,
+            next: page.next,
             filled: facts.filled,
             start: facts.start,
             stamp: facts.stamp.into_iter().map(|node| node.0).collect(),

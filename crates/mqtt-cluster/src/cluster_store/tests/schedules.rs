@@ -398,6 +398,16 @@ async fn carry(
                 let page = vouched_page(&to.lock().unwrap(), &key, after);
                 from.complete_read_vouched(req_id, page);
             }
+            PeerMessage::ReplicaGroupKeys {
+                req_id,
+                group,
+                after,
+                max_bytes,
+            } => {
+                let mut copy = to.lock().unwrap();
+                let page = listing_page(&mut copy, group, &after, max_bytes);
+                from.complete_group_keys(req_id, page);
+            }
             _ => {}
         }
     }
