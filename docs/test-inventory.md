@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 919 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 920 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -642,6 +642,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::the_own_copy_is_fenced_before_any_member_is_asked`
 - `cluster_store::tests::agreed::the_own_fence_as_first_found_is_kept_for_the_logs_life`
 - `cluster_store::tests::agreed::the_record_is_read_from_every_copy_and_allows_its_seal`
+- `cluster_store::tests::agreed::the_record_names_the_epoch_of_the_log_that_wrote_it`
 - `cluster_store::tests::agreed::the_rigs_followers_list_a_group_in_pages_with_their_facts`
 - `cluster_store::tests::agreed::the_same_with_the_holder_hollow_honours_its_own_lazy_mark`
 - `cluster_store::tests::agreed::the_task_carries_and_says_while_it_lives_that_it_runs`

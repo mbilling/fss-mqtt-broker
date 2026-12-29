@@ -1565,6 +1565,37 @@ async fn a_record_is_not_written_to_a_closed_log() {
     assert_eq!(rig.records_on("owner"), Vec::<Option<Epoch>>::new());
 }
 
+/// The record names the epoch of the log that writes it, and not the epoch the lease
+/// state has by then. A group whose set changes under its holder between the carry
+/// and the record is not carried at the new epoch: its keys are not on that set yet.
+/// A record of the old log that named the new epoch would be no report at first, its
+/// tag lying below what it names. It would become the seal of an epoch nobody
+/// carried at as soon as a later holder had taken the record's key over.
+#[tokio::test(start_paused = true)]
+async fn the_record_names_the_epoch_of_the_log_that_wrote_it() {
+    let rig = Rig::armed();
+    let first = rig.taken_from_f1();
+    let record_key = super::super::carry::carried_key(rig.group);
+    // The record's key is taken over under the first epoch, as a carry does first.
+    assert!(rig
+        .log
+        .read(&record_key.to_owned(), 0, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let (entry, _, _) = rig.log.entry_of(record_key, rig.group, true).await.unwrap();
+    // The set changes under the same holder: the lease state is at the next epoch,
+    // and the store has not asked it since.
+    let second = rig.place(&["owner", "f2"]);
+    assert!(second > first && !entry.log.is_closed());
+    let written = rig.log.write_record(rig.group, &entry, 0).await;
+    assert!(
+        matches!(written, Ok(Carry::Carried(epoch)) if epoch == first),
+        "{written:?}"
+    );
+    assert_eq!(rig.records_on("owner"), [Some(first)]);
+}
+
 /// The record is a new promise: its seal moves what the earlier sets acknowledged
 /// onto this set. So it is written with the write floor on, and a set below the floor
 /// leaves no record. The keys are taken over all the same, as a read would.
