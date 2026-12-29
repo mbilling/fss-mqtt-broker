@@ -1042,9 +1042,9 @@ impl DurablePlane {
     /// present set nor a set of its chain names the node, every member of those sets
     /// has a usable name, and the entry from before the arming no longer stands:
     /// while that entry stands, a copy from before the arming can still be one a
-    /// takeover reads, and a member without a name can be this node. Such a copy is emptied only once
-    /// its fence is below the group's present epoch, so in a settled group it can
-    /// stay, and shows here until the group's next epoch.
+    /// takeover reads, and a member without a name can be this node. Such a copy is
+    /// emptied only once its fence is below the group's present epoch, so in a
+    /// settled group it can stay, and shows here until the group's next epoch.
     #[must_use]
     pub fn copies_outside_custody(&self) -> Vec<String> {
         let outside: Vec<bool> = {

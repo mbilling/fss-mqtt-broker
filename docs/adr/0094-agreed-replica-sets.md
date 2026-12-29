@@ -19,9 +19,12 @@
 > **Written 2026-12-27** from three failing tests and from reading. Three designs were
 > written independently, each was attacked by a reviewer who looked for a schedule that
 > breaks it, and this record is the one that held, with the repairs the attacks found.
-> **Of the design, four parts are built and none of them runs in the broker:** the
-> fixes of D8, the rules of D5, the lease state of D1, and the store's side of D2 and
-> D4, which is the write rule and the takeover. Each says so under "As built". Every
+> **Of the design, the node's side is built, and but for the fixes of D8 none of it
+> runs in the broker:** the fixes of D8, the rules of D5, the lease state of D1, and
+> the store's and the copies' side of D2 and D4, which is the write rule, the
+> takeover, what vouches for a copy, the writer's gate, the carry with its record and
+> the emptying of copies. Each says so under "As built". The leader's side (D3), what
+> an operator sees and asks for (D6), and the gate that arms (D7) are not built. Every
 > other statement about the design below is an argument from reading the code, not a
 > measurement. Four decisions were the maintainer's. The first was taken on
 > 2026-12-27 and the other three on 2026-12-28: see "The decisions".
@@ -127,6 +130,10 @@ As built on 2026-12-27 (dormant: nothing proposes these requests before the gate
   exact only for a tenure that began while armed. A change of the holder's own set
   keeps it, another holder starts one, and a node that gets a group back starts a new
   one.
+  What reads the start is the floor of D5 and the number the hub knows a session's
+  group by, which says that the group was given out again. The retained token and the
+  token of a session export take the lease's epoch, which a change of the holder's own
+  set raises too: they need only that it never falls.
 - **A set never changes within an epoch, within one armed period.** A disarming mints
   nothing, so an epoch that had an agreed set goes on without one.
 - **A chain is bounded.** A change that keeps the holder is not applied once the chain
@@ -142,7 +149,10 @@ As built on 2026-12-27 (dormant: nothing proposes these requests before the gate
   from the one the state holds for that id stops the whole request: so a node whose id
   collides with a named one cannot enter a set, as long as the leader sends the node's
   own name. The state stores a pair as given and does not compare a name with its id.
-  Whoever turns the stored names back into nodes checks that.
+  Whoever turns the stored names back into nodes checks that: the store when it makes a
+  group's grant, the node's driver when it hands the owners and the sets to placement,
+  and the read of the carry's records. A member whose name fails the check counts for
+  nothing.
 - **The replication factor.** The requests of ADR 0080 do nothing to an armed state:
   its joint phase counts over sets that nobody agreed on. An armed cluster cannot
   change its factor until the factor change on agreed sets exists, which has to come
@@ -175,9 +185,8 @@ did not take is sent to no follower. That goes for every write the log counts: a
 append, a takeover's re-commit with its fence and its truncation mark, a key's start
 above a floor, and a durable truncation. The second half matters as much as the first.
 A follower that held an attempt the holder's copy never took would hold a tag that the
-holder's next life does not know and can give out again. Still to build: armed, every
-durable operation builds the set and the chain from the lease state anew; the store is
-to keep them until the lease state moves.
+holder's next life does not know and can give out again. The store keeps a group's
+set and chain until the lease state moves.
 
 ### D3 — Only the lease leader changes a set
 
@@ -195,6 +204,19 @@ it: D4 enforces the read rule whatever the leader proposed.
 - Rebalancing, a factor change and a decommission move a group only when its chain is
   empty and every member of its set is alive.
 - With no lease leader there is no set change.
+
+The building of task T8 showed what else the leader has to keep to (task T9, not built):
+
+- A live member whose copy does not vouch for the group's epoch, because its store was
+  lost or it was named before its barrier lifted, gets a new epoch: by a change of
+  holder among the same members, since a change to the same set is refused.
+- Only a node whose barrier has lifted is named.
+- Before a group's first seal no node outside the set from before the arming is named,
+  and never as holder: rows it holds from before can be neither emptied nor written on.
+- A holder whose own copy is held for that reason (`own-copy-held`) is replaced, or the
+  record of an earlier holder is sealed.
+- The lease log goes on to every node a set or a chain names. A node that does not get
+  it takes no append of a newer epoch.
 
 ### D4 — A new owner fences, then reads, the old sets
 
@@ -263,7 +285,8 @@ Before a holder at epoch `e` serves anything in a group:
    before it is emptied, and a removal under a chain that is not sealed leaves a mark
    the key's next life starts above. What stays open is under "What it does not fix".
 
-   When there is nothing to read (the group's first lease, or a sealed chain), the key
+   When there is nothing to read (the group's first lease, a sealed chain, or a chain
+   that this life of the holder has carried: see "The carry", below), the key
    goes on above the truncation mark the holder's own copy holds for it, and takes no
    entry of an earlier epoch from that copy. A queue that was read to its end is a mark
    and no entry, and numbered from 1 again its next record would sit below that mark.
@@ -274,8 +297,10 @@ Before a holder at epoch `e` serves anything in a group:
    A try that put only the top of its re-commit on the holder's copy left the top of
    the key and not the key; the key is then refused, since what lay below can no
    longer be read.
-5. **Carry and seal.** In the background the holder takes over every key the fenced
-   members listed. When all are carried, the lease leader commits a seal. A seal names
+5. **Carry and seal.** In the background the holder takes over every key that its own
+   copy or a fenced member lists. When all are carried, it writes a record under a key
+   of the group that names its epoch. The lease leader reads the record from any member
+   and commits a seal for the epoch the record names and no other. A seal names
    the group and the epoch whose holder carried, and removes the chain's entries below
    that epoch and no other. If a set change committed in between, the entry it put on
    the chain stays: the chain is empty afterwards only when none did.
@@ -286,8 +311,9 @@ finished. Its entry stays in the chain, and the next holder reads it too.
 **As built, 2026-12-28, off in the broker:** steps 1 to 4, in the store
 (`cluster_store/takeover.rs`, and the rule in `cluster_store/agreed.rs`). What
 "vouches" means, since task T8: a copy is judged by what it is, entry by entry, and
-this node's own copy by the same rule as a member's. A member says what its copy is
-with its read, in frames of their own under peer protocol 17: whether the store has its
+this node's own copy by the same rule as a member's. A member does not judge. It says
+what its copy is with its read, each page and the facts under one lock of the copy, in
+frames of their own under peer protocol 17: whether the store has its
 fences from the lease state, the epoch the copy stands from (D5), the set its caught-up
 stamp names, and whether the key is gap-free. For an agreed entry, and for the
 holder's own epoch, a copy vouches when its store is filled and it stands from before
@@ -329,7 +355,10 @@ the lease state's holder, also one that gossip has buried: no node takes itself 
 the owner by the fallback, which is for sets that move with membership. The sets
 placement gives are left as they were, the ones gossip forms: the read frames from
 before agreed sets answer by them, and a reader that is not armed has to get what
-it always got. What reads the agreed sets asks for them by name. A removal reaches the
+it always got. What reads the agreed sets asks for them by name. The roster a node
+shows its readers stays the lease group's membership, armed too. What a chain needs of
+a node the lease group has dropped is asked group by group: a retirement and a first
+stamp wait for the nodes the group's own sets name as well. A removal reaches the
 members of the earlier sets, which hold the key until the seal. Seeded schedules over
 five real stores (lease moves to any set, cuts, stalled links, restarts, a lost store)
 find no offset acknowledged twice and no acknowledged append missing from what the
@@ -337,8 +366,9 @@ present holder serves. They find one or the other when one of six rules is taken
 the fence to the members, the own epoch, the number of others that read an epoch, the
 two ways a copy vouches, and the holder's copy first. Two rules they cannot show,
 because their steps run one after the other: the fence on the holder's own copy, and
-reading a member only after its answer. Tests of the takeover hold those. Not built:
-step 5, and the leader's side (D3).
+reading a member only after its answer. Tests of the takeover hold those. Step 5 is
+built up to the seal ("The carry", and the two parts after it, below). Not built: the
+leader's side (D3), which proposes the seal.
 
 **The catch-up sweep under agreed sets. As built, 2026-12-28, off in the broker.** A
 copy is stamped caught up for the set the lease state names for its group: the set of
@@ -452,9 +482,11 @@ rows. A node a set names anew, holding rows from before, refuses the first write
 that epoch, is emptied, and takes the same write then, onto a copy that stands from
 its old fence. An append at an epoch whose set does not name the node is refused
 whatever the fence; a newcomer that holds rows is refused until the group's first
-seal. Two ops of one group in one batch are judged against the fence before the
-batch, so a second new epoch in the same batch on a node that is behind is refused
-with the first taken. Nothing is remembered between two batches.
+seal. While the first epoch that names the node is above its copy's fence, every write
+below that epoch is refused, a fence or a removal too. Two ops of one group in one
+batch are judged against the fence before the batch, so a second new epoch in the
+same batch on a node that is behind is refused with the first taken. Nothing is
+remembered between two batches.
 
 The gate sits in the writer, so it covers what goes through the writer: every write
 of a broker node, its own copy's included. A store built without a writer applies
@@ -539,7 +571,8 @@ nothing and vouches for nothing. The carry is its one user.
 
 **The carry. As built, 2026-12-29, called by the task described below, which no
 broker starts yet.** `carry_group` is what a holder runs for a group whose chain is
-not sealed. The seal it asks for and the gauges come in the next steps.
+not sealed. What allows the seal is the part after the next; the seal's proposal is
+the leader's (task T9), and gauges for the carry are the operations task's (T10).
 
 1. The record's own key is taken over first, like any key of the group. It is
    `c/` and the group's number, hashed into the group as its floor key is. Its body
@@ -585,19 +618,19 @@ record was handed in. That is true whether or not the record itself reached a
 quorum, so "recorded" is read from the holder's own copy, by the body of the last
 record and never by its tag, which a later holder renews when it takes the key over.
 
-From then on a first touch of a key reads no earlier set where the holder's own copy
-holds the record of its epoch. Three conditions, each from an attack on the plan.
-The copy has to vouch for the epoch: a store that was lost and filled again holds the
-record and none of what it stands for. What the copy holds of the key at the epoch
-has to run from its mark without a hole: the top of a re-commit that stopped is not
-the key. And a holder that came back at its epoch has to hold something of the key:
-it numbers the key on from what it reads, and a key it holds nothing of can still
-have an attempt at a higher number on a member. Such a key is read as it was before
-there was a record. That finds the number only where the read reaches the member:
-with the holder's own copy standing for every entry nobody is asked, and a member of
-the present set alone is not waited for. So the condition narrows the gap named
-under "What it does not fix" and does not close it, and until the seal a holder that
-restarted still refuses a key it holds nothing of, new keys included, while an
+From then on a first touch of a key reads the holder's own epoch at most, and no earlier
+set, where the holder's own copy holds the record of its epoch. Three conditions, each
+from an attack on the plan. The copy has to vouch for the epoch: a store that was lost
+and filled again holds the record and none of what it stands for. What the copy holds of
+the key at the epoch has to run from its mark without a hole: the top of a re-commit
+that stopped is not the key. And a holder that came back at its epoch has to hold
+something of the key: it numbers the key on from what it reads, and a key it holds
+nothing of can still have an attempt at a higher number on a member. Such a key is read
+as it was before there was a record. That finds the number only where the read reaches
+the member: with the holder's own copy standing for every entry nobody is asked, and a
+member of the present set alone is not waited for. So the condition narrows the gap
+named under "What it does not fix" and does not close it, and until the seal a holder
+that restarted still refuses a key it holds nothing of, new keys included, while an
 earlier set cannot be read.
 
 A holder whose store was lost, with no earlier set left or with the record already
@@ -787,10 +820,15 @@ As built on 2026-12-27 (the last two; off until the gate of D7 turns them on):
   first clears its caught-up stamp for the group and then raises the group's start to
   its fence: it no longer holds the group as its epochs left it. A store that was
   never filled does none of this.
+- **A copy refuses more than the floor and the barrier do, and can be emptied**, by what
+  its node's own lease state says of the node (choices 2, 10 and 12). D4 has both: "The
+  writer's gate" and "A copy that is emptied".
 - **The point is a commit this process heard**, made under the lease leader it follows.
   A single node hears its own first commit. If the node follows another leader by the
   time it has applied that far, it starts over. It is not a point a quorum confirmed
-  when the node asked; see what this record does not fix.
+  when the node asked; see what this record does not fix. Since task T8 more rests on
+  it than what a copy refuses: the fill takes the copy's start from the lease state as
+  it stands at the lift, and the start decides what the copy vouches for.
 - **The node's own writes are held too**, and a node behind its barrier reports not
   ready.
 
@@ -798,6 +836,16 @@ As built on 2026-12-27 (the last two; off until the gate of D7 turns them on):
 
 A group whose old copies are cut off or destroyed is refused: publishes to its sessions
 get no acknowledgement, and the group is named on `/statusz` and counted by a gauge.
+
+A publish that matches no session the node knows is another matter. While the holder
+cannot read the group its scans of the sessions are incomplete, and such a publish is
+held. The hub's quarantine (issue 1049) ends that after about two minutes where the
+node has up to 16 unread sessions: the publish is then acknowledged and stored nowhere.
+With more than 16 it is held without end. And a group whose holder gossip has buried,
+and which the leader cannot move, is reported by nobody: every live node takes it for
+another node's, its scan is complete, and such a publish is acknowledged and stored
+nowhere. The hub gets one unit for each held group, for both cases, from the operations
+task (choice 5): T10, which comes before T11.
 
 The ways out: a node returns with its disk, or an operator runs a command that names the
 lost nodes and accepts the loss, which is logged per group. Nothing does this by itself:
@@ -823,6 +871,12 @@ until a seal makes room.
   arms does not stop: it cannot decode the entry and goes on with the lease state it
   had. Only the gate keeps such a node out. An arming that was refused is in the log
   too, and is as unreadable to an older release as one that applied.
+- **What has to hold before the arming** (task T11, not built). Every node guards its
+  copies and its store is filled. In every group every member of the set the request
+  names holds a caught-up stamp that covers that set, and no hollow key: checked against
+  the sets of the request and not against gossip's. After the arming the sweep earns
+  such a stamp only where the holder can read the entry from before it. And no node has
+  copies left to collect after a factor change, since the arming drops that list.
 - **Rolling back after arming needs one step first**: disarm. The entry puts the lease
   state back in the old shape, byte for byte that of a cluster that was never armed; it
   mints nothing. It applies only when every chain is empty, no factor change is open,
@@ -831,6 +885,15 @@ until a seal makes room.
   then forms its own again at the epoch it has, so the leader first stops changing sets
   and brings every set to what the unarmed rule forms. One held group blocks a
   disarming, and after arming a running cluster it waits for every group's first seal.
+- **A node that has not applied the disarming yet** goes on by the agreed sets. It
+  refuses an append at an epoch its state has not minted or whose set does not name it,
+  which at factor 2 pauses a group that counts on it until it has caught up. And it
+  deletes nothing it was counted for, an append or a truncation: a copy that nothing
+  names is emptied only below the group's present epoch. These are rules of the node's
+  own and do not rest on the leader. If a disarming is made to mint an epoch for every
+  lease, the last of them can be relaxed (choice 12).
+- **Open for task T11:** what a node that was down for a whole armed period may claim
+  after a disarming by the caught-up stamp it had before.
 - **After the disarming** each node builds a new snapshot, because the stored one is
   kept as bytes and may be of an armed state, and then drops the lease-log entries an
   older release cannot read: the refused ones and the disarming itself among them. A
@@ -924,12 +987,14 @@ command.
 The epoch from before the arming ran by today's rules. Its set in the chain is the lease
 leader's reading, and an acknowledgement at it needed a majority of whatever set its
 holder had formed, the holder's copy counted like any other. Steps 1 to 3 do not hold
-for it. The new epoch's holder reads it by a quorum of vouching copies of the set the
-chain names, which is today's rule: if that set is not the one the holder counted over,
-an acknowledged append can be missed, once, as today. Read from every member with one
-that vouches (D4), it has today's other limit as well: a truncation mark from an earlier
-life of a key that was begun again, on any copy read, can hide the new life. That
-window closes with the group's first seal.
+for it. The new epoch's holder reads it in one of the two ways of D4 step 2. One is a
+majority of the set the chain names, each copy vouching: by a stamp that covers the set,
+a gap-free key and a start below the first agreed epoch. The other is every member, when
+all have answered, one vouches, and enough copies stand from before the arming. If the
+set the chain names is not the one the holder counted over, an acknowledged append can
+be missed, once, as today. And every copy read gives its truncation mark, so one from an
+earlier life of a key that was begun again can hide the new life, as today. That window
+closes with the group's first seal.
 
 ## What it costs
 
@@ -947,6 +1012,19 @@ window closes with the group's first seal.
   could have answered sooner. That adds to the time a takeover takes. The answer to
   a fence is one bit, so a member fenced at a later epoch, which will never take
   it, is asked twice a second as well.
+- A set change can pause a group for about a heartbeat: a follower, an empty new member
+  included, takes no append of the new epoch before its own node has applied the
+  change. At factor 2 the group stands still for that long. A member that is being
+  emptied refuses the group's writes meanwhile. One that comes back after a cut with
+  rows of the group refuses the fence, and so is not read, until its node has caught up
+  on the lease log.
+- A member that lost its store vouches for nothing until the group's next epoch, and
+  until then the group has one copy fewer that can stand for it. A holder that lost its
+  own reads every other member of its set for each key's first touch after a restart,
+  and lists the group and takes every key over again once per restart.
+- Before a group's first seal a new member that holds rows from an earlier time takes
+  no write. The group is one copy short until the seal, and is refused whole where that
+  member is the holder.
 - A member on a link that does not carry the read with a copy's facts (peer protocol
   17) does not count, and a takeover that needs it is refused. The gate (D7) arms only
   once every link carries it.
@@ -1083,6 +1161,10 @@ window closes with the group's first seal.
   under way at the removal is refused to its caller and can still reach a write
   quorum afterwards. The removal from before cleared such attempts on the copies it
   reached.
+  An epoch stored with a mark would end the loss of a new life below an older mark; it
+  would change the stored format.
+- A lazy truncation that only the holder's own copy took before that copy was lost: what
+  it let go of is served again.
 - A carry begins no further key once sixteen of a group's keys were refused, and
   takes the keys in the same order at every try. Keys it could take over, behind
   sixteen it cannot, are not begun by it; the sweep heals those it knows to be
@@ -1099,9 +1181,11 @@ window closes with the group's first seal.
 - A data directory restored from an old backup.
 - A store that lost its fences and has heard only a lease leader that has lost its
   quorum, by the time it has applied that leader's commit. That leader goes on reporting
-  its old commit, and the store opens on it. Asking the leader for a point that a quorum
+  its old commit, and the store opens on it. If the store lost its rows, its groups can
+  then get a start below epochs it had taken writes of, and it vouches for epochs it
+  holds nothing of. Asking the leader for a point that a quorum
   confirms needs a request the mesh does not carry; the protocol version of D7 can carry
-  one.
+  one. Task T11 decides before anything arms whether the point has to be such a one.
 - A lease leader of a release before 1.4.0. Its older openraft lets a restarted leader
   go on under its old vote and report the commit it had applied, which can be below what
   it had committed. The rules of D5 may come on only where every member runs 1.4.0, which
