@@ -803,3 +803,19 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   the push before (its own file, else everywhere) gave the same numbers on today's
   tree and would not have followed a caller added in a child module. A receiver
   with a lifetime and a call with a turbofish are read now.
+- **2026-12-29** — T9: the store's read rule, asked ahead of a set change (a step
+  that waits for none of the eight choices; nothing calls it yet).
+  `first_unread(view, next, says)` gives the oldest epoch that the holder of a next
+  epoch could not read, by what is known of each member's copy: nothing, that it is
+  not there, or the facts its copy gave. The epochs are the group's chain and its
+  present epoch, which a set change makes the newest entry (`chain_after`); the
+  design of the planner had left the present epoch out at first, and a holder that
+  lost its store with its only follower silent would have looked readable. The
+  entries are the takeover's own (`required`) and each is judged by its own rule
+  (`readable`), with the copies' facts put through the same two vouching rules, so
+  nothing is counted in a second way. A member nobody has heard from counts and
+  stands; one whose store has no fences does not answer, as it refuses the fence;
+  whether a key is free of gaps is a fact of a key and is taken as given. A `None`
+  promises nothing: the copies decide when they are fenced and read.
+  Eight tests, one of them over every part of every set of one to five members for
+  both kinds of entry. Nine mutations, each caught.

@@ -25,8 +25,10 @@
 //! whatever its copy is. Both are the caller's to say.
 
 use super::AgreedGrant;
+use crate::cluster_log::CopyFacts;
+use crate::custody;
 use crate::lease::Epoch;
-use crate::lease_raft::Counted;
+use crate::lease_raft::{Counted, LeaseView};
 use crate::NodeId;
 
 /// How an entry that has to be read counted its acknowledgements.
@@ -206,6 +208,67 @@ pub(super) fn readable(
         }
     }
     holder || (n > 1 && others >= others_needed(entry.kind, n))
+}
+
+/// What is known of one member's copy of a group, to whoever asks ahead of a set
+/// change whether the next holder could read the group's earlier sets
+/// ([`first_unread`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    /// The member is not there to answer: it counts for nothing and answers nothing.
+    Silent,
+    /// The member is there and nothing is known of its copy. It is taken to count
+    /// and to stand: a copy is one that does not vouch only once that is known.
+    Unknown,
+    /// What its copy said it is.
+    Facts(CopyFacts),
+}
+
+/// The oldest epoch that the holder of a next epoch, `next`, could not read, by
+/// what `says` gives of each member's copy; `None` when it could read them all.
+/// The epochs are those of `view`'s chain and its present one, which a set change
+/// makes the newest entry of the chain ([`chain_after`](super::grant::chain_after)).
+///
+/// It is the takeover's own rule, asked ahead of the takeover: the entries are those
+/// of `required` and each is judged by `readable`, so nothing is counted here in
+/// another way than there. A copy that is not filled is taken not to answer, since
+/// a store without its fences refuses the fence. Whether a key is free of gaps is a
+/// fact of a key and not of a copy, and is taken as given.
+///
+/// What it answers is what cannot work by what is known. That a takeover will work
+/// is decided by the copies when they are fenced and read, and a `None` from here
+/// promises nothing.
+#[must_use]
+pub fn first_unread(
+    view: &LeaseView,
+    next: Epoch,
+    says: &dyn Fn(&NodeId) -> Said,
+) -> Option<Epoch> {
+    let grant = AgreedGrant {
+        set: Vec::new(),
+        chain: super::grant::chain_after(view),
+    };
+    let unread = |entry: &ReadEntry| {
+        let counts = |node: &NodeId| match says(node) {
+            Said::Silent => false,
+            Said::Unknown => true,
+            Said::Facts(facts) => match entry.kind {
+                Kind::Agreed | Kind::Own => custody::vouches_for(&facts, entry.below),
+                Kind::Legacy => custody::vouches_legacy(&facts, &entry.set, entry.below, true),
+            },
+        };
+        let answered = |node: &NodeId| match says(node) {
+            Said::Silent => Answer::None,
+            Said::Unknown => Answer::Stands,
+            Said::Facts(facts) if !facts.filled => Answer::None,
+            Said::Facts(facts) if custody::vouches_for(&facts, entry.below) => Answer::Stands,
+            Said::Facts(_) => Answer::Lost,
+        };
+        !readable(entry, counts, answered)
+    };
+    (required(&grant, next, 0).iter())
+        .find(|entry| unread(entry))
+        .map(|entry| entry.epoch)
 }
 
 /// The members to read `entry` from, and no more than it takes: its holder alone if

@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 931 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 939 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -704,6 +704,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::the_lease_source_says_what_its_state_names_this_node`
 - `cluster_store::tests::the_lease_source_says_whether_its_state_is_armed`
 - `cluster_store::tests::the_ownership_gate_follows_the_committed_lease_in_both_directions`
+- `cluster_store::tests::unread::a_copy_not_heard_from_counts_until_it_is_known_not_to`
+- `cluster_store::tests::unread::a_copy_that_is_not_filled_does_not_answer`
+- `cluster_store::tests::unread::a_group_without_an_agreed_set_has_nothing_unread`
+- `cluster_store::tests::unread::a_live_holder_reads_every_agreed_epoch_alone`
+- `cluster_store::tests::unread::one_of_two_from_before_the_arming_is_not_enough`
+- `cluster_store::tests::unread::the_present_epoch_has_to_be_read_like_the_chain`
+- `cluster_store::tests::unread::two_of_three_from_before_the_arming_are_enough_and_one_is_not`
+- `cluster_store::tests::unread::what_can_be_read_is_what_the_takeover_reads_for_every_part_of_a_set`
 - `custody::tests::a_copy_a_chain_names_at_its_fence_keeps_its_rows`
 - `custody::tests::a_copy_is_unwanted_only_once_the_group_has_moved_past_it`
 - `custody::tests::a_copy_named_only_above_its_fence_is_emptied`

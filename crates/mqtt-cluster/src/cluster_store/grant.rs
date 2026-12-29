@@ -92,6 +92,31 @@ pub fn grant_from_view(view: &LeaseView, local: RaftNodeId) -> Result<LeaseGrant
     })
 }
 
+/// The chain the holder of the group's next epoch would be granted: `view`'s chain,
+/// and after it the present epoch over its set, which a set change puts on the chain
+/// as an epoch counted over its agreed set. A member the lease state has no usable
+/// name for is `None`, in the present set too: it stands for a node that never
+/// answers. Empty for a group without an agreed set.
+#[must_use]
+pub fn chain_after(view: &LeaseView) -> Vec<ChainSet> {
+    let (Some(lease), Some(agreed)) = (view.lease, &view.agreed) else {
+        return Vec::new();
+    };
+    let named = |id: &RaftNodeId| -> Option<NodeId> {
+        crate::node_registry::named(*id, agreed.names.get(id)?)
+    };
+    let link = |epoch: Epoch, set: &[RaftNodeId], counted: Counted| ChainSet {
+        epoch,
+        set: set.iter().map(named).collect(),
+        counted,
+    };
+    let mut chain: Vec<ChainSet> = (agreed.chain.iter())
+        .map(|earlier| link(earlier.epoch, &earlier.set, earlier.counted))
+        .collect();
+    chain.push(link(lease.epoch, &agreed.set, Counted::Agreed));
+    chain
+}
+
 #[cfg(test)]
 mod tests {
     use super::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};

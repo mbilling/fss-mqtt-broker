@@ -29,11 +29,12 @@ mod carry;
 mod carry_task;
 mod grant;
 mod takeover;
+pub use agreed::{first_unread, Said};
 #[cfg(test)]
 pub(crate) use carry::{carried_key, encode_carried};
 pub use carry::{read_carried, seals_for, Carried, Carry, CopyReport, Report};
 pub use carry_task::run_carry;
-pub use grant::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
+pub use grant::{chain_after, grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
 
 use crate::cluster_log::{
     merge_replica_logs_tagged, ClusterLog, EpochEntry, Quorum, Refused, ReplicaState,
@@ -1899,6 +1900,7 @@ mod tests {
     mod restart;
     mod retire;
     mod schedules;
+    mod unread;
 
     use super::{GroupRoutedLog, LeaseSource};
     use crate::cluster_log::{ReplOp, ReplicaState};

@@ -76,7 +76,7 @@ pub struct RaftView {
     /// new eligible member (add as learner) from a departed one (drop), since under ADR
     /// 0021 most members are non-voting learners.
     pub nodes: BTreeSet<RaftNodeId>,
-    /// The nodes this leader's replication has reached ([`reached`]): this node, and
+    /// The nodes this leader's replication has reached: this node, and
     /// every other whose acknowledgement covers the membership the group has now
     /// and is within the configured lag of the leader's last entry. Empty on a node
     /// that does not lead. A member of the group that is not among them is not made
