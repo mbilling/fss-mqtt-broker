@@ -285,8 +285,22 @@ impl MeshRaftNetwork {
         }
     }
 
-    /// Send an RPC to `target` and await its reply payload.
-    async fn send(&self, target: RaftNodeId, req: &RpcRequest) -> Result<RpcReply, SendFail> {
+    /// Send an RPC to `target` and await its reply payload, for `deadline` at the most.
+    ///
+    /// A request has a deadline because a reply can fail to come while nothing fails
+    /// the link: the peer hangs with its link up, or the link was replaced with the
+    /// request on it, and the hub registers the newer link without failing what was
+    /// sent on the older. The library sends a peer nothing more while one request to it
+    /// is out, so without a deadline that leader's replication to the peer stood still.
+    /// openraft 0.9 ended a request itself, at this deadline; 0.10 leaves it to the
+    /// transport ([`RPCOption::hard_ttl`]). A reply that comes after the deadline finds
+    /// no request and is dropped. `None` for a request that is bounded elsewhere.
+    async fn send(
+        &self,
+        target: RaftNodeId,
+        req: &RpcRequest,
+        deadline: Option<Duration>,
+    ) -> Result<RpcReply, SendFail> {
         let payload = postcard::to_allocvec(req).map_err(|e| SendFail::Codec(e.to_string()))?;
         // Sender-side bound (mirrors peer::encode's rationale): an oversized
         // payload fails here instead of being rejected by the receiver.
@@ -317,7 +331,15 @@ impl MeshRaftNetwork {
                 return Err(SendFail::Unreachable);
             }
         }
-        let bytes = reply_rx.await.map_err(|_| SendFail::Unreachable)?;
+        let Some(deadline) = deadline else {
+            let bytes = reply_rx.await.map_err(|_| SendFail::Unreachable)?;
+            return strict_decode(&bytes).map_err(SendFail::Codec);
+        };
+        let Ok(answer) = tokio::time::timeout(deadline, reply_rx).await else {
+            self.lock().pending.remove(&req_id);
+            return Err(SendFail::Late(deadline));
+        };
+        let bytes = answer.map_err(|_| SendFail::Unreachable)?;
         strict_decode(&bytes).map_err(SendFail::Codec)
     }
 }
@@ -327,6 +349,8 @@ impl MeshRaftNetwork {
 enum SendFail {
     Unreachable,
     Codec(String),
+    /// No reply within the request's deadline.
+    Late(Duration),
 }
 
 fn unreachable<E: std::error::Error>(target: RaftNodeId) -> RPCError<LeaseConfig, E> {
@@ -343,6 +367,9 @@ fn map_fail<E: std::error::Error>(target: RaftNodeId, fail: SendFail) -> RPCErro
     match fail {
         SendFail::Unreachable => unreachable(target),
         SendFail::Codec(m) => net_err(&m),
+        SendFail::Late(deadline) => net_err(&format!(
+            "raft node {target} gave no reply within {deadline:?}"
+        )),
     }
 }
 
@@ -378,12 +405,13 @@ impl RaftNetwork<LeaseConfig> for MeshConn {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<LeaseConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<AppendEntriesResponse<LeaseConfig>, RPCError<LeaseConfig, RaftError<LeaseConfig>>>
     {
+        let deadline = Some(option.hard_ttl());
         match self
             .net
-            .send(self.target, &RpcRequest::AppendEntries(rpc))
+            .send(self.target, &RpcRequest::AppendEntries(rpc), deadline)
             .await
         {
             Ok(RpcReply::AppendEntries(r)) => Ok(r),
@@ -401,9 +429,10 @@ impl RaftNetwork<LeaseConfig> for MeshConn {
         InstallSnapshotResponse<LeaseConfig>,
         RPCError<LeaseConfig, RaftError<LeaseConfig, InstallSnapshotError>>,
     > {
+        // The adapter ends a snapshot chunk at its own deadline.
         match self
             .net
-            .send(self.target, &RpcRequest::InstallSnapshot(rpc))
+            .send(self.target, &RpcRequest::InstallSnapshot(rpc), None)
             .await
         {
             Ok(RpcReply::InstallSnapshot(r)) => Ok(r),
@@ -416,11 +445,12 @@ impl RaftNetwork<LeaseConfig> for MeshConn {
     async fn vote(
         &mut self,
         rpc: VoteRequest<LeaseConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<VoteResponse<LeaseConfig>, RPCError<LeaseConfig, RaftError<LeaseConfig>>> {
+        let deadline = Some(option.hard_ttl());
         match self
             .net
-            .send(self.target, &RpcRequest::Vote(rpc.into()))
+            .send(self.target, &RpcRequest::Vote(rpc.into()), deadline)
             .await
         {
             Ok(RpcReply::Vote(r)) => Ok(r),
@@ -675,6 +705,62 @@ mod tests {
 
     fn members(ids: &[NodeId]) -> BTreeMap<NodeId, BasicNode> {
         ids.iter().map(|id| (*id, BasicNode::default())).collect()
+    }
+
+    /// A request whose reply never comes ends at its deadline, and is forgotten. The
+    /// peer's link is up and takes the frame, and nothing answers: a peer that hangs,
+    /// or a link that was replaced with the request on it. A reply that comes late is
+    /// then no one's. Without a deadline the leader's replication to that peer stood
+    /// still for as long as nothing failed the link: the library sends the peer
+    /// nothing more while one request is out, and since openraft 0.10 it no longer
+    /// ends a request itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_gets_no_reply_ends_at_its_deadline() {
+        use super::{MeshConn, RaftNetwork};
+        use openraft::network::RPCOption;
+        let net = MeshRaftNetwork::new();
+        let (silent, mut taken) = tokio::sync::mpsc::unbounded_channel();
+        net.register(2, silent);
+        let mut conn = MeshConn {
+            target: 2,
+            net: net.clone(),
+        };
+        let mut append = None;
+        let mut vote = None;
+        for (_, request) in requests() {
+            match request {
+                RpcRequest::AppendEntries(rpc) => append = Some(rpc),
+                RpcRequest::Vote(rpc) => vote = Some(rpc),
+                RpcRequest::InstallSnapshot(_) => {}
+            }
+        }
+        let deadline = Duration::from_millis(500);
+        let option = RPCOption::new(deadline);
+
+        let begun = tokio::time::Instant::now();
+        let sent = conn.append_entries(append.expect("an append"), option.clone());
+        let answer = tokio::time::timeout(Duration::from_mins(1), sent)
+            .await
+            .expect("an append with no reply never ended");
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(begun.elapsed(), deadline);
+        // The frame went out, and the request is not waited for any more: its late
+        // reply finds nothing.
+        let Some(PeerMessage::RaftRpc { req_id, .. }) = taken.recv().await else {
+            panic!("the append was not sent");
+        };
+        assert!(net.lock().pending.is_empty());
+        net.complete_reply(req_id, Vec::new());
+
+        // A vote request ends the same way.
+        let begun = tokio::time::Instant::now();
+        let sent = conn.vote(vote.expect("a vote request").into(), option);
+        let answer = tokio::time::timeout(Duration::from_mins(1), sent)
+            .await
+            .expect("a vote request with no reply never ended");
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(begun.elapsed(), deadline);
+        assert!(net.lock().pending.is_empty());
     }
 
     /// The mesh milestone: two openraft nodes, each driving the other only through
