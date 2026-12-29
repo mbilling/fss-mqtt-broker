@@ -3727,7 +3727,25 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
     /// The removal that leaves nothing of `key`: its state here, and its rows on this
     /// node's own copy and on every follower. Nobody's answer is judged.
     async fn remove_plain(&self, key: &str) -> Result<(), ReplError> {
-        self.state.lock().await.remove(key);
+        {
+            let mut state = self.state.lock().await;
+            // The count of the key's attempts outlives it where the key had an
+            // attempt beyond what was committed, one that failed or is under way. A
+            // copy that misses this removal can hold that attempt, at a tag a count
+            // begun again would come to only later: it would answer for the next
+            // life's first record and not store it (`is_stale_attempt`). A key whose
+            // every attempt was committed begins at 1 again: the tags a copy can
+            // still hold are then the ones the next life gives, and it takes a
+            // write at an equal tag.
+            let seq = state.remove(key).map(|ks| (ks.seq, ks.committed));
+            if let Some((seq, _)) = seq.filter(|(seq, committed)| seq > committed) {
+                let count = KeyState {
+                    seq,
+                    ..KeyState::default()
+                };
+                state.insert(key.to_owned(), count);
+            }
+        }
         // A wait parked behind an earlier offset looks again, and finds its key gone.
         self.commit_notify.notify_waiters();
         let op = ReplOp::Remove {
@@ -4179,19 +4197,9 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         let (offset, op, local) = {
             let mut state = self.state.lock().await;
             let ks = state.entry(key.to_owned()).or_default();
-            // A key this log holds nothing of has no count of its attempts: it starts
-            // above every number the log has given out, for any key. A removal left
-            // nothing of it here, and a copy that missed the removal can still hold
-            // an attempt of the life that ended. Numbered below that attempt, the
-            // next life's first record would be answered for by that copy and not
-            // stored (`is_stale_attempt`).
-            let known = match ks.seq {
-                0 => self.seq_high.load(std::sync::atomic::Ordering::SeqCst),
-                known => known,
-            };
             // The seq is noted before the log is found open: a close that reads the
             // high-water after this has it, and one that came before is seen here.
-            let seq = known.max(self.seq_base) + 1;
+            let seq = ks.seq.max(self.seq_base) + 1;
             self.note_seq(seq);
             // A closed log first: its mark is not this log's to count any more.
             if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -8670,7 +8678,7 @@ mod tests {
     }
 
     /// A key that is removed and begun again is numbered above the attempts of the
-    /// life that ended, whose count the removal took with it. Two attempts failed
+    /// life that ended, where one of them was not committed. Two attempts failed
     /// here, the second stored on the followers with its answer lost, and the
     /// removal missed them. Begun at attempt 1 again, the next life's first record
     /// carried a lower tag than what the followers held: they answered that they had
@@ -8706,6 +8714,79 @@ mod tests {
         lossy.store(false, SeqCst);
         assert_eq!(log.append(&key, b"next".to_vec()).await.unwrap(), 1);
         assert_eq!(held(), [(1, b"next".to_vec())], "acknowledged, not stored");
+    }
+
+    /// A key whose every attempt was committed is numbered from 1 again after its
+    /// removal, and a key's first write is numbered 1 whatever the log's other keys
+    /// have reached: as in every release before. A holder that restarts at its epoch
+    /// numbers from 1 too, so these are the tags a copy that missed a removal can be
+    /// outdone at; a count that only ever rose would leave such a copy above every
+    /// record of the key's next life.
+    #[tokio::test]
+    async fn a_key_whose_every_attempt_was_committed_is_numbered_from_1_again() {
+        let (log, sim, followers) = group(1);
+        let (key, busy) = ("q/x".to_string(), "q/busy".to_string());
+        let first_tag = |key: &String| {
+            let read = sim.read(&followers[0], key);
+            read.entries.first().map(|e| (e.offset, e.seq))
+        };
+        for _ in 0..9 {
+            log.append(&busy, b"b".to_vec()).await.unwrap();
+        }
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        assert_eq!(
+            first_tag(&key),
+            Some((1, 1)),
+            "whatever another key reached"
+        );
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"new".to_vec()).await.unwrap();
+        assert_eq!(first_tag(&key), Some((1, 1)), "from 1 again");
+    }
+
+    /// An append under way at a removal is an attempt beyond what was committed: the
+    /// count is kept, and the key's next record is numbered above it. At an equal
+    /// tag the old attempt, coming late to a follower, would take the place of the
+    /// record that was acknowledged there.
+    #[tokio::test]
+    async fn the_next_record_is_numbered_above_an_append_that_was_under_way_at_the_removal() {
+        let (a, b) = (n("a"), n("b"));
+        let sim = SimCluster::new(&[n("b"), n("c")]);
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = HeldAt {
+            to: sim.clone(),
+            offset: 1,
+            open: opened,
+            waiting: waiting.clone(),
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let set = vec![a.clone(), n("b"), n("c")];
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let key = "q/x".to_string();
+        let append = |record: &'static [u8]| {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, record.to_vec()).await })
+        };
+        let old = append(b"old");
+        held_back(&waiting, 2).await;
+        log.remove(&key).await.unwrap();
+        let new = append(b"new");
+        held_back(&waiting, 4).await;
+        open.send(true).unwrap();
+        assert!(old.await.unwrap().is_err());
+        assert_eq!(new.await.unwrap().unwrap(), 1);
+        // Whichever of the two reached the follower first.
+        let read = sim.read(&b, &key);
+        let held: Vec<_> = (read.entries.iter())
+            .map(|e| (e.offset, e.seq, e.record.clone()))
+            .collect();
+        assert_eq!(held, [(1, 2, b"new".to_vec())], "offset, attempt, record");
     }
 
     /// A key this log has let go keeps a mark at every later removal on the log, the

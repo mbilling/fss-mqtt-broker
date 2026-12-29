@@ -331,3 +331,16 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   built from the design's list: the arms for the frame in the store's test
   harnesses, which come with the carry that asks for a listing, so that they are
   exercised when they land.
+- **2026-12-29** — T8, from the review of the numbering fix and of the group listing
+  (two readers, each with a second reader, read only). The numbering fix as first
+  built, every first write above the log's highest attempt number, made another case
+  wider than it had been: a holder that restarts at its epoch numbers from 1 again,
+  and every copy that had missed a removal then held a higher tag than the next
+  life's records, where before only a key with a failed attempt did. Taken back. The
+  count of a key's attempts now outlives its removal only where the key had an
+  attempt beyond what was committed, and every other key is numbered as it always
+  was. On the listing: no fault in the frames, the paging or the tests; a listing
+  builds the copy's key index and nothing drops it until a purge pass does, which
+  the comment and the ADR had wrong. When the index goes after listings is the
+  carry's to settle: a drop at each listing's end would build it again for every
+  group a member is asked for.

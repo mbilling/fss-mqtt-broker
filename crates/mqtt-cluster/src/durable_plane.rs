@@ -478,10 +478,11 @@ async fn purge_when_asked(replicas: Arc<Mutex<ReplicaState>>, admission: Arc<Adm
             // take a write, the first or a later one.
             let stuck = go_on() && crate::custody::wants_emptying(&copy, &*custody, group);
             // A purge lists the group's rows from an index of every key the copy
-            // holds, which costs every write a lookup while it stands. It goes when
-            // no group waits. A group listing over the wire lists by it too, and
-            // builds it again for its next page where it went in between: a pass
-            // over the copy's keys, and no key missed, since the cursor is a key.
+            // holds, which costs every write a lookup while it stands. It goes here,
+            // when no group waits, and nowhere else: a group listing over the wire
+            // builds it too and leaves it standing. Where it went between two pages
+            // of a listing, the next page builds it again, a pass over the copy's
+            // keys, and misses no key, since its cursor is a key.
             if asked.purges_waiting().is_empty() {
                 copy.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

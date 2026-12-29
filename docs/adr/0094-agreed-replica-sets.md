@@ -409,8 +409,10 @@ start to its fence and removes the keys, a mark of 0 with them. The fence, the s
 and the store's fill mark stay, and the fence is not raised: the copy still refuses
 what it refused, and stopped anywhere it vouches for nothing below its fence. A store
 that was never filled is not emptied. A purge lists a group's rows by an index of
-every key the copy holds, built at the first purge and dropped when no group waits;
-while it stands every write pays a lookup for it.
+every key the copy holds, built at the first purge, or at the first page of a group
+listing asked over the wire, and dropped when a purge pass ends with no group
+waiting. A listing does not drop it. While it stands every write pays a lookup for
+it.
 
 What goes and what stays is choice 12. Nothing goes while the entry from before the
 arming stands. A copy nothing names goes once its fence is below the group's present
@@ -492,12 +494,17 @@ next life writes over it at a higher tag; where no next life comes, a takeover t
 reads such a copy can read the attempt back as the key's.
 
 For the next life to write over such an attempt its tags have to rise, and a removal
-that leaves nothing of the key leaves no count of its attempts either. So a key the
-group's log holds nothing of takes its first attempt number above every number the
-log has given out, for any key: a follower that kept an attempt of the removed life
-would else hold a higher tag than the next life's first record, answer that it has
-the record, and store nothing. That was so before this work, on a cluster that is
-not armed too, and is closed for as long as the holder's process lives.
+that leaves nothing of the key left no count of its attempts either: a follower that
+kept an attempt of the removed life held a higher tag than the next life's first
+record, answered that it had the record, and stored nothing. That was so before this
+work, on a cluster that is not armed too. The count now outlives the removal where a
+key had an attempt beyond what was committed, one that failed or was under way. A key
+whose every attempt was committed is numbered from 1 again, as it always was: its
+next life's tags then equal the ones a copy can still hold, and a copy takes a write
+at an equal tag. This holds for as long as the holder's process lives. Numbering
+every first write above the log's highest number was built first and taken back: a
+holder that restarts at its epoch numbers from 1 again, and every copy that had
+missed a removal would then have held a higher tag.
 
 The mark is counted like a write. When a write quorum holds it the key may live
 again at once. When not, the removal answers as before, and the key is given no
@@ -852,8 +859,10 @@ window closes with the group's first seal.
   the floor as a mark on the one copy that took it. A later holder that still finds a
   record of the topic numbers on below that mark.
 - A holder that restarts at its epoch numbers a key's attempts on from what it reads.
-  A follower it did not read, still holding an attempt of a life that was removed at
-  a higher number, answers that it has the next record and stores nothing.
+  A follower it did not read can still hold an attempt at a higher number: of a life
+  that was removed, or, on a cluster that is not armed, one that failed and that the
+  holder's own copy never took. It answers that it has the next record and stores
+  nothing.
 - A holder that has not learned it lost its lease still serves reads of keys it had
   recovered, and a client can be attached on both sides of a cut.
 - A key that is removed and created again: a removal is best effort and a truncation

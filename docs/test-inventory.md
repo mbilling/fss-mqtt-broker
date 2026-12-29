@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 829 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 831 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -370,6 +370,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_key_let_go_without_a_quorum_gets_no_offset_before_its_mark_is_counted`
 - `cluster_log::tests::a_key_lives_in_exactly_one_shard`
 - `cluster_log::tests::a_key_that_never_reached_an_offset_is_removed_as_before`
+- `cluster_log::tests::a_key_whose_every_attempt_was_committed_is_numbered_from_1_again`
 - `cluster_log::tests::a_local_failure_after_an_early_fan_out_ends_as_the_serial_path_does`
 - `cluster_log::tests::a_local_tier_append_returns_on_the_owners_durability_alone`
 - `cluster_log::tests::a_log_is_paged_from_an_offset_within_a_byte_budget`
@@ -457,6 +458,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::the_migration_registry_covers_the_contract_range`
 - `cluster_log::tests::the_next_life_of_a_removed_key_is_numbered_above_its_old_attempts`
 - `cluster_log::tests::the_next_life_writes_over_an_attempt_the_removal_left_above_its_mark`
+- `cluster_log::tests::the_next_record_is_numbered_above_an_append_that_was_under_way_at_the_removal`
 - `cluster_log::tests::the_row_counts_equal_a_recount_after_seeded_ops_and_after_a_reopen`
 - `cluster_log::tests::the_start_rows_change_nothing_the_fences_are_read_for`
 - `cluster_log::tests::the_unlocked_shard_writer_matches_apply_batch`
