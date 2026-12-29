@@ -1395,6 +1395,26 @@ impl ReplicaState {
         keys.any(|key| group_of_key(key) == group)
     }
 
+    /// What a node answers a group listing asked over the wire with: the page of
+    /// `group`'s keys after `after` ([`group_keys_page`](Self::group_keys_page)) and
+    /// what the copy is ([`facts`](Self::facts)), under the one lock the caller holds.
+    /// A number that is no group's holds nothing and vouches for nothing: it comes
+    /// off the wire, and the copy's start row is found by adding it to a base.
+    pub fn listing_page(
+        &mut self,
+        group: GroupId,
+        after: &str,
+        max_bytes: usize,
+    ) -> (KeysPage, CopyFacts) {
+        if group >= crate::placement::NUM_GROUPS {
+            return Default::default();
+        }
+        (
+            self.group_keys_page(group, after, max_bytes),
+            self.facts(group),
+        )
+    }
+
     /// Empty this copy of `group`, at most `at_most` keys at a time: what a node does
     /// with a copy its lease state names nowhere, or names anew after a time it did
     /// not (ADR 0094 D4, [`crate::custody`]). Returns how many keys went, and whether
@@ -8806,7 +8826,27 @@ mod tests {
         assert_eq!(first_tag(), Some((1, 101)));
         log.remove(&key).await.unwrap();
         log.append(&key, b"new".to_vec()).await.unwrap();
-        assert_eq!(first_tag(), Some((1, 101)), "numbered on from the old life");
+        assert_eq!(first_tag(), Some((1, 101)), "not from the base again");
+
+        // A count that ran ahead on such a log is kept all the same: one attempt
+        // fails, the key is removed, lives a life in which every attempt commits, and
+        // is removed again. The base taken off, its count is still ahead.
+        let key = "q/y".to_string();
+        let first_tag = || {
+            let read = sim.read(&followers[0], &key);
+            read.entries.first().map(|e| (e.offset, e.seq))
+        };
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        assert!(log.append(&key, b"lost".to_vec()).await.is_err());
+        sim.up(&followers[0]);
+        sim.up(&followers[1]);
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"second".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 102)));
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"third".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 103)), "the count was begun again");
     }
 
     /// An append under way at a removal is an attempt beyond what was committed: the

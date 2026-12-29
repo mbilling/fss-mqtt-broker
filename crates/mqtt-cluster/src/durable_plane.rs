@@ -1364,12 +1364,7 @@ impl DurablePlane {
                 max_bytes,
             } => {
                 let budget = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-                let mut r = self.lock_replicas();
-                let (page, facts) = if group < crate::placement::NUM_GROUPS {
-                    (r.group_keys_page(group, &after, budget), r.facts(group))
-                } else {
-                    Default::default()
-                };
+                let (page, facts) = self.lock_replicas().listing_page(group, &after, budget);
                 Some(PeerMessage::ReplicaGroupKeysReply {
                     req_id,
                     keys: page.keys,

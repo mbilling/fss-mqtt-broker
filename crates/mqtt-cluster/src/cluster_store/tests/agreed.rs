@@ -474,6 +474,18 @@ impl Rig {
         self.mark_key(node, epoch, &self.key, up_to);
     }
 
+    /// The copy of `node` holds the record of a carry of the rig's group: written at
+    /// the epoch `tag`, and naming the epoch `body`.
+    fn plants_record(&self, node: &str, tag: Epoch, body: Epoch) {
+        let op = ReplOp::Append {
+            key: super::super::carry::carried_key(self.group).to_owned(),
+            offset: 1,
+            seq: 1,
+            record: super::super::carry::encode_carried(body),
+        };
+        assert!(self.copy_of(node).lock().unwrap().apply(tag, &op));
+    }
+
     /// The same of `key`, another key of the rig's group.
     fn mark_key(&self, node: &str, epoch: Epoch, key: &str, up_to: u64) {
         let op = ReplOp::Truncate {
@@ -860,6 +872,107 @@ async fn a_listing_has_no_gap_test_for_the_entry_from_before_the_arming() {
     let listed = listed_for_carry(&rig, false).await.expect("a listing");
     assert!(listed.keys.contains(&rig.key), "{:?}", listed.keys);
     assert!(rig.listings("f1") + rig.listings("f2") > 0);
+}
+
+/// What `store` reads of `key`, as text.
+async fn read_by(
+    store: &GroupRoutedLog<StateLease, Arc<PeerReplicaTransport>>,
+    key: &String,
+) -> Result<Vec<String>, ReplError> {
+    let entries = store.read(key, 0, usize::MAX).await?;
+    let text = |record: &[u8]| String::from_utf8_lossy(record).into_owned();
+    Ok(entries.iter().map(|e| text(&e.record)).collect())
+}
+
+/// A rig whose group came to this node at epoch 2 from `f1` and `f2`, with the rig's
+/// key read once, the record of a carry on this node's copy, written at epoch 2 and
+/// naming `names`, and the two members of the earlier set silent from then on.
+async fn carried_from_f1(setup: Setup, names: Epoch) -> Rig {
+    let rig = Rig::start(setup);
+    let epoch = rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    rig.plants_record("owner", epoch, names);
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    rig
+}
+
+/// A key first touched after the group was carried reads no earlier set: this node's
+/// own copy holds the record, and with it everything the earlier epochs acknowledged.
+/// The members of the earlier set are not asked, and need not answer.
+#[tokio::test(start_paused = true)]
+async fn a_key_first_touched_after_the_record_reads_no_earlier_set() {
+    let rig = carried_from_f1(Setup::armed(), 2).await;
+    let asked = (rig.sent("f1").len(), rig.sent("f2").len());
+    let other = rig.other_key();
+    assert_eq!(rig.log.append(&other, b"x".to_vec()).await.unwrap(), 1);
+    assert_eq!((rig.sent("f1").len(), rig.sent("f2").len()), asked);
+}
+
+/// A holder that comes back at its epoch and finds its record reads its own epoch
+/// only, from its own copy: a key it holds is served with the earlier set silent.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_holder_that_finds_its_record_reads_its_own_epoch_only() {
+    let rig = carried_from_f1(Setup::armed(), 2).await;
+    let back = rig.store(true);
+    assert_eq!(read_by(&back, &rig.key).await.unwrap(), ["a", "b"]);
+}
+
+/// A holder that comes back and holds nothing of a key still reads the earlier sets
+/// for it, record or not. It numbers the key on from what it reads, and of a key it
+/// holds nothing of a member can still hold an attempt at a higher number.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_holder_without_a_row_of_the_key_still_reads_the_chain() {
+    let rig = carried_from_f1(Setup::armed(), 2).await;
+    let back = rig.store(true);
+    let other = rig.other_key();
+    let refused = back.append(&other, b"x".to_vec()).await;
+    assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+    rig.set_silent("f1", false);
+    rig.set_silent("f2", false);
+    tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
+    assert_eq!(back.append(&other, b"x".to_vec()).await.unwrap(), 1);
+}
+
+/// A record that names another epoch shortens nothing, whatever epoch it was written
+/// at: a later holder takes the record over like any key and writes it again under
+/// its own tag, with the body as it was.
+#[tokio::test(start_paused = true)]
+async fn a_record_of_another_epoch_shortens_nothing() {
+    let rig = carried_from_f1(Setup::armed(), 1).await;
+    let other = rig.other_key();
+    let refused = rig.log.append(&other, b"x".to_vec()).await;
+    assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+}
+
+/// A record on a copy that does not vouch for the epoch shortens nothing: a store
+/// that was lost and filled again holds the record, and none of what it stands for.
+#[tokio::test(start_paused = true)]
+async fn a_record_on_a_copy_that_does_not_vouch_shortens_nothing() {
+    let lost = Setup {
+        own_start: LOST,
+        ..Setup::armed()
+    };
+    let rig = carried_from_f1(lost, 2).await;
+    let other = rig.other_key();
+    let refused = rig.log.append(&other, b"x".to_vec()).await;
+    assert!(matches!(refused, Err(ReplError::NoQuorum)), "{refused:?}");
+}
+
+/// A key of which this node's own copy holds only the top of an earlier re-commit
+/// still reads the earlier set, record or not: the top is not the key, and the rest
+/// is where it was read from.
+#[tokio::test(start_paused = true)]
+async fn a_key_with_only_the_top_of_a_try_still_reads_the_chain() {
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    for member in ["f1", "f2"] {
+        rig.holds(member, 1, &["a", "b", "c"]);
+    }
+    let epoch = rig.place(&["owner", "f3"]);
+    rig.puts("owner", epoch, &[(3, "c")]);
+    rig.plants_record("owner", epoch, epoch);
+    assert_eq!(rig.records().await.unwrap(), ["a", "b", "c"]);
 }
 
 /// A group's log is built over the set the lease state names for the epoch, and not

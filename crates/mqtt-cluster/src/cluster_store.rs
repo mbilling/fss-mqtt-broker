@@ -2005,8 +2005,7 @@ mod tests {
         max_bytes: u32,
     ) -> crate::repl_net::ListingPage {
         let budget = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-        let page = state.group_keys_page(group, after, budget);
-        let facts = state.facts(group);
+        let (page, facts) = state.listing_page(group, after, budget);
         crate::repl_net::ListingPage {
             keys: page.keys,
             next: page.next,

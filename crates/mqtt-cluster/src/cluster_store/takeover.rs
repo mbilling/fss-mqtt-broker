@@ -366,7 +366,9 @@ pub(super) struct Listed {
     /// What there is to do.
     pub(super) work: Work,
     /// Every key this node's own copy holds of the group, and every key a listing
-    /// that arrived whole named.
+    /// that arrived whole named, from a copy that counts or not. It says which keys
+    /// there are, not that any copy holds one whole: that is each key's own touch's
+    /// to find.
     pub(super) keys: BTreeSet<String>,
 }
 
@@ -692,10 +694,12 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     ) -> Result<Recovered, NotServed> {
         let own_before = self.begin_round(key, group, entry).await?;
         let required = agreed::required(agreed, entry.log.epoch(), own_before);
+        let required = self.carried(key, group, entry.log.epoch(), required);
         if required.is_empty() {
             // Nothing to read: the group's first lease, or a chain that is sealed,
-            // which says every key of the earlier epochs is carried or let go. And
-            // this node did not hold the group at this epoch in an earlier life.
+            // which says every key of the earlier epochs is carried or let go, or
+            // one this node's own copy holds the record of a carry of. And this node
+            // did not hold the group at this epoch in an earlier life.
             //
             // The key goes on above the mark this node's own copy holds for it. A
             // queue that was read to its end is carried as a mark and no entry;
@@ -721,9 +725,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // of the key and not the key, and what lay below can no longer be read. The
             // key is refused: served from its top, it would have lost the rest unseen.
             // Nor is a run with a hole in it, which today's write path does not leave.
-            let lowest = own.entries.first().map(|held| held.offset);
-            let run = (own.entries.windows(2)).all(|pair| pair[1].offset == pair[0].offset + 1);
-            if lowest.is_some_and(|lowest| lowest != own.watermark + 1) || !run {
+            if !whole_at(&own, epoch) {
                 return Err(self.refuse(
                     key,
                     RecoveryRefusal::OwnEpochUnread,
@@ -759,6 +761,57 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             Ok(chosen) => Ok(merge_witnesses(reading.reads, &required, &chosen)),
             Err(unread) => Err(self.no_witness(key, &unread)),
         }
+    }
+
+    /// What a touch of `key` still has to read where this node's own copy holds the
+    /// record of the group's carry at `epoch`: its own epoch at most, and no earlier
+    /// set. The record says that every key the earlier epochs acknowledged was taken
+    /// over at `epoch` before it was written, the own copy first: so a copy that
+    /// holds the record and stands from before `epoch` holds all of that. `required`
+    /// comes back as it is unless all of this holds:
+    ///
+    /// - The record on the own copy names `epoch` in its body, not in its tag, which a
+    ///   later holder renews; and the copy vouches for `epoch`. A store that was lost
+    ///   and filled again holds a record and none of what it stands for.
+    /// - What the own copy holds of the key at `epoch` runs from its mark without a
+    ///   hole. Only the top of a re-commit that stopped half way is not the key, and
+    ///   the earlier sets are where the rest is.
+    /// - Where this node held the group at `epoch` in an earlier life, the own copy
+    ///   holds something of the key. A holder that comes back numbers the key on
+    ///   from what it reads; of a key it holds nothing of, a member can still hold an
+    ///   attempt, and reading the earlier sets as before is what finds its number.
+    fn carried(
+        &self,
+        key: &str,
+        group: GroupId,
+        epoch: Epoch,
+        mut required: Vec<ReadEntry>,
+    ) -> Vec<ReadEntry> {
+        if required.iter().all(|entry| entry.kind == Kind::Own) {
+            return required;
+        }
+        let (recorded, own, facts) = {
+            let copy = lock_or_recover(&self.local_replicas);
+            let record = copy.epoch_entries(super::carry::carried_key(group));
+            let recorded = record.last().map(|last| last.record.clone());
+            let own = ReplicaRead {
+                watermark: copy.watermark(key),
+                complete: copy.complete(key),
+                entries: copy.epoch_entries(key),
+            };
+            (recorded, own, copy.facts(group))
+        };
+        let names = recorded.and_then(|body| super::carry::decode_carried(&body)) == Some(epoch);
+        let held = own.watermark > 0 || own.entries.iter().any(|held| held.epoch == epoch);
+        let came_back = required.iter().any(|entry| entry.kind == Kind::Own);
+        if names
+            && custody::vouches_for(&facts, epoch)
+            && whole_at(&own, epoch)
+            && (held || !came_back)
+        {
+            required.retain(|entry| entry.kind == Kind::Own);
+        }
+        required
     }
 
     /// The refusal for an entry that has no witness, as a key's touch gives it.
@@ -859,6 +912,23 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         };
         (read, copy.facts(group))
     }
+}
+
+/// Whether what a copy holds of a key at `epoch` is the key at that epoch and not
+/// only its top: nothing, or a run without a hole from the copy's mark.
+///
+/// A re-commit goes onto the holder's own copy one entry after the other, from the
+/// top down, and stops at a write the copy refuses. What it left is then the top of
+/// the key and not the key. Nor is a run with a hole in it, which today's write path
+/// does not leave.
+fn whole_at(own: &ReplicaRead, epoch: Epoch) -> bool {
+    let mut at = (own.entries.iter()).filter(|held| held.epoch == epoch);
+    let Some(lowest) = at.next() else {
+        return true;
+    };
+    let run = at.zip(lowest.offset + 1..);
+    lowest.offset == own.watermark + 1
+        && run.fold(true, |whole, (held, next)| whole && held.offset == next)
 }
 
 /// Step 6: the merge over the witnesses' copies alone, with the highest truncation

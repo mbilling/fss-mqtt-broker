@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 843 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 849 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -515,7 +515,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_holder_that_cannot_read_its_chain_reports_its_sessions_unread`
 - `cluster_store::tests::agreed::a_holder_that_lost_its_store_reads_its_own_epoch_from_every_other_member`
 - `cluster_store::tests::agreed::a_holder_whose_copy_took_a_later_epoch_is_refused`
+- `cluster_store::tests::agreed::a_key_first_touched_after_the_record_reads_no_earlier_set`
 - `cluster_store::tests::agreed::a_key_removed_and_created_again_before_the_seal_keeps_what_it_then_acknowledges`
+- `cluster_store::tests::agreed::a_key_with_only_the_top_of_a_try_still_reads_the_chain`
 - `cluster_store::tests::agreed::a_listing_from_before_the_fence_is_not_used`
 - `cluster_store::tests::agreed::a_listing_has_no_gap_test_for_the_entry_from_before_the_arming`
 - `cluster_store::tests::agreed::a_log_replaced_while_it_counts_a_mark_hands_the_record_on`
@@ -537,12 +539,16 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_read_from_a_member_that_is_no_longer_fenced_does_not_count`
 - `cluster_store::tests::agreed::a_read_that_is_not_needed_is_not_waited_for`
 - `cluster_store::tests::agreed::a_recommit_that_stopped_half_way_still_merges_whole`
+- `cluster_store::tests::agreed::a_record_of_another_epoch_shortens_nothing`
+- `cluster_store::tests::agreed::a_record_on_a_copy_that_does_not_vouch_shortens_nothing`
 - `cluster_store::tests::agreed::a_refusal_says_which_rule_refused`
 - `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
 - `cluster_store::tests::agreed::a_removal_does_not_wait_for_an_earlier_member_that_is_gone`
 - `cluster_store::tests::agreed::a_removal_reaches_the_members_of_earlier_sets`
 - `cluster_store::tests::agreed::a_removals_mark_is_the_committed_top_and_the_next_life_writes_over_a_failed_attempt`
 - `cluster_store::tests::agreed::a_restarted_holder_counts_the_mark_at_its_first_touch`
+- `cluster_store::tests::agreed::a_restarted_holder_that_finds_its_record_reads_its_own_epoch_only`
+- `cluster_store::tests::agreed::a_restarted_holder_without_a_row_of_the_key_still_reads_the_chain`
 - `cluster_store::tests::agreed::a_retirement_waits_for_the_members_of_earlier_sets`
 - `cluster_store::tests::agreed::a_seal_keeps_the_log`
 - `cluster_store::tests::agreed::a_seal_shortens_what_the_next_key_reads`
