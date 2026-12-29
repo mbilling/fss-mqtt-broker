@@ -313,6 +313,61 @@ struct Reading<'a> {
     /// The fenced members that gave no read in this touch. It reads a member once,
     /// also when another key's touch has the member fenced again meanwhile.
     silent: BTreeSet<NodeId>,
+    /// The keys of the group that the copies listed, where the copies were asked for
+    /// a listing in place of a key ([`Ask::Group`]).
+    listed: BTreeSet<String>,
+}
+
+/// What the members of the entries are asked for once they took the fence.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "a group is asked for by the carry, which this step adds next"
+    )
+)]
+#[derive(Clone, Copy)]
+enum Ask<'a> {
+    /// One key, with what the copy is: a key's touch.
+    Key(&'a str),
+    /// The keys the copy holds of the group, with what the copy is: the carry. A
+    /// listing counts as a read of a copy without a hole; whether a key has one is
+    /// for that key's touch to judge.
+    Group,
+}
+
+/// What a group's carry has to do, by what its lease and this node's own copy say.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the carry, which this step adds next")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Work {
+    /// Nothing: no earlier set is left to read, or its record is written, and this
+    /// node's own copy reads everything that has to be read.
+    Nothing,
+    /// This node's own copy does not read what has to be read, with no earlier set
+    /// left to carry or the record written: a store that was lost. Its keys are
+    /// taken over again, and no record is written.
+    Refill,
+    /// The group's chain holds an earlier set and no record of this epoch says it
+    /// was carried.
+    Carry,
+}
+
+/// A group's keys as its copies list them, for the carry
+/// ([`GroupRoutedLog::list_for_carry`]).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the carry, which this step adds next")
+)]
+#[derive(Debug)]
+pub(super) struct Listed {
+    /// What there is to do.
+    pub(super) work: Work,
+    /// Every key this node's own copy holds of the group, and every key a listing
+    /// that arrived whole named.
+    pub(super) keys: BTreeSet<String>,
 }
 
 impl Reading<'_> {
@@ -529,7 +584,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     /// answers that are still out. The witnesses, or the entry that has none.
     async fn read_members(
         &self,
-        key: &str,
+        ask: Ask<'_>,
         group: GroupId,
         entry: &GroupEntry<T>,
         reading: &mut Reading<'_>,
@@ -568,15 +623,28 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             if !hope || unread.is_empty() {
                 return reading.witnesses(&fenced);
             }
+            let key = match ask {
+                Ask::Key(key) => Some(key.to_string()),
+                Ask::Group => None,
+            };
             let mut out = tokio::task::JoinSet::new();
             for node in &unread {
-                let (transport, key, node) =
-                    (self.transport.clone(), key.to_string(), node.clone());
+                let (transport, key, node) = (self.transport.clone(), key.clone(), node.clone());
                 out.spawn(async move {
                     let sent = Instant::now();
                     // With what the copy is. A member whose link does not carry
                     // that gives no read, and does not count.
-                    let read = transport.read_vouched(&node, &key).await;
+                    let read = match &key {
+                        Some(key) => (transport.read_vouched(&node, key).await)
+                            .map(|vouched| (vouched.read, vouched.facts, Vec::new())),
+                        None => (transport.list_group(&node, group).await).map(|listing| {
+                            let whole = ReplicaRead {
+                                complete: true,
+                                ..ReplicaRead::default()
+                            };
+                            (whole, listing.facts, listing.keys)
+                        }),
+                    };
                     (node, read, sent.elapsed())
                 });
             }
@@ -585,9 +653,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // and it took every write of this epoch before any other copy did.
             while let Some(done) = out.join_next().await {
                 match done {
-                    Ok((node, Some(vouched), _)) => {
-                        reading.facts.insert(node.clone(), vouched.facts);
-                        reading.reads.insert(node, vouched.read);
+                    Ok((node, Some((read, facts, keys)), _)) => {
+                        reading.facts.insert(node.clone(), facts);
+                        reading.reads.insert(node, read);
+                        reading.listed.extend(keys);
                     }
                     Ok((node, None, after)) => {
                         round.members.gave_no_read(&node, after);
@@ -678,32 +747,105 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             reads: BTreeMap::from([(self.local.clone(), own)]),
             facts: BTreeMap::from([(self.local.clone(), facts)]),
             silent: BTreeSet::new(),
+            listed: BTreeSet::new(),
         };
         // With this node's own copy a witness of every entry, no member is asked.
         let mut chosen = reading.witnesses(&BTreeSet::new());
         if chosen.is_err() {
-            chosen = self.read_members(key, group, entry, &mut reading).await;
+            let ask = Ask::Key(key);
+            chosen = self.read_members(ask, group, entry, &mut reading).await;
         }
         match chosen {
             Ok(chosen) => Ok(merge_witnesses(reading.reads, &required, &chosen)),
-            Err((epoch, kind, missing)) => {
-                let (why, what) = match kind {
-                    Kind::Own => (
-                        RecoveryRefusal::OwnEpochUnread,
-                        "this node's own earlier life at the epoch",
-                    ),
-                    Kind::Agreed | Kind::Legacy => (
-                        RecoveryRefusal::ChainUnread,
-                        "an earlier epoch of the group",
-                    ),
-                };
-                let detail = format!(
-                    "epoch {epoch}, {what}, has not been read from enough of its set; \
-                     members that do not count: {missing}"
-                );
-                Err(self.refuse(key, why, &detail))
+            Err(unread) => Err(self.no_witness(key, &unread)),
+        }
+    }
+
+    /// The refusal for an entry that has no witness, as a key's touch gives it.
+    fn no_witness(&self, key: &str, (epoch, kind, missing): &Unread) -> NotServed {
+        let (why, what) = match kind {
+            Kind::Own => (
+                RecoveryRefusal::OwnEpochUnread,
+                "this node's own earlier life at the epoch",
+            ),
+            Kind::Agreed | Kind::Legacy => (
+                RecoveryRefusal::ChainUnread,
+                "an earlier epoch of the group",
+            ),
+        };
+        let detail = format!(
+            "epoch {epoch}, {what}, has not been read from enough of its set; \
+             members that do not count: {missing}"
+        );
+        self.refuse(key, why, &detail)
+    }
+
+    /// List the keys of `group` for its carry: from this node's own copy always, and
+    /// from the members of the entries that have to be read where the own copy does
+    /// not read them alone. Each member is listed only after it took the fence, as a
+    /// key is read only after it: a listing is no snapshot, and a write of an
+    /// earlier epoch that lands after it would be missed. `recorded` says that this
+    /// node's own copy holds the record of a carry at this log's epoch.
+    ///
+    /// Every entry that has to be read has to be listed by copies that count for it,
+    /// by the rule a key's touch reads it by, with a listing in place of a read: a
+    /// listing has no gap test, which is the key's own touch's. The keys are those of
+    /// every listing that arrived whole, counting or not.
+    ///
+    /// # Errors
+    /// The refusals a key's touch gives: the own copy does not take the fence, or an
+    /// entry has no witness among the members that listed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the carry, which this step adds next")
+    )]
+    pub(super) async fn list_for_carry(
+        &self,
+        group: GroupId,
+        entry: &GroupEntry<T>,
+        agreed: &AgreedGrant,
+        recorded: bool,
+    ) -> Result<Listed, NotServed> {
+        let key = super::carry::carried_key(group);
+        let own_before = self.begin_round(key, group, entry).await?;
+        let required = agreed::required(agreed, entry.log.epoch(), own_before);
+        // After the round began: the fence on this node's own copy went through its
+        // writer, behind every write an earlier log of this node had queued.
+        let (own, facts) = {
+            let mut copy = lock_or_recover(&self.local_replicas);
+            (copy.keys_of_group(group), copy.facts(group))
+        };
+        let whole = ReplicaRead {
+            complete: true,
+            ..ReplicaRead::default()
+        };
+        let mut reading = Reading {
+            local: &self.local,
+            present: &agreed.set,
+            required: &required,
+            reads: BTreeMap::from([(self.local.clone(), whole)]),
+            facts: BTreeMap::from([(self.local.clone(), facts)]),
+            silent: BTreeSet::new(),
+            listed: own.into_iter().collect(),
+        };
+        // "Counts for every entry" is "reads every entry alone": a holder that was a
+        // follower of an earlier set counts for it and still needs others with it.
+        let alone = reading.witnesses(&BTreeSet::new()).is_ok();
+        let work = if !agreed.chain.is_empty() && !recorded {
+            Work::Carry
+        } else if alone {
+            Work::Nothing
+        } else {
+            Work::Refill
+        };
+        if !alone {
+            let listed = self.read_members(Ask::Group, group, entry, &mut reading);
+            if let Err(unread) = listed.await {
+                return Err(self.no_witness(key, &unread));
             }
         }
+        let keys = reading.listed;
+        Ok(Listed { work, keys })
     }
 
     /// This node's own copy of `key` as a read, and what the copy of its group is,

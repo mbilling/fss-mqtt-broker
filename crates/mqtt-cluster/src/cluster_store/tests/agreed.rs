@@ -663,6 +663,205 @@ async fn the_rigs_followers_list_a_group_in_pages_with_their_facts() {
     assert_eq!(rig.listings("f1"), 4, "it was asked");
 }
 
+/// What the rig's store lists for its group's carry, or the name of the rule that
+/// refused.
+async fn listed_for_carry(
+    rig: &Rig,
+    recorded: bool,
+) -> Result<super::super::takeover::Listed, &'static str> {
+    listed_by(&rig.log, rig.group, recorded).await
+}
+
+/// The same of `store`, which can be a second store over the rig's copies: a holder
+/// that came back.
+async fn listed_by(
+    store: &GroupRoutedLog<StateLease, Arc<PeerReplicaTransport>>,
+    group: GroupId,
+    recorded: bool,
+) -> Result<super::super::takeover::Listed, &'static str> {
+    let key = super::super::carry::carried_key(group);
+    let found = store.entry_of(key, group, false).await;
+    let (entry, grant, _) = found.map_err(|refused| refused.why)?;
+    let agreed = grant.agreed.expect("the lease state is armed");
+    let listed = store.list_for_carry(group, &entry, &agreed, recorded);
+    listed.await.map_err(|refused| refused.why)
+}
+
+/// A member is listed only after it has answered the fence, as it is read only after
+/// it. A listing is no snapshot: asked with the fence, it would miss a write of the
+/// old epoch that is queued at the member before the fence. Here a key's first record
+/// is on its way to a member of the old set when the group moves, and the listing has
+/// the key.
+#[tokio::test(start_paused = true)]
+async fn a_listing_from_before_the_fence_is_not_used() {
+    use super::super::takeover::Work;
+    let rig = Arc::new(Rig::armed());
+    assert_eq!(rig.place(&["f1", "f2", "f3"]), 1);
+    let late = rig.keys(1).remove(0);
+    rig.followers["f2"].hold.send(true).unwrap();
+    let first = ReplOp::Append {
+        key: late.clone(),
+        offset: 1,
+        seq: 1,
+        record: b"x".to_vec(),
+    };
+    let on_its_way = {
+        let rig = rig.clone();
+        tokio::spawn(async move { rig.transport.deliver(&nid("f2"), 1, &first).await })
+    };
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    // The group moves. The old holder does not vouch, so the two others have to
+    // list, and one of them has not answered its fence.
+    let epoch = rig.place(&["owner", "f3"]);
+    rig.set_hollow("f1");
+    let listing = {
+        let rig = rig.clone();
+        tokio::spawn(async move { listed_for_carry(&rig, false).await })
+    };
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.sent("f2")[1..], [rig.fence_frame(epoch)], "asked early");
+    rig.followers["f2"].hold.send(false).unwrap();
+    assert!(on_its_way.await.unwrap());
+    let listed = listing.await.unwrap().expect("a listing");
+    assert_eq!(listed.work, Work::Carry);
+    assert!(listed.keys.contains(&late), "{:?}", listed.keys);
+    assert_eq!(rig.listings("f2"), 1);
+}
+
+/// An entry is listed by its holder, or by enough of its other members, as a key's
+/// touch reads it: the holder took every write the entry acknowledged, and so did
+/// all but half of the others between them. One of the others alone lists nothing
+/// that counts, and the carry is refused as a touch is.
+#[tokio::test(start_paused = true)]
+async fn an_entry_is_listed_by_its_holder_or_enough_of_the_others() {
+    let cases: [(&[&str], bool); 3] = [
+        (&["f1"], true),
+        (&["f2", "f3"], true),
+        (&["f1", "f3"], false),
+    ];
+    for (not_listing, listed) in cases {
+        let rig = Rig::armed();
+        assert_eq!(rig.place(&["f1", "f2", "f3"]), 1);
+        for member in ["f1", "f2", "f3"] {
+            rig.holds(member, 1, &["a"]);
+        }
+        rig.place(&["owner", "f3"]);
+        for member in not_listing {
+            rig.set_no_listing(member, true);
+        }
+        match listed_for_carry(&rig, false).await {
+            Ok(got) if listed => assert!(got.keys.contains(&rig.key), "{got:?}"),
+            Err("chain-unread") if !listed => {}
+            other => panic!("without {not_listing:?}: {other:?}"),
+        }
+    }
+}
+
+/// A member whose copy does not vouch lists nothing that counts: its listing arrives,
+/// and the entry still needs the members that do. Here that is the entry's holder,
+/// with one other member silent to listings.
+#[tokio::test(start_paused = true)]
+async fn a_member_whose_facts_do_not_vouch_lists_nothing_that_counts() {
+    for (silent, listed) in [(None, true), (Some("f2"), false)] {
+        let rig = Rig::armed();
+        assert_eq!(rig.place(&["f1", "f2", "f3"]), 1);
+        for member in ["f1", "f2", "f3"] {
+            rig.holds(member, 1, &["a"]);
+        }
+        rig.place(&["owner", "f3"]);
+        rig.set_hollow("f1");
+        if let Some(member) = silent {
+            rig.set_no_listing(member, true);
+        }
+        let got = listed_for_carry(&rig, false).await;
+        assert_eq!(rig.listings("f1"), 1, "it was asked, and answered");
+        assert_eq!(got.as_ref().map(|_| ()).is_ok(), listed, "{got:?}");
+        if !listed {
+            assert_eq!(got.err(), Some("chain-unread"));
+        }
+    }
+}
+
+/// A holder that was a follower of the earlier set counts for that set's entry and
+/// does not read it alone: at three members it is one of the two others the entry
+/// needs. So the members are fenced and listed all the same, and a key the old
+/// holder and the other follower acknowledged between them, which this node never
+/// got, is in the listing whichever of the two answers first.
+#[tokio::test(start_paused = true)]
+async fn a_new_holder_from_the_old_set_still_lists_others() {
+    use super::super::takeover::Work;
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "owner", "f2"]), 1);
+    let missed = rig.keys(1).remove(0);
+    for member in ["f1", "f2"] {
+        rig.puts_key(member, 1, &missed, &[(1, "x")]);
+    }
+    rig.place(&["owner", "f3"]);
+    let listed = listed_for_carry(&rig, false).await.expect("a listing");
+    assert_eq!(listed.work, Work::Carry);
+    assert!(listed.keys.contains(&missed), "{:?}", listed.keys);
+    assert!(rig.listings("f1") + rig.listings("f2") > 0);
+}
+
+/// What a carry has to do goes by the chain, the record and this node's own copy.
+/// With no earlier set there is nothing. With one, and no record, the group is
+/// carried, also where the holder stayed and its own copy reads everything: nobody is
+/// fenced or listed then. With the record written there is nothing again, unless the
+/// own copy was lost since: then it is filled again from the members, and they are
+/// listed.
+#[tokio::test(start_paused = true)]
+async fn the_work_of_a_carry_goes_by_the_chain_the_record_and_the_own_copy() {
+    use super::super::takeover::Work;
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["owner", "f1"]), 1);
+    let first = listed_for_carry(&rig, false).await.expect("a listing");
+    assert_eq!(first.work, Work::Nothing, "no earlier set");
+
+    let epoch = rig.place(&["owner", "f2"]);
+    let own = rig.keys(1).remove(0);
+    rig.puts_key("owner", 1, &own, &[(1, "x")]);
+    let carry = listed_for_carry(&rig, false).await.expect("a listing");
+    assert_eq!(carry.work, Work::Carry);
+    assert!(carry.keys.contains(&own), "{:?}", carry.keys);
+    let recorded = listed_for_carry(&rig, true).await.expect("a listing");
+    assert_eq!(recorded.work, Work::Nothing, "the record is written");
+    // More turns than a fence on its way would need.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    for member in ["f1", "f2"] {
+        let sent = rig.sent(member);
+        assert_eq!(sent, Vec::<String>::new(), "{member} was fenced or asked");
+    }
+
+    // The store is lost after the record: the copy in its place stands from this
+    // epoch and reads nothing of the one before.
+    rig.puts_key("f1", 1, &own, &[(1, "x")]);
+    rig.lost("owner", epoch);
+    let back = rig.store(true);
+    let refill = listed_by(&back, rig.group, true).await.expect("a listing");
+    assert_eq!(refill.work, Work::Refill);
+    assert!(refill.keys.contains(&own), "{:?}", refill.keys);
+    assert_eq!(rig.listings("f1"), 1, "the other member of the earlier set");
+}
+
+/// A listing has no gap test. The entry from before the arming is read from copies
+/// whose key is gap-free, and a listing names keys, not their offsets: it counts as
+/// a copy without a hole, and whether a key has one is for that key's own touch.
+/// Counted as a copy with a hole, no listing could ever stand for that entry.
+#[tokio::test(start_paused = true)]
+async fn a_listing_has_no_gap_test_for_the_entry_from_before_the_arming() {
+    let rig = armed_over_three();
+    rig.place(&["owner", "f3"]);
+    let listed = listed_for_carry(&rig, false).await.expect("a listing");
+    assert!(listed.keys.contains(&rig.key), "{:?}", listed.keys);
+    assert!(rig.listings("f1") + rig.listings("f2") > 0);
+}
+
 /// A group's log is built over the set the lease state names for the epoch, and not
 /// over the one gossip gives this node, when the two differ: here in their width and
 /// in their members.
