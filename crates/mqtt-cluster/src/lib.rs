@@ -29,6 +29,7 @@ pub mod lease_store;
 pub mod node_registry;
 pub mod peer;
 pub mod placement;
+pub mod planner;
 pub mod raft_mesh;
 pub mod repl_net;
 pub mod replay;

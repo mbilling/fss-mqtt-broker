@@ -900,3 +900,21 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   counted in every file, so the count errs high and not to nothing. A nested
   turbofish is read, and a `where` clause is cut off before the trait is looked
   for.
+- **2026-12-29** — T9: what the planner looks at, and who may be named (a step
+  that waits for none of the eight choices; nothing calls it yet).
+  A new module, `planner`, holds the pure rules that the choices do not touch.
+  `live_nodes` gives the nodes the leader may use at all: a node is left out when
+  its name is one the state does not take, when the state holds its id under
+  another name, or when another member has the same id, and then both are.
+  `nameable` says whether a node may newly enter a set: the leader may use it, it
+  follows the lease log (`RaftView::fed`), its store is known to have its fences,
+  it is not leaving, and while the group's chain holds the entry from before the
+  arming it is a member of that entry's set, which is the rule the second seeded
+  world found: a node outside it can hold rows nothing has emptied and would
+  refuse every write until the first seal. `names_for` gives the names a request
+  has to carry and leaves out a change with a member that has no name of its
+  id's. `standing` and `says` give what is known of a copy, the second in the
+  form the store's read rule takes. Placement gives the ring's order for a group,
+  owner first, of which the ring's set at any width is the beginning.
+  Thirteen tests, and eighteen mutations each caught: every condition of
+  `nameable` and of `live_nodes` taken out by itself among them.

@@ -1110,6 +1110,16 @@ impl Placement {
         set
     }
 
+    /// The order in which the lease leader's planner takes nodes for `group`'s set
+    /// (ADR 0094 D3): the ring's owner first, then every other member in the ring's
+    /// order for the group. The set the ring wishes for at any width is a prefix of
+    /// it, and a spare for a set is the next node after it.
+    #[must_use]
+    pub fn order_for_agreed_sets(&self, group: GroupId) -> Vec<NodeId> {
+        let nodes = self.nodes();
+        Self::owner_led_set_of_width(group, &nodes, self.owner_over(group, &nodes), nodes.len())
+    }
+
     /// [`group_replica_set`](Self::group_replica_set) at an explicit `width` — the
     /// data path's form, which sizes a group's set by the replication record it
     /// read with the group's lease epoch rather than by the factor this placement
@@ -1805,6 +1815,33 @@ mod tests {
         unnamed.unnamed = 1;
         p.set_agreed(Some(view(7, unnamed)));
         assert_eq!(p.replication_health().min_actual, 2);
+    }
+
+    /// The planner's order for a group begins with the ring's owner and holds every
+    /// live member once. The ring's set at any width is its beginning, and a dead
+    /// member is not in it.
+    #[test]
+    fn the_order_begins_with_the_ring_owner_and_holds_every_live_member() {
+        use super::NUM_GROUPS;
+        use std::collections::BTreeSet;
+        let mut p = Placement::new(node("a"), 3);
+        for peer in ["b", "c", "d", "e"] {
+            p.observe(&node(peer), MemberState::Alive, "", None);
+        }
+        for group in 0..NUM_GROUPS {
+            let order = p.order_for_agreed_sets(group);
+            assert_eq!(order[0], p.hrw_owner(group), "group {group}");
+            let once: BTreeSet<&NodeId> = order.iter().collect();
+            assert_eq!((order.len(), once.len()), (5, 5), "group {group}");
+            for width in 1..=5 {
+                let set = p.group_replica_set_of_width(group, width);
+                assert_eq!(set[..], order[..width], "group {group} at width {width}");
+            }
+        }
+        p.observe(&node("c"), MemberState::Dead, "", None);
+        let order = p.order_for_agreed_sets(7);
+        assert!(order.len() == 4 && !order.contains(&node("c")), "{order:?}");
+        assert_eq!(order[0], p.hrw_owner(7));
     }
 
     /// The factor a group is held to follows the roster down once the lease leader

@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 943 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 956 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -1051,6 +1051,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::the_joint_prefix_follows_the_replication_record`
 - `placement::tests::the_memo_invalidates_on_every_input_that_moves_a_replica_set`
 - `placement::tests::the_memoized_replica_set_equals_the_direct_hrw_computation`
+- `placement::tests::the_order_begins_with_the_ring_owner_and_holds_every_live_member`
 - `placement::tests::the_ownership_version_moves_at_the_arming_and_not_at_a_set_change`
 - `placement::tests::the_ownership_version_moves_only_on_a_real_committed_change`
 - `placement::tests::the_set_accessors_give_the_gossip_set_with_a_view_or_without`
@@ -1061,6 +1062,18 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::visiting_the_member_set_never_calls_the_allocating_one`
 - `placement::tests::voter_restricted_owner_is_always_a_voter`
 - `placement::tests::with_a_view_the_holder_is_the_lease_states`
+- `planner::tests::a_change_with_a_member_the_state_names_differently_is_left_out`
+- `planner::tests::a_leaving_node_is_not_nameable`
+- `planner::tests::a_member_without_facts_is_unknown_and_not_without_a_copy`
+- `planner::tests::a_name_the_state_does_not_take_is_left_out`
+- `planner::tests::a_node_behind_its_barrier_is_not_nameable`
+- `planner::tests::a_node_nobody_heard_from_is_not_nameable`
+- `planner::tests::a_node_outside_the_lease_group_is_not_nameable`
+- `planner::tests::a_node_the_state_names_differently_is_left_out`
+- `planner::tests::a_node_whose_id_another_node_has_is_left_out_with_its_twin`
+- `planner::tests::before_the_first_seal_only_the_set_from_before_the_arming_is_nameable`
+- `planner::tests::the_names_are_those_of_the_changes_and_no_other`
+- `planner::tests::what_is_known_of_a_copy_is_what_the_read_rule_is_told`
 - `raft_mesh::tests::a_1_3_vote_request_carries_no_leadership_transfer`
 - `raft_mesh::tests::a_member_far_behind_large_entries_catches_up_over_the_wire`
 - `raft_mesh::tests::a_new_member_catches_up_from_a_snapshot_over_the_wire`
