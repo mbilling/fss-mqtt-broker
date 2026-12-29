@@ -818,6 +818,37 @@ async fn a_member_whose_facts_do_not_vouch_lists_nothing_that_counts() {
     }
 }
 
+/// A listing that does not count still adds its keys. Here the old holder's store is
+/// not filled, so its listing stands for nothing; it alone holds one key. The two
+/// members that count are listed after it: one is held until the old holder's
+/// listing is in. The key is in what the carry is given to take over, and that key's
+/// own touch judges what is read of it.
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_does_not_count_still_adds_its_keys() {
+    let rig = Arc::new(Rig::start(slow_links()));
+    assert_eq!(rig.place(&["f1", "f2", "f3"]), 1);
+    for member in ["f1", "f2", "f3"] {
+        rig.holds(member, 1, &["a"]);
+    }
+    let only = rig.other_key();
+    rig.puts_key("f1", 1, &only, &[(1, "x")]);
+    rig.place(&["owner", "f3"]);
+    rig.set_hollow("f1");
+    rig.followers["f2"].hold.send(true).unwrap();
+    let listing = {
+        let rig = rig.clone();
+        tokio::spawn(async move { listed_for_carry(&rig, false).await })
+    };
+    rig.until(|| rig.listings("f1") == 1).await;
+    assert_eq!(rig.listings("f1"), 1, "the old holder was not listed");
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    rig.followers["f2"].hold.send(false).unwrap();
+    let listed = listing.await.unwrap().unwrap();
+    assert!(listed.keys.contains(&only), "{:?}", listed.keys);
+}
+
 /// A holder that was a follower of the earlier set counts for that set's entry and
 /// does not read it alone: at three members it is one of the two others the entry
 /// needs. So the members are fenced and listed all the same, and a key the old
@@ -1052,7 +1083,7 @@ async fn a_carried_group_has_every_key_on_the_holders_copy_at_its_epoch() {
     let epoch = rig.taken_from_f1();
     let more = rig.keys(2);
     for (key, member) in more.iter().zip(["f1", "f2"]) {
-        // One key on each member: the holder took it, or the other member did.
+        // Two more keys: both on the old holder, one of them on its follower too.
         rig.puts_key("f1", 1, key, &[(1, "x")]);
         rig.puts_key(member, 1, key, &[(1, "x")]);
     }
@@ -1188,8 +1219,9 @@ async fn a_holder_that_lost_its_store_after_the_carry_is_refilled_and_its_record
     assert_eq!(back.carry_group(rig.group).await, Carry::Refilled(epoch));
     assert_eq!(rig.held("owner").len(), 2, "the key is on the copy again");
     assert_eq!(rig.records_on("owner"), [Some(epoch)]);
+    // From then on the answer is the record's: the copy holds what it stands for.
     let asked = rig.frames();
-    assert_eq!(back.carry_group(rig.group).await, Carry::Refilled(epoch));
+    assert_eq!(back.carry_group(rig.group).await, Carry::Carried(epoch));
     assert_eq!(rig.frames(), asked, "filled once");
 }
 
@@ -1205,6 +1237,7 @@ async fn a_lost_store_finds_its_record_on_its_follower() {
     rig.lost("owner", epoch);
     let back = rig.store(true);
     assert_eq!(back.carry_group(rig.group).await, Carry::Refilled(epoch));
+    assert_eq!(back.carry_group(rig.group).await, Carry::Carried(epoch));
     let record_key = super::super::carry::carried_key(rig.group);
     for node in ["owner", "f3"] {
         assert_eq!(rig.records_on(node), [Some(epoch)], "{node}");
@@ -1213,10 +1246,10 @@ async fn a_lost_store_finds_its_record_on_its_follower() {
     }
 }
 
-/// A member that missed a removal lists the key, and its listing adds the key whether
-/// it counts or not. The carry takes the key over like any other, and the mark the
-/// removal left on the copies that count hides the life that was removed: the key is
-/// carried as its mark, and its next record lands above it.
+/// A key that was removed is carried as its mark. The member that missed the removal
+/// still holds the removed life and lists it; the mark on the copy that stands for
+/// the entry hides that life, whether the stale copy is read or not, and the key's
+/// next record lands above the mark.
 #[tokio::test(start_paused = true)]
 async fn a_removed_key_a_stale_member_lists_is_carried_as_removed() {
     let rig = Rig::armed();
@@ -1245,6 +1278,10 @@ async fn a_lost_store_without_a_record_under_a_chain_still_carries() {
     entry.taken_over.store(true, Ordering::SeqCst);
     assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
     assert_eq!(rig.records_on("owner"), [Some(epoch)]);
+    // The answer stays the record's. A copy that lost its store never vouches for
+    // the epoch; answered as filled, a carry that wrote its record would look like
+    // one that wrote none.
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
 }
 
 /// A set change in the middle of a carry writes no record. The change shows nowhere
@@ -1277,11 +1314,149 @@ async fn a_top_left_after_the_listing_is_taken_over_before_the_record() {
     rig.puts_key("owner", epoch, &late, &[(3, "c")]);
     rig.followers["f3"].hold.send(false).unwrap();
     assert_eq!(carry.await.unwrap(), Carry::Carried(epoch));
+    let entry = rig.log.groups.lock().unwrap()[&rig.group].clone();
+    let taken = entry.recovered.lock().unwrap().contains(&late);
+    assert!(taken, "the key was not taken over before the record");
     rig.apply(&LeaseRequest::Seal {
         seals: vec![(rig.group, epoch)],
     });
     let read = rig.log.read(&late, 0, 10).await;
     assert!(read.is_ok(), "{read:?}");
+}
+
+/// Such a key holds the record back while it cannot be taken over: the second pass
+/// over this node's own copy is refused like the first, and says what is left.
+#[tokio::test(start_paused = true)]
+async fn a_top_left_after_the_listing_that_cannot_be_read_holds_the_record_back() {
+    let (rig, carry) = carry_held_at_its_one_key().await;
+    let epoch = rig.log.groups.lock().unwrap()[&rig.group].log.epoch();
+    let late = rig.other_key();
+    rig.puts_key("owner", epoch, &late, &[(3, "c")]);
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    rig.followers["f3"].hold.send(false).unwrap();
+    let waits = Carry::Waiting {
+        epoch,
+        listed: 2,
+        left: 1,
+        why: "chain-unread",
+    };
+    assert_eq!(carry.await.unwrap(), waits);
+    assert_eq!(rig.records_on("owner"), Vec::<Option<Epoch>>::new());
+}
+
+/// A carry that took every key over and could not write its record owes the record
+/// alone. It does not list the earlier sets again: nothing below its epoch was
+/// acknowledged since, and their members may be gone for good by then.
+#[tokio::test(start_paused = true)]
+async fn a_carry_that_took_every_key_over_owes_only_its_record() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    assert_eq!(rig.records().await.unwrap(), ["a", "b"]);
+    let record_key = super::super::carry::carried_key(rig.group).to_owned();
+    assert!(rig.log.read(&record_key, 0, 10).await.unwrap().is_empty());
+    // The record cannot be written: this node's own copy takes no write.
+    rig.own_refuses.store(true, Ordering::SeqCst);
+    let short = Carry::Waiting {
+        epoch,
+        listed: 1,
+        left: 0,
+        why: "record-short",
+    };
+    assert_eq!(rig.log.carry_group(rig.group).await, short);
+    assert_eq!(rig.records_on("owner"), Vec::<Option<Epoch>>::new());
+    rig.own_refuses.store(false, Ordering::SeqCst);
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    let asked = (rig.listings("f1"), rig.listings("f2"));
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
+    assert_eq!((rig.listings("f1"), rig.listings("f2")), asked);
+    assert_eq!(rig.records_on("owner"), [Some(epoch)]);
+}
+
+/// One carry of a group runs at a time. Two at once would both find no record, both
+/// take the keys over and both write one.
+#[tokio::test(start_paused = true)]
+async fn two_carries_of_one_group_at_once_write_one_record() {
+    let (rig, _, epoch) = with_keys_to_carry(3).await;
+    let both = tokio::join!(
+        rig.log.carry_group(rig.group),
+        rig.log.carry_group(rig.group)
+    );
+    assert_eq!(both, (Carry::Carried(epoch), Carry::Carried(epoch)));
+    let record_key = super::super::carry::carried_key(rig.group);
+    for node in ["owner", "f3"] {
+        assert_eq!(rig.records_on(node), [Some(epoch)], "{node}");
+        let mark = rig.copy_of(node).lock().unwrap().watermark(record_key);
+        assert_eq!(mark, 0, "{node}: a second record was written");
+    }
+}
+
+/// A carry that is dropped half way leaves nothing a later one trips on: its turn is
+/// free, and the key whose takeover was under way is taken over again.
+#[tokio::test(start_paused = true)]
+async fn a_carry_dropped_half_way_is_carried_by_the_next() {
+    let (rig, carry) = carry_held_at_its_one_key().await;
+    let epoch = rig.log.groups.lock().unwrap()[&rig.group].log.epoch();
+    carry.abort();
+    assert!(carry.await.unwrap_err().is_cancelled());
+    rig.followers["f3"].hold.send(false).unwrap();
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
+    assert_eq!(rig.records_on("owner"), [Some(epoch)]);
+}
+
+/// A key touched under an entry that is no longer the group's is a move and no
+/// refusal: whether the group has another log on this node by then, or another
+/// holder.
+#[tokio::test(start_paused = true)]
+async fn a_touch_under_an_entry_that_was_replaced_is_a_move() {
+    for next in [["owner", "f2"], ["f1", "f2"]] {
+        let rig = Rig::armed();
+        rig.taken_from_f1();
+        let record_key = super::super::carry::carried_key(rig.group);
+        let found = rig.log.entry_of(record_key, rig.group, false).await;
+        let (entry, _, _) = found.unwrap();
+        rig.place(&next);
+        let keys = std::slice::from_ref(&rig.key);
+        let touched = rig.log.touch_all(&entry, keys).await;
+        let moved = matches!(touched, Err(super::super::carry::Stopped::Moved));
+        assert!(moved, "{next:?}: {touched:?}");
+    }
+}
+
+/// The store keeps the last answer of each group a carry was asked for. A group this
+/// node lost is not asked about again, so its answer goes when the caller says which
+/// groups it still holds.
+#[tokio::test(start_paused = true)]
+async fn the_answer_for_a_group_this_node_lost_goes_when_the_caller_says_so() {
+    let rig = Rig::armed();
+    let epoch = rig.taken_from_f1();
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
+    rig.place(&["f1", "f2"]);
+    let kept = BTreeMap::from([(rig.group, Carry::Carried(epoch))]);
+    assert_eq!(rig.log.carry_status(), kept, "nobody asked again");
+    rig.log.keep_carry_status(|group| group == rig.group);
+    assert_eq!(rig.log.carry_status(), kept);
+    rig.log.keep_carry_status(|group| group != rig.group);
+    assert!(rig.log.carry_status().is_empty());
+}
+
+/// A holder that comes back holding only the mark of a key holds something of it: a
+/// drained queue is a mark and no entry. It reads no earlier set for it, and the
+/// next record lands above the mark.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_holder_with_only_a_mark_of_the_key_reads_no_earlier_set() {
+    let rig = Rig::armed();
+    assert_eq!(rig.place(&["f1", "f2"]), 1);
+    for member in ["f1", "f2"] {
+        rig.mark(member, 1, 10);
+    }
+    let epoch = rig.place(&["owner", "f3"]);
+    assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    let back = rig.store(true);
+    assert_eq!(back.append(&rig.key, b"next".to_vec()).await.unwrap(), 11);
 }
 
 /// While keys are refused no record can be written, so a carry that is refused stops
@@ -1462,6 +1637,7 @@ async fn an_unarmed_store_carries_nothing_and_builds_no_log() {
     });
     assert_eq!(rig.log.carry_group(rig.group).await, Carry::Nothing);
     assert!(rig.log.groups.lock().unwrap().is_empty(), "a log was built");
+    assert!(rig.log.carry_status().is_empty(), "an answer was kept");
     assert_eq!(rig.frames(), 0);
 }
 
@@ -1497,6 +1673,7 @@ async fn a_store_without_agreed_sets_carries_nothing_and_builds_no_log() {
     let plain = rig.store(false);
     assert_eq!(plain.carry_group(rig.group).await, Carry::Nothing);
     assert!(plain.groups.lock().unwrap().is_empty(), "a log was built");
+    assert!(plain.carry_status().is_empty(), "an answer was kept");
 }
 
 /// No more than sixteen keys are taken over at a time, and the carry runs in a task

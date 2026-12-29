@@ -368,7 +368,7 @@ before, with five more.
   of the group's keys: the carry brings them, and a re-commit before it would read the
   sets before once per key. The sweep goes on while that lasts, as it does for a
   member that does not answer, and warns of nothing. Whether a carry is pending is
-  the store's to say; until the carry is built it says no.
+  the store's to say; until the task that calls the carry is built it says no.
 
 The sweep is armed by what armed it before, and by a change of what it reads of the
 agreed sets: a number over the groups that are the node's or that it holds a stamp
@@ -548,8 +548,9 @@ asks for and the gauges come in the next steps; until then no broker carries.
    that came with it have to vouch for the entry. A listing that does not count
    still adds its keys; it never stands for an entry. An entry that no listing
    stands for refuses the carry, by the name of the rule a key's touch gives.
-   A change of the set under the same holder reads every entry from the holder's
-   own copy, and nobody is fenced or listed.
+   Where the holder's own copy reads every entry of the chain by itself, as after
+   a change of the set under the same holder with nothing older unsealed, nobody
+   is fenced or listed.
 3. Every key listed is taken over, sixteen at a time, by the same touch a client's
    first use of the key makes: read from the earlier sets, written at this epoch on
    the holder's copy and a write quorum of the present set. A drained queue is a mark
@@ -568,6 +569,13 @@ asks for and the gauges come in the next steps; until then no broker carries.
 6. The record is written, counted like any write, and the record below it is let go
    of, so the key holds one value.
 
+One carry of a group runs at a time. A carry that took every key over and could not
+write its record, because the set was below the write floor or the write fell short,
+owes the record alone from then on: it does not list the earlier sets again. Nothing
+below its epoch was acknowledged since its listing, since the copies that stood for
+each entry were fenced before they were listed, and the members of those sets may
+be gone for good by the time the record can be written.
+
 What the record says: every append and every counted mark that an epoch below this
 one acknowledged to a quorum, and that was not let go since, was written again at
 this epoch on the holder's copy and a write quorum of this epoch's set, before the
@@ -581,20 +589,30 @@ The copy has to vouch for the epoch: a store that was lost and filled again hold
 record and none of what it stands for. What the copy holds of the key at the epoch
 has to run from its mark without a hole: the top of a re-commit that stopped is not
 the key. And a holder that came back at its epoch has to hold something of the key:
-it numbers the key on from what it reads, a key it holds nothing of can still have
-an attempt at a higher number on a member, and reading the earlier sets as before is
-what finds that number. So until the seal a holder that restarted still refuses a
-key it holds nothing of, new keys included, while an earlier set cannot be read.
+it numbers the key on from what it reads, and a key it holds nothing of can still
+have an attempt at a higher number on a member. Such a key is read as it was before
+there was a record. That finds the number only where the read reaches the member:
+with the holder's own copy standing for every entry nobody is asked, and a member of
+the present set alone is not waited for. So the condition narrows the gap named
+under "What it does not fix" and does not close it, and until the seal a holder that
+restarted still refuses a key it holds nothing of, new keys included, while an
+earlier set cannot be read.
 
 A holder whose store was lost, with no earlier set left or with the record already
 on its copy, is filled again by the same listing and the same touches, without a
 record. Once in the life of a log: such a copy never comes to vouch for the epoch it
-was filled at. Members of the present set that missed a carry, or were named again,
-are not filled by this; that is a step of its own before the switch can ship.
+was filled at, and what says it holds the keys is that this log took each of them
+over. Members of the present set that missed a carry, or were named again, are not
+filled by this; that is a step of its own before the switch can ship.
 
 `carry_group` answers what it did: nothing to do, carried at an epoch, filled again,
-moved, or waiting with the rule that refused and how many keys are left. The store
-keeps the last answer for each group it holds.
+moved, or waiting with the rule that refused and how many keys are left. Carried is
+also the answer where the record is found on the holder's own copy and the copy
+holds what it stands for; such a record can be one that reached no quorum. Moved
+says that no record is known to stand: one of the old epoch can have reached some
+copies while the group moved, and is true. The store keeps the last answer for each
+group a carry was asked for; the caller says which groups it still holds, and the
+others' answers go.
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
@@ -832,8 +850,9 @@ window closes with the group's first seal.
   reaches it with the new holder's carry or not at all: missed, the key is on the
   other members only, with nothing said, and after a disarming that copy answers for
   a key it does not hold. The same holds for a member that was dropped and named
-  again between two sweeps. The refill that goes with the carry has to cover it
-  (task T8, with the carry); nothing arms before.
+  again between two sweeps. The carry as built fills the holder's own copy only. A
+  refill of the members of the present set is a step of its own, and nothing arms
+  before it.
 - The copies a committed shrink of the factor took a node out of are not collected
   once the state is armed, and are not taken up again at a disarming. They stay
   until the node is in the group's set again, where they become its copy, or until
@@ -942,9 +961,10 @@ window closes with the group's first seal.
   on the old holder alone: the listing stops once enough copies stand for an entry,
   and a key only that holder has may not be among them. After the record such a key
   is not looked for again at that epoch. Mark-only keys are carried at every epoch
-  and never swept. And a holder that restarts after the seal reads its own copy
-  only, so the higher attempt a member may still hold of a removed key is not found
-  there either (the point above on restarts).
+  and never swept. And the higher attempt a member may still hold of a removed key
+  (the point above on restarts) is found only by a read that reaches that member:
+  not after the seal, and before it not where the holder's own copy stands for
+  every entry.
 - A data directory restored from an old backup.
 - A store that lost its fences and has heard only a lease leader that has lost its
   quorum, by the time it has applied that leader's commit. That leader goes on reporting

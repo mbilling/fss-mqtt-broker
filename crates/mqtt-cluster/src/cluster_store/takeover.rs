@@ -11,7 +11,9 @@
 //!    that has its fences from the lease state (ADR 0094 D5): one that lost its rows
 //!    says nothing by it, and the touch is refused until the copy has them.
 //! 3. What has to be read is worked out ([`agreed::required`]): every entry of the
-//!    chain, and this node's own epoch if its copy was fenced there already.
+//!    chain, and this node's own epoch if its copy was fenced there already. The
+//!    chain is left out where this node's own copy holds the record of the group's
+//!    carry at the epoch and the key on it is whole (`carried`).
 //! 4. The members of those entries are sent the fence, unless this node's own copy
 //!    reads every entry by itself. A member is read only after it answered the fence:
 //!    a copy does not order a read against its writes, the reader does.
@@ -332,8 +334,9 @@ enum Ask<'a> {
 /// What a group's carry has to do, by what its lease and this node's own copy say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Work {
-    /// Nothing: no earlier set is left to read, or its record is written, and this
-    /// node's own copy reads everything that has to be read.
+    /// Nothing: no earlier set is left to read, or the caller says the record is
+    /// written, and this node's own copy reads everything that has to be read.
+    /// (`carry_group` answers a recorded group before it lists.)
     Nothing,
     /// This node's own copy does not read what has to be read, with no earlier set
     /// left to carry or the record written: a store that was lost. Its keys are
@@ -635,9 +638,12 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                     (node, read, sent.elapsed())
                 });
             }
-            // The reads still out when every entry has its witness are dropped. No
-            // tag of this epoch is missed by that: the holder's own copy is read,
-            // and it took every write of this epoch before any other copy did.
+            // The reads still out when every entry has its witness are dropped. The
+            // holder's own copy is read, and it took every write of this epoch before
+            // any other copy did. A tag of this epoch is missed by that only where
+            // that copy no longer holds what it took: a key removed with nothing
+            // committed keeps no row there, and a member that missed the removal
+            // keeps its attempt (ADR 0094, "What it does not fix", on restarts).
             while let Some(done) = out.join_next().await {
                 match done {
                     Ok((node, Some((read, facts, keys)), _)) => {
@@ -709,7 +715,8 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             // down, and stops at a write the copy refuses. What it left is then the top
             // of the key and not the key, and what lay below can no longer be read. The
             // key is refused: served from its top, it would have lost the rest unseen.
-            // Nor is a run with a hole in it, which today's write path does not leave.
+            // Nor is a run with a hole in it. None comes about here: this log has
+            // given the key no offset yet, and a re-commit leaves an unbroken top.
             if !whole_at(&own, epoch) {
                 return Err(self.refuse(
                     key,
@@ -763,8 +770,12 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     ///   the earlier sets are where the rest is.
     /// - Where this node held the group at `epoch` in an earlier life, the own copy
     ///   holds something of the key. A holder that comes back numbers the key on
-    ///   from what it reads; of a key it holds nothing of, a member can still hold an
-    ///   attempt, and reading the earlier sets as before is what finds its number.
+    ///   from what it reads. Of a key it holds nothing of, a member can still hold an
+    ///   attempt at a higher number, so such a key is read as it was before there
+    ///   was a record. That finds the number only where the read reaches the member:
+    ///   with the own copy standing for every entry nobody is asked, and a member of
+    ///   the present set alone is not waited for (ADR 0094, "What it does not fix",
+    ///   on a holder that restarts).
     ///
     /// The touch that follows reads the copy again. Nothing writes the key there in
     /// between: the copy is fenced at this epoch by then, so no earlier holder's
@@ -904,8 +915,11 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
 ///
 /// A re-commit goes onto the holder's own copy one entry after the other, from the
 /// top down, and stops at a write the copy refuses. What it left is then the top of
-/// the key and not the key. Nor is a run with a hole in it, which today's write path
-/// does not leave.
+/// the key and not the key. Nor is a run with a hole in it. A re-commit leaves none.
+/// Appends handed in together can: where one batch of them could not be stored and
+/// the next could, the copy holds the later offset and not the earlier. Such a key
+/// is not whole either, which is the safe side: it is read from where it was read
+/// before.
 fn whole_at(own: &ReplicaRead, epoch: Epoch) -> bool {
     let mut at = (own.entries.iter()).filter(|held| held.epoch == epoch);
     let Some(lowest) = at.next() else {

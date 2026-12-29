@@ -646,6 +646,13 @@ fn every_carried_key_is_in_its_own_group() {
         );
         assert_eq!(key[2..], floor_key(group)[2..], "the floor key's number");
     }
+    // The keys themselves, for three groups: were the hash or the search for a
+    // group's number to change, every stored record and floor would be under a key
+    // nobody looks at, and all of the above would still hold.
+    let keys = |group| (carried_key(group), floor_key(group));
+    assert_eq!(keys(0), ("c/462", "f/462"));
+    assert_eq!(keys(1), ("c/60", "f/60"));
+    assert_eq!(keys(255), ("c/38", "f/38"));
 }
 
 /// Every group's floor key is in that group, so the group's own lease and replicas

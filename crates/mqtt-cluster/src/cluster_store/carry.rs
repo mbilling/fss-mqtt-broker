@@ -61,11 +61,13 @@ const KEYS_AT_ONCE: usize = 16;
 pub enum Carry {
     /// This node does not hold the group.
     NotHolder,
-    /// Nothing to do: the lease state holds no agreed sets, the group has no earlier
-    /// set left to read, or its record is written and this node's own copy holds
-    /// what the record stands for.
+    /// Nothing to do: the lease state holds no agreed sets, or the group has no
+    /// earlier set left to read and this node's own copy reads what is left alone.
     Nothing,
-    /// The group's keys are carried at this epoch, and the record says so.
+    /// The group's keys are carried at this epoch, and the record says so: written by
+    /// this call, or found on this node's own copy, whose keys this log or the copy
+    /// itself stands for. The record is counted like any write when it is written.
+    /// Found, it can be one that reached no quorum, which is as true.
     Carried(Epoch),
     /// This node's own copy was filled again from the members, at this epoch: its
     /// store had been lost. No record is written for that.
@@ -81,8 +83,9 @@ pub enum Carry {
         /// The rule that refused.
         why: &'static str,
     },
-    /// The group's lease or set moved while it was carried. Nothing was recorded;
-    /// the next call carries under the lease as it stands then.
+    /// The group's lease or set moved while it was carried. No record is known to
+    /// stand: one of the old epoch can have reached some copies while the group
+    /// moved, and is true. The next call carries under the lease as it stands then.
     Moved,
 }
 
@@ -114,7 +117,18 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     /// node's own copy lost its store, fill the copy again in the same way, without a
     /// record. One call does as much as it can and answers what it did; the caller
     /// calls again where the answer is [`Carry::Waiting`] or [`Carry::Moved`].
+    ///
+    /// One carry of a group runs at a time; a second call waits for the first.
     pub async fn carry_group(&self, group: GroupId) -> Carry {
+        // Asked before the group's entry, so that no log is built and nothing is kept
+        // for a store that reads no agreed sets or a lease state that holds none:
+        // whose group it is has not been asked by then.
+        if !self.agreed_sets || !self.leases.armed() {
+            lock_or_recover(&self.carries).remove(&group);
+            return Carry::Nothing;
+        }
+        let turn = &self.carry_turns[usize::try_from(group % NUM_GROUPS).unwrap_or(0)];
+        let _turn = turn.lock().await;
         let carry = self.carry_once(group).await;
         let mut carries = lock_or_recover(&self.carries);
         if carry == Carry::NotHolder {
@@ -125,18 +139,24 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         carry
     }
 
-    /// What the last carry of each group this node holds did or found.
+    /// What the last carry asked for of each group did or found. A group this node
+    /// lost keeps its last answer until a carry is asked for it again, or until the
+    /// caller says which groups it still holds
+    /// ([`keep_carry_status`](Self::keep_carry_status)).
     #[must_use]
     pub fn carry_status(&self) -> BTreeMap<GroupId, Carry> {
         lock_or_recover(&self.carries).clone()
     }
 
+    /// Forget the answer for every group `held` does not name. Whoever calls
+    /// [`carry_group`](Self::carry_group) for the groups the lease state gives this
+    /// node never asks again for one it lost, and that group's last answer would
+    /// stand for good.
+    pub fn keep_carry_status(&self, held: impl Fn(GroupId) -> bool) {
+        lock_or_recover(&self.carries).retain(|group, _| held(*group));
+    }
+
     async fn carry_once(&self, group: GroupId) -> Carry {
-        // Asked before the group's entry, so that no log is built for a store that
-        // reads no agreed sets or a lease state that holds none.
-        if !self.agreed_sets || !self.leases.armed() {
-            return Carry::Nothing;
-        }
         let found = self.entry_of(carried_key(group), group, false).await;
         let (entry, grant) = match found {
             Ok((entry, grant, _)) => (entry, grant),
@@ -191,38 +211,51 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             }
         }
         let record = self.own_record(group, epoch);
-        if chained && record.names && record.vouches {
+        let recorded = record.names;
+        // This log took every key the group's copies listed over once already.
+        let taken = entry.taken_over.load(SeqCst);
+        // The record of this epoch is on the copy, and the copy holds what it stands
+        // for: it vouches for the epoch, or it lost its store and was filled by this
+        // log since.
+        if chained && recorded && (record.vouches || taken) {
             return Ok(Carry::Carried(epoch));
         }
-        // A copy that holds the record and does not vouch lost its store after the
-        // carry: it is filled again, and the record stands.
-        let recorded = record.names;
-        if entry.taken_over.load(SeqCst) && !record.vouches && (!chained || recorded) {
+        if !chained && taken && !record.vouches {
             return Ok(Carry::Refilled(epoch));
         }
-        let listing = self.list_for_carry(group, entry, agreed, recorded).await;
-        let listing = listing.map_err(|refused| stopped(&refused, 0))?;
-        if listing.work == Work::Nothing {
-            return Ok(Carry::Nothing);
-        }
-        let keys: Vec<String> = listing.keys.into_iter().collect();
-        self.touch_all(entry, &keys).await?;
+        // A carry that took every key over and could not write its record owes the
+        // record alone. Nothing below this epoch was acknowledged since its listing:
+        // the copies that stood for each entry were fenced before they were listed.
+        // So the earlier sets are not asked again. They may be gone by now, and a
+        // carry that waited for them would wait for good.
+        let (carries, listed) = if chained && taken {
+            (true, None)
+        } else {
+            let listing = self.list_for_carry(group, entry, agreed, recorded).await;
+            let listing = listing.map_err(|refused| stopped(&refused, 0))?;
+            if listing.work == Work::Nothing {
+                return Ok(Carry::Nothing);
+            }
+            let keys: Vec<String> = listing.keys.into_iter().collect();
+            self.touch_all(entry, &keys).await?;
+            (listing.work == Work::Carry, Some(keys.len()))
+        };
         // This node's own copy once more: a key whose touch began after the listing
         // and stopped half way left its top there, and is taken over whole here.
         let again = lock_or_recover(&self.local_replicas).keys_of_group(group);
         self.touch_all(entry, &again).await?;
+        entry.taken_over.store(true, SeqCst);
+        let listed = listed.unwrap_or(again.len());
         // The lease as it stands now, not as the entry was found under: a set change
         // nobody has touched yet shows only here. With the write floor on for a
         // record: its seal moves the earlier sets' promises onto this set.
-        let carries = listing.work == Work::Carry;
         match self.entry_of(key, group, carries).await {
             Ok((now, _, _)) if Arc::ptr_eq(&now, entry) && !entry.log.is_closed() => {}
             Ok(_) => return Err(Stopped::Moved),
-            Err(refused) => return Err(stopped(&refused, keys.len())),
+            Err(refused) => return Err(stopped(&refused, listed)),
         }
-        entry.taken_over.store(true, SeqCst);
         if carries {
-            self.write_record(group, entry, keys.len()).await
+            self.write_record(group, entry, listed).await
         } else {
             Ok(Carry::Refilled(epoch))
         }
@@ -255,7 +288,11 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     /// time. A key that is refused does not stop the ones under way; after as many
     /// refusals as keys go at a time no further key is begun, since no record can be
     /// written while one is refused.
-    async fn touch_all(&self, entry: &Arc<GroupEntry<T>>, keys: &[String]) -> Result<(), Stopped> {
+    pub(super) async fn touch_all(
+        &self,
+        entry: &Arc<GroupEntry<T>>,
+        keys: &[String],
+    ) -> Result<(), Stopped> {
         let recovered = |key: &String| lock_or_recover(&entry.recovered).contains(key);
         let mut waiting = keys.iter().filter(|key| !recovered(key));
         let mut under_way = FuturesUnordered::new();

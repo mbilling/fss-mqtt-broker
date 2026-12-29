@@ -345,7 +345,7 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   carry's to settle: a drop at each listing's end would build it again for every
   group a member is asked for.
 - **2026-12-29** — T8, the carry (step 16 of the design), in the store and called by
-  nothing yet. In six commits: the test harnesses answer a group listing; a refusal
+  nothing yet. In five commits: the test harnesses answer a group listing; a refusal
   keeps the name of its rule inside the store, and the record's key and format; the
   listing after the fence, each member's counted by the rule a key's takeover reads an
   entry by; the shortcut for a holder whose own copy holds the record; and
@@ -363,3 +363,20 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   Left for the next steps: reading the record and the seal (17), the task that calls
   the carry, its back-off, the idle key index and the listing's cost on the async
   worker (18).
+- **2026-12-29** — T8, from the review of the carry (four readers, each finding
+  checked by a second, read only; no fault that loses or hides an acknowledged
+  write was found, and the record's promise held against every schedule tried).
+  Fixed: after a carry on a store that had been lost, the next call answered "filled
+  again", as if no record had been written, and a record that fell short looked
+  finished; a carry that took every key over and could not write its record listed
+  the earlier sets again at every call, and waited for good once their members were
+  gone; two carries of one group could run at once and write two records; the kept
+  answers could name a group this node no longer holds, and one was kept for a store
+  that carries nothing. Tests added for each, and for what had none: a listing that
+  does not count adding its keys, a mark counting as something held, a touch under a
+  replaced entry, a refusal in the second pass, a carry dropped half way. Texts
+  corrected where they said more than the code does: the third condition of the
+  shortcut narrows the restart gap and does not close it; a hole in a key can come
+  from appends handed in together when one batch could not be stored; a change under
+  the same holder asks nobody only where nothing older is unsealed. Not built: a
+  schedule with clients appending and removing while a carry runs.
