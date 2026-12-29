@@ -21,6 +21,12 @@
 //! short; live writes landing mid-round are the owner's ordinary quorum
 //! business and are re-verified next round.
 //!
+//! Under agreed replica sets ([ADR 0094](../../../docs/adr/0094-agreed-replica-sets.md))
+//! none of that hand-off happens. A node's copies move when the lease leader moves
+//! the group's set off it, and the new holder carries the group; a copy handed to a
+//! node the set does not name would be refused its next write. The drain then only
+//! **waits**, until no set and no chain names the node.
+//!
 //! **Interruptible by construction**: the drain mutates nothing on this node —
 //! a crash (or an operator's second signal) mid-drain simply is a crash, and
 //! the survivors recover exactly as for any death. Progress is observable via
@@ -46,7 +52,8 @@ pub struct DrainStatus {
     /// Set once a drain has been requested on this node.
     pub active: AtomicBool,
     /// `(key, successor)` pairs still falling short of content-complete, as of
-    /// the last completed round.
+    /// the last completed round. Under agreed sets (ADR 0094): the groups whose
+    /// sets may still name this node.
     pub pending: AtomicUsize,
     /// Completed verification rounds.
     pub rounds: AtomicU64,
@@ -118,13 +125,15 @@ impl Drain {
                 tracing::info!(
                     rounds = self.status.rounds.load(Ordering::Acquire),
                     "decommission drain complete: every held key is content-complete \
-                     on its post-departure replica set (ADR 0043 P3)"
+                     on its post-departure replica set, or under agreed sets no set \
+                     and no chain names this node (ADR 0043 P3, ADR 0094)"
                 );
                 return;
             }
             tracing::info!(
                 pending,
-                "decommission drain: hand-offs still short; retrying"
+                "decommission drain: hand-offs still short, or under agreed sets \
+                 groups whose sets still name this node; retrying"
             );
             tokio::time::sleep(ROUND_DELAY).await;
         }
@@ -161,6 +170,9 @@ impl Drain {
         if solo {
             return 0;
         }
+        if let Some(named) = self.named_by_agreed_sets() {
+            return named;
+        }
 
         let keys = self.lock_replicas().keys();
         let mut pending = 0;
@@ -171,9 +183,8 @@ impl Drain {
                     .placement
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // The owner gossip gives, beside the set gossip gives: the drain
-                // reads the agreed sets in a later task (ADR 0094 T8), and until
-                // then asks whom it asked before there were any.
+                // The owner gossip gives, beside the set gossip gives: this is the
+                // drain of a state that is not armed (see `named_by_agreed_sets`).
                 (
                     p.group_replica_set_without(group, &self.node),
                     p.gossip_owner(group),
@@ -218,6 +229,38 @@ impl Drain {
             }
         }
         pending
+    }
+
+    /// Under agreed sets (ADR 0094): how many groups may still name this node;
+    /// `None` when the lease state is not armed.
+    ///
+    /// An armed node hands no copy off. Its copies move when the lease leader moves
+    /// the sets, and each new holder carries the group; a hand-off would put a copy
+    /// on a node the set does not name, whose writes the group's holder then
+    /// refuses. So the drain reads no peer and asks for nothing: it waits until no
+    /// set and no chain names the node.
+    ///
+    /// A group counts while its present set or a set of its chain names the node,
+    /// while the entry from before the arming stands (a copy from before the arming
+    /// can be one a takeover reads by its stamp, whoever holds it), and while one of
+    /// its members has no usable name: nobody can say that such a set does not name
+    /// this node, and a drain is about to let the node's copies go.
+    fn named_by_agreed_sets(&self) -> Option<usize> {
+        let p = self
+            .placement
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !p.is_armed() {
+            return None;
+        }
+        let names = |agreed: &crate::placement::AgreedGroup| {
+            agreed.legacy.is_some()
+                || agreed.unnamed > 0
+                || agreed.legacy_unnamed > 0
+                || agreed.named().contains(&self.node)
+        };
+        let groups = 0..crate::placement::NUM_GROUPS;
+        Some(groups.filter(|g| p.agreed(*g).is_some_and(names)).count())
     }
 
     fn lock_replicas(&self) -> std::sync::MutexGuard<'_, ReplicaState> {
@@ -296,6 +339,82 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// Under agreed sets the drain hands nothing off and reads no peer: it waits
+    /// while a group's present set or a set of its chain names the node, while the
+    /// entry from before the arming stands, and while a set has a member without a
+    /// usable name. Once the sets have moved off the node it is done. Disarmed, it
+    /// is the drain that reads its successors again.
+    #[tokio::test(start_paused = true)]
+    async fn an_armed_drain_waits_while_a_set_or_chain_names_the_node_and_sends_nothing() {
+        use crate::placement::AgreedGroup;
+        let (leaver, succ) = (nid("leaver"), nid("succ"));
+        let mut p = Placement::new(leaver.clone(), DEFAULT_REPLICAS);
+        p.observe(&succ, MemberState::Alive, "s:7000", None);
+        let entry = |set: &[&NodeId]| AgreedGroup {
+            epoch: 5,
+            holder: set.first().map(|node| (*node).clone()),
+            set: set.iter().map(|node| (*node).clone()).collect(),
+            ..AgreedGroup::default()
+        };
+        let elsewhere = || entry(&[&succ]);
+        let view = std::collections::BTreeMap::from([
+            (3, entry(&[&leaver, &succ])),
+            (
+                4,
+                AgreedGroup {
+                    earlier: [leaver.clone()].into(),
+                    ..elsewhere()
+                },
+            ),
+            (
+                5,
+                AgreedGroup {
+                    legacy: Some(vec![succ.clone()]),
+                    ..elsewhere()
+                },
+            ),
+            (
+                6,
+                AgreedGroup {
+                    unnamed: 1,
+                    ..elsewhere()
+                },
+            ),
+            (7, elsewhere()),
+        ]);
+        p.set_agreed(Some(view));
+        let placement = Arc::new(RwLock::new(p));
+        // A key the node holds: what a drain that hands off would read its successor
+        // for.
+        let replicas = Arc::new(Mutex::new(ReplicaState::new()));
+        let held = ReplOp::Append {
+            key: "q/c".into(),
+            offset: 1,
+            seq: 1,
+            record: b"m".to_vec(),
+        };
+        assert!(replicas.lock().unwrap().apply(1, &held));
+        let transport = Arc::new(PeerReplicaTransport::new());
+        let (tx, mut frames) = mpsc::unbounded_channel();
+        transport.register(succ.clone(), tx);
+        let drain = Drain::new(leaver, placement.clone(), transport, replicas, None);
+
+        assert_eq!(drain.round().await, 4, "groups 3 to 6");
+        assert!(frames.try_recv().is_err(), "an armed drain sent a frame");
+        // The sets have moved off the node, and nothing else can name it.
+        let moved = std::collections::BTreeMap::from([(3, elsewhere()), (7, elsewhere())]);
+        placement.write().unwrap().set_agreed(Some(moved));
+        assert_eq!(drain.round().await, 0);
+        assert!(frames.try_recv().is_err());
+        // Disarmed, the drain reads its successor for the key it holds.
+        placement.write().unwrap().set_agreed(None);
+        assert_eq!(drain.round().await, 1);
+        assert!(matches!(
+            frames.try_recv(),
+            Ok(PeerMessage::ReplicaRead { .. })
+        ));
     }
 
     /// A solo node has nowhere to hand data to: the drain completes at once

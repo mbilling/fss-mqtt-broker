@@ -98,7 +98,10 @@ pub struct Carried {
 /// in the same read: the read then waits one answer's time for it and not one for
 /// every sixty-four of its groups. Whoever calls this should still not wait for it
 /// where leases are moved: a member whose link is up and does not answer costs it a
-/// request's whole timeout.
+/// request's whole timeout. And one answer that fails to come, for whatever reason,
+/// blanks that member for the rest of the read: its other groups come back without
+/// a report and without facts, as copies that were not asked, and the next read
+/// asks again. A caller must not take such a copy for one that does not vouch.
 ///
 /// A member the state holds no name for is asked nothing and is not among the
 /// copies reported. Whoever judges a set by its copies' facts holds them against the

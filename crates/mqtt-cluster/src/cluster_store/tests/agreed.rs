@@ -2604,6 +2604,8 @@ async fn a_copy_is_handed_only_to_a_member_of_the_agreed_set() {
     rig.place(&["owner", "f1"]);
     assert_eq!(rig.log.append(&rig.key, b"a".to_vec()).await.unwrap(), 1);
     let before = rig.sent("f1").len();
+    let fence = |node: &str| rig.copy_of(node).lock().unwrap().group_fence(rig.group);
+    let unfenced = fence("f2");
     rig.log.catch_up_key_to(&rig.key, &nid("f2")).await;
     assert_eq!(
         rig.sent("f2"),
@@ -2611,6 +2613,7 @@ async fn a_copy_is_handed_only_to_a_member_of_the_agreed_set() {
         "a node outside the set"
     );
     assert!(rig.held("f2").is_empty());
+    assert_eq!(fence("f2"), unfenced, "and its fence is where it was");
     rig.log.catch_up_key_to(&rig.key, &nid("f1")).await;
     assert!(rig.sent("f1").len() > before, "a member was handed nothing");
 

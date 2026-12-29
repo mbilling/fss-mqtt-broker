@@ -464,3 +464,20 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   under way, a refusal booked), the order among waiting groups, a carry still
   pending while it runs, the thirty-second cap, a seal ending a wait. The multi-node
   and real-broker suites passed on the commit before (57c88c8).
+- **2026-12-29** — T8, health, the plane's gauges and the drain read agreed sets
+  (step 19 of the design; choices 8 and 12). A map of the code first: none of the
+  five readers had an armed branch, and the hand-off filter with its test was built
+  already in an earlier step, so it was not built again (its test gains the check
+  that the target's fence stays where it was). Built: replication health counts the
+  living named members of an agreed set; the caught-up summary and the stamps
+  outside custody read the set the lease state gives for a stamp; copies outside
+  custody and "caught up" get their armed rules; the drain's round, armed, counts
+  the groups that may still name the node and sends nothing. Where the build leaves
+  the design's sentence: the drain also waits for a set with a member that has no
+  usable name; a node alone in its cluster is still done at once. Left as it is, for
+  the operations task (T10): the metric help and the runbook texts that read the
+  health's smallest set as "the write floor refuses", which is no longer exact under
+  agreed sets and is still true of every broker today; the copies outside custody
+  have no metric of their own. From the review bot's notes on the commit before: the
+  task looks at no group when every place is taken; the record read's doc says what
+  one answer that fails to come costs the rest of the read.

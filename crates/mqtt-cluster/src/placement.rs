@@ -50,7 +50,10 @@ pub struct ReplicationHealth {
     pub desired: usize,
     /// The smallest replica-set size across all groups right now — the worst-case
     /// durability. `min_actual < desired` means at least one group commits with fewer
-    /// copies than configured.
+    /// copies than configured. Under agreed sets (ADR 0094) a group's size is how many
+    /// members of its agreed set gossip holds alive: such a group does not commit on
+    /// fewer copies, it stops committing where its set no longer makes a quorum, and
+    /// the number says how near that is.
     pub min_actual: usize,
 }
 
@@ -1152,6 +1155,13 @@ impl Placement {
     ///
     /// Pure over the current membership snapshot, so it is unit-testable without a cluster
     /// and cheap enough to poll from the reconcile loop.
+    ///
+    /// A group the lease state holds an agreed set for (ADR 0094) is read by that set:
+    /// the members gossip holds alive. A set does not shrink when a member dies, so
+    /// its length says nothing; a member gossip has buried holds no copy that takes a
+    /// write, and neither does one the lease state has no usable name for. A group
+    /// without an agreed set, and every group of a state that is not armed, is read by
+    /// the set gossip forms, as before.
     #[must_use]
     pub fn replication_health(&self) -> ReplicationHealth {
         // The factor a group can be held to: R, capped by the cluster this node knows it
@@ -1167,6 +1177,10 @@ impl Placement {
         let nodes = self.nodes();
         let min_actual = (0..NUM_GROUPS)
             .map(|g| {
+                if let Some(agreed) = self.agreed(g) {
+                    let alive = |member: &&NodeId| self.eligible.contains(*member);
+                    return agreed.set.iter().filter(alive).count();
+                }
                 if let Some(set) = self.memo_get(g) {
                     return set.len();
                 }
@@ -1729,13 +1743,47 @@ mod tests {
         // accessors to find.
         p.set_agreed(None);
         p.set_agreed(Some(agreed));
-        assert_eq!(p.replication_health(), health);
+        // Armed, the health goes by the agreed sets: two living members each here.
+        let armed = p.replication_health();
+        assert_eq!((armed.desired, armed.min_actual), (health.desired, 2));
         assert_eq!(sets(&p), before);
         for (set, _) in sets(&p) {
             assert!(!set.is_empty());
         }
         p.set_agreed(None);
         assert_eq!(sets(&p), before);
+    }
+
+    /// Under agreed sets the health is read from them: a group's size is how many
+    /// members of its agreed set gossip holds alive. A member that died still stands
+    /// in the set, and reads as a copy that is missing; so does a member the lease
+    /// state has no usable name for. A group without an agreed set is read by the
+    /// set gossip forms, and so is every group once the state is disarmed.
+    #[test]
+    fn an_agreed_set_with_a_dead_member_reads_as_under_replicated() {
+        let mut p = ring("a", &["b", "c", "d"]);
+        let unarmed = p.replication_health();
+        assert_eq!((unarmed.desired, unarmed.min_actual), (3, 3));
+        // One group has an agreed set of three; the others have none.
+        p.set_agreed(Some(view(7, agreed_of(9, &["a", "b", "c"]))));
+        let whole = p.replication_health();
+        assert_eq!((whole.desired, whole.min_actual), (3, 3));
+        assert!(!whole.is_under_replicated());
+
+        // A member of the set dies. Gossip's own sets close ranks over the fourth
+        // node; the agreed set still names the dead one.
+        p.observe(&node("b"), MemberState::Dead, "", None);
+        let short = p.replication_health();
+        assert_eq!((short.desired, short.min_actual), (3, 2));
+        assert!(short.is_under_replicated());
+        p.set_agreed(None);
+        assert_eq!(p.replication_health().min_actual, 3, "gossip's sets");
+
+        // A member without a usable name is no copy either.
+        let mut unnamed = agreed_of(9, &["a", "c"]);
+        unnamed.unnamed = 1;
+        p.set_agreed(Some(view(7, unnamed)));
+        assert_eq!(p.replication_health().min_actual, 2);
     }
 
     /// With a view, the owner is the holder the lease state names: not the HRW owner,

@@ -100,6 +100,10 @@ impl Turns {
         T: ReplicaTransport + Clone + 'static,
     {
         let room = GROUPS_AT_ONCE.saturating_sub(self.under_way.len());
+        if room == 0 {
+            // Every place is taken: a look at every group would pick none.
+            return Vec::new();
+        }
         let picked = store.picks(&mut self.waits, &self.under_way, room);
         self.under_way
             .extend(picked.iter().map(|(group, _)| *group));

@@ -971,7 +971,10 @@ impl DurablePlane {
 
     /// The replica catch-up summary for the observability gauges (ADR 0054):
     /// `(current, tracked)` groups, where a group is current when this node's
-    /// durable caught-up stamp matches the group's present replica set.
+    /// durable caught-up stamp matches the set the stamp is for: the group's present
+    /// replica set, and under agreed sets (ADR 0094) the set the lease state gives
+    /// ([`Placement::stamp_target`]). A group whose agreed set cannot be named in full
+    /// is tracked and not current: no copy is current for it.
     #[must_use]
     pub fn caught_up_summary(&self) -> (usize, usize) {
         let placement = self
@@ -980,7 +983,7 @@ impl DurablePlane {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let r = self.lock_replicas();
-        r.caught_up_summary(|g| placement.group_replica_set(g))
+        r.caught_up_summary(|g| placement.stamp_target(g).unwrap_or_default())
     }
 
     /// The current lease-group voter identities, as pushed to placement each
@@ -993,19 +996,23 @@ impl DurablePlane {
             .voter_ids()
     }
 
-    /// Groups this node holds a caught-up stamp for although the group's current
-    /// replica set excludes it — a stamp certifying custody the node no longer
-    /// has (#727). The catch-up sweep clears these; once it has run after a
-    /// membership or replication-factor change, a healthy node reports none.
+    /// Groups this node holds a caught-up stamp for although the set the stamp is
+    /// for excludes it — a stamp certifying custody the node no longer has (#727).
+    /// The catch-up sweep clears these; once it has run after a membership or
+    /// replication-factor change, a healthy node reports none. Under agreed sets
+    /// (ADR 0094) the set is the one the lease state gives
+    /// ([`Placement::stamp_target`]); a group whose set cannot be named in full is
+    /// left out, since nobody can say that the set excludes this node, and the sweep
+    /// leaves such a stamp as it is.
     #[must_use]
     pub fn stamps_outside_custody(&self) -> Vec<crate::lease_raft::GroupId> {
-        let (local, sets): (NodeId, Vec<Vec<NodeId>>) = {
+        let (local, sets): (NodeId, Vec<Option<Vec<NodeId>>>) = {
             let p = self
                 .placement
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let sets = (0..crate::placement::NUM_GROUPS)
-                .map(|g| p.group_replica_set(g))
+                .map(|g| p.stamp_target(g))
                 .collect();
             (p.local().clone(), sets)
         };
@@ -1013,7 +1020,8 @@ impl DurablePlane {
         (0..crate::placement::NUM_GROUPS)
             .zip(sets)
             .filter(|(g, set)| {
-                !set.contains(&local) && r.caught_up_set(*g).is_some_and(|s| !s.is_empty())
+                let excluded = set.as_ref().is_some_and(|set| !set.contains(&local));
+                excluded && r.caught_up_set(*g).is_some_and(|s| !s.is_empty())
             })
             .map(|(g, _)| g)
             .collect()
@@ -1023,17 +1031,26 @@ impl DurablePlane {
     /// replica set excludes it. After a committed shrink of the replication
     /// factor these are collected (ADR 0080 §4); other membership moves leave
     /// them in place.
+    ///
+    /// Under agreed sets (ADR 0094) a group excludes this node where neither its
+    /// present set nor a set of its chain names the node, and the entry from before
+    /// the arming no longer stands: while that entry stands, a copy from before the
+    /// arming can still be one a takeover reads. Such a copy is emptied only once
+    /// its fence is below the group's present epoch, so in a settled group it can
+    /// stay, and shows here until the group's next epoch.
     #[must_use]
     pub fn copies_outside_custody(&self) -> Vec<String> {
-        let (local, sets): (NodeId, Vec<Vec<NodeId>>) = {
+        let outside: Vec<bool> = {
             let p = self
                 .placement
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let sets = (0..crate::placement::NUM_GROUPS)
-                .map(|g| p.group_replica_set(g))
-                .collect();
-            (p.local().clone(), sets)
+            let local = p.local();
+            let outside = |g| match p.agreed(g) {
+                Some(agreed) => agreed.legacy.is_none() && !agreed.named().contains(local),
+                None => !p.group_replica_set(g).contains(local),
+            };
+            (0..crate::placement::NUM_GROUPS).map(outside).collect()
         };
         self.lock_replicas()
             .keys()
@@ -1041,8 +1058,8 @@ impl DurablePlane {
             .filter(|k| {
                 usize::try_from(crate::placement::group_of_key(k))
                     .ok()
-                    .and_then(|g| sets.get(g))
-                    .is_some_and(|set| !set.contains(&local))
+                    .and_then(|g| outside.get(g))
+                    .is_some_and(|outside| *outside)
             })
             .collect()
     }
@@ -1051,15 +1068,26 @@ impl DurablePlane {
     /// non-empty, gap-free, and stamped current for the key's group replica set —
     /// exactly the verdict its recovery reads answer with. Observability for the
     /// resize harness and, later, the decommission progress gate (0043-P3).
+    ///
+    /// Under agreed sets (ADR 0094) a copy answers by what it is and not by a stamp:
+    /// non-empty, and vouching for the group's present epoch, which is a store that
+    /// has its fences and a copy that stands from before that epoch.
     #[must_use]
     pub fn replica_caught_up(&self, key: &str) -> bool {
         let group = group_of_key(key);
-        let set = self
-            .placement
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .group_replica_set(group);
+        let (set, agreed_epoch) = {
+            let p = self
+                .placement
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let epoch = p.agreed(group).map(|agreed| agreed.epoch);
+            (p.group_replica_set(group), epoch)
+        };
         let r = self.lock_replicas();
+        if let Some(epoch) = agreed_epoch {
+            return !r.entries(key).is_empty()
+                && crate::custody::vouches_for(&r.facts(group), epoch);
+        }
         !r.entries(key).is_empty() && r.complete(key) && r.group_current(group, &set)
     }
 
@@ -2867,6 +2895,110 @@ mod tests {
             state.apply(&LeaseRequest::Seal { seals });
             assert_eq!(state.chain_len(group), 0, "protocol {proto}");
         }
+    }
+
+    /// The agreed sets of an armed state for the gauge tests: each group with its
+    /// present set, at an epoch.
+    fn agreed_view(
+        groups: &[(GroupId, u64, &[&str])],
+    ) -> BTreeMap<GroupId, crate::placement::AgreedGroup> {
+        let entry = |epoch: u64, set: &[&str]| crate::placement::AgreedGroup {
+            epoch,
+            holder: set.first().map(|name| n(name)),
+            set: set.iter().map(|name| n(name)).collect(),
+            ..crate::placement::AgreedGroup::default()
+        };
+        (groups.iter())
+            .map(|(group, epoch, set)| (*group, entry(*epoch, set)))
+            .collect()
+    }
+
+    /// Armed, the plane's gauges go by the agreed sets and not by the set gossip
+    /// forms. A stamp is current for the set the lease state gives. A stamp and a
+    /// copy are outside custody where the group's sets do not name this node, but a
+    /// copy is not while the entry from before the arming stands. A copy is caught up
+    /// when it holds something and stands from before the group's epoch, stamp or no
+    /// stamp. Unarmed, each gauge reads gossip's set as before.
+    #[tokio::test]
+    async fn armed_custody_goes_by_the_lease_state() {
+        let p = node("node-1").await;
+        let (ours, theirs) = (keys_on(&p, 3, 2), keys_on(&p, 4, 1));
+        let late = keys_on(&p, 6, 1);
+        let pair = vec![n("node-1"), n("node-2")];
+        {
+            let mut copy = p.replicas.lock().unwrap();
+            copy.mark_groups_current(&[(3, pair.clone()), (4, pair.clone())]);
+        }
+        // Unarmed: gossip's set is this node alone, so neither stamp matches it, and
+        // nothing is outside a set that holds this node.
+        assert_eq!(p.caught_up_summary(), (0, 2));
+        assert!(p.stamps_outside_custody().is_empty());
+        assert!(p.copies_outside_custody().is_empty());
+        assert!(!p.replica_caught_up(&ours[0]), "no stamp for gossip's set");
+
+        // Armed: group 3 over this node and another, group 4 over two others, group 6
+        // over this node at the epoch its copy starts at.
+        let view = agreed_view(&[
+            (3, 5, &["node-1", "node-2"]),
+            (4, 5, &["node-2", "node-9"]),
+            (6, 2, &["node-1"]),
+        ]);
+        p.placement.write().unwrap().set_agreed(Some(view.clone()));
+        assert_eq!(
+            p.caught_up_summary(),
+            (1, 2),
+            "group 3's stamp is for its set"
+        );
+        assert_eq!(p.stamps_outside_custody(), [4]);
+        assert_eq!(p.copies_outside_custody(), theirs);
+        assert!(
+            p.replica_caught_up(&ours[0]),
+            "it stands from before epoch 5"
+        );
+        assert!(
+            !p.replica_caught_up(&late[0]),
+            "it starts at the group's epoch"
+        );
+        // A key of group 3 the copy holds nothing of: the group's copy vouches, and
+        // a key that is not there is still not caught up.
+        let absent = (0..100_000)
+            .map(|i| format!("q/absent{i}"))
+            .find(|key| group_of_key(key) == 3)
+            .unwrap();
+        assert!(!p.replica_caught_up(&absent), "it holds nothing");
+
+        // While the entry from before the arming stands, a copy nothing names can
+        // still be one a takeover reads: it is not reported.
+        let mut standing = view;
+        standing.get_mut(&4).unwrap().legacy = Some(vec![n("node-2")]);
+        p.placement.write().unwrap().set_agreed(Some(standing));
+        assert!(p.copies_outside_custody().is_empty());
+        // A set of the chain that names this node keeps the copy in custody too.
+        let mut chained = agreed_view(&[(4, 5, &["node-2", "node-9"])]);
+        chained.get_mut(&4).unwrap().earlier = [n("node-1")].into();
+        p.placement.write().unwrap().set_agreed(Some(chained));
+        assert!(p.copies_outside_custody().is_empty());
+    }
+
+    /// A group whose agreed set has a member without a usable name: no copy is
+    /// current for a set that cannot be named in full, so the group is tracked and
+    /// not current. And nobody can say that the set excludes this node, so its stamp
+    /// is not reported as outside custody, though the named members do not hold it.
+    #[tokio::test]
+    async fn a_group_whose_set_cannot_be_named_is_not_current_and_not_outside_custody() {
+        let p = node("node-1").await;
+        keys_on(&p, 3, 1);
+        let stamp = vec![n("node-2")];
+        (p.replicas.lock().unwrap()).mark_groups_current(&[(3, stamp)]);
+        let mut view = agreed_view(&[(3, 5, &["node-2"])]);
+        // Named in full, the stamp is current, and outside custody.
+        p.placement.write().unwrap().set_agreed(Some(view.clone()));
+        assert_eq!(p.caught_up_summary(), (1, 1));
+        assert_eq!(p.stamps_outside_custody(), [3]);
+        view.get_mut(&3).unwrap().unnamed = 1;
+        p.placement.write().unwrap().set_agreed(Some(view));
+        assert_eq!(p.caught_up_summary(), (0, 1));
+        assert!(p.stamps_outside_custody().is_empty());
     }
 
     /// A copy that is emptied between two pages of a listing shows in what the

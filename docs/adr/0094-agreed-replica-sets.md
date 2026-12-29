@@ -695,6 +695,35 @@ lease state, the task carries a group and leaves its record at the group's epoch
 the record read as the lease leader reads it allows the seal, the seal empties the
 chain, and nothing is left to carry or pending.
 
+**Health, the gauges and the drain under agreed sets. As built, 2026-12-29.** What a
+node says of itself goes by the agreed sets once the lease state holds them; a group
+without an agreed set, and every group of a state that is not armed, is read as
+before.
+
+- Replication health counts, for a group with an agreed set, the members of that set
+  gossip holds alive. An agreed set does not shrink when a member dies, so its length
+  says nothing; a member gossip has buried holds no copy that takes a write, and
+  neither does one without a usable name. The number is no longer "a group commits
+  on fewer copies": an agreed group never does. It stops committing where its set no
+  longer makes a quorum, and the number says how near that is.
+- A copy's stamp is current for the set the lease state gives for it. A group whose
+  set cannot be named in full is tracked and not current, and its stamp is not
+  reported as outside custody: nobody can say that such a set excludes the node.
+- A copy is outside custody where neither the group's present set nor a set of its
+  chain names the node and the entry from before the arming no longer stands. Such a
+  copy is emptied only once its fence is below the group's present epoch (choice 12),
+  so in a settled group it can stay, and it shows until then.
+- A copy is caught up when it holds something and vouches for the group's present
+  epoch: by what it is, not by a stamp.
+- A decommission drain hands nothing off and reads no peer. A hand-off would put a
+  copy on a node the set does not name. It waits while a group's present set or a
+  set of its chain names the node, while the entry from before the arming stands, and
+  while a set has a member without a usable name, since a drain is about to let the
+  node's copies go and nobody can say that such a set does not name it. Nothing in
+  this task moves a draining node out of its sets; the lease leader's planner does
+  (task T9), and until then an armed drain only waits. A node alone in its cluster is
+  done at once, as before.
+
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
 - A replica's fence for a group only rises. Today one path assigns it and can put an
