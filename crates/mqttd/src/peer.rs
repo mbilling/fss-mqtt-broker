@@ -1761,6 +1761,8 @@ macro_rules! durable_plane_frame {
             | PeerMessage::ReplicaKeysReply { .. }
             | PeerMessage::ReplicaReadVouched { .. }
             | PeerMessage::ReplicaReadVouchedChunk { .. }
+            | PeerMessage::ReplicaGroupKeys { .. }
+            | PeerMessage::ReplicaGroupKeysReply { .. }
     };
 }
 

@@ -321,3 +321,13 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   whether the tier is refused under agreed sets); a retained topic's start above its
   floor that reached no quorum leaves a lone mark; a restarted holder numbers from
   what it reads.
+- **2026-12-29** — T8, the group listing on the wire: frames 38 and 39 behind
+  protocol 17 (a request with a group and a cursor; a page of keys with the copy's
+  facts), `ReplicaTransport::list_group`, the plane's two arms, and the peer
+  transport's paging: each page asked after the cursor the one before gave, the link's
+  version looked at for every page, the facts taken at their least, the whole listing
+  given up on a page that does not come or a cursor that does not move. A group
+  number off the wire that is no group's lists nothing; the design did not say. Not
+  built from the design's list: the arms for the frame in the store's test
+  harnesses, which come with the carry that asks for a listing, so that they are
+  exercised when they land.

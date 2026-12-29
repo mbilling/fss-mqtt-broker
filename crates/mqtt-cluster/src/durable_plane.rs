@@ -478,8 +478,10 @@ async fn purge_when_asked(replicas: Arc<Mutex<ReplicaState>>, admission: Arc<Adm
             // take a write, the first or a later one.
             let stuck = go_on() && crate::custody::wants_emptying(&copy, &*custody, group);
             // A purge lists the group's rows from an index of every key the copy
-            // holds, which costs every write a lookup while it stands. Nothing else
-            // lists by it yet: it goes when no group waits.
+            // holds, which costs every write a lookup while it stands. It goes when
+            // no group waits. A group listing over the wire lists by it too, and
+            // builds it again for its next page where it went in between: a pass
+            // over the copy's keys, and no key missed, since the cursor is a key.
             if asked.purges_waiting().is_empty() {
                 copy.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1347,6 +1349,51 @@ impl DurablePlane {
                     stamp,
                 };
                 self.transport.complete_read_vouched(req_id, page);
+                None
+            }
+            // A page of a group's keys with what the copy is (ADR 0094 D4). The page
+            // and the facts come from one lock of the copy, so the facts are those
+            // of the copy the page was read from. Placement and lease state have no
+            // say in it. A group there is none of holds nothing and vouches for
+            // nothing: the number comes off the wire.
+            PeerMessage::ReplicaGroupKeys {
+                req_id,
+                group,
+                after,
+                max_bytes,
+            } => {
+                let budget = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+                let mut r = self.lock_replicas();
+                let (page, facts) = if group < crate::placement::NUM_GROUPS {
+                    (r.group_keys_page(group, &after, budget), r.facts(group))
+                } else {
+                    Default::default()
+                };
+                Some(PeerMessage::ReplicaGroupKeysReply {
+                    req_id,
+                    keys: page.keys,
+                    next: page.next,
+                    filled: facts.filled,
+                    start: facts.start,
+                    stamp: facts.stamp.into_iter().map(|node| node.0).collect(),
+                })
+            }
+            PeerMessage::ReplicaGroupKeysReply {
+                req_id,
+                keys,
+                next,
+                filled,
+                start,
+                stamp,
+            } => {
+                let page = crate::repl_net::ListingPage {
+                    keys,
+                    next,
+                    filled,
+                    start,
+                    stamp,
+                };
+                self.transport.complete_group_keys(req_id, page);
                 None
             }
             // Catch-up request (ADR 0043 P1): a replica that entered `key`'s
@@ -2676,6 +2723,104 @@ mod tests {
                 .expect("a read")
         };
         assert!(!unfilled.facts.filled && unfilled.read.entries.is_empty());
+    }
+
+    /// `count` keys of `group`, in key order, each with one record on `plane`'s copy,
+    /// which is filled with fences of 2 and written at epoch 4.
+    fn keys_on(plane: &DurablePlane, group: GroupId, count: usize) -> Vec<String> {
+        let candidates = (0..100_000).map(|i| format!("q/l{i}"));
+        let mut keys: Vec<String> = candidates
+            .filter(|key| group_of_key(key) == group)
+            .take(count)
+            .collect();
+        keys.sort();
+        let mut copy = plane.replicas.lock().unwrap();
+        assert!(copy.filled() || copy.fill_fences(|_| 2));
+        for key in &keys {
+            let op = ReplOp::Append {
+                key: key.clone(),
+                offset: 1,
+                seq: 1,
+                record: b"m".to_vec(),
+            };
+            assert!(copy.apply(4, &op));
+        }
+        keys
+    }
+
+    /// A group listing crosses a real link in pages and gives what the copy holds of
+    /// the group, with the copy's facts: every key with an entry or a mark, in key
+    /// order, and nothing of another group. A group there is none of holds nothing
+    /// and vouches for nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_group_listing_crosses_a_real_link_in_pages_with_the_copys_facts() {
+        let (p1, p2) = (node("node-1").await, node("node-2").await);
+        link_at(&p1, &p2, peer::PROTO_AGREED_SETS);
+        let ours = keys_on(&p2, 3, 5);
+        keys_on(&p2, 4, 2);
+        let set = vec![n("node-1"), n("node-2")];
+        {
+            let mut copy = p2.replicas.lock().unwrap();
+            // One key of the group is a mark alone.
+            let drained = ReplOp::Truncate {
+                key: ours[1].clone(),
+                up_to: 1,
+            };
+            assert!(copy.apply(4, &drained));
+            copy.mark_groups_current(&[(3, set.clone())]);
+        }
+        // A page walks one key: the listing takes as many pages as the group has keys.
+        p1.transport().set_listing_page_bytes(1);
+        let from = n("node-2");
+        let listing = p1.transport().list_group(&from, 3).await;
+        let listing = listing.expect("a listing");
+        assert_eq!(listing.keys, ours);
+        assert_eq!((listing.facts.filled, listing.facts.start), (true, 2));
+        assert_eq!(listing.facts.stamp, set.iter().cloned().collect());
+        // The first number that is no group's, on a store that is filled, and the
+        // highest there is.
+        for no_group in [crate::placement::NUM_GROUPS, u64::MAX] {
+            let none = p1.transport().list_group(&from, no_group).await;
+            let nothing = crate::cluster_log::GroupListing::default();
+            assert_eq!(none, Some(nothing), "{no_group}");
+        }
+    }
+
+    /// A copy that is emptied between two pages of a listing shows in what the
+    /// listing says of it: its start is at its fence and it has no stamp. The keys
+    /// an earlier page gave are still in the listing, and the copy vouches for none
+    /// of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_emptied_between_two_pages_shows_in_the_start() {
+        let (p1, p2) = (node("node-1").await, node("node-2").await);
+        // The test is the link: it carries every frame across by hand.
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        let from = n("node-2");
+        (p1.transport()).register_with_proto(from.clone(), tx, peer::PROTO_AGREED_SETS);
+        p1.transport().set_listing_page_bytes(1);
+        let keys = keys_on(&p2, 3, 3);
+        let set = vec![n("node-1"), n("node-2")];
+        (p2.replicas.lock().unwrap()).mark_groups_current(&[(3, set)]);
+        let mut listing = {
+            let p1 = p1.clone();
+            tokio::spawn(async move { p1.transport().list_group(&from, 3).await })
+        };
+        for page in 0..2 {
+            let ask = tokio::select! {
+                ask = wire.recv() => ask.expect("the link is the test's"),
+                early = &mut listing => panic!("the listing ended at page {page}: {early:?}"),
+            };
+            if page == 1 {
+                let emptied = p2.replicas.lock().unwrap().purge_group(3, usize::MAX);
+                assert_eq!(emptied, (3, false));
+            }
+            let answer = p2.handle(ask).await.expect("an answer");
+            assert!(p1.handle(answer).await.is_none());
+        }
+        let listing = listing.await.unwrap().expect("a listing");
+        assert_eq!(listing.keys, keys[..1]);
+        assert_eq!((listing.facts.filled, listing.facts.start), (true, 4));
+        assert!(listing.facts.stamp.is_empty(), "{:?}", listing.facts.stamp);
     }
 
     /// A plane whose lease state is armed answers the read frames from before agreed

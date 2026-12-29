@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 820 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 829 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -722,11 +722,13 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_node::tests::waiting_for_the_carry_leaves_the_one_warning_for_a_wait_there_is`
 - `durable_node::tests::without_agreed_sets_no_carry_is_asked_about`
+- `durable_plane::tests::a_copy_emptied_between_two_pages_shows_in_the_start`
 - `durable_plane::tests::a_copy_named_anew_refuses_the_first_write_and_takes_it_once_emptied`
 - `durable_plane::tests::a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group`
 - `durable_plane::tests::a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent`
 - `durable_plane::tests::a_copy_takes_a_write_from_the_start_of_the_tenure_and_none_below_it`
 - `durable_plane::tests::a_fence_raise_does_not_open_a_store_that_came_up_without_its_fences`
+- `durable_plane::tests::a_group_listing_crosses_a_real_link_in_pages_with_the_copys_facts`
 - `durable_plane::tests::a_group_that_is_held_back_does_not_hold_the_others`
 - `durable_plane::tests::a_guarded_plane_counts_its_rows_before_it_takes_a_write`
 - `durable_plane::tests::a_guarded_unarmed_copy_refuses_what_is_ahead_of_its_state_and_takes_it_once_applied`
@@ -884,6 +886,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `peer::tests::queued_sampling_stamps_the_first_then_about_one_in_16_without_a_stride`
 - `peer::tests::roundtrips_all_variants`
 - `peer::tests::the_frozen_frames_encode_byte_for_byte_stably`
+- `peer::tests::the_group_listing_is_appended_at_38_and_39`
 - `peer::tests::the_lane_full_refusal_is_announced_at_proto_15_with_no_new_frame`
 - `peer::tests::the_message_event_frames_are_appended_and_announced_at_proto_13`
 - `peer::tests::the_reached_verdict_is_appended_and_announced_at_proto_11`
@@ -951,9 +954,15 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `raft_mesh::tests::a_prev_log_id_newer_than_the_applied_entry_at_or_below_its_index_contradicts`
 - `raft_mesh::tests::the_raft_rpcs_keep_the_1_3_wire`
 - `raft_mesh::tests::two_nodes_elect_and_replicate_over_the_wire`
+- `repl_net::tests::a_cursor_that_does_not_move_fails_the_listing`
+- `repl_net::tests::a_group_listing_fails_with_its_link`
+- `repl_net::tests::a_group_listing_takes_what_its_pages_say_of_the_copy_at_its_least`
 - `repl_net::tests::a_link_below_17_cannot_be_asked_for_the_facts`
+- `repl_net::tests::a_link_below_17_is_never_sent_a_group_listing`
 - `repl_net::tests::a_link_below_17_is_never_sent_a_vouched_read`
+- `repl_net::tests::a_listing_whose_link_came_back_below_17_stops`
 - `repl_net::tests::a_log_larger_than_a_frame_is_read_in_pages`
+- `repl_net::tests::a_page_without_a_key_is_followed_by_the_next`
 - `repl_net::tests::a_paged_read_that_stops_short_fails_whole`
 - `repl_net::tests::a_vouched_read_fails_with_its_link`
 - `repl_net::tests::a_vouched_read_takes_what_its_pages_say_of_the_copy_at_its_least`

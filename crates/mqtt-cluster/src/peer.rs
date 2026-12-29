@@ -208,7 +208,8 @@ pub const REFUSAL_SHARED_LANE_FULL: u16 = 4;
 pub const PROTO_INCOMPLETE_INTEREST: u32 = 16;
 
 /// The peer-bus proto at which a link carries the frames of agreed replica sets
-/// (ADR 0094): [`ReplicaReadVouched`](PeerMessage::ReplicaReadVouched) and its reply.
+/// (ADR 0094): [`ReplicaReadVouched`](PeerMessage::ReplicaReadVouched) and
+/// [`ReplicaGroupKeys`](PeerMessage::ReplicaGroupKeys), each with its reply.
 /// It is one above [`PROTO_MAX`]: no build offers it yet, so no link negotiates it and
 /// the frames are sent nowhere. The gate of ADR 0094 D7 raises `PROTO_MAX` to it.
 pub const PROTO_AGREED_SETS: u32 = 17;
@@ -1102,6 +1103,39 @@ pub enum PeerMessage {
         /// its rows since.
         filled: bool,
         /// The epoch from which the copy of the key's group stands.
+        start: u64,
+        /// The set the copy's caught-up stamp names for the group; empty without one.
+        stamp: Vec<String>,
+    },
+    /// Ask a replica for a page of the keys its copy holds of one placement group,
+    /// with what the copy is (ADR 0094 D4): for a holder that carries a group's keys
+    /// forward. The listing a key discovery asks for ([`ReplicaKeys`](Self::ReplicaKeys))
+    /// is of the whole store, in one frame, and says nothing of the copy.
+    ReplicaGroupKeys {
+        /// Correlates the reply with this request.
+        req_id: u64,
+        /// The placement group.
+        group: u64,
+        /// The cursor: the page holds keys after it, in key order. Empty for the
+        /// first page.
+        after: String,
+        /// About how many bytes of key text the page may walk.
+        max_bytes: u32,
+    },
+    /// The reply to a [`ReplicaGroupKeys`](Self::ReplicaGroupKeys): one page, and what
+    /// the copy is as of this page, all read under one lock of the copy.
+    ReplicaGroupKeysReply {
+        /// The `req_id` of the request answered.
+        req_id: u64,
+        /// This page's keys, in key order: every key with an entry or a truncation
+        /// mark above 0. A page may hold none and still be followed by more.
+        keys: Vec<String>,
+        /// The cursor for the next page; none when the group has no more.
+        next: Option<String>,
+        /// Whether the copy's store has its fences from the lease state and has kept
+        /// its rows since.
+        filled: bool,
+        /// The epoch from which the copy of the group stands.
         start: u64,
         /// The set the copy's caught-up stamp names for the group; empty without one.
         stamp: Vec<String>,
@@ -2530,6 +2564,55 @@ mod tests {
         // The fuzz target's seed for it (`fuzz/seeds/peer_decode`) is the request.
         let mut seed =
             BytesMut::from(&include_bytes!("../fuzz/seeds/peer_decode/vouched_read.bin")[..]);
+        assert_eq!(decode(&mut seed).unwrap(), Some(ask));
+        assert!(seed.is_empty());
+    }
+
+    /// Proto 17 (ADR 0094) also appends the listing of a group's keys and its reply,
+    /// at 38 and 39, after the read that carries a copy's facts: every older frame
+    /// keeps its bytes. They are sent only on a link that negotiated 17.
+    #[test]
+    fn the_group_listing_is_appended_at_38_and_39() {
+        let ask = PeerMessage::ReplicaGroupKeys {
+            req_id: 7,
+            group: 3,
+            after: "q/k".into(),
+            max_bytes: 4096,
+        };
+        let answer = PeerMessage::ReplicaGroupKeysReply {
+            req_id: 7,
+            keys: vec!["q/a".into(), "q/b".into()],
+            next: Some("q/b".into()),
+            filled: true,
+            start: 5,
+            stamp: vec!["a".into(), "b".into()],
+        };
+        let last = PeerMessage::ReplicaGroupKeysReply {
+            req_id: 8,
+            keys: Vec::new(),
+            next: None,
+            filled: false,
+            start: 0,
+            stamp: Vec::new(),
+        };
+        let bytes = |frame: &PeerMessage| {
+            roundtrip(frame);
+            let mut out = Vec::new();
+            encode(frame, &mut out).unwrap();
+            out[4..].to_vec()
+        };
+        assert_eq!(bytes(&ask), [38, 7, 3, 3, b'q', b'/', b'k', 0x80, 0x20]);
+        let (a, b) = ([3, b'q', b'/', b'a'], [3, b'q', b'/', b'b']);
+        let mut expected = vec![39, 7, 2];
+        expected.extend(a.iter().chain(&b));
+        expected.push(1);
+        expected.extend(b);
+        expected.extend([1, 5, 2, 1, b'a', 1, b'b']);
+        assert_eq!(bytes(&answer), expected);
+        assert_eq!(bytes(&last), [39, 8, 0, 0, 0, 0, 0]);
+        // The fuzz target's seed for it (`fuzz/seeds/peer_decode`) is the request.
+        let mut seed =
+            BytesMut::from(&include_bytes!("../fuzz/seeds/peer_decode/group_keys.bin")[..]);
         assert_eq!(decode(&mut seed).unwrap(), Some(ask));
         assert!(seed.is_empty());
     }

@@ -515,6 +515,20 @@ a mark at every later removal by the same log, because a truncation up to its fi
 mark can still be on its way to a follower. The mark stays after the seal: the key
 is a mark from then on, as a queue that was read to its end is.
 
+**The group listing. As built, 2026-12-29, sent nowhere yet.** A holder that carries
+a group forward has to know every key each member of the earlier sets holds of it.
+Protocol 17 carries a listing for that beside the read with facts. A request names a
+group and a cursor. The answer is one page of the group's keys after the cursor,
+every key with an entry or a mark above 0, and what the copy is as of that page:
+whether its store is filled, the group's start, the set its stamp names. Page and
+facts are read under one lock of the copy. A page counts every row it walks, so it
+may hold no key and still be followed by more. The reader asks each page after the
+cursor the one before gave, takes what the pages say of the copy at its least, and
+gives the whole listing up when a page does not come, when the link is gone or comes
+back below 17, or when a cursor does not move. A number that is no group's lists
+nothing and vouches for nothing. Nothing asks for a listing yet: the carry is its
+first user.
+
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
 - A replica's fence for a group only rises. Today one path assigns it and can put an

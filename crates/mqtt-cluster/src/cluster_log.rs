@@ -405,6 +405,37 @@ pub struct KeysPage {
     pub next: Option<String>,
 }
 
+/// The keys a copy holds of a group, with what the copy is
+/// ([`ReplicaTransport::list_group`]): for a reader that judges copies by their facts
+/// (ADR 0094 D4), as a [`VouchedRead`] is for one key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupListing {
+    /// Every key the copy holds of the group with an entry or a truncation mark above
+    /// 0, in key order.
+    pub keys: Vec<String>,
+    /// What the copy is, taken at its least over the listing's pages.
+    pub facts: CopyFacts,
+}
+
+impl CopyFacts {
+    /// What two pages of one read say of a copy, taken at its least: filled only if
+    /// both said so, the higher start, and a stamp only if both named the same set.
+    /// A copy that changed between two pages vouches for no more than it did at
+    /// either.
+    #[must_use]
+    pub fn least(self, later: Self) -> Self {
+        Self {
+            filled: self.filled && later.filled,
+            start: self.start.max(later.start),
+            stamp: if self.stamp == later.stamp {
+                later.stamp
+            } else {
+                BTreeSet::default()
+            },
+        }
+    }
+}
+
 /// The follower side of replication: a replica's stored copy plus its fence epochs.
 ///
 /// [`apply`](ReplicaState::apply) is the entire follower protocol. The in-memory `logs`
@@ -2481,6 +2512,14 @@ pub trait ReplicaTransport: Send + Sync {
         None
     }
 
+    /// List the keys `replica`'s copy holds of `group`, with what the copy is
+    /// ([`GroupListing`]): for a holder that carries a group's keys forward (ADR 0094
+    /// D4). `None` if the replica is unreachable, did not answer every page, or cannot
+    /// be asked, as for [`read_vouched`](Self::read_vouched). The default asks nobody.
+    async fn list_group(&self, _replica: &NodeId, _group: GroupId) -> Option<GroupListing> {
+        None
+    }
+
     /// Whether [`read_vouched`](Self::read_vouched) can be asked of `replica` over its
     /// link as it stands: no when a link to it is up at a protocol version that does
     /// not know the frames. A reader then leaves the replica alone, its fence too: a
@@ -2522,6 +2561,10 @@ impl<T: ReplicaTransport + ?Sized> ReplicaTransport for std::sync::Arc<T> {
 
     async fn read_vouched(&self, replica: &NodeId, key: &str) -> Option<VouchedRead> {
         (**self).read_vouched(replica, key).await
+    }
+
+    async fn list_group(&self, replica: &NodeId, group: GroupId) -> Option<GroupListing> {
+        (**self).list_group(replica, group).await
     }
 
     fn reads_facts(&self, replica: &NodeId) -> bool {
