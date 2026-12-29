@@ -52,6 +52,8 @@ struct Counts {
     served_by_the_present_holder: usize,
     moves: usize,
     seals: usize,
+    /// Seals that took effect at an epoch the group had left by then.
+    seals_behind: usize,
     restarts: usize,
     stores_lost: usize,
 }
@@ -73,6 +75,10 @@ struct World {
     /// How many states the lease group has committed: a node's cell holds the number
     /// of the one it has applied.
     committed: u64,
+    /// The epochs a read of the records allowed a seal at, which the lease group has
+    /// not applied yet. They are applied after the next step, whatever that step did
+    /// to the group.
+    owed: Vec<Epoch>,
 }
 
 impl World {
@@ -94,6 +100,7 @@ impl World {
             counts: Counts::default(),
             appends: 0,
             committed: 0,
+            owed: Vec::new(),
         };
         for from in 0..NAMES.len() {
             for to in 0..NAMES.len() {
@@ -171,6 +178,8 @@ impl World {
             let state = leases.state.clone();
             leases.at.insert(self.committed, state);
             self.counts.seals += 1;
+            let present = before.get(self.cluster.group).map(|lease| lease.epoch);
+            self.counts.seals_behind += usize::from(present != Some(epoch));
         }
     }
 
@@ -252,10 +261,17 @@ impl World {
     }
 
     /// `node` has served the key. If it holds the group at the present epoch it
-    /// carries the group, and the lease group seals what the records on the copies
-    /// then allow: read from that node, over its links as they are, and judged by
-    /// the rule the lease leader goes by. A carry that could not write its record
-    /// seals nothing.
+    /// carries the group. Then another node reads the records, as a lease leader that
+    /// is not the holder does: its own copy directly and the others over its links as
+    /// the schedule has them. What that allows is owed, and sealed after the next
+    /// step: the group can have moved by then, and the seal names the epoch the
+    /// record does.
+    ///
+    /// A carry whose record reached no quorum can still be followed by a seal: the
+    /// record on a copy that was read is as true. One that wrote no record leaves
+    /// only what earlier records allow. The world has one key, which the holder has
+    /// just served, so the carry itself takes no client key over here: that a group's
+    /// other keys are carried is the store tests' to show.
     async fn carried(&mut self, node: usize) {
         if !self.is_the_present_holder(node) || self.seed.is_multiple_of(2) {
             return;
@@ -263,12 +279,12 @@ impl World {
         let group = self.cluster.group;
         let _ = self.stores[node].carry_group(group).await;
         let state = self.cluster.leases.lock().unwrap().state.clone();
-        let member = &self.cluster.members[node];
-        let (links, copy, me) = (&member.transport, &member.copy, &member.id);
+        let reader = &self.cluster.members[(node + 1) % NAMES.len()];
+        let (links, copy, me) = (&reader.transport, &reader.copy, &reader.id);
         let read = read_carried(links, copy, me, &state, &[group]).await;
-        for (_, epoch) in seals_for(&state, &read.reports) {
-            self.seal(epoch);
-        }
+        let allowed = seals_for(&state, &read.reports);
+        self.owed
+            .extend(allowed.into_iter().map(|(_, epoch)| epoch));
     }
 
     /// `node` starts again. With `lost`, on a store that has lost its rows: it gets
@@ -287,8 +303,17 @@ impl World {
         self.counts.restarts += 1;
     }
 
-    /// One step of the schedule.
+    /// One step of the schedule, and after it the seals an earlier read allowed.
     async fn step(&mut self, rng: &mut Rng) {
+        let owed = std::mem::take(&mut self.owed);
+        self.act(rng).await;
+        for epoch in owed {
+            self.seal(epoch);
+        }
+    }
+
+    /// What one step does.
+    async fn act(&mut self, rng: &mut Rng) {
         let node = rng.below(NAMES.len());
         let other = (node + 1 + rng.below(NAMES.len() - 1)) % NAMES.len();
         match rng.below(100) {
@@ -488,6 +513,7 @@ async fn nothing_acknowledged_is_missing_across_seeded_schedules() {
         total.served_by_the_present_holder += counts.served_by_the_present_holder;
         total.moves += counts.moves;
         total.seals += counts.seals;
+        total.seals_behind += counts.seals_behind;
         total.restarts += counts.restarts;
         total.stores_lost += counts.stores_lost;
     }
@@ -507,7 +533,11 @@ async fn nothing_acknowledged_is_missing_across_seeded_schedules() {
             "{total:?}"
         );
         assert!(2 * total.served_by_the_present_holder > 3 * n, "{total:?}");
-        assert!(total.moves > 5 * n && total.seals > n, "{total:?}");
+        // A seal is owed for a step and read by a node that is not the holder, over
+        // links that may be cut: fewer land than when the holder sealed on the spot.
+        assert!(total.moves > 5 * n && 4 * total.seals > 3 * n, "{total:?}");
+        // Some land after the group has moved on from the epoch they name.
+        assert!(50 * total.seals_behind > n, "{total:?}");
         assert!(
             total.restarts > 3 * n && 5 * total.stores_lost > n,
             "{total:?}"

@@ -91,7 +91,13 @@ pub struct Carried {
 /// names for the group: the members of its present set and of every set of its
 /// chain, all at once. This node's own copy is read directly, where `state` names
 /// `local`. A member is asked for the record with what its copy is; over a link that
-/// does not carry that, for the record alone.
+/// does not carry that, for the record alone. It is asked once: a member that gives
+/// no answer over a link that carries the facts is not asked again for less, so a
+/// copy reported without facts is one that did not answer or one that cannot say.
+///
+/// A member the state holds no name for is asked nothing and is not among the
+/// copies reported. Whoever judges a set by its copies' facts holds them against the
+/// set, not against what came back.
 ///
 /// A report is the epoch the last record on a copy names. It is kept only where the
 /// record was written at that epoch or a later one: a later holder takes the record
@@ -129,8 +135,11 @@ pub async fn read_carried<T: ReplicaTransport>(
         let (record, facts) = if member == *local {
             let copy = lock_or_recover(own);
             (copy.epoch_entries(key).pop(), Some(copy.facts(group)))
-        } else if let Some(vouched) = transport.read_vouched(&member, key).await {
-            (vouched.read.entries.last().cloned(), Some(vouched.facts))
+        } else if transport.reads_facts(&member) {
+            let vouched = transport.read_vouched(&member, key).await;
+            let facts = vouched.as_ref().map(|vouched| vouched.facts.clone());
+            let last = vouched.and_then(|vouched| vouched.read.entries.last().cloned());
+            (last, facts)
         } else {
             let plain = transport.read_replica(&member, key).await;
             (plain.and_then(|read| read.entries.last().cloned()), None)

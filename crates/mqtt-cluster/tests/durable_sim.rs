@@ -1033,8 +1033,8 @@ fn agreed_sets_keep_their_rules_across_seeded_schedules() {
                 }
             }
 
-            // What a record allows is the seal that would change the state, pair by
-            // pair, in every state the schedule reaches.
+            // What a record allows is the seal that would change the state: asked of
+            // each pair of every seal the schedule draws, in the state it lands on.
             if let LeaseRequest::Seal { seals } = &req {
                 for (group, carried) in seals {
                     let alone = LeaseRequest::Seal {

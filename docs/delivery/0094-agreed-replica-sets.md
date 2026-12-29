@@ -383,9 +383,9 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
 - **2026-12-29** — T8, the record read and the seal it allows (step 17 of the
   design): `LeaseMap::seal_for`, and in the store `read_carried` over the present set
   and the chain's sets with `seals_for`. No caller in the broker; T9's planner calls
-  both. The seeded schedules now seal only by what a real carry's record allows, read
-  over the links as the schedule has them: 2,500 seeds, 3,577 seals, nothing
-  acknowledged missing. The lease-state simulation checks, for every seal it draws,
+  both. The seeded schedules now seal only by what a carry's record allows (see the
+  next entry for what that sweep does and does not show). The lease-state simulation
+  checks, for every seal it draws,
   that `seal_for` answers exactly where the seal would change the state. Where the
   build leaves the design's list: the test over a real link applies the seal to a
   lease state in the test and not through a lease group of two nodes; the case of a
@@ -398,3 +398,19 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   From the review bot: the seal is tied to the epoch the record names, never to the
   group's present one; the reason of a waiting carry stays a label, as the gauges
   will show it.
+- **2026-12-29** — T8, from the review of the record read and the seal (two readers,
+  each finding checked by a second, read only). No seal was found that is unsafe to
+  apply, whatever the lease state did between the carry, the read and the seal. Fixed:
+  a member that gave no answer over a link that carries a copy's facts was asked a
+  second time for the record alone, so a slow member cost two timeouts and came back
+  looking like one on an old link; it is asked once. The seeded schedules said more
+  than they showed: every seal came from the holder's own copy, at the present epoch,
+  in the step of the carry. Now another node reads the records over its own links,
+  and what that allows is sealed one step later, after whatever that step did to the
+  group: 2,500 seeds, 2,958 seals, 165 of them at an epoch the group had left by then,
+  nothing acknowledged missing. Still not shown by the sweep, and said so in its
+  comment: its world has one key, which the holder has just served, so the carry
+  there takes no client key over; the second seeded world (step 20) is where several
+  keys belong. Texts corrected: a carry whose record reached no quorum can still be
+  followed by a seal; a member the lease state has no name for is asked nothing and
+  is not among the copies reported.

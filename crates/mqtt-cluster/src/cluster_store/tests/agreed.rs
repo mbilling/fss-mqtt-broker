@@ -1813,8 +1813,14 @@ async fn a_copy_filled_at_the_groups_epoch_is_reported_as_one_that_does_not_vouc
     let epoch = rig.place(&["owner", "f1", "f2"]);
     rig.lost("f1", epoch);
     rig.set_silent("f2", true);
+    let asked = rig.sent("f2").len();
     let (read, seals) = carried_by(&rig).await;
     assert!(read.reports.is_empty() && seals.is_empty());
+    assert_eq!(
+        rig.sent("f2").len(),
+        asked + 1,
+        "asked once, not again for less"
+    );
     let vouches = |name: &str| {
         let copy = read.copies.iter().find(|copy| copy.from == nid(name));
         let facts = copy.expect("asked").facts.as_ref();
