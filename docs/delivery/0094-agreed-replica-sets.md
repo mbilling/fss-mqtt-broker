@@ -1081,3 +1081,26 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   76 tests in the rule's module. 76 mutations, each a rule taken out or turned
   round and run against those tests: 74 caught at once, and two after a test and
   one mutation's own text were corrected.
+- **2026-12-29** — T9: a seeded world for the planner's rule (step 8 of the
+  design). Tests only.
+  The world (`planner/world.rs`): 150 seeded schedules of 300 ticks over three to
+  seven nodes at factor two or three, eight groups or twenty-four. Nodes die and
+  return, stores lose their fences and get them again soon or late, a node
+  leaves, the leader changes and knows nothing, a request commits late. The
+  world keeps what is so and tells the planner what a leader would have heard,
+  a little behind. A carry is modelled by the store's read rule over the true
+  copies. Held at every tick: no request the lease state refuses, the lease
+  state's invariants, every named set readable from the true copies unless a
+  store had changed that the leader had not heard of, every newcomer nameable,
+  every seal for a carried epoch, and a dead holder's group moved or held. Held
+  at the end, everything healed: every group that can still be read is at the
+  ring's wish with an empty chain and vouching copies and nothing more is
+  proposed, and a group that only lost stores could have vouched for is held
+  for an epoch by name. Floors on every reason, every kind of hold, leader
+  changes and late requests. 2,000 seeds were run once.
+  Sixteen mutations of the rule were run against the world alone: fourteen
+  caught. Two survive, and each leaves the outcome right and worse: the set from
+  before the arming held to its own epoch only ranks the heirs otherwise, and a
+  takeover without its spare is repaired some ticks later. Both are caught by a
+  test of the rule. A third, a newcomer handed a group by the planner's own wish,
+  was caught only after the world was given that check.

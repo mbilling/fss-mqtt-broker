@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1038 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1041 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -1156,6 +1156,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `planner::tests::before_the_first_seal_only_the_set_from_before_the_arming_is_nameable`
 - `planner::tests::the_names_are_those_of_the_changes_and_no_other`
 - `planner::tests::what_is_known_of_a_copy_is_what_the_read_rule_is_told`
+- `planner::world::a_change_of_leader_loses_no_group_and_doubles_no_change`
+- `planner::world::every_schedule_ends_at_the_wished_sets_with_empty_chains`
+- `planner::world::no_schedule_makes_the_planner_name_a_set_that_cannot_be_read`
 - `raft_mesh::tests::a_1_3_vote_request_carries_no_leadership_transfer`
 - `raft_mesh::tests::a_member_far_behind_large_entries_catches_up_over_the_wire`
 - `raft_mesh::tests::a_new_member_catches_up_from_a_snapshot_over_the_wire`

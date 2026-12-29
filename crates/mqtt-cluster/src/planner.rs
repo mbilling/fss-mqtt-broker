@@ -23,6 +23,8 @@ use crate::NodeId;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod rule;
+#[cfg(test)]
+mod world;
 
 /// What the leader has learned of the members' copies: what each copy of a group
 /// said it is, and whether a node's store has its fences, which is one fact for all
