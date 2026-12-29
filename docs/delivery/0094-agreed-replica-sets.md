@@ -575,3 +575,30 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   again (a visibility that was no longer used). The harness's distance from a
   broker (one writer per node, the product's own lease source, a lost store behind
   its barrier, the link timeout) is the next part.
+- **2026-12-29** — T8, the second world nearer to a broker (the review's other half,
+  and the pull request's notes on the file). Each node now reads its own copy of the
+  lease state through the product's own lease source, kept grant and all, and
+  applies the lease group's requests as far as the schedule lets it; the stand-in
+  source is gone. Where writes are gated, one writer per node decides what is queued
+  for its copy as one batch, the holder's own writes and its peers' together, and a
+  late hand-over lands in that queue; a writer dies with its process, and what was
+  queued or kept for the node goes with it. A store that was lost has no fences and
+  takes nothing until its node's lease state is current. A link waits for an answer
+  as long as a broker's (five seconds: the 200 ms the first world uses never reached
+  the path that leaves a slow member alone). Sets of one acknowledge appends in the
+  seeds that place them (a floor of one, the operator's opt-out). A task of the
+  world that panics fails the run. Every seed now has to end served, and its holder
+  has to take a write to every key and serve it: 5,000 seeds do. The pass that
+  finds unwanted copies is held to agree with the purge. A floor is asserted only
+  where the sweep expects a count well above it.
+  **For the planner (T9), found here:** the lease state takes a set change under
+  the same holder only while the chain holds fewer than sixteen sets, and none at
+  thirty-two. A group that moves that often with nothing sealed can then only be
+  given to another holder, and at thirty-two not moved at all; one seed in 5,000
+  reached the first limit while held. The planner has to seal before it moves on.
+  Not in the world, said in its module doc: work that overlaps (the steps run one
+  after the other); the gap between a write's decision and its commit on disk; the
+  catch-up sweep; and a disarming at the end. The last is the part of the design's
+  step that is not built: it needs the earlier rules' recovery, the stamps a sweep
+  lays and the sets brought to what gossip forms, which is the planner's procedure
+  (D7) and is better tested with it.

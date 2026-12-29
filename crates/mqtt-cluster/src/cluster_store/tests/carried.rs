@@ -20,12 +20,19 @@
 //! stalled after a few frames, or joined, or it keeps its frames and hands them over
 //! late and all at once; a node restarts, with its store or, once, without it.
 //!
-//! In two seeds of three every write passes the gate a broker's writer puts it to
-//! (ADR 0094 D4, D5): a node takes a write by what the lease state it has applied
-//! says of it, the holder's own writes too, and a copy that has to be emptied first
-//! is emptied by a step of its own, which also runs the pass that finds the copies
-//! nothing names. In the third seed the copies take whatever their fence lets
-//! through, as in the first world: the takeover's own rules then stand alone.
+//! Each node reads its own copy of the lease state through the product's own lease
+//! source, and applies the lease group's requests as far as the schedule lets it.
+//!
+//! In two seeds of three a node takes writes as a broker does (ADR 0094 D4, D5): one
+//! writer per node decides what is queued for its copy as one batch, the holder's own
+//! writes and its peers' together, by what the node's lease state says of the node;
+//! a copy that has to be emptied first is emptied by a step of its own, which also
+//! runs the pass that finds the copies nothing names; and a store that was lost
+//! takes nothing until its node's lease state is current and has given it its
+//! fences. In the third seed the copies take whatever their fence lets through and
+//! the holder writes its own copy directly, as in the first world. No broker runs
+//! agreed sets that way and the product claims nothing for it: those seeds are there
+//! because the takeover's own rules then stand alone, without the gate behind them.
 //!
 //! What a record is held to has three states, not two:
 //!
@@ -55,69 +62,42 @@
 //! member of the set misses it is a limit the decision record names; a schedule that
 //! drew it would lose records by the operator's choice, as with a set of one.
 //!
+//! What this world cannot show. Its steps run one after the other, and nothing is
+//! under way when a step begins: so no write lands between a carry's fence and its
+//! listing, no log is busy when it is replaced, no two touches of one key overlap,
+//! and no client touches a key while a carry is at it. The tests of the store show
+//! those. Its copies are in memory: nothing lies between a write's decision and its
+//! commit. It has no catch-up sweep, so no stamp is laid after the arming. And it
+//! does not end with a disarming.
+//!
 //! The lease group here does not hold a group back while its old set cannot be read,
 //! as a real leader would (D3): the store is what has to refuse.
 
-use super::partition::{Cluster, LeaseGroup, NAMES};
+use super::partition::{Cluster, NAMES};
 use super::schedules::Rng;
 use super::*;
-use crate::cluster_log::DurableWrite;
-use crate::cluster_store::{grant_from_view, read_carried, seals_for, Carry, LeaseGrant};
+use crate::cluster_log::{DurableWrite, WriteReply};
+use crate::cluster_store::{read_carried, seals_for, Carry, LocalLeaseSource};
 use crate::lease_raft::{LeaseMap, LeaseRequest, SetChange};
+use crate::lease_store::LeaseStore;
 use crate::node_registry::raft_id;
 use mqtt_storage::repl::{DurabilityTier, LogEntry, ReplError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use tokio::sync::oneshot;
 
-/// The lease a node reads from its own copy of the lease state: the state the world
-/// says the node has applied. It also says how that state names the node and what
-/// the node holds by it, which a takeover and a carry ask.
-struct Applied {
-    /// The number of the state the node has applied.
-    cell: Arc<Mutex<Option<u64>>>,
-    me: u64,
-    leases: Arc<Mutex<LeaseGroup>>,
-}
+/// A node's store, over the product's own lease source: it reads the node's copy of
+/// the lease state, and keeps a grant until that state moves.
+type Store = GroupRoutedLog<LocalLeaseSource, Arc<PeerReplicaTransport>>;
 
-impl Applied {
-    fn state(&self) -> Option<LeaseMap> {
-        let applied = (*self.cell.lock().unwrap())?;
-        self.leases.lock().unwrap().at.get(&applied).cloned()
-    }
-}
+/// Where a node's writer takes its writes from.
+type Writer = Arc<Mutex<mpsc::UnboundedSender<DurableWrite>>>;
 
-#[async_trait]
-impl LeaseSource for Applied {
-    async fn epoch_for(&self, group: GroupId) -> Result<Epoch, ReplError> {
-        self.grant_for(group).await.map(|grant| grant.epoch)
-    }
+/// How long a link waits for an answer: as long as a broker's.
+const LINK_TIMEOUT: std::time::Duration = crate::repl_net::DEFAULT_RPC_TIMEOUT;
 
-    async fn grant_for(&self, group: GroupId) -> Result<LeaseGrant, ReplError> {
-        let Some(state) = self.state() else {
-            return Err(ReplError::NotOwner);
-        };
-        grant_from_view(&state.view(group), self.me)
-    }
-
-    /// Every state of this world holds agreed sets, the one before the first lease
-    /// too: the store asks the lease state who holds a group, and not placement.
-    fn armed(&self) -> bool {
-        self.state().is_none_or(|state| state.is_armed())
-    }
-
-    fn naming(&self, group: GroupId) -> Option<crate::lease_raft::Naming> {
-        let state = self.state().unwrap_or_default();
-        Some(state.naming(group, self.me))
-    }
-
-    fn held(&self, group: GroupId) -> Option<crate::lease_raft::Held> {
-        self.state()?.held(group, self.me)
-    }
-}
-
-type Store = GroupRoutedLog<Applied, Arc<PeerReplicaTransport>>;
-
-/// What the gates of a run counted, and whom they asked to be emptied.
+/// What the gates of a run counted, whom they asked to be emptied, and whose store
+/// waits for its lease state.
 #[derive(Default)]
 struct Tally {
     /// Writes the custody rules refused, by why
@@ -125,22 +105,28 @@ struct Tally {
     refused: Mutex<[u64; 5]>,
     /// Writes below the tenure start of their group (D5).
     below_tenure: AtomicU32,
+    /// Writes that reached a store that waits for its lease state.
+    barred_writes: AtomicU32,
     /// The nodes whose copy a refusal asked to have emptied.
     asked: Mutex<BTreeSet<usize>>,
+    /// The nodes whose store was lost and has no fences yet: such a store takes no
+    /// write until its node's lease state is current and has given it its fences.
+    barred: Mutex<BTreeSet<usize>>,
 }
 
-/// How a node takes a write: as a broker's writer does, by what the lease state the
-/// node has applied says of it, or, with the gate off, by its fence alone.
+/// How a node takes a write: as a broker does, by what the node's own copy of the
+/// lease state says of the node; or, with the gate off, by its fence alone.
 #[derive(Clone)]
 struct Gate {
     on: bool,
     node: usize,
     me: u64,
-    /// The number of the state the node has applied.
-    cell: Arc<Mutex<Option<u64>>>,
-    leases: Arc<Mutex<LeaseGroup>>,
+    /// The node's own copy of the lease state.
+    leases: LeaseStore,
     copy: Arc<Mutex<ReplicaState>>,
     tally: Arc<Tally>,
+    /// The node's writer: a new one after a restart.
+    writer: Writer,
 }
 
 fn key_of(op: &ReplOp) -> &str {
@@ -150,14 +136,7 @@ fn key_of(op: &ReplOp) -> &str {
 }
 
 impl Gate {
-    /// The lease state the node has applied: an empty one before the first.
-    fn state(&self) -> LeaseMap {
-        let applied = *self.cell.lock().unwrap();
-        let leases = self.leases.lock().unwrap();
-        (applied.and_then(|n| leases.at.get(&n).cloned())).unwrap_or_default()
-    }
-
-    /// Take a batch of writes. Whether each was taken.
+    /// Decide a batch of writes, as the node's writer does. Whether each was taken.
     fn take(&self, batch: &[(Epoch, ReplOp)]) -> Vec<bool> {
         if !self.on {
             let mut copy = self.copy.lock().unwrap();
@@ -165,18 +144,31 @@ impl Gate {
                 .map(|(epoch, op)| copy.apply(*epoch, op))
                 .collect();
         }
-        let state = self.state();
+        let count = |n: usize| u32::try_from(n).expect("a batch");
+        if self.tally.barred.lock().unwrap().contains(&self.node) {
+            let refused = count(batch.len());
+            self.tally
+                .barred_writes
+                .fetch_add(refused, Ordering::SeqCst);
+            return vec![false; batch.len()];
+        }
         // A write below the tenure start of its group is refused before the batch
         // is put together (D5).
-        let admitted = |(epoch, op): &&(Epoch, ReplOp)| {
-            let tenure = state.tenure_start(crate::placement::group_of_key(key_of(op)));
-            if *epoch < tenure {
-                self.tally.below_tenure.fetch_add(1, Ordering::SeqCst);
-            }
-            *epoch >= tenure
-        };
-        let ops: Vec<(Epoch, ReplOp)> = batch.iter().filter(admitted).cloned().collect();
-        let custody = |group: GroupId| state.naming(group, self.me);
+        let admitted: Vec<bool> = (batch.iter())
+            .map(|(epoch, op)| {
+                let group = crate::placement::group_of_key(key_of(op));
+                *epoch >= self.leases.tenure_start(group)
+            })
+            .collect();
+        let below = admitted.iter().filter(|admitted| !**admitted).count();
+        self.tally
+            .below_tenure
+            .fetch_add(count(below), Ordering::SeqCst);
+        let ops: Vec<(Epoch, ReplOp)> = (batch.iter().zip(&admitted))
+            .filter(|(_, admitted)| **admitted)
+            .map(|(write, _)| write.clone())
+            .collect();
+        let custody = |group: GroupId| self.leases.naming(group, self.me);
         let gated = ReplicaState::apply_batch_gated(&self.copy, 0, &ops, Some(&custody));
         for (sum, refused) in (self.tally.refused.lock().unwrap().iter_mut()).zip(gated.refused) {
             *sum += refused;
@@ -185,30 +177,34 @@ impl Gate {
             self.tally.asked.lock().unwrap().insert(self.node);
         }
         let mut taken = gated.accepted.into_iter();
-        (batch.iter())
-            .map(|(epoch, op)| {
-                let tenure = state.tenure_start(crate::placement::group_of_key(key_of(op)));
-                *epoch >= tenure && taken.next().unwrap_or(false)
-            })
+        (admitted.into_iter())
+            .map(|admitted| admitted && taken.next().unwrap_or(false))
             .collect()
     }
 
-    /// The node's own writer: every write of the holder to its own copy.
-    fn writer(self) -> mpsc::UnboundedSender<DurableWrite> {
-        let (tx, mut queued) = mpsc::unbounded_channel::<DurableWrite>();
-        tokio::spawn(async move {
-            while let Some((epoch, op, reply)) = queued.recv().await {
-                let (mut batch, mut replies) = (vec![(epoch, op)], vec![reply]);
-                while let Ok((epoch, op, reply)) = queued.try_recv() {
-                    batch.push((epoch, op));
-                    replies.push(reply);
-                }
-                for (reply, taken) in replies.into_iter().zip(self.take(&batch)) {
-                    reply.send(taken);
-                }
-            }
-        });
-        tx
+    /// Hand a write to the node's writer. The answer comes when the writer has
+    /// decided it, and never where the writer is gone by then.
+    fn enqueue(&self, epoch: Epoch, op: ReplOp) -> oneshot::Receiver<bool> {
+        let (answer, taken) = oneshot::channel();
+        let queue = self.writer.lock().unwrap();
+        let _ = queue.send((epoch, op, WriteReply::Oneshot(answer)));
+        taken
+    }
+}
+
+/// A node's writer, for one life of its store: it decides what is queued for the
+/// node's copy as one batch, the node's own writes and its peers' together, as a
+/// broker's does.
+async fn writer(gate: Gate, mut queued: mpsc::UnboundedReceiver<DurableWrite>) {
+    while let Some((epoch, op, reply)) = queued.recv().await {
+        let (mut batch, mut replies) = (vec![(epoch, op)], vec![reply]);
+        while let Ok((epoch, op, reply)) = queued.try_recv() {
+            batch.push((epoch, op));
+            replies.push(reply);
+        }
+        for (reply, taken) in replies.into_iter().zip(gate.take(&batch)) {
+            reply.send(taken);
+        }
     }
 }
 
@@ -234,12 +230,12 @@ enum Kind {
 }
 
 /// A removal that answered: which node, in which life of its store and at which
-/// applied state, and the top it removed up to.
+/// lease state (how many requests it had applied), and the top it removed up to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Removed {
     node: usize,
     life: u64,
-    applied: Option<u64>,
+    fed: usize,
     top: u64,
 }
 
@@ -262,6 +258,10 @@ struct Key {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum What {
     Acknowledged,
+    /// Appends acknowledged on a set of one, where the floor lets one copy do.
+    AcknowledgedAlone,
+    /// Appends acknowledged where the copies go by their fence alone.
+    AcknowledgedUngated,
     Refused,
     /// Appends that were left half way.
     Attempts,
@@ -311,6 +311,8 @@ enum What {
     GateHeld,
     GateEmptiedFirst,
     GateBelowTenure,
+    /// Writes that reached a store that waited for its lease state.
+    GateBarred,
 }
 
 #[derive(Default, Debug)]
@@ -354,9 +356,20 @@ struct World {
     lost: BTreeSet<usize>,
     counts: Counts,
     appends: u64,
-    /// How many states the lease group has committed: a node's cell holds the number
-    /// of the one it has applied.
-    committed: u64,
+    /// The lease state as the lease group has committed it.
+    state: LeaseMap,
+    /// Every request the lease group committed, in order.
+    requests: Vec<LeaseRequest>,
+    /// Each node's own copy of the lease state.
+    leases: Vec<LeaseStore>,
+    /// How many of the requests each node has applied.
+    fed: Vec<usize>,
+    /// Where each node's writer takes its writes from.
+    writers: Vec<Writer>,
+    /// Each node's writer, where writes are gated.
+    writing: Vec<Option<tokio::task::AbortHandle>>,
+    /// The links' and the writers' tasks: one that panicked fails the run.
+    tasks: tokio::task::JoinSet<()>,
     /// The group's set at each epoch, its holder first.
     sets: BTreeMap<Epoch, Vec<usize>>,
     /// The epochs a read of the records allowed a seal at, which the lease group has
@@ -419,23 +432,49 @@ fn keys_of(group: GroupId) -> Vec<Key> {
 impl World {
     fn start(seed: u64, rng: &mut Rng) -> Self {
         let pairs = seed.is_multiple_of(4);
-        let cluster = Cluster::start(if pairs { 2 } else { 3 });
-        cluster.leases.lock().unwrap().gives_on_demand = false;
-        let keys = keys_of(cluster.group);
+        let may_lose_a_store = seed % 3 == 1 || seed.is_multiple_of(6);
+        let mut cluster = Cluster::start(if pairs { 2 } else { 3 });
+        for member in &mut cluster.members {
+            member.transport = Arc::new(PeerReplicaTransport::with_timeout(LINK_TIMEOUT));
+            if !pairs && !may_lose_a_store {
+                // Sets of one are placed in this run, and one copy is then enough for
+                // an acknowledgement: the operator's own choice of a floor of one.
+                let placement = member.placement.read().unwrap().clone();
+                *member.placement.write().unwrap() = placement.with_min_replicas(1);
+            }
+        }
+        // The lease state holds agreed sets before it holds a lease.
+        let armed = LeaseRequest::Arm {
+            at: 0,
+            names: Vec::new(),
+            sets: Vec::new(),
+        };
+        let mut state = LeaseMap::new();
+        state.apply(&armed);
+        assert!(state.is_armed());
+        let nodes = NAMES.len();
         let mut world = Self {
             seed,
+            state,
+            requests: vec![armed],
+            leases: (0..nodes).map(|_| LeaseStore::new()).collect(),
+            fed: vec![0; nodes],
+            writers: (0..nodes)
+                .map(|_| Arc::new(Mutex::new(mpsc::unbounded_channel().0)))
+                .collect(),
+            writing: (0..nodes).map(|_| None).collect(),
+            tasks: tokio::task::JoinSet::new(),
             stores: Vec::new(),
-            lives: vec![0; NAMES.len()],
+            lives: vec![0; nodes],
             wires: BTreeMap::new(),
-            keys,
+            keys: keys_of(cluster.group),
             gated: !seed.is_multiple_of(3),
             tally: Arc::default(),
             pairs,
-            may_lose_a_store: seed % 3 == 1 || seed.is_multiple_of(6),
+            may_lose_a_store,
             lost: BTreeSet::new(),
             counts: Counts::default(),
             appends: 0,
-            committed: 0,
             sets: BTreeMap::new(),
             owed: Vec::new(),
             before: None,
@@ -450,9 +489,13 @@ impl World {
         if seed % 5 == 2 {
             world.arm_over_a_lease(rng);
         }
-        world.stores = (0..NAMES.len()).map(|node| world.store_for(node)).collect();
-        for from in 0..NAMES.len() {
-            for to in 0..NAMES.len() {
+        for node in 0..nodes {
+            world.new_writer(node);
+            let store = world.store_for(node);
+            world.stores.push(store);
+        }
+        for from in 0..nodes {
+            for to in 0..nodes {
                 world.join(from, to);
             }
         }
@@ -474,34 +517,36 @@ impl World {
             }
         }
         let id = |node: usize| raft_id(&nid(NAMES[node]));
+        let mut requests = vec![
+            LeaseRequest::SetReplicas {
+                r: u8::try_from(size).expect("a factor"),
+            },
+            LeaseRequest::Assign {
+                group,
+                node: id(set[0]),
+            },
+        ];
         let mut state = LeaseMap::new();
-        state.apply(&LeaseRequest::SetReplicas {
-            r: u8::try_from(size).expect("a factor"),
-        });
-        state.apply(&LeaseRequest::Assign {
-            group,
-            node: id(set[0]),
-        });
+        for request in &requests {
+            state.apply(request);
+        }
         let before = state.high_epoch();
-        state.apply(&LeaseRequest::Arm {
+        requests.push(LeaseRequest::Arm {
             at: before,
             names: (0..NAMES.len())
                 .map(|n| (id(n), NAMES[n].to_owned()))
                 .collect(),
             sets: vec![(group, set.iter().map(|n| id(*n)).collect())],
         });
+        state.apply(&requests[2]);
         assert!(
             state.is_armed() && state.chain_len(group) == 1,
             "seed {}: the arming was refused",
             self.seed
         );
         let armed = state.get(group).expect("a lease").epoch;
-        {
-            let mut leases = self.cluster.leases.lock().unwrap();
-            leases.state = state.clone();
-            leases.at = BTreeMap::from([(1, state)]);
-        }
-        self.committed = 1;
+        self.state = state;
+        self.requests = requests;
         self.sets.insert(armed, set.clone());
         self.plant(rng, &set, before);
     }
@@ -624,9 +669,8 @@ impl World {
 
     /// Whether the entry from before the arming stands on the group's chain.
     fn the_entry_from_before_stands(&self) -> bool {
-        let group = self.cluster.group;
-        let leases = self.cluster.leases.lock().unwrap();
-        leases.state.naming(group, 0).legacy.is_some()
+        let named = self.state.naming(self.cluster.group, 0);
+        named.legacy.is_some()
     }
 
     /// While the entry from before the arming stands, a node with rows from before
@@ -660,36 +704,46 @@ impl World {
             on: self.gated,
             node,
             me: raft_id(&member.id),
-            cell: member.lease.clone(),
-            leases: self.cluster.leases.clone(),
+            leases: self.leases[node].clone(),
             copy: member.copy.clone(),
             tally: self.tally.clone(),
+            writer: self.writers[node].clone(),
         }
     }
 
-    /// A store for `node` over its copy, its links and the lease state it has
-    /// applied: the one it starts with, or its next life after a restart. Where
+    /// A new writer for `node`: the one its store starts with, or the next after a
+    /// restart. What the one before had queued is gone with its process.
+    fn new_writer(&mut self, node: usize) {
+        if let Some(gone) = self.writing[node].take() {
+            gone.abort();
+        }
+        let (queue, queued) = mpsc::unbounded_channel();
+        *self.writers[node].lock().unwrap() = queue;
+        if self.gated {
+            let gate = self.gate(node);
+            self.writing[node] = Some(self.tasks.spawn(writer(gate, queued)));
+        }
+    }
+
+    /// A store for `node` over its copy, its links and its own copy of the lease
+    /// state: the one it starts with, or its next life after a restart. Where
     /// writes are gated, its own writes pass the node's writer, as a broker's do.
     fn store_for(&self, node: usize) -> Store {
         let member = &self.cluster.members[node];
-        let source = Applied {
-            cell: member.lease.clone(),
-            me: raft_id(&member.id),
-            leases: self.cluster.leases.clone(),
-        };
+        let leases = LocalLeaseSource::new(self.leases[node].clone(), raft_id(&member.id));
         let store = GroupRoutedLog::new(
             member.id.clone(),
             member.placement.clone(),
             member.transport.clone(),
-            source,
+            leases.asked_first(true),
             member.copy.clone(),
         )
         .with_agreed_sets(true);
         if !self.gated {
             return store;
         }
-        let writer = self.gate(node).writer();
-        (store.with_owner_writer(Arc::new(vec![writer]))).with_top_alone(true)
+        let own = self.writers[node].lock().unwrap().clone();
+        (store.with_owner_writer(Arc::new(vec![own]))).with_top_alone(true)
     }
 
     /// The link from `from` to `to` is up and carries everything. What it had kept
@@ -709,7 +763,7 @@ impl World {
         let proto = crate::peer::PROTO_AGREED_SETS;
         (sender.transport).register_with_proto(receiver, tx, proto);
         let (links, gate) = (sender.transport.clone(), self.gate(to));
-        tokio::spawn(link(links, gate, wire.clone(), rx));
+        self.tasks.spawn(link(links, gate, wire.clone(), rx));
         self.wires.insert((from, to), wire);
     }
 
@@ -721,30 +775,43 @@ impl World {
         }
     }
 
-    /// Every link from `from` hands over the writes it kept, late: each link's in the
-    /// order they came and as one batch. The links carry on as before.
+    /// Every link from `from` hands over the writes it kept, late and in the order
+    /// they came. Where writes are gated they are handed to the receiving node's
+    /// writer together, and decided there as one batch with whatever else is queued.
+    /// The links carry on as before.
     fn hand_over(&mut self, from: usize) {
         for to in (0..NAMES.len()).filter(|to| *to != from) {
             let kept = self.wires[&(from, to)].kept.lock().unwrap().take();
             let Some(kept) = kept.filter(|kept| !kept.is_empty()) else {
                 continue;
             };
-            let batch: Vec<(Epoch, ReplOp)> = (kept.iter())
-                .map(|(_, epoch, op)| (*epoch, op.clone()))
-                .collect();
-            let taken = self.gate(to).take(&batch);
-            let links = &self.cluster.members[from].transport;
-            for ((req_id, _, _), taken) in kept.iter().zip(taken) {
-                links.complete_ack(*req_id, taken);
-            }
             self.counts.add(What::LateWrites, kept.len());
+            let (links, gate) = (self.cluster.members[from].transport.clone(), self.gate(to));
+            if !gate.on {
+                let batch: Vec<(Epoch, ReplOp)> = (kept.iter())
+                    .map(|(_, epoch, op)| (*epoch, op.clone()))
+                    .collect();
+                for ((req_id, _, _), taken) in kept.iter().zip(gate.take(&batch)) {
+                    links.complete_ack(*req_id, taken);
+                }
+                continue;
+            }
+            let answers: Vec<(u64, oneshot::Receiver<bool>)> = (kept.into_iter())
+                .map(|(req_id, epoch, op)| (req_id, gate.enqueue(epoch, op)))
+                .collect();
+            tokio::spawn(async move {
+                for (req_id, answer) in answers {
+                    if let Ok(taken) = answer.await {
+                        links.complete_ack(req_id, taken);
+                    }
+                }
+            });
         }
     }
 
     /// The lease as the lease group has it: its holder and its epoch.
     fn lease(&self) -> Option<(usize, Epoch)> {
-        let leases = self.cluster.leases.lock().unwrap();
-        let lease = leases.state.get(self.cluster.group)?;
+        let lease = self.state.get(self.cluster.group)?;
         let holder = (0..NAMES.len()).find(|n| raft_id(&nid(NAMES[*n])) == lease.holder);
         Some((
             holder.expect("a lease held by one of the five"),
@@ -752,21 +819,10 @@ impl World {
         ))
     }
 
-    /// The lease state `node` has applied.
-    fn applied(&self, node: usize) -> Option<LeaseMap> {
-        let applied = (*self.cluster.members[node].lease.lock().unwrap())?;
-        self.cluster
-            .leases
-            .lock()
-            .unwrap()
-            .at
-            .get(&applied)
-            .cloned()
-    }
-
-    /// The epoch `node` holds or knows the group at, by the state it has applied.
+    /// The epoch `node` holds or knows the group at, by the lease state it has
+    /// applied.
     fn epoch_at(&self, node: usize) -> Epoch {
-        let lease = (self.applied(node)).and_then(|state| state.get(self.cluster.group));
+        let lease = self.leases[node].current_lease(self.cluster.group);
         lease.map_or(0, |lease| lease.epoch)
     }
 
@@ -774,9 +830,8 @@ impl World {
     /// it did: a set that changes nothing is no move.
     fn place(&mut self, set: &[usize]) -> bool {
         let group = self.cluster.group;
-        let mut leases = self.cluster.leases.lock().unwrap();
-        let expect = leases.state.get(group).map_or(0, |lease| lease.epoch);
-        let placed = leases.state.apply(&LeaseRequest::Place {
+        let expect = self.state.get(group).map_or(0, |lease| lease.epoch);
+        let request = LeaseRequest::Place {
             names: (NAMES.iter())
                 .map(|n| (raft_id(&nid(n)), (*n).to_owned()))
                 .collect(),
@@ -785,13 +840,12 @@ impl World {
                 expect,
                 set: set.iter().map(|n| raft_id(&nid(NAMES[*n]))).collect(),
             }],
-        });
+        };
+        let placed = self.state.apply(&request);
         let Some(lease) = placed.filter(|lease| lease.epoch > expect) else {
             return false;
         };
-        self.committed += 1;
-        let state = leases.state.clone();
-        leases.at.insert(self.committed, state);
+        self.requests.push(request);
         self.sets.insert(lease.epoch, set.to_vec());
         self.counts.add(What::Moves, 1);
         true
@@ -800,35 +854,29 @@ impl World {
     /// The lease group seals the group at `epoch`: a record says its holder carried
     /// it there.
     fn seal(&mut self, epoch: Epoch) {
-        let changed = {
-            let mut leases = self.cluster.leases.lock().unwrap();
-            let before = leases.state.clone();
-            leases.state.apply(&LeaseRequest::Seal {
-                seals: vec![(self.cluster.group, epoch)],
-            });
-            if leases.state == before {
-                None
-            } else {
-                self.committed += 1;
-                let state = leases.state.clone();
-                leases.at.insert(self.committed, state);
-                Some(before.get(self.cluster.group).map(|lease| lease.epoch))
-            }
+        let group = self.cluster.group;
+        let request = LeaseRequest::Seal {
+            seals: vec![(group, epoch)],
         };
-        if let Some(present) = changed {
-            self.counts.add(What::Seals, 1);
-            let behind = present.is_some_and(|present| present != epoch);
-            self.counts.add(What::SealsBehind, usize::from(behind));
-            self.sealed_holds(epoch);
+        let before = self.state.clone();
+        self.state.apply(&request);
+        if self.state == before {
+            return;
         }
+        self.requests.push(request);
+        self.counts.add(What::Seals, 1);
+        let behind = before.get(group).is_some_and(|lease| lease.epoch != epoch);
+        self.counts.add(What::SealsBehind, usize::from(behind));
+        self.sealed_holds(epoch);
     }
 
     /// A seal of `epoch` took effect: nothing below it is read again. So every
     /// record acknowledged under an earlier epoch and not let go is on the copy of
     /// the node that held the group at that epoch and on a write quorum of that
     /// epoch's set, tagged at that epoch or later: its carry took each of them over,
-    /// and its record says so. A copy that starts at that epoch or later was lost or
-    /// emptied since: it is not asked, and counts as one that held them.
+    /// and its record says so. A copy that starts at that epoch or later, or that
+    /// has no fences yet, was lost or emptied since: it is not asked, and counts as
+    /// one that held them.
     fn sealed_holds(&mut self, epoch: Epoch) {
         let Some(set) = self.sets.get(&epoch) else {
             return;
@@ -842,7 +890,8 @@ impl World {
                     let held = copy.epoch_entries(&key.name).into_iter();
                     held.map(|e| (e.offset, (e.epoch, e.record))).collect()
                 };
-                (copy.start_of(group) < epoch).then(|| self.keys.iter().map(rows).collect())
+                let stands = copy.filled() && copy.start_of(group) < epoch;
+                stands.then(|| self.keys.iter().map(rows).collect())
             })
             .collect();
         let mut held_to = 0;
@@ -876,21 +925,32 @@ impl World {
 
     /// `node` applies the lease state as far as the lease group has got. Its
     /// placement is told nothing: the store asks the lease state who holds the group.
-    fn apply(&self, node: usize) {
+    ///
+    /// A store that was lost gets its fences now, from the lease state its node has
+    /// just brought up to date, and takes writes from here on.
+    fn apply(&mut self, node: usize) {
         if self.lease().is_none() {
             return;
         }
-        let member = &self.cluster.members[node];
-        *member.lease.lock().unwrap() = Some(self.committed);
+        for request in &self.requests[self.fed[node]..] {
+            self.leases[node].apply(request);
+        }
+        self.fed[node] = self.requests.len();
+        if self.tally.barred.lock().unwrap().remove(&node) {
+            let leases = &self.leases[node];
+            let epoch_of = |group| leases.current_lease(group).map_or(0, |lease| lease.epoch);
+            let mut copy = self.cluster.members[node].copy.lock().unwrap();
+            assert!(copy.fill_fences(epoch_of));
+        }
     }
 
     /// Whether `node` holds the group at the lease's present epoch by the state it
     /// has applied. It may be behind on a seal.
     fn is_the_present_holder(&self, node: usize) -> bool {
         let group = self.cluster.group;
-        let seen = self.applied(node).and_then(|state| state.get(group));
+        let seen = self.leases[node].current_lease(group);
         let holds = seen.is_some_and(|lease| lease.holder == raft_id(&nid(NAMES[node])));
-        holds && seen == self.cluster.leases.lock().unwrap().state.get(group)
+        holds && seen == self.state.get(group)
     }
 
     async fn append(&mut self, node: usize, k: usize) {
@@ -942,8 +1002,7 @@ impl World {
             return;
         };
         let gate = self.gate(node);
-        let named = (self.cluster.leases.lock().unwrap().state).naming(group, gate.me);
-        if named.named_at.contains(&epoch) {
+        if (self.state.naming(group, gate.me).named_at).contains(&epoch) {
             return;
         }
         let key = &self.keys[k];
@@ -970,7 +1029,7 @@ impl World {
         let as_now = |top| Removed {
             node,
             life: self.lives[node],
-            applied: *self.cluster.members[node].lease.lock().unwrap(),
+            fed: self.fed[node],
             top,
         };
         let mark = {
@@ -1002,6 +1061,11 @@ impl World {
             self.counts.add(What::RemovalsCounted, 1);
         }
         self.counts.add(What::Acknowledged, 1);
+        self.counts
+            .add(What::AcknowledgedUngated, usize::from(!self.gated));
+        let view = self.leases[node].lease_view(self.cluster.group);
+        let alone = view.agreed.is_some_and(|agreed| agreed.set.len() == 1);
+        self.counts.add(What::AcknowledgedAlone, usize::from(alone));
     }
 
     /// `node` lets go of part of key `k`: a queue is acknowledged up to one of its
@@ -1075,7 +1139,7 @@ impl World {
     /// unsealed chain for the group: the removal then keeps a mark at the key's top.
     async fn remove(&mut self, node: usize, k: usize) {
         let group = self.cluster.group;
-        let chained = (self.applied(node)).is_some_and(|state| state.chain_len(group) > 0);
+        let chained = self.leases[node].state().chain_len(group) > 0;
         if !chained {
             return;
         }
@@ -1089,7 +1153,7 @@ impl World {
             Ok(()) => Some(Removed {
                 node,
                 life: self.lives[node],
-                applied: *self.cluster.members[node].lease.lock().unwrap(),
+                fed: self.fed[node],
                 top,
             }),
             // Its mark can stand on some copies all the same.
@@ -1244,11 +1308,10 @@ impl World {
     /// moved by then, and the seal names the epoch the record does.
     async fn report(&mut self, reader: usize) {
         let group = self.cluster.group;
-        let state = self.cluster.leases.lock().unwrap().state.clone();
         let member = &self.cluster.members[reader];
         let (links, copy, me) = (&member.transport, &member.copy, &member.id);
-        let read = read_carried(links, copy, me, &state, &[group]).await;
-        let allowed = seals_for(&state, &read.reports);
+        let read = read_carried(links, copy, me, &self.state, &[group]).await;
+        let allowed = seals_for(&self.state, &read.reports);
         self.owed
             .extend(allowed.into_iter().map(|(_, epoch)| epoch));
     }
@@ -1260,27 +1323,30 @@ impl World {
     ///
     /// Whatever went, the lease state as the lease group has it now names the node
     /// at no epoch that copy stood for: an emptied copy starts at its fence, and
-    /// vouches for nothing at or below it.
+    /// vouches for nothing at or below it. And what the pass names, the purge takes.
     fn empty(&mut self, node: usize) {
         if !self.gated {
             return;
         }
         let (group, gate) = (self.cluster.group, self.gate(node));
-        let state = gate.state();
-        let custody = |group: GroupId| state.naming(group, gate.me);
+        let custody = |group: GroupId| gate.leases.naming(group, gate.me);
         let facts = |copy: &ReplicaState| {
             let stamped = copy.caught_up_set(group).is_some_and(|set| !set.is_empty());
             (copy.start_of(group), copy.group_fence(group), stamped)
         };
         let before = facts(&gate.copy.lock().unwrap());
+        let listed = crate::custody::sweep_unwanted(&gate.copy, &custody).contains(&group);
         self.tally.asked.lock().unwrap().remove(&node);
         let rows = crate::custody::purge(&gate.copy, &custody, group, &|| true);
         let after = facts(&gate.copy.lock().unwrap());
         let (start, fence, _) = before;
-        let now = (self.cluster.leases.lock().unwrap())
-            .state
-            .naming(group, gate.me);
+        let now = self.state.naming(group, gate.me);
         if rows == 0 && after == before {
+            assert!(
+                !listed,
+                "seed {}: the pass named the copy of {}, and the purge left it",
+                self.seed, NAMES[node]
+            );
             // Kept, though no set and no chain names the node: the group has not
             // moved past the copy's fence, and the copy can still be read.
             let nowhere = now.armed && now.legacy.is_none() && now.named_at.is_empty();
@@ -1302,23 +1368,37 @@ impl World {
         self.counts.add(What::CopiesEmptied, 1);
     }
 
-    /// `node` starts again. With `lost`, on a store that has lost its rows: it gets
-    /// its fences from the lease state before it opens, and no stamp.
+    /// `node` starts again: what its writer had queued and what the links had kept
+    /// for it is gone with the process. With `lost`, on a store that has lost its
+    /// rows. Where writes are gated that store has no fences and takes nothing,
+    /// until the node's lease state is current and gives it its fences
+    /// ([`apply`](Self::apply)); elsewhere it gets them at once, as in the first
+    /// world. It has no stamp either way.
     fn restart(&mut self, node: usize, lost: bool) {
         if lost {
-            let group = self.cluster.group;
-            let epoch = self.lease().map_or(0, |(_, epoch)| epoch);
             let mut copy = ReplicaState::new();
-            assert!(copy.fill_fences(|g| if g == group { epoch } else { 0 }));
             if self.gated {
                 copy.count_rows();
+                self.tally.barred.lock().unwrap().insert(node);
+            } else {
+                let group = self.cluster.group;
+                let epoch = self.lease().map_or(0, |(_, epoch)| epoch);
+                assert!(copy.fill_fences(|g| if g == group { epoch } else { 0 }));
             }
             *self.cluster.members[node].copy.lock().unwrap() = copy;
-            self.apply(node);
+            if !self.gated {
+                self.apply(node);
+            }
             self.lost.insert(node);
             self.counts.add(What::StoresLost, 1);
         }
+        for from in (0..NAMES.len()).filter(|from| *from != node) {
+            if let Some(kept) = self.wires[&(from, node)].kept.lock().unwrap().as_mut() {
+                kept.clear();
+            }
+        }
         self.lives[node] += 1;
+        self.new_writer(node);
         self.stores[node] = self.store_for(node);
         self.counts.add(What::Restarts, 1);
     }
@@ -1339,6 +1419,19 @@ impl World {
             }
         }
         self.the_outsider_holds();
+        self.reap();
+    }
+
+    /// A task of the world that panicked fails the run: a link or a writer that
+    /// died would otherwise pass for a node that refuses.
+    fn reap(&mut self) {
+        while let Some(ended) = self.tasks.try_join_next() {
+            if let Err(fault) = ended {
+                if fault.is_panic() {
+                    std::panic::resume_unwind(fault.into_panic());
+                }
+            }
+        }
     }
 
     /// What one step does: half of them are a client's, a quarter the lease
@@ -1468,7 +1561,8 @@ impl World {
     /// Every link is joined, every node applies the lease state and empties its copy
     /// where that state says so, and the holder reads every key. Whether it served
     /// them all. Where it does not and the entry from before an arming stands, the
-    /// lease group takes the exit from that hold, and the new holder reads.
+    /// lease group takes the exit from that hold, and the new holder reads. A holder
+    /// that serves then takes a write to every key, and serves that too.
     async fn heal_and_read(&mut self) -> bool {
         for from in 0..NAMES.len() {
             for to in 0..NAMES.len() {
@@ -1488,6 +1582,7 @@ impl World {
                 return false;
             };
             if self.read_all(holder).await {
+                self.write_at_the_end(holder).await;
                 return true;
             }
             self.exit_the_hold().await;
@@ -1495,24 +1590,64 @@ impl World {
         false
     }
 
+    /// With every link joined and every node's lease state current, the holder that
+    /// has just served every key takes an append to each, and serves it: a group
+    /// that reads and takes no write is not healed.
+    async fn write_at_the_end(&mut self, holder: usize) {
+        for k in 0..self.keys.len() {
+            self.appends += 1;
+            let record = format!("s{}-{}-last", self.seed, self.appends).into_bytes();
+            let name = self.keys[k].name.clone();
+            match self.stores[holder].append(&name, record.clone()).await {
+                Ok(offset) => self.acknowledged(holder, k, offset, record),
+                Err(refused) => panic!(
+                    "seed {}: with every link joined, {} served {name} and then answered \
+                     an append to it with {refused:?}: {}",
+                    self.seed,
+                    NAMES[holder],
+                    self.why_not_served()
+                ),
+            }
+        }
+        assert!(
+            self.read_all(holder).await,
+            "seed {}: {} wrote every key and then did not serve them",
+            self.seed,
+            NAMES[holder]
+        );
+    }
+
     /// The exit from the hold of a node with rows from before the arming, which the
     /// lease group named before the group's first seal: it gives the group back to
     /// the set from before the arming. Its holder reads the entry from before by the
     /// copies' stamps and carries the group, and the seal its record allows ends the
     /// hold. Nothing happens where no entry from before an arming stands.
+    ///
+    /// The lease state takes a set change under the same holder only while the
+    /// chain holds fewer than sixteen sets, and none at all at thirty-two: a group
+    /// that moved that often with nothing sealed is given to another member of that
+    /// set, and where no move is taken any more it stays held.
     async fn exit_the_hold(&mut self) {
-        let Some(set) = self.before.as_ref().map(|before| before.set.clone()) else {
+        let Some(mut set) = self.before.as_ref().map(|before| before.set.clone()) else {
             return;
         };
         if !self.the_entry_from_before_stands() {
             return;
         }
-        self.place(&set);
+        for _ in 0..set.len() {
+            if self.place(&set) {
+                break;
+            }
+            set.rotate_left(1);
+        }
         for node in 0..NAMES.len() {
             self.apply(node);
         }
-        self.carry(set[0]).await;
-        self.report(set[1]).await;
+        let Some((holder, _)) = self.lease() else {
+            return;
+        };
+        self.carry(holder).await;
+        self.report((holder + 1) % NAMES.len()).await;
         for epoch in std::mem::take(&mut self.owed) {
             self.seal(epoch);
         }
@@ -1531,7 +1666,7 @@ impl World {
         let why: Vec<&str> = (refusals(&self.stores[holder]).iter())
             .map(|(_, why)| why.as_str())
             .collect();
-        let view = (self.cluster.leases.lock().unwrap().state).view(self.cluster.group);
+        let view = self.state.view(self.cluster.group);
         let name = |id: &u64| {
             let node = (0..NAMES.len()).find(|n| raft_id(&nid(NAMES[*n])) == *id);
             node.map_or("?", |node| NAMES[node])
@@ -1551,6 +1686,36 @@ impl World {
             self.lost,
             self.gated
         )
+    }
+
+    /// For a run that ends unserved: why the holder's store refuses each key now,
+    /// and what each node has applied, holds and is named at.
+    async fn the_nodes_now(&self) -> String {
+        let group = self.cluster.group;
+        let mut said = Vec::new();
+        if let Some((holder, _)) = self.lease() {
+            for key in &self.keys {
+                let found = self.stores[holder].log_and_grant(&key.name, false).await;
+                said.push(format!("{}: {:?}", key.name, found.err().map(|no| no.why)));
+            }
+        }
+        for (node, name) in NAMES.iter().enumerate() {
+            let named = self.leases[node].naming(group, raft_id(&nid(name)));
+            let copy = self.cluster.members[node].copy.lock().unwrap();
+            said.push(format!(
+                "{name} applied {} of {}, fence {}, start {}, filled {}, rows {}, named at \
+                 {:?}, before {:?}",
+                self.fed[node],
+                self.requests.len(),
+                copy.group_fence(group),
+                copy.start_of(group),
+                copy.filled(),
+                copy.rows_held(group),
+                named.named_at,
+                named.legacy
+            ));
+        }
+        said.join("; ")
     }
 
     /// What the gates counted, into the run's counts.
@@ -1579,6 +1744,9 @@ impl World {
             What::GateBelowTenure,
             usize::try_from(below).expect("a count"),
         );
+        let barred = self.tally.barred_writes.load(Ordering::SeqCst);
+        self.counts
+            .add(What::GateBarred, usize::try_from(barred).expect("a count"));
     }
 }
 
@@ -1592,9 +1760,10 @@ fn planted(seed: u64, key: &Key, offset: u64) -> ReplOp {
     }
 }
 
-/// One direction of a link: `to` takes what `from` sends as its gate has it, and
-/// answers a read as a node does on a link of an armed cluster: with what its copy
-/// is. A link that keeps its frames keeps the writes and loses the rest.
+/// One direction of a link: `to` takes what `from` sends, through its writer where
+/// writes are gated, and answers a read as a node does on a link of an armed
+/// cluster: with what its copy is. A link that keeps its frames keeps the writes and
+/// loses the rest.
 async fn link(
     from: Arc<PeerReplicaTransport>,
     to: Gate,
@@ -1621,6 +1790,19 @@ async fn link(
             continue;
         }
         match frame {
+            PeerMessage::Replicate {
+                req_id, epoch, op, ..
+            } if to.on => {
+                // The writer answers when it has decided the write, with whatever
+                // else was queued: the link goes on meanwhile. A writer that is gone
+                // by then answers nothing, as a process that died.
+                let (taken, from) = (to.enqueue(epoch, op), from.clone());
+                tokio::spawn(async move {
+                    if let Ok(taken) = taken.await {
+                        from.complete_ack(req_id, taken);
+                    }
+                });
+            }
             PeerMessage::Replicate {
                 req_id, epoch, op, ..
             } => {
@@ -1664,8 +1846,9 @@ async fn run(seed: u64, steps: usize) -> (Counts, bool) {
     let served = world.heal_and_read().await;
     if !served {
         println!(
-            "seed {seed} not served at the end: {}",
-            world.why_not_served()
+            "seed {seed} not served at the end: {}; {}",
+            world.why_not_served(),
+            world.the_nodes_now().await
         );
     }
     world.count_the_gates();
@@ -1673,7 +1856,8 @@ async fn run(seed: u64, steps: usize) -> (Counts, bool) {
 }
 
 /// How many seeds a run sweeps, from 1 up. `MQTTD_SIM_SEEDS=N` widens it, as for
-/// the other seeded sweeps.
+/// the other seeded sweeps, and `MQTTD_SIM_FROM=M` begins it at seed M, to look at
+/// one seed.
 const SEED_SWEEP: u64 = 500;
 
 /// Across seeded schedules over three keys of one group, with acknowledgements,
@@ -1689,74 +1873,83 @@ async fn nothing_is_lost_or_served_again_across_seeded_schedules_over_several_ke
         .ok()
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(SEED_SWEEP);
+    let from = std::env::var("MQTTD_SIM_FROM")
+        .ok()
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(1);
     let mut total = Counts::default();
-    let mut served_at_the_end = 0;
-    for seed in 1..=sweep {
+    let mut unserved = Vec::new();
+    for seed in from..=sweep {
         let (counts, served) = run(seed, 200).await;
-        served_at_the_end += usize::from(served);
+        if !served {
+            unserved.push(seed);
+        }
         total.take_in(&counts);
     }
-    println!("{sweep} seeds: {total:?}, {served_at_the_end} served at the end");
+    println!("{sweep} seeds: {total:?}");
+    // With every link joined the holder serves every key and takes a write to each,
+    // in every seed: each that does not is printed with its reason above.
+    assert!(
+        unserved.is_empty(),
+        "the holder did not serve at the end of seeds {unserved:?}"
+    );
     assert!(
         total.of(What::Moves) > 0 && total.of(What::Acknowledged) > 0,
         "{total:?}"
     );
-    let n = usize::try_from(sweep).expect("a count of seeds");
+    let n = usize::try_from(sweep + 1 - from).expect("a count of seeds");
     if n >= 100 {
         holds_the_floors(&total, n);
-        // With every link joined the holder serves every key, but for a run that
-        // ends with a copy only a catch-up could mend, which these nodes do not run.
-        // Each is printed with its reason above.
-        assert!(
-            served_at_the_end * 100 >= n * 97,
-            "{served_at_the_end} of {n} served at the end"
-        );
     }
 }
 
 /// The schedules do what they are meant to, per seed, so that a wider or a narrower
-/// sweep is held to the same: each floor is about half of what a sweep of 2,500
+/// sweep is held to the same: each floor is about half of what a sweep of 5,000
 /// counted. A handful of seeds is held only to having moved the group and
 /// acknowledged something.
 fn holds_the_floors(total: &Counts, n: usize) {
     // How many of each a seed makes at the least: a number, over a number of seeds.
     let floors = [
-        (What::Acknowledged, 3, 1),
+        (What::Acknowledged, 5, 1),
+        (What::AcknowledgedAlone, 4, 5),
+        (What::AcknowledgedUngated, 5, 2),
         (What::Refused, 10, 1),
-        (What::Attempts, 1, 3),
-        (What::Served, 4, 1),
-        (What::RecordsServed, 3, 1),
+        (What::Attempts, 2, 5),
+        (What::Served, 6, 1),
+        (What::RecordsServed, 11, 1),
         (What::Moves, 6, 1),
         // A seal is owed for a step, and read by a drawn node over links that may be
         // cut; some land after the group has moved on from the epoch they name.
         (What::Seals, 1, 2),
         (What::SealsBehind, 1, 4),
-        (What::RecordsSealed, 1, 2),
+        (What::RecordsSealed, 3, 2),
         (What::Restarts, 2, 1),
-        (What::StoresLost, 1, 5),
-        (What::TruncationsCounted, 1, 3),
-        (What::TruncationsLazy, 1, 6),
+        (What::StoresLost, 1, 6),
+        (What::TruncationsCounted, 2, 5),
+        (What::TruncationsLazy, 1, 5),
         (What::Removals, 2, 5),
-        (What::RemovalsCounted, 1, 12),
+        (What::RemovalsCounted, 1, 9),
         (What::Carried, 1, 1),
-        (What::NothingToCarry, 1, 4),
         // A store that was lost, on a node that then holds the group with nothing
         // left to read.
         (What::Refilled, 1, 50),
+        (What::NothingToCarry, 3, 2),
         (What::CarriesWaiting, 3, 1),
-        (What::RecordsCarried, 3, 1),
-        (What::LateWrites, 4, 5),
+        (What::RecordsCarried, 6, 1),
+        (What::LateWrites, 3, 4),
         (What::Strays, 3, 4),
         // One seed in five begins before an arming, and some of those end held.
-        (What::Exits, 1, 60),
-        (What::GateHeld, 4, 5),
+        (What::Exits, 1, 40),
         (What::CopiesEmptied, 1, 4),
         // A copy no set names whose fence is at the group's present epoch: rare.
-        (What::CopiesKept, 1, 500),
-        (What::GateAhead, 3, 1),
+        (What::CopiesKept, 1, 150),
+        (What::GateAhead, 4, 1),
         (What::GateNotNamed, 1, 6),
-        (What::GateEmptiedFirst, 1, 10),
+        (What::GateHeld, 1, 1),
+        (What::GateEmptiedFirst, 1, 8),
         (What::GateBelowTenure, 1, 1),
+        // A store that was lost and waits for its lease state.
+        (What::GateBarred, 1, 17),
     ];
     for (what, over, per) in floors {
         // A floor says something where the sweep expects a count well above it:
