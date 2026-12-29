@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 920 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 923 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -869,6 +869,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease::tests::quorum_is_a_majority`
 - `lease::tests::superseded_holder_is_fenced`
 - `lease_assign::tests::a_fresh_cluster_is_founded_at_the_configured_factor_before_any_lease`
+- `lease_assign::tests::an_armed_empty_store_is_founded_before_anything_is_placed`
+- `lease_assign::tests::an_armed_empty_store_waits_for_its_factor_and_gets_no_lease_meanwhile`
+- `lease_assign::tests::an_armed_store_gets_no_assignment_though_a_holder_is_not_the_ring_owner`
 - `lease_assign::tests::an_existing_cluster_is_not_founded`
 - `lease_assign::tests::an_incapable_fresh_cluster_holds_then_founds_at_the_legacy_factor`
 - `lease_assign::tests::leader_assigns_every_group_to_its_owner`

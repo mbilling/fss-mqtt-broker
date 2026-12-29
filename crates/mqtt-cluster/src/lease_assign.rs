@@ -146,7 +146,10 @@ impl LeaseAssigner {
             );
             return Ok(true);
         }
-        if founding.waited_out() {
+        // A state that holds agreed sets takes a factor only while it has no lease
+        // (ADR 0094), and nothing is assigned on it here: it is not founded without
+        // one, and this does not say so in the log at every tick.
+        if founding.waited_out() && !store.is_armed() {
             tracing::warn!(
                 wanted = founding.replicas,
                 "founding WITHOUT a replication factor: a member cannot apply the command \
@@ -182,8 +185,9 @@ impl LeaseAssigner {
 
     /// As the lease-group leader, assign every pending group to its placement owner
     /// in a **single** batched consensus write. Returns how many were assigned. A
-    /// **no-op on a follower** (only the leader can `client_write`) and when nothing
-    /// is pending (so reconcile stays idempotent — no empty entries appended).
+    /// **no-op on a follower** (only the leader can `client_write`), when nothing
+    /// is pending (so reconcile stays idempotent — no empty entries appended), and
+    /// on a lease state that holds agreed sets, after its factor is founded.
     ///
     /// Batching matters at scale: a fresh leader sees every group unassigned, and a
     /// membership change moves many groups at once. One `AssignMany` entry replaces
@@ -200,6 +204,13 @@ impl LeaseAssigner {
             return Ok(0);
         }
         if !self.found(raft, store).await? {
+            return Ok(0);
+        }
+        // Under agreed sets (ADR 0094) a group moves by a set change, which only the
+        // leader's planner proposes. An assignment is refused by an armed state: one
+        // proposed here would be an entry in the lease log every tick, and change
+        // nothing.
+        if store.is_armed() {
             return Ok(0);
         }
         let assignments = self.pending(store);
@@ -389,6 +400,103 @@ mod tests {
         assert_eq!(made, usize::try_from(NUM_GROUPS).unwrap(), "no longer held");
         assert!(store.replication().is_unset(), "runs at the legacy 3");
         assert_eq!(store.replication().effective(), 3);
+        raft.shutdown().await.unwrap();
+    }
+
+    /// The index of the last entry in the node's lease log.
+    fn last_entry(raft: &LeaseRaft) -> Option<u64> {
+        use openraft::async_runtime::WatchReceiver;
+        raft.metrics().borrow_watched().last_log_index
+    }
+
+    /// Arm the lease state as it stands: every leased group over its holder alone.
+    async fn arm(raft: &LeaseRaft, store: &LeaseStore, name: &str) {
+        let state = store.state();
+        let arm = crate::lease_raft::LeaseRequest::Arm {
+            at: state.high_epoch(),
+            names: vec![(raft_id(&nid(name)), name.to_owned())],
+            sets: state.leases().map(|(g, l)| (g, vec![l.holder])).collect(),
+        };
+        crate::lease_group::propose(raft, arm).await.unwrap();
+        assert!(store.is_armed(), "the arming was refused");
+    }
+
+    /// On a lease state that holds agreed sets the assigner proposes nothing, though
+    /// the ring names another owner for half the groups: a group moves by a set
+    /// change there, and an assignment is refused. Proposed all the same, it would
+    /// be an entry in the lease log at every tick. The same ring on a state that is
+    /// not armed is assigned as ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_armed_store_gets_no_assignment_though_a_holder_is_not_the_ring_owner() {
+        use crate::swim::MemberState;
+        let (raft, store, placement) = leading("armed-node").await;
+        let assigner = LeaseAssigner::new(placement.clone());
+        let all = usize::try_from(NUM_GROUPS).unwrap();
+        assert_eq!(assigner.reconcile(&raft, &store).await.unwrap(), all);
+        // A second node joins the ring: it is the ring's owner of some groups.
+        let joined = nid("joined-node");
+        (placement.write().unwrap()).observe(&joined, MemberState::Alive, "j:7000", None);
+        let moved = assigner.pending(&store).len();
+        assert!(moved > 0 && moved < all, "{moved} groups would move");
+
+        arm(&raft, &store, "armed-node").await;
+        let before = (last_entry(&raft), store.state());
+        for _ in 0..10 {
+            assert_eq!(assigner.reconcile(&raft, &store).await.unwrap(), 0);
+        }
+        assert_eq!((last_entry(&raft), store.state()), before);
+        assert_eq!(
+            assigner.pending(&store).len(),
+            moved,
+            "the ring still differs"
+        );
+        raft.shutdown().await.unwrap();
+    }
+
+    /// A state armed before it holds a lease is founded first: the factor is
+    /// recorded, which such a state takes only while it has no lease, and no
+    /// assignment follows it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_armed_empty_store_is_founded_before_anything_is_placed() {
+        use super::Founding;
+        use std::sync::atomic::AtomicBool;
+        let (raft, store, placement) = leading("armed-empty").await;
+        arm(&raft, &store, "armed-empty").await;
+        let capable = Arc::new(AtomicBool::new(true));
+        let assigner = LeaseAssigner::new(placement).with_founding(Founding::new(2, capable));
+        assert_eq!(assigner.reconcile(&raft, &store).await.unwrap(), 0);
+        assert_eq!(store.replication().replicas, Some(2));
+        assert_eq!(store.high_epoch(), 0, "no lease was assigned");
+        // Founded, it proposes nothing more.
+        let before = last_entry(&raft);
+        assert_eq!(assigner.reconcile(&raft, &store).await.unwrap(), 0);
+        assert_eq!(last_entry(&raft), before);
+        raft.shutdown().await.unwrap();
+    }
+
+    /// An armed empty state whose members cannot record the factor yet gets nothing,
+    /// past the bound after which a state that is not armed is founded without one
+    /// and assigned: it takes a factor only while it has no lease, so it waits, and
+    /// is founded once every member can record it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_armed_empty_store_waits_for_its_factor_and_gets_no_lease_meanwhile() {
+        use super::Founding;
+        use std::sync::atomic::AtomicBool;
+        let (raft, store, placement) = leading("armed-waits").await;
+        arm(&raft, &store, "armed-waits").await;
+        let capable = Arc::new(AtomicBool::new(false));
+        let founding = Founding::with_wait(2, capable.clone(), Duration::ZERO);
+        let assigner = LeaseAssigner::new(placement).with_founding(founding);
+        let before = last_entry(&raft);
+        for _ in 0..5 {
+            assert_eq!(assigner.reconcile(&raft, &store).await.unwrap(), 0);
+        }
+        assert!(store.replication().is_unset(), "no factor yet");
+        assert_eq!(last_entry(&raft), before, "and nothing was proposed");
+        // Once every member can record it, it is founded.
+        capable.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(assigner.reconcile(&raft, &store).await.unwrap(), 0);
+        assert_eq!(store.replication().replicas, Some(2));
         raft.shutdown().await.unwrap();
     }
 
