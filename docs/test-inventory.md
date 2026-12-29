@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 819 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 820 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -455,6 +455,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::the_holders_copy_rules_by_themselves`
 - `cluster_log::tests::the_joint_rule_needs_both_majorities`
 - `cluster_log::tests::the_migration_registry_covers_the_contract_range`
+- `cluster_log::tests::the_next_life_of_a_removed_key_is_numbered_above_its_old_attempts`
 - `cluster_log::tests::the_next_life_writes_over_an_attempt_the_removal_left_above_its_mark`
 - `cluster_log::tests::the_row_counts_equal_a_recount_after_seeded_ops_and_after_a_reopen`
 - `cluster_log::tests::the_start_rows_change_nothing_the_fences_are_read_for`

@@ -484,11 +484,20 @@ the key reached; that was built first and taken back after its review. A mark ab
 what a write quorum holds, on the holder's copy alone, hides what the next holder
 acknowledges there: the next holder numbers on from what it reads, which is the
 committed top, and when the old holder's copy is read again its mark drops those
-offsets. A mark at the top hides nothing a later holder can number. The price is
-that an attempt above the top, one that failed or was under way and was never
-acknowledged, stays on the copies that took it. The key's next life writes over it
-at a higher tag; where no next life comes, a takeover that reads such a copy can
-read the attempt back as the key's.
+offsets. A mark at the top hides nothing a later holder can number, as long as the
+top is on a write quorum, which the `Local` durability tier does not give (see "What
+it does not fix"). The price is that an attempt above the top, one that failed or was
+under way and was never acknowledged, stays on the copies that took it. The key's
+next life writes over it at a higher tag; where no next life comes, a takeover that
+reads such a copy can read the attempt back as the key's.
+
+For the next life to write over such an attempt its tags have to rise, and a removal
+that leaves nothing of the key leaves no count of its attempts either. So a key the
+group's log holds nothing of takes its first attempt number above every number the
+log has given out, for any key: a follower that kept an attempt of the removed life
+would else hold a higher tag than the next life's first record, answer that it has
+the record, and store nothing. That was so before this work, on a cluster that is
+not armed too, and is closed for as long as the holder's process lives.
 
 The mark is counted like a write. When a write quorum holds it the key may live
 again at once. When not, the removal answers as before, and the key is given no
@@ -770,8 +779,10 @@ window closes with the group's first seal.
   without waiting.
 - A key removed while its group's chain is not sealed stays on every copy of the set
   as a mark, a few dozen bytes, until a later log of the group removes it again under
-  a sealed chain. The holder keeps its start in memory until the group's log is
-  replaced.
+  a sealed chain. For a key that is not used again that is for good: nothing sweeps
+  such marks after the seal yet, and their number grows with the keys removed during
+  unsealed times, not with what is live. The holder keeps the key's start in memory
+  until the group's log is replaced.
 - When the mark of such a removal reached no write quorum, the first append to the key
   afterwards sends the mark again and waits for every follower's answer, a silent
   one's for its link's timeout.
@@ -818,7 +829,17 @@ window closes with the group's first seal.
   and after a disarm.
 - A group that was armed while running, until its first seal: what it acknowledged
   before the arming is read by today's rule.
-- Promises made on one copy: the `Local` durability tier, and a set of one.
+- Promises made on one copy: the `Local` durability tier, and a set of one. And what
+  such a promise leaves behind: the offset of a `Local` append is committed on the
+  holder's copy alone, and a truncation up to it, or a removal's mark at it, on that
+  copy before a follower has it, hides what a later holder acknowledges at that offset
+  once the copy is read again.
+- A retained topic's start above its group's floor that reached no write quorum leaves
+  the floor as a mark on the one copy that took it. A later holder that still finds a
+  record of the topic numbers on below that mark.
+- A holder that restarts at its epoch numbers a key's attempts on from what it reads.
+  A follower it did not read, still holding an attempt of a life that was removed at
+  a higher number, answers that it has the next record and stores nothing.
 - A holder that has not learned it lost its lease still serves reads of keys it had
   recovered, and a client can be attached on both sides of a cut.
 - A key that is removed and created again: a removal is best effort and a truncation
@@ -829,8 +850,10 @@ window closes with the group's first seal.
   that way. Two things stay open there. A removal whose mark reached no write quorum,
   with the holder lost before the key's next life, leaves a follower that missed the
   mark with the removed life, and the next holder serves it. And an attempt that was
-  never acknowledged, above the mark on a copy, can be read back as the key's where
-  no next life wrote over it; the removal from before cleared it on the copies it
+  never acknowledged, above the mark, can be read back as the key's where no next
+  life wrote over it. That is not always one copy's leftover: an append that was
+  under way at the removal is refused to its caller and can still reach a write
+  quorum afterwards. The removal from before cleared such attempts on the copies it
   reached.
 - A data directory restored from an old backup.
 - A store that lost its fences and has heard only a lease leader that has lost its

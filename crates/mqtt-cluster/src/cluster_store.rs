@@ -284,8 +284,8 @@ impl LeaseSource for LocalLeaseSource {
 /// # Errors
 /// [`ReplError::NoQuorum`]: the mark could not be counted on a log that is still the
 /// group's, and the key gets no offset. A log that was replaced while it counted is
-/// not the one to count on: the record goes to the present one, which read the mark
-/// when it read the key.
+/// not the one to count on, whatever made its count fall short: the record goes to
+/// the present one, which read the mark when it read the key and judges anew.
 async fn taken_back<T: ReplicaTransport + Clone + 'static>(
     log: &ClusterLog<T>,
     key: &str,

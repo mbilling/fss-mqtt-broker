@@ -2589,7 +2589,9 @@ struct KeyState {
     /// This state began with a removal's mark ([`ClusterLog::let_go`]). A later
     /// removal of the key on this log keeps a mark too, sealed chain or not: a
     /// truncation up to the first mark can still be on its way to a follower, and a
-    /// key begun again at offset 1 would lie below it there.
+    /// key begun again at offset 1 would lie below it there. The log that replaces
+    /// this one needs no such memory: it writes at a higher epoch, and a truncation
+    /// of this log's that comes late is refused by the fence.
     marked: bool,
 }
 
@@ -3536,6 +3538,8 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             {
                 return false;
             }
+            // Also a key this log has let go (`KeyState::marked`): what is forgotten
+            // here starts again above its group's floor, which is above its mark.
             state.remove(key);
         }
         let mut sends = self.send_to(
@@ -3619,11 +3623,12 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
     /// reads it drops every offset of the new life at or below that mark.
     ///
     /// The mark is the key's committed top, and the next life is numbered above it.
-    /// Never higher: a mark above what a write quorum holds, on this node's copy
-    /// alone, would hide what the next holder acknowledges at those offsets, for the
-    /// next holder numbers on from what it reads. An attempt that failed, or was under
-    /// way, above the top is left where it is: the next life writes over it, at a
-    /// higher tag.
+    /// Never higher: a mark above what was committed, on this node's copy alone,
+    /// would hide what the next holder acknowledges at those offsets, for the next
+    /// holder numbers on from what it reads. (The `Local` tier commits on this copy
+    /// alone, and its top can do the same: ADR 0094, "What it does not fix".) An
+    /// attempt that failed, or was under way, above the top is left where it is: the
+    /// next life writes over it, at a higher tag.
     ///
     /// The mark goes to this node's own copy first and then to every follower, all
     /// awaited. When the write rule counts it the key may live again at once. When
@@ -3666,6 +3671,12 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         self.commit_notify.notify_waiters();
         if self.truncate_counted(key, top).await {
             self.start_counted(key, top).await;
+        } else {
+            tracing::debug!(
+                key,
+                mark = top,
+                "a removal's mark reached no write quorum: the key gets no offset until one holds it"
+            );
         }
         Ok(())
     }
@@ -4125,9 +4136,19 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         let (offset, op, local) = {
             let mut state = self.state.lock().await;
             let ks = state.entry(key.to_owned()).or_default();
+            // A key this log holds nothing of has no count of its attempts: it starts
+            // above every number the log has given out, for any key. A removal left
+            // nothing of it here, and a copy that missed the removal can still hold
+            // an attempt of the life that ended. Numbered below that attempt, the
+            // next life's first record would be answered for by that copy and not
+            // stored (`is_stale_attempt`).
+            let known = match ks.seq {
+                0 => self.seq_high.load(std::sync::atomic::Ordering::SeqCst),
+                known => known,
+            };
             // The seq is noted before the log is found open: a close that reads the
             // high-water after this has it, and one that came before is seen here.
-            let seq = ks.seq.max(self.seq_base) + 1;
+            let seq = known.max(self.seq_base) + 1;
             self.note_seq(seq);
             // A closed log first: its mark is not this log's to count any more.
             if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -8584,6 +8605,64 @@ mod tests {
         };
         assert_eq!(merged(2), [(3, b"acknowledged".to_vec())]);
         assert!(merged(3).is_empty(), "the mark the removal must not leave");
+    }
+
+    /// A transport whose followers store what they are sent while their answers are
+    /// lost, and miss removals, for as long as `lossy` says.
+    #[derive(Clone)]
+    struct Lossy {
+        to: Arc<SimCluster>,
+        lossy: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for Lossy {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            let lossy = self.lossy.load(std::sync::atomic::Ordering::SeqCst);
+            if lossy && matches!(op, ReplOp::Remove { .. }) {
+                return false;
+            }
+            self.to.deliver(replica, epoch, op).await && !lossy
+        }
+    }
+
+    /// A key that is removed and begun again is numbered above the attempts of the
+    /// life that ended, whose count the removal took with it. Two attempts failed
+    /// here, the second stored on the followers with its answer lost, and the
+    /// removal missed them. Begun at attempt 1 again, the next life's first record
+    /// carried a lower tag than what the followers held: they answered that they had
+    /// it and stored nothing, and the record was acknowledged on this node alone.
+    #[tokio::test]
+    async fn the_next_life_of_a_removed_key_is_numbered_above_its_old_attempts() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (b, set) = (n("b"), vec![n("a"), n("b"), n("c")]);
+        let sim = SimCluster::new(&[n("b"), n("c")]);
+        let lossy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let transport = Lossy {
+            to: sim.clone(),
+            lossy: lossy.clone(),
+        };
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let log = ClusterLog::new(n("a"), lease, &set, transport);
+        let key = "q/x".to_string();
+        for attempt in [b"first".to_vec(), b"second".to_vec()] {
+            assert!(log.append(&key, attempt).await.is_err());
+        }
+        let held = || {
+            let read = sim.read(&b, &key);
+            let held = read.entries.into_iter();
+            held.map(|e| (e.offset, e.record)).collect::<Vec<_>>()
+        };
+        assert_eq!(held(), [(1, b"second".to_vec())], "the attempt it kept");
+        log.remove(&key).await.unwrap();
+        assert_eq!(held().len(), 1, "it missed the removal");
+
+        lossy.store(false, SeqCst);
+        assert_eq!(log.append(&key, b"next".to_vec()).await.unwrap(), 1);
+        assert_eq!(held(), [(1, b"next".to_vec())], "acknowledged, not stored");
     }
 
     /// A key this log has let go keeps a mark at every later removal on the log, the
