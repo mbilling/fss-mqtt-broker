@@ -95,32 +95,41 @@ impl DurableNode {
     /// Crash this node: abort all its tasks so peers see it die, and stop its member
     /// of the lease group, as the stress suite's nodes do.
     ///
-    /// That member is not a task of ours to abort. Left running it goes on leading
-    /// the group over whatever links the node's link tasks still hold or dial again,
-    /// since those are not ours to abort either. A leader whose driver is gone moves
-    /// no lease, and the survivors elect nobody while it still answers them: the
-    /// group is led by a node that does nothing. Until a request of the lease group
-    /// had a deadline, the request such a node had out when its links dropped never
-    /// ended, and that silenced it by accident.
+    /// That member is not a task of ours to abort: the library runs it in tasks of
+    /// its own. Left running it goes on believing it leads. It reaches nobody here,
+    /// since the links a node dials end with its dialer, which is aborted, but a
+    /// stopped node should not be half a node.
+    ///
+    /// What still is: a link another node dialled to this one is served by a task
+    /// the listener spawned and gave no handle for, so it cannot be aborted from
+    /// here, and through it this node's plane would still answer for its copies. The
+    /// other nodes end such a link when gossip buries this one.
     async fn kill(&self) {
         for a in &self.aborts {
             a.abort();
         }
-        let _ = self.plane.raft().shutdown().await;
+        let stopped = tokio::time::timeout(Duration::from_secs(30), self.plane.raft().shutdown());
+        assert!(
+            stopped.await.is_ok(),
+            "{}: its member of the lease group did not stop",
+            self.node_id.0
+        );
     }
 
     /// What this node's member of the lease group says of itself, for a failure's
     /// message.
     fn lease_group_view(&self) -> String {
         let view = mqtt_cluster::lease_membership::raft_view(self.plane.raft());
+        let ack_age =
+            (self.plane.quorum_ack_age_ms()).map_or_else(|| "-".to_owned(), |ms| format!("{ms}ms"));
         format!(
-            "{}: leads={} voters={} nodes={} changing={} quorum-ack-age={:?}ms",
+            "{}: leads={} voters={} nodes={} changing={} unfinished={} quorum-ack-age={ack_age}",
             self.node_id.0,
             view.is_leader,
             view.voters.len(),
             view.nodes.len(),
             view.changing,
-            self.plane.quorum_ack_age_ms()
+            view.unfinished.is_some()
         )
     }
 }

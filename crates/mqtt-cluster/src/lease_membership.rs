@@ -56,6 +56,10 @@ pub enum MembershipAction {
     /// This node (the leader) should remove `departed` members — nodes still in the group
     /// as learners that have left the cluster — from membership entirely.
     Drop(BTreeSet<RaftNodeId>),
+    /// This node (the leader) should write the second entry of a change of voters
+    /// that was left after its first, so that the group decides by these voters
+    /// alone ([`RaftView::unfinished`]).
+    Complete(BTreeSet<RaftNodeId>),
 }
 
 /// A snapshot of the local raft node's membership-relevant state.
@@ -76,6 +80,10 @@ pub struct RaftView {
     /// new eligible member (add as learner) from a departed one (drop), since under ADR
     /// 0021 most members are non-voting learners.
     pub nodes: BTreeSet<RaftNodeId>,
+    /// The voters a change of voters is on its way to, where the change has been left
+    /// between its two entries: the first is committed and the second is not written.
+    /// `None` for a settled group, and while the first entry has not committed yet.
+    pub unfinished: Option<BTreeSet<RaftNodeId>>,
     /// The nodes this leader's replication has reached: this node, and
     /// every other whose acknowledgement covers the membership the group has now
     /// and is within the configured lag of the leader's last entry. Empty on a node
@@ -274,8 +282,20 @@ impl MembershipReconciler {
         // A membership change is still settling (joint consensus): wait for it rather
         // than re-proposing, which openraft rejects as already in progress and which —
         // re-fired every driver tick under churn — amplifies the churn (ADR 0026 §2).
+        //
+        // That holds while the change's first entry has not committed. Once it has,
+        // the second entry is the asker's to write, and the asker is this driver: a
+        // change it finds between its two entries is one whose asker is gone (its
+        // node died, it lost the lead, or its write gave up), and nothing in the
+        // library finishes it. Left there, the group goes on deciding by a majority
+        // of the old voters and of the new for good; grown from one voter, it could
+        // never lose that one again. So the leader writes the second entry, and
+        // reconciles toward what it wants now from the settled group.
         if view.changing {
-            return MembershipAction::None;
+            return match &view.unfinished {
+                Some(voters) => MembershipAction::Complete(voters.clone()),
+                None => MembershipAction::None,
+            };
         }
         // Reshape the voter set first: bring every eligible member into the group (as a
         // learner) and drive the voters toward the bounded sticky target.
@@ -310,9 +330,18 @@ pub fn raft_view(raft: &LeaseRaft) -> RaftView {
     let voters: BTreeSet<RaftNodeId> = membership.voter_ids().collect();
     let nodes: BTreeSet<RaftNodeId> = membership.nodes().map(|(id, _)| *id).collect();
     let (caught_up, fed) = reached(&metrics, raft.config().replication_lag_threshold);
+    // The first entry of a change is committed once the committed membership is the
+    // one in force. Its last set of voters is the one the change is on its way to.
+    let sets = membership.get_joint_config();
+    let committed =
+        metrics.committed_membership_config.log_id() == metrics.membership_config.log_id();
+    let unfinished = (sets.len() > 1 && committed)
+        .then(|| sets.last().cloned())
+        .flatten();
     RaftView {
         caught_up,
         fed,
+        unfinished,
         initialized: !voters.is_empty(),
         is_leader: metrics.state == ServerState::Leader,
         // A joint (transitional) config carries >1 config set; a settled uniform one carries
@@ -406,6 +435,8 @@ async fn wait_for_added(raft: &LeaseRaft, added: &BTreeSet<RaftNodeId>) {
 ///   replication has reached it ([`RaftView::caught_up`]): where one to be promoted has
 ///   not, the voter change is not made, and the next decision leaves that member out.
 /// - `Drop` removes departed members (now learners) from the group entirely.
+/// - `Complete` writes the second entry of a change of voters that was left after its
+///   first.
 ///
 /// The wait for an added member is bounded. With openraft 0.10 the library's own wait
 /// for it has no timeout and asks for an acknowledgement of the entry that added the
@@ -413,7 +444,9 @@ async fn wait_for_added(raft: &LeaseRaft, added: &BTreeSet<RaftNodeId>) {
 /// held the driver's tick, and with it every lease move of the cluster. A write of this
 /// function still waits for its entry to commit, as before: a voter change that needs the
 /// acknowledgement of a member that stopped answering after it had caught up does not
-/// return until that member answers or leaves.
+/// return until that member answers or leaves. `Complete` is such a write too: a leader
+/// that finds a change half made while most of the new voters do not answer waits on
+/// it, where it used to pass a group in that state by.
 ///
 /// # Errors
 /// [`MembershipError::Raft`] if a raft membership operation fails.
@@ -478,6 +511,17 @@ pub async fn apply_action(
             }
             Ok(())
         }
+        MembershipAction::Complete(voters) => {
+            // The same request as the one that began the change: from where the group
+            // stands, between the old voters and these, the library goes to these
+            // alone in one entry.
+            leased(|| {
+                raft.change_membership(ChangeMembers::ReplaceAllVoters(voters.clone()), true)
+            })
+            .await
+            .map_err(|e| MembershipError::Raft(e.to_string()))?;
+            Ok(())
+        }
         MembershipAction::Drop(departed) => {
             // The departed members are learners here (a still-voting member would have
             // been reshaped out first), so RemoveNodes is safe.
@@ -504,7 +548,7 @@ mod tests {
     use crate::NodeId;
     use bytes::BytesMut;
     use openraft::async_runtime::WatchReceiver;
-    use openraft::{Raft, ServerState};
+    use openraft::{BasicNode, ChangeMembers, Raft, ServerState};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
@@ -527,6 +571,7 @@ mod tests {
             changing: false,
             voters: set(&[]),
             nodes: set(&[]),
+            unfinished: None,
             caught_up: set(&[]),
             fed: set(&[]),
         }
@@ -541,6 +586,7 @@ mod tests {
             changing: false,
             voters: set(voters),
             nodes: set(nodes),
+            unfinished: None,
             caught_up: set(nodes),
             fed: set(nodes),
         }
@@ -625,6 +671,28 @@ mod tests {
                 add_as_learner: set(&[2, 3]),
             },
         );
+    }
+
+    /// A change found between its two entries is completed, whatever the leader
+    /// would want next: it reconciles from the settled group afterwards. One whose
+    /// first entry has not committed is waited for, as before.
+    #[test]
+    fn a_change_left_between_its_two_entries_is_completed_before_anything_else() {
+        let r = MembershipReconciler::new(1, true, 5);
+        let mut view = leader(&[1, 2, 3], &[1, 2, 3, 4]);
+        view.changing = true;
+        // Everything else the leader could want is there: a member to add, a voter
+        // that left, a learner to promote.
+        let eligible = set(&[1, 2, 4, 5]);
+        assert_eq!(r.decide(&view, &eligible), MembershipAction::None);
+        view.unfinished = Some(set(&[1, 2, 3]));
+        assert_eq!(
+            r.decide(&view, &eligible),
+            MembershipAction::Complete(set(&[1, 2, 3]))
+        );
+        // Only the leader does.
+        view.is_leader = false;
+        assert_eq!(r.decide(&view, &eligible), MembershipAction::None);
     }
 
     #[test]
@@ -1172,6 +1240,93 @@ mod tests {
                 epoch
             })
         );
+
+        p1.raft().shutdown().await.unwrap();
+        p2.raft().shutdown().await.unwrap();
+    }
+
+    /// A change of voters that the library cannot make in one step is two entries, and
+    /// the second is written by the task that asked for the change. Here that task is
+    /// dropped after the first, under a leader that stays; a node that died or lost
+    /// the lead between the two leaves the same state behind, and is not played here.
+    /// The first entry commits, and the group stands between the old voters and the
+    /// new, where a decision takes a majority of each. Nothing in the library writes
+    /// the second entry by itself, and the reconcile used to wait for a change in
+    /// flight to settle, so the group stayed there for good. Grown from one voter that
+    /// way, it could never lose its first node again. The leader's next reconcile now
+    /// writes the second entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_change_of_voters_cut_between_its_two_entries_is_completed() {
+        let (p1, _s1) = node("j-node-1").await;
+        let (p2, _s2) = node("j-node-2").await;
+        let ids = ["j-node-1", "j-node-2", "j-node-3"].map(|name| raft_id(&n(name)));
+        let recon = MembershipReconciler::new(ids[0], true, 5);
+        let first = tick(&recon, &p1, &set(&ids[..1]), Duration::from_secs(15)).await;
+        assert!(matches!(first, MembershipAction::Initialize(_)));
+        p1.raft()
+            .wait(Some(Duration::from_secs(15)))
+            .state(ServerState::Leader, "the first node leads")
+            .await
+            .unwrap();
+
+        // Two nodes are taken in over links that answer nothing, and a task asks for
+        // the three to be the voters. One voter to three is not a change the library
+        // makes in one entry. The first entry is written and cannot commit: one of
+        // the new voters has to acknowledge it.
+        let mut kept = Vec::new();
+        for (name, id) in [("j-node-2", ids[1]), ("j-node-3", ids[2])] {
+            let (silent, taken) = mpsc::unbounded_channel();
+            p1.register(&n(name), silent.clone(), silent);
+            kept.push(taken);
+            let add = || p1.raft().add_learner(id, BasicNode::default(), false);
+            crate::lease_group::leased(add).await.unwrap();
+        }
+        let all = set(&ids);
+        let (raft, wanted) = (p1.raft().clone(), all.clone());
+        let asked = tokio::spawn(async move {
+            let change = ChangeMembers::ReplaceAllVoters(wanted);
+            let _ = raft.change_membership(change, true).await;
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !raft_view(p1.raft()).changing {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the change was never begun"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The task that asked is gone before the second entry.
+        asked.abort();
+        let _ = asked.await;
+        let view = raft_view(p1.raft());
+        assert!(view.changing && view.unfinished.is_none(), "{view:?}");
+        // While the first entry has not committed, the reconcile waits as before.
+        let waits = tick(&recon, &p1, &all, Duration::from_secs(5)).await;
+        assert_eq!(waits, MembershipAction::None);
+
+        // The second node answers from here on, so the first entry commits. The
+        // group is between its two sets of voters, and nobody is left to write the
+        // second entry but the reconcile.
+        let (io1, io2) = tokio::io::duplex(256 * 1024);
+        let (out1_tx, out1_rx) = mpsc::unbounded_channel();
+        let (out2_tx, out2_rx) = mpsc::unbounded_channel();
+        p1.register(&n("j-node-2"), out1_tx.clone(), out1_tx.clone());
+        p2.register(&n("j-node-1"), out2_tx.clone(), out2_tx.clone());
+        spawn_link(p1.clone(), io1, out1_tx, out1_rx);
+        spawn_link(p2.clone(), io2, out2_tx, out2_rx);
+        while raft_view(p1.raft()).unfinished != Some(all.clone()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first entry of the change never committed: {:?}",
+                raft_view(p1.raft())
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let completes = tick(&recon, &p1, &all, Duration::from_secs(20)).await;
+        assert_eq!(completes, MembershipAction::Complete(all.clone()));
+        let view = raft_view(p1.raft());
+        assert!(!view.changing && view.voters == all, "{view:?}");
+        assert_eq!(view.unfinished, None);
 
         p1.raft().shutdown().await.unwrap();
         p2.raft().shutdown().await.unwrap();

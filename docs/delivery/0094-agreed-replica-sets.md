@@ -845,7 +845,9 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   leases and is not promoted, one that acknowledged nothing or is beyond the lag
   gets neither. The two-node test now also runs the assigner: the learner that
   answers nothing gets no lease while the leader's groups are assigned, and gets
-  its share once it follows. Sixteen mutations over the two fixes, each caught.
+  its share once it follows. Nineteen mutations over the two fixes and this
+  follow-up: eighteen caught, and one survives, the wait for a member about to be
+  promoted, which no test holds.
   This follow-up was itself reviewed by two readers before it was pushed (ten
   findings, all minor, each confirmed by a second reader). Taken from it: what the
   assigner may assign is a function of its own (`assignable`), tested with a view
@@ -918,3 +920,64 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   owner first, of which the ring's set at any width is the beginning.
   Thirteen tests, and eighteen mutations each caught: every condition of
   `nameable` and of `live_nodes` taken out by itself among them.
+- **2026-12-29** — A fix found by looking for the failed test's cause: a change of
+  voters cut between its two entries is completed. And what that search showed.
+  The search. Three readers looked for a schedule in which the failover test stalls
+  for two minutes, each from one side (the stopped node, the survivors' driver, the
+  data path), and a second reader tried to break each schedule. What stands:
+  one schedule is possible in the code, and none other was found from a settled
+  group. The growth from one voter to three is two entries, and the second is
+  written by the task that asked for the change, which is the leader's driver. The
+  test's stop aborts that driver. Stopped between the two entries, the founder
+  leaves a group that decides by a majority of {the founder} and of all three, and
+  the survivors can elect nobody. The voter count read three in exactly that
+  moment, which is what the test waits for before it stops the node. So the
+  change to the voter count in 9d1f822 closes the way the test gets there; the
+  entry above called it unlikely, on runs in which the group had settled before
+  the wait, and that was too quick. Whether the two failures took this way is
+  still not shown: it needs the test's write to succeed before the growth and
+  the stop to fall into a few milliseconds, and nobody saw it happen. What was
+  refuted: a stopped node that goes on leading. It dials both its links, they end
+  with its dialer, and nothing reaches it again; the comment in the test and the
+  entry above said links could be left, and they cannot.
+  The defect. The reconciler waited while a change of voters was in flight (ADR
+  0026) and took "in flight" for "between its entries". The library finishes no
+  change by itself, in openraft 0.9 as in 0.10, so a group left between by a
+  leader that died, lost the lead, or whose write gave up, stayed there under
+  every later leader. 1.3.0 has this. The view now holds the voters such a
+  change is on its way to, once its first entry has committed
+  (`RaftView::unfinished`), and the leader writes the second entry
+  (`MembershipAction::Complete`) before it reconciles anything else. While the
+  first entry has not committed it waits as before. Not helped by it: the group
+  that loses its only old voter between the two entries, which cannot elect.
+  Shown by `a_change_of_voters_cut_between_its_two_entries_is_completed` on a
+  real lease group: a task asks for three voters over links that answer nothing
+  and is aborted after the first entry; the entry commits once one node answers;
+  the next reconcile completes the change. With the rule taken out the group
+  stays between. Four mutations, each caught.
+  With it, from the reviews of 5f8fbab, 9d1f822 and f78027b. The read rule took
+  an epoch for the next holder that no result depended on; it is gone. Its doc
+  said an epoch it names cannot be read, and a chain whose keys are all carried
+  and that is not sealed yet is named too: it says so, and that a copy without
+  fences is one that is never read, which is why it counts as silent there and
+  as lost in the takeover with no difference. A test over every set of two to
+  five members holds the read from every member. The driver's comment said it
+  reads the voters as the readiness signal does; during a change it reads every
+  voter of either set on purpose, and says so. The test node's stop is bounded,
+  and its comment says which links end and which cannot be ended from there. The
+  release notes say that the voters gauge and the readiness page count the
+  smaller set during a change.
+  The fix was reviewed by two readers before it was pushed (four findings, all
+  minor, each confirmed by a second). No way was found in which completing a
+  change is wrong: the request that completes it goes to the new voters alone in
+  one entry in every case, the last set of a group between two is the one the
+  change was on its way to in 0.9 as in 0.10, and no other caller can be between
+  the two entries while the driver decides. Taken from it: in 1.3.0 every change
+  of voters took two entries, and a group left between them also took no node
+  in and dropped none, which the release notes now say; a voters gauge that
+  stays low on upgraded nodes during a roll shows such a group, and says to go
+  on; the test plays a dropped task under a leader that stays and its comment
+  no longer says more. Said here and not changed: a leader that finds a change
+  half made while most of the new voters do not answer now waits on the write
+  each tick, where it passed the group by; nothing could commit there either
+  way.

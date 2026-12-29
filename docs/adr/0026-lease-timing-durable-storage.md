@@ -63,6 +63,15 @@ steady state, ADR 0007), and ensure the membership reconciler does not re-propos
 configuration change while one is still in flight. This removes the feedback that turns a
 single slow commit into sustained churn.
 
+*Amended in 1.4.0.* "In flight" ends where the change's first entry has committed. A
+change that the library cannot make in one entry, such as growing from one voter to
+three, is two entries, and the second is written by the caller: the driver. A driver
+that is gone between the two (its node died, it lost the lead, its write gave up)
+leaves the group between its old and its new voters, and the library finishes no such
+change by itself. The reconciler waited for that to settle, and it never did. It now
+completes a change it finds with its first entry committed (`RaftView::unfinished`,
+`MembershipAction::Complete`), and waits only while that entry has not committed.
+
 ### 3. Test the persistent path under injected latency
 
 The gap that hid this was that no test exercised durable storage. Add coverage that drives a

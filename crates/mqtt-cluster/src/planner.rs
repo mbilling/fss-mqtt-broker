@@ -585,6 +585,8 @@ mod tests {
         // group's present epoch cannot be read.
         let view = look.state.view(GROUP);
         let present = view.lease.expect("a lease").epoch;
-        assert!(first_unread(&view, present + 1, &told).is_some());
+        let oldest = view.agreed.as_ref().map(|agreed| agreed.chain[0].epoch);
+        assert!(oldest.is_some_and(|epoch| epoch < present));
+        assert_eq!(first_unread(&view, &told), oldest);
     }
 }

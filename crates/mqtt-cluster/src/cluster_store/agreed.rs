@@ -224,26 +224,32 @@ pub enum Said {
     Facts(CopyFacts),
 }
 
-/// The oldest epoch that the holder of a next epoch, `next`, could not read, by
-/// what `says` gives of each member's copy; `None` when it could read them all.
-/// The epochs are those of `view`'s chain and its present one, which a set change
-/// makes the newest entry of the chain ([`chain_after`](super::grant::chain_after)).
+/// The oldest epoch that the holder of the group's next epoch could not read from
+/// the copies, by what `says` gives of each member's copy; `None` when it could
+/// read them all. The epochs are those of `view`'s chain and its present one, which
+/// a set change makes the newest entry of the chain
+/// ([`chain_after`](super::grant::chain_after)).
 ///
 /// It is the takeover's own rule, asked ahead of the takeover: the entries are those
 /// of `required` and each is judged by `readable`, so nothing is counted here in
-/// another way than there. A copy that is not filled is taken not to answer, since
-/// a store without its fences refuses the fence. Whether a key is free of gaps is a
-/// fact of a key and not of a copy, and is taken as given.
+/// another way than there. Whether a key is free of gaps is a fact of a key and not
+/// of a copy, and is taken as given. A copy that is not filled is taken not to
+/// answer. The takeover counts a copy that was read and does not vouch as one that
+/// answered and lost its rows; a store without its fences is not such a copy,
+/// since it refuses the fence (ADR 0094 D5) and is therefore never read.
 ///
-/// What it answers is what cannot work by what is known. That a takeover will work
-/// is decided by the copies when they are fenced and read, and a `None` from here
-/// promises nothing.
+/// It errs to the careful side in one way the caller cannot see from here. A key
+/// whose carry is recorded needs none of the chain read any more, and the takeover
+/// leaves those entries out key by key; this knows of no key. So a chain that is
+/// carried and not yet sealed can still be answered with an epoch, and the group
+/// then stays where it is until the seal. That a takeover will work is decided by
+/// the copies when they are fenced and read, and a `None` from here promises
+/// nothing.
 #[must_use]
-pub fn first_unread(
-    view: &LeaseView,
-    next: Epoch,
-    says: &dyn Fn(&NodeId) -> Said,
-) -> Option<Epoch> {
+pub fn first_unread(view: &LeaseView, says: &dyn Fn(&NodeId) -> Said) -> Option<Epoch> {
+    // The epoch after the present one bounds no entry: the present epoch is the
+    // newest entry of the chain and is held to itself.
+    let next = view.lease.map_or(1, |lease| lease.epoch + 1);
     let grant = AgreedGrant {
         set: Vec::new(),
         chain: super::grant::chain_after(view),

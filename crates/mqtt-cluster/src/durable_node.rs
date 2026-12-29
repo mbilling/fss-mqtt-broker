@@ -1456,10 +1456,13 @@ async fn run_driver(
         // is committed raft membership (identical across nodes), keeping owner
         // selection deterministic. Empty until the group forms → eligible fallback.
         {
-            // Read the committed voter ids from the same accessor the readiness
-            // signal trusts (`DurablePlane::voter_count`), not `raft_view` — the
-            // latter reads a base membership that under a bounded voter set (ADR
-            // 0021) does not reflect the effective voters.
+            // Read the voter ids from the membership in force, as the readiness
+            // signal does (`DurablePlane::voter_count`), not from a base membership
+            // that under a bounded voter set (ADR 0021) does not reflect the effective
+            // voters. During a change of voters the two differ on purpose: this is
+            // every node that votes in either set, since any of them may be a
+            // durable owner, and the readiness signal counts the smaller set, since
+            // the group cannot yet lose a member of it.
             let voter_rids: BTreeSet<RaftNodeId> = raft
                 .metrics()
                 .borrow_watched()

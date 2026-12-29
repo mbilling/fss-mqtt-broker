@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 956 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 959 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -710,6 +710,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::unread::a_live_holder_reads_every_agreed_epoch_alone`
 - `cluster_store::tests::unread::one_of_two_from_before_the_arming_is_not_enough`
 - `cluster_store::tests::unread::the_present_epoch_has_to_be_read_like_the_chain`
+- `cluster_store::tests::unread::the_read_from_every_member_needs_the_copies_that_stand_to_meet_every_majority`
 - `cluster_store::tests::unread::two_of_three_from_before_the_arming_are_enough_and_one_is_not`
 - `cluster_store::tests::unread::what_can_be_read_is_what_the_takeover_reads_for_every_part_of_a_set`
 - `custody::tests::a_copy_a_chain_names_at_its_fence_keeps_its_rows`
@@ -893,6 +894,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_group::tests::a_write_waits_until_the_leader_is_ready`
 - `lease_group::tests::single_node_group_elects_and_commits_a_lease`
 - `lease_group::tests::three_node_group_replicates_a_committed_lease`
+- `lease_membership::tests::a_change_left_between_its_two_entries_is_completed_before_anything_else`
+- `lease_membership::tests::a_change_of_voters_cut_between_its_two_entries_is_completed`
 - `lease_membership::tests::a_dead_voter_is_dropped_though_the_only_spare_is_silent`
 - `lease_membership::tests::a_dead_voter_is_replaced_by_the_lowest_id_learner`
 - `lease_membership::tests::a_dead_voter_is_replaced_preferring_a_fresh_domain`
