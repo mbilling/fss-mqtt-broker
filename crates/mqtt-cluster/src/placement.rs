@@ -1113,7 +1113,9 @@ impl Placement {
     /// The order in which the lease leader's planner takes nodes for `group`'s set
     /// (ADR 0094 D3): the ring's owner first, then every other member in the ring's
     /// order for the group. The set the ring wishes for at any width is a prefix of
-    /// it, and a spare for a set is the next node after it.
+    /// it. Every live member is in it, also one the planner may not use or may not
+    /// name: a spare for a set is the next node after it that the planner may name,
+    /// not the next one as it stands here.
     #[must_use]
     pub fn order_for_agreed_sets(&self, group: GroupId) -> Vec<NodeId> {
         let nodes = self.nodes();

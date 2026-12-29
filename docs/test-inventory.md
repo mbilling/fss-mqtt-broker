@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 959 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 960 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -1074,6 +1074,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `planner::tests::a_node_outside_the_lease_group_is_not_nameable`
 - `planner::tests::a_node_the_state_names_differently_is_left_out`
 - `planner::tests::a_node_whose_id_another_node_has_is_left_out_with_its_twin`
+- `planner::tests::a_twin_the_state_names_is_left_out_with_the_other`
 - `planner::tests::before_the_first_seal_only_the_set_from_before_the_arming_is_nameable`
 - `planner::tests::the_names_are_those_of_the_changes_and_no_other`
 - `planner::tests::what_is_known_of_a_copy_is_what_the_read_rule_is_told`

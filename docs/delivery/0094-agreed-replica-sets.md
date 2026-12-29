@@ -981,3 +981,28 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   half made while most of the new voters do not answer now waits on the write
   each tick, where it passed the group by; nothing could commit there either
   way.
+- **2026-12-29** — The eight choices of task T9 are decided: the maintainer took the
+  recommended option in each (ADR 0094, "The choices of task T9"). In short: a known
+  fact about a copy vetoes a takeover and liveness decides otherwise; a follower that
+  lost its store is turned around under the same holder at three members and more,
+  swapped for a spare at two where one can be named, and only without a spare does the
+  holder change; a buried node that a set still names stays in the lease group, demoted
+  from voter; a voluntary move brings a node in as a follower first; the planner takes
+  the leaving nodes as an input and T10 supplies the signal; the numbers are constants
+  with a test each; this task builds the arm and disarm requests for tests only and
+  shows the store's half of the missing PUBACK; and the eighth, the fixes for a member
+  the lease log has not reached, was built before the answer and stands.
+- **2026-12-29** — The planner's input after its review (tests and one rule of a
+  function nothing calls yet).
+  Of two members with one id, the one the lease state names was kept: the check for
+  a name the state holds otherwise ran first and took the other one out before the
+  two were seen together. A set that named the id would have reached both. The
+  members are grouped by id first now, and where an id has more than one, none of
+  them is used, whichever the state names. A node listed twice is given back once,
+  and the nodes given back come in the order of their names. A test with the state
+  naming one of the two fails against the code before. Five mutations, each caught.
+  Said in the docs now: what a node said of its store stands until it is heard
+  again, so whoever keeps the facts forgets a node when its link drops or it
+  starts again; the ring's order holds every live member, so a spare is the next
+  node in it that may be named, not the next one; and what is known of a copy is
+  what the copy said, whoever may use the node now.

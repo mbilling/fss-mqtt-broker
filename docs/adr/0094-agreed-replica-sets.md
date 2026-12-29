@@ -1277,15 +1277,15 @@ maintainer took the recommended one in all twelve.
     disarming its marks fall under the unarmed rules. Whether a disarming mints epochs,
     which would let the copies go at once, is the gate's to decide.
 
-### The choices of task T9. Put to the maintainer 2026-12-29: not decided
+### The choices of task T9. Decided 2026-12-29: all eight as recommended
 
 The design of the leader's planner (D3) was written from a map of the leader's side and
 attacked by two readers. No schedule was found in which the planner as designed loses an
 acknowledged write or lets both sides of a cut acknowledge: a wrong change is stopped by
 the store, which fences and reads before it serves (D4). What the attacks found is holds,
 waits and tests that could not fail, and the design was repaired for them. Eight choices
-are the maintainer's. Each is given with its options and the one recommended. Until they
-are decided, only what waits for none of them is built.
+were the maintainer's. Each is given with its options and the one recommended. The
+maintainer took the recommended one in all eight.
 
 1. **What says that an old set can be read, and who takes over.** D3 says "the members it
    sees alive can read every set"; the store counts only copies that vouch. (a) Liveness

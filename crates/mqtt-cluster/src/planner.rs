@@ -19,7 +19,6 @@ use crate::lease::Epoch;
 use crate::lease_raft::{Counted, GroupId, LeaseMap, RaftNodeId, SetChange, NAME_MAX_BYTES};
 use crate::node_registry::{named, raft_id};
 use crate::NodeId;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the leader has learned of the members' copies: what each copy of a group
@@ -29,6 +28,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Nothing here grows old by itself. A copy's start only rises, so a copy that
 /// vouched for an epoch goes on vouching for it, unless its store was lost; and a
 /// store that was lost says so with its next answer, which is the reader's to bring.
+/// Until that answer comes, what a node said before stands, and [`nameable`] goes by
+/// it. So whoever keeps these has to [`forget`](Self::forget) a node whenever its
+/// link drops or it starts again: a store can only be lost across one of those. The
+/// store refuses what such a node cannot take either way; the rule keeps the leader
+/// from a change that cannot work.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Facts {
     copies: BTreeMap<(GroupId, RaftNodeId), CopyFacts>,
@@ -105,9 +109,10 @@ pub struct Look<'a> {
 /// A node is known to the lease group by an id, which is the hash of its name, and
 /// the lease state keeps a name beside every id it mentions. A node may not be used
 /// when its name is empty or longer than the state takes, when the state holds its
-/// id under another name, or when another member has the same id: then neither of
-/// the two may, since a set that names the id would name both. The caller says so
-/// once for each node it is given back.
+/// id under another name, or when another member has the same id: then none of
+/// them may, whichever of them the state names, since a set that names the id would
+/// name them all. Each node that may not be used is given back once, in the order
+/// of the names, and the caller says so once for each.
 #[must_use]
 pub fn live_nodes(
     members: &[NodeId],
@@ -123,29 +128,29 @@ fn live_nodes_by(
     state: &LeaseMap,
     id_of: impl Fn(&NodeId) -> RaftNodeId,
 ) -> (BTreeMap<RaftNodeId, NodeId>, Vec<NodeId>) {
+    // The members of each id first: what the state calls an id does not make one of
+    // two nodes that share it usable.
+    let mut by_id: BTreeMap<RaftNodeId, BTreeSet<&NodeId>> = BTreeMap::new();
+    for node in members {
+        by_id.entry(id_of(node)).or_default().insert(node);
+    }
     let mut usable: BTreeMap<RaftNodeId, NodeId> = BTreeMap::new();
     let mut rejected: Vec<NodeId> = Vec::new();
-    let mut shared: BTreeSet<RaftNodeId> = BTreeSet::new();
-    for node in members {
-        let id = id_of(node);
-        let well_formed = (1..=NAME_MAX_BYTES).contains(&node.0.len());
-        let renamed = state.name_of(id).is_some_and(|name| name != node.0);
-        if !well_formed || renamed || shared.contains(&id) {
-            rejected.push(node.clone());
-            continue;
-        }
-        match usable.entry(id) {
-            Entry::Vacant(free) => {
-                free.insert(node.clone());
+    for (id, nodes) in by_id {
+        let alone = (nodes.len() == 1).then(|| nodes.first().copied()).flatten();
+        let takes = |node: &NodeId| {
+            let well_formed = (1..=NAME_MAX_BYTES).contains(&node.0.len());
+            let renamed = state.name_of(id).is_some_and(|name| name != node.0);
+            well_formed && !renamed
+        };
+        match alone.filter(|node| takes(node)) {
+            Some(node) => {
+                usable.insert(id, node.clone());
             }
-            Entry::Occupied(taken) if taken.get() == node => {}
-            Entry::Occupied(taken) => {
-                rejected.push(taken.remove());
-                rejected.push(node.clone());
-                shared.insert(id);
-            }
+            None => rejected.extend(nodes.into_iter().cloned()),
         }
     }
+    rejected.sort();
     (usable, rejected)
 }
 
@@ -199,7 +204,9 @@ pub fn names_for(
     (names.into_iter().collect(), kept)
 }
 
-/// What is known of `node`'s copy of `group`, for the epochs from `below` on.
+/// What is known of `node`'s copy of `group`, for the epochs from `below` on. It is
+/// what the copy said, whoever may use the node now: whether the node is there to
+/// be read is [`says`]' to tell.
 #[must_use]
 pub fn standing(look: &Look<'_>, group: GroupId, node: RaftNodeId, below: Epoch) -> Standing {
     if look.facts.filled(node) == Some(false) {
@@ -350,6 +357,31 @@ mod tests {
         let (usable, rejected) = live_nodes_by(&members, &LeaseMap::new(), id_of);
         assert_eq!(usable, BTreeMap::from([(1, node("x"))]));
         assert_eq!(rejected, [node("twin-1"), node("twin-2"), node("twin-3")]);
+    }
+
+    /// Two members with one id are both left out also where the state names the id
+    /// as one of them: the state's name does not make that one usable, since a set
+    /// that named the id would still reach both. A node that is listed twice is
+    /// given back once.
+    #[test]
+    fn a_twin_the_state_names_is_left_out_with_the_other() {
+        let mut state = LeaseMap::new();
+        state.apply(&LeaseRequest::SetReplicas { r: 2 });
+        state.apply(&LeaseRequest::Assign {
+            group: GROUP,
+            node: 99,
+        });
+        state.apply(&LeaseRequest::Arm {
+            at: state.high_epoch(),
+            names: vec![(99, "twin-1".to_owned())],
+            sets: vec![(GROUP, vec![99])],
+        });
+        assert_eq!(state.name_of(99), Some("twin-1"));
+        let members = [node("twin-2"), node("twin-1"), node("x"), node("twin-2")];
+        let id_of = |node: &NodeId| if node.0.starts_with("twin") { 99 } else { 1 };
+        let (usable, rejected) = live_nodes_by(&members, &state, id_of);
+        assert_eq!(usable, BTreeMap::from([(1, node("x"))]));
+        assert_eq!(rejected, [node("twin-1"), node("twin-2")]);
     }
 
     /// A node whose id the state holds under another name is left out: the state
