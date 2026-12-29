@@ -37,11 +37,11 @@ impl Rng {
 }
 
 /// One direction of a link.
-pub(super) struct Wire {
+struct Wire {
     /// It takes frames and does nothing with them.
-    pub(super) stalled: AtomicBool,
+    stalled: AtomicBool,
     /// How many frames it still carries before it stalls.
-    pub(super) budget: AtomicU32,
+    budget: AtomicU32,
 }
 
 /// What a run counts, to show that the schedules do what they are meant to.

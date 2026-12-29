@@ -559,3 +559,19 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   carries, and a seal ends the hold. No store is lost while the entry stands.
   2,500 seeds pass with every key served at the end; the hold is counted (rows
   held until the seal, 1.8 a seed; exits, one seed in 27).
+- **2026-12-29** — T8, the second world's model after its review (two readers, each
+  finding tried by a second; 21 findings, none a fault of the product, most of them
+  places where the world let too much pass). Tightened: a truncation or a removal
+  lets go what the acting node's log holds and no more, and nothing where the node
+  cannot take the key over (the world had widened "maybe let go" from its own
+  knowledge, which took most records out of every check); the answer "nothing to
+  carry" is held to the same as "carried"; a seal is held to a write quorum of its
+  epoch's set and not to the holder's copy alone; a node that carried holds every
+  counted mark; an acknowledged offset that is served carries the acknowledged
+  record wherever it lies; an attempt counts where it left something; a store that
+  was lost is asked again once its copy stands; a floor is held only where a sweep
+  expects a count well above it. 2,500 seeds pass; 55% more records are held to
+  the serve check, 37% more to the seal check. The first world's file is as it was
+  again (a visibility that was no longer used). The harness's distance from a
+  broker (one writer per node, the product's own lease source, a lost store behind
+  its barrier, the link timeout) is the next part.

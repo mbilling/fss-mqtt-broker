@@ -284,6 +284,8 @@ enum What {
     RemovalsCounted,
     Carried,
     Refilled,
+    /// Carries that found nothing to do: the group sealed and the copy whole.
+    NothingToCarry,
     CarriesWaiting,
     /// Records a node that carried was held to on its own copy.
     RecordsCarried,
@@ -355,8 +357,8 @@ struct World {
     /// How many states the lease group has committed: a node's cell holds the number
     /// of the one it has applied.
     committed: u64,
-    /// The node that held the group at each epoch.
-    holders: BTreeMap<Epoch, usize>,
+    /// The group's set at each epoch, its holder first.
+    sets: BTreeMap<Epoch, Vec<usize>>,
     /// The epochs a read of the records allowed a seal at, which the lease group has
     /// not applied yet. They are applied after the next step, whatever that step did
     /// to the group.
@@ -386,6 +388,9 @@ struct Rows {
 
 /// An entry of a copy: its offset, the epoch of its tag, and its record.
 type Row = (u64, Epoch, Vec<u8>);
+
+/// What a copy holds of a key: by offset, the epoch of the entry's tag and its record.
+type Held = BTreeMap<u64, (Epoch, Vec<u8>)>;
 
 /// The keys of a seed's world: three client keys of `group`.
 fn keys_of(group: GroupId) -> Vec<Key> {
@@ -431,7 +436,7 @@ impl World {
             counts: Counts::default(),
             appends: 0,
             committed: 0,
-            holders: BTreeMap::new(),
+            sets: BTreeMap::new(),
             owed: Vec::new(),
             before: None,
             cluster,
@@ -497,7 +502,7 @@ impl World {
             leases.at = BTreeMap::from([(1, state)]);
         }
         self.committed = 1;
-        self.holders.insert(armed, set[0]);
+        self.sets.insert(armed, set.clone());
         self.plant(rng, &set, before);
     }
 
@@ -787,7 +792,7 @@ impl World {
         self.committed += 1;
         let state = leases.state.clone();
         leases.at.insert(self.committed, state);
-        self.holders.insert(lease.epoch, set[0]);
+        self.sets.insert(lease.epoch, set.to_vec());
         self.counts.add(What::Moves, 1);
         true
     }
@@ -818,41 +823,54 @@ impl World {
         }
     }
 
-    /// A seal of `epoch` took effect: nothing below it is read again. So the copy of
-    /// the node that held the group at that epoch holds every record acknowledged
-    /// under an earlier epoch and not let go, tagged at that epoch or later: its
-    /// carry took each of them over, and its record says so. A copy that was lost or
-    /// emptied since is not asked: what it held, the others of its set hold.
+    /// A seal of `epoch` took effect: nothing below it is read again. So every
+    /// record acknowledged under an earlier epoch and not let go is on the copy of
+    /// the node that held the group at that epoch and on a write quorum of that
+    /// epoch's set, tagged at that epoch or later: its carry took each of them over,
+    /// and its record says so. A copy that starts at that epoch or later was lost or
+    /// emptied since: it is not asked, and counts as one that held them.
     fn sealed_holds(&mut self, epoch: Epoch) {
-        let Some(holder) = self.holders.get(&epoch).copied() else {
+        let Some(set) = self.sets.get(&epoch) else {
             return;
         };
-        let copy = self.cluster.members[holder].copy.lock().unwrap();
-        if self.lost.contains(&holder) || copy.start_of(self.cluster.group) >= epoch {
-            return;
-        }
+        let group = self.cluster.group;
+        // What each member's copy holds of each key, or nothing where it is not asked.
+        let copies: Vec<Option<Vec<Held>>> = (set.iter())
+            .map(|member| {
+                let copy = self.cluster.members[*member].copy.lock().unwrap();
+                let rows = |key: &Key| {
+                    let held = copy.epoch_entries(&key.name).into_iter();
+                    held.map(|e| (e.offset, (e.epoch, e.record))).collect()
+                };
+                (copy.start_of(group) < epoch).then(|| self.keys.iter().map(rows).collect())
+            })
+            .collect();
         let mut held_to = 0;
-        for key in &self.keys {
-            let held: BTreeMap<u64, (Epoch, Vec<u8>)> = (copy.epoch_entries(&key.name))
-                .into_iter()
-                .map(|e| (e.offset, (e.epoch, e.record)))
-                .collect();
+        for (k, key) in self.keys.iter().enumerate() {
             let live = key.acked.range(key.maybe_gone + 1..);
             for (offset, (record, at)) in live.filter(|(_, (_, at))| *at < epoch) {
-                let on_copy = held.get(offset);
+                let holds = |copy: &Option<Vec<Held>>| {
+                    let Some(keys) = copy else {
+                        return true;
+                    };
+                    let on_copy = keys[k].get(offset);
+                    on_copy.is_some_and(|(tag, bytes)| *tag >= epoch && bytes == record)
+                };
+                let on = copies.iter().filter(|copy| holds(copy)).count();
                 assert!(
-                    on_copy.is_some_and(|(tag, bytes)| *tag >= epoch && bytes == record),
-                    "seed {}: the group is sealed at epoch {epoch}, and the copy of {}, which \
-                     held it then, does not hold offset {offset} of {} from epoch {at} under \
-                     a tag of that epoch or later: {on_copy:?}",
+                    holds(&copies[0]) && on > set.len() / 2,
+                    "seed {}: the group is sealed at epoch {epoch}, and offset {offset} of \
+                     {} from epoch {at} is on {on} of the {} copies of that epoch's set \
+                     under a tag of that epoch or later (on its holder's, {}: {})",
                     self.seed,
-                    NAMES[holder],
-                    key.name
+                    key.name,
+                    set.len(),
+                    NAMES[set[0]],
+                    holds(&copies[0])
                 );
                 held_to += 1;
             }
         }
-        drop(copy);
         self.counts.add(What::RecordsSealed, held_to);
     }
 
@@ -896,9 +914,21 @@ impl World {
         self.appends += 1;
         let record = format!("s{}-{}-left", self.seed, self.appends).into_bytes();
         let name = self.keys[k].name.clone();
+        let left = |world: &Self| {
+            let copy = world.cluster.members[node].copy.lock().unwrap();
+            let held = copy.epoch_entries(&name).into_iter();
+            held.map(|e| (e.offset, e.epoch, e.seq)).collect::<Vec<_>>()
+        };
+        let before = left(self);
         let tier = DurabilityTier::Quorum;
         drop(self.stores[node].submit_tiered(&name, record, tier).await);
-        self.counts.add(What::Attempts, 1);
+        // The node's writer takes what was handed to it.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        // Counted where it left something on the node's own copy.
+        let staged = left(self) != before;
+        self.counts.add(What::Attempts, usize::from(staged));
     }
 
     /// An append of the group's present epoch reaches `node`, which the lease state
@@ -927,9 +957,9 @@ impl World {
         let taken = gate.take(&[(epoch, op)]);
         assert!(
             !taken[0],
-            "seed {}: {} took an append of epoch {epoch}, at which the lease state does              not name it",
-            self.seed,
-            NAMES[node]
+            "seed {}: {} took an append of epoch {epoch}, at which the lease state does \
+             not name it",
+            self.seed, NAMES[node]
         );
         self.counts.add(What::Strays, 1);
     }
@@ -992,9 +1022,27 @@ impl World {
         }
     }
 
-    /// `node` acknowledges key `k` up to `up_to`: counted, or the lazy way.
+    /// The top of key `k` as `node`'s log has it, if it serves the key: the last
+    /// record it serves, and 0 where it serves none. What the node lets go of the
+    /// key ends there: a log that ends lower lets go less, a log that holds the key
+    /// drained lets go nothing new, and a node that cannot take the key over lets go
+    /// nothing. The mark on the node's own copy is not asked: a takeover that did
+    /// not count that copy did not take its mark either.
+    async fn top_at(&mut self, node: usize, k: usize) -> Option<u64> {
+        let served = self.read_key(node, k).await?;
+        Some(served.last().map_or(0, |entry| entry.offset))
+    }
+
+    /// `node` acknowledges key `k` up to `up_to`, or as far as its own log goes:
+    /// counted, or the lazy way.
     async fn truncate(&mut self, node: usize, k: usize, up_to: u64, counted: bool) {
-        let present = self.is_the_present_holder(node);
+        let Some(top) = self.top_at(node, k).await else {
+            return;
+        };
+        let up_to = up_to.min(top);
+        if up_to == 0 {
+            return;
+        }
         let name = self.keys[k].name.clone();
         let store = &self.stores[node];
         let answer = if counted {
@@ -1014,12 +1062,11 @@ impl World {
                 self.counts.add(What::TruncationsLazy, 1);
             }
             Err(ReplError::NotOwner) => {}
-            // The mark can stand on this node's own copy all the same.
+            // The node served the key a moment ago, so this is the truncation that
+            // fell short: its mark can stand on the node's own copy all the same.
             Err(ReplError::NoQuorum | ReplError::UnderReplicated { .. }) => {
                 key.maybe_gone = key.maybe_gone.max(up_to);
             }
-            // A node the group has left, whose log ends below that record.
-            Err(ReplError::Backend(_)) if counted && !present => {}
             Err(other) => panic!("seed {}: a truncation answered {other:?}", self.seed),
         }
     }
@@ -1033,12 +1080,10 @@ impl World {
             return;
         }
         // What the node serves of the key is what its removal lets go.
-        let Some(served) = self.read_key(node, k).await else {
+        let Some(top) = self.top_at(node, k).await else {
             return;
         };
         let name = self.keys[k].name.clone();
-        let mark = (self.cluster.members[node].copy.lock().unwrap()).watermark(&name);
-        let top = served.last().map_or(mark, |entry| entry.offset.max(mark));
         let answer = self.stores[node].remove(&name).await;
         let removed = match answer {
             Ok(()) => Some(Removed {
@@ -1093,6 +1138,20 @@ impl World {
             );
             held_to += 1;
         }
+        // An offset is never given twice: wherever an acknowledged one is served,
+        // maybe let go or not, it is with the record that was acknowledged.
+        for entry in served {
+            let acked = key.acked.get(&entry.offset).map(|(record, _)| record);
+            assert!(
+                acked.is_none_or(|record| *record == entry.record),
+                "seed {}: {} serves another record of {} at offset {} than the one that \
+                 was acknowledged there",
+                self.seed,
+                NAMES[node],
+                key.name,
+                entry.offset
+            );
+        }
         let again = served.iter().find(|entry| entry.offset <= key.gone);
         assert!(
             again.is_none(),
@@ -1131,8 +1190,14 @@ impl World {
                 self.counts.add(What::Refilled, 1);
                 epoch
             }
+            // Nothing to carry: no earlier set is left to read and the node's own
+            // copy reads what there is alone. That says as much of the copy.
+            Carry::Nothing => {
+                self.counts.add(What::NothingToCarry, 1);
+                self.epoch_at(node)
+            }
             Carry::Waiting { .. } => return self.counts.add(What::CarriesWaiting, 1),
-            Carry::NotHolder | Carry::Nothing | Carry::Moved => return,
+            Carry::NotHolder | Carry::Moved => return,
         };
         let present = self.lease().is_some_and(|(_, present)| present == epoch);
         if !present || !self.is_the_present_holder(node) {
@@ -1157,6 +1222,17 @@ impl World {
                 );
                 held_to += 1;
             }
+            // And every mark that was counted: a key that is drained is a mark alone.
+            let mark = copy.watermark(&key.name);
+            assert!(
+                mark >= key.gone,
+                "seed {}: {} answered {answer:?}, and its own copy holds the mark {mark} \
+                 of {}, which was let go up to {}",
+                self.seed,
+                NAMES[node],
+                key.name,
+                key.gone
+            );
         }
         drop(copy);
         self.counts.add(What::RecordsCarried, held_to);
@@ -1598,7 +1674,7 @@ async fn run(seed: u64, steps: usize) -> (Counts, bool) {
 
 /// How many seeds a run sweeps, from 1 up. `MQTTD_SIM_SEEDS=N` widens it, as for
 /// the other seeded sweeps.
-const SEED_SWEEP: u64 = 300;
+const SEED_SWEEP: u64 = 500;
 
 /// Across seeded schedules over three keys of one group, with acknowledgements,
 /// removals, carries, seals and emptied copies among the lease moves, cuts, stalls,
@@ -1647,7 +1723,7 @@ fn holds_the_floors(total: &Counts, n: usize) {
     let floors = [
         (What::Acknowledged, 3, 1),
         (What::Refused, 10, 1),
-        (What::Attempts, 2, 1),
+        (What::Attempts, 1, 3),
         (What::Served, 4, 1),
         (What::RecordsServed, 3, 1),
         (What::Moves, 6, 1),
@@ -1663,6 +1739,7 @@ fn holds_the_floors(total: &Counts, n: usize) {
         (What::Removals, 2, 5),
         (What::RemovalsCounted, 1, 12),
         (What::Carried, 1, 1),
+        (What::NothingToCarry, 1, 4),
         // A store that was lost, on a node that then holds the group with nothing
         // left to read.
         (What::Refilled, 1, 50),
@@ -1682,6 +1759,11 @@ fn holds_the_floors(total: &Counts, n: usize) {
         (What::GateBelowTenure, 1, 1),
     ];
     for (what, over, per) in floors {
+        // A floor says something where the sweep expects a count well above it:
+        // twice eight or more. A rare one is held only by a wide sweep.
+        if n * over < 8 * per {
+            continue;
+        }
         assert!(
             total.of(what) * per > over * n,
             "{what:?}: fewer than {over} in {per} seeds: {total:?}"
