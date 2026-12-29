@@ -51,13 +51,13 @@ struct Wait {
 
 /// The groups that wait before their carry is tried again.
 #[derive(Default)]
-pub(super) struct Waits(BTreeMap<GroupId, Wait>);
+struct Waits(BTreeMap<GroupId, Wait>);
 
 impl Waits {
     /// Book what `group`'s carry answered, picked at `version`: a refusal or a move
     /// makes the group wait, from now, twice as long as its wait before at that
     /// version; any other answer ends its waiting.
-    pub(super) fn book(&mut self, group: GroupId, version: LeaseVersion, answer: &Carry) {
+    fn book(&mut self, group: GroupId, version: LeaseVersion, answer: &Carry) {
         if !matches!(answer, Carry::Waiting { .. } | Carry::Moved) {
             self.0.remove(&group);
             return;
@@ -76,6 +76,53 @@ impl Waits {
     /// The wait of `group` at `version`, if it was tried there.
     fn at(&self, group: GroupId, version: &LeaseVersion) -> Option<&Wait> {
         self.0.get(&group).filter(|wait| wait.version == *version)
+    }
+}
+
+/// What the task keeps between its looks: the groups whose carry is under way, and
+/// those that wait before they are tried again.
+#[derive(Default)]
+pub(super) struct Turns {
+    waits: Waits,
+    under_way: BTreeSet<GroupId>,
+}
+
+impl Turns {
+    /// The groups to begin now, each with the lease version it is picked at: as many
+    /// as there is room for beside those under way ([`GROUPS_AT_ONCE`] in all). They
+    /// are under way from here on.
+    pub(super) fn begin<S, T>(
+        &mut self,
+        store: &GroupRoutedLog<S, T>,
+    ) -> Vec<(GroupId, LeaseVersion)>
+    where
+        S: LeaseSource,
+        T: ReplicaTransport + Clone + 'static,
+    {
+        let room = GROUPS_AT_ONCE.saturating_sub(self.under_way.len());
+        let picked = store.picks(&mut self.waits, &self.under_way, room);
+        self.under_way
+            .extend(picked.iter().map(|(group, _)| *group));
+        picked
+    }
+
+    /// The groups that would be begun now, with none of them begun.
+    #[cfg(test)]
+    pub(super) fn ready<S, T>(&mut self, store: &GroupRoutedLog<S, T>) -> Vec<GroupId>
+    where
+        S: LeaseSource,
+        T: ReplicaTransport + Clone + 'static,
+    {
+        let room = GROUPS_AT_ONCE.saturating_sub(self.under_way.len());
+        let picked = store.picks(&mut self.waits, &self.under_way, room);
+        picked.into_iter().map(|(group, _)| group).collect()
+    }
+
+    /// The carry of `group`, begun at `version`, has answered: its place is free, and
+    /// a group that was refused waits.
+    pub(super) fn ended(&mut self, group: GroupId, version: LeaseVersion, answer: &Carry) {
+        self.under_way.remove(&group);
+        self.waits.book(group, version, answer);
     }
 }
 
@@ -101,12 +148,15 @@ impl Drop for Runs<'_> {
 /// have work ([`GroupRoutedLog::carry_pending`] says which those are) and whose
 /// carry has not ended at their present lease version; at most
 /// [`GROUPS_AT_ONCE`] are under way, and a group that was refused waits before it is
-/// tried again. A carry under way is not waited for before the next look: a group
-/// that waits for a member holds no other group.
+/// tried again. A carry under way is not waited for before the next look, and a
+/// place that comes free is filled at once: a group that waits for a member holds
+/// one of the places and no more. Where all of them wait, the other groups wait for
+/// the first answer.
 ///
 /// The task owns nothing but its store. Whoever owns the task stops it by dropping
 /// it; the carries under way go with it, and what they had taken over stays taken
-/// over.
+/// over. One task runs over a store: a second one, begun before the first is gone,
+/// would have its word that a task runs taken back when the first ends.
 pub async fn run_carry<S, T>(store: Arc<GroupRoutedLog<S, T>>)
 where
     S: LeaseSource,
@@ -114,26 +164,23 @@ where
 {
     let this = &*store;
     let _runs = Runs::start(&this.carry_task);
-    let mut waits = Waits::default();
-    let mut busy = BTreeSet::new();
+    let mut turns = Turns::default();
     let mut under_way = FuturesUnordered::new();
     // An interval, not a sleep made anew at each round: while answers keep coming,
     // a new sleep would never run out.
     let mut every = tokio::time::interval(CARRY_TICK);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        // At each look, and when a carry has answered: a freed place is not left
+        // empty until the next look.
         tokio::select! {
-            _ = every.tick() => {
-                let room = GROUPS_AT_ONCE.saturating_sub(under_way.len());
-                for (group, version) in this.picks(&mut waits, &busy, room) {
-                    busy.insert(group);
-                    under_way.push(async move { (group, version, this.carry_group(group).await) });
-                }
-            }
+            _ = every.tick() => {}
             Some((group, version, answer)) = under_way.next(), if !under_way.is_empty() => {
-                busy.remove(&group);
-                waits.book(group, version, &answer);
+                turns.ended(group, version, &answer);
             }
+        }
+        for (group, version) in turns.begin(this) {
+            under_way.push(async move { (group, version, this.carry_group(group).await) });
         }
     }
 }
@@ -141,7 +188,10 @@ where
 impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T> {
     /// Whether a carry of `group` is pending: this node holds the group under agreed
     /// sets, the group has work, the task that carries is running, and no carry has
-    /// ended yet at the group's present lease version.
+    /// ended yet at the group's present lease version. A group has work where
+    /// earlier sets are left, or where this node's own copy does not vouch for the
+    /// group's epoch; on a store that has not got its fences yet nothing pends, since
+    /// no carry runs there to end it.
     ///
     /// "Ended" is any answer, a refusal too. A carry that is refused for good, with
     /// the members of an earlier set gone, would otherwise hold the sweep's heal of
@@ -163,7 +213,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             let carries = lock_or_recover(&self.carries);
             (carries.get(&group)).is_some_and(|kept| kept.version.as_ref() == Some(&held.version))
         };
-        !ended && self.has_work(group, &held)
+        if ended {
+            return false;
+        }
+        // A store that has not got its fences from the lease state is carried by
+        // nobody (see `picks`): nothing pends there that a carry would end.
+        let copy = lock_or_recover(&self.local_replicas);
+        let vouches = || crate::custody::vouches_for(&copy.facts(group), held.epoch);
+        copy.filled() && (held.chained || !vouches())
     }
 
     /// Whether the task that carries this store's groups runs.
@@ -172,21 +229,14 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
         self.carry_task.load(SeqCst)
     }
 
-    /// Whether `group`, held as `held` says, has something to carry or to fill: an
-    /// earlier set that is not sealed, or an own copy that does not vouch for the
-    /// group's epoch.
-    fn has_work(&self, group: GroupId, held: &Held) -> bool {
-        held.chained || {
-            let copy = lock_or_recover(&self.local_replicas);
-            !crate::custody::vouches_for(&copy.facts(group), held.epoch)
-        }
-    }
-
     /// The groups to carry now, at most `room` of them, each with the lease version
     /// it is picked at: held by this node, with work, not under way (`busy`), not
     /// done at their version and not waiting. Groups that were never tried at their
-    /// version go first. The answers of groups this node no longer holds are let go
-    /// of, and their waits.
+    /// version go first: their carry is what the sweep still stands back for. Then
+    /// those whose wait is over, the one that has been ready longest first; taken by
+    /// their numbers, enough groups that are refused for good would keep a higher
+    /// one from ever being tried again. The answers of groups this node no longer
+    /// holds are let go of, and their waits.
     ///
     /// A store that has not got its fences from the lease state yet carries nothing:
     /// its copy can neither vouch nor take the fence, and every group would be
@@ -195,7 +245,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     /// The lease state, the answers and the copy are locked one after the other and
     /// never one inside another: the copy's writers ask the lease state under the
     /// copy's lock.
-    pub(super) fn picks(
+    fn picks(
         &self,
         waits: &mut Waits,
         busy: &BTreeSet<GroupId>,
@@ -227,24 +277,30 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             }
             match waits.at(group, &held.version) {
                 Some(wait) if now < wait.until => {}
-                Some(_) => again.push((group, held.version)),
+                Some(wait) => again.push((wait.until, group, held.version)),
                 None => fresh.push((group, held.version)),
             }
         }
-        fresh.extend(again);
+        again.sort_by_key(|(until, group, _)| (*until, *group));
+        fresh.extend(
+            again
+                .into_iter()
+                .map(|(_, group, version)| (group, version)),
+        );
         fresh.truncate(room);
         fresh
     }
 
-    /// One look and what it picked, carried one group after the other to the end,
-    /// with each answer booked: what [`run_carry`] does, for a caller that drives the
-    /// carries by hand.
+    /// One look and what it began, carried one group after the other to the end,
+    /// with each answer booked: the task's own picking and booking, for a caller that
+    /// drives the carries by hand. What it leaves out is that the task runs its
+    /// carries side by side and fills a place as soon as it is free.
     #[cfg(test)]
-    pub(super) async fn carry_pass(&self, waits: &mut Waits) -> Vec<(GroupId, Carry)> {
+    pub(super) async fn carry_pass(&self, turns: &mut Turns) -> Vec<(GroupId, Carry)> {
         let mut answers = Vec::new();
-        for (group, version) in self.picks(waits, &BTreeSet::new(), usize::MAX) {
+        for (group, version) in turns.begin(self) {
             let answer = self.carry_group(group).await;
-            waits.book(group, version, &answer);
+            turns.ended(group, version, &answer);
             answers.push((group, answer));
         }
         answers

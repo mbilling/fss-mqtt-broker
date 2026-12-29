@@ -620,7 +620,8 @@ struct Tally {
     pending: usize,
     /// Of those, the ones that wait for the view or for an answer.
     held: usize,
-    /// And the ones this node holds and waits to carry before it heals them.
+    /// And the ones this node holds and whose first carry at their lease version has
+    /// not answered yet: it heals them after that.
     carrying: usize,
     /// The stamps to write; an empty set clears one.
     stamps: Vec<(GroupId, Vec<NodeId>)>,
@@ -673,9 +674,10 @@ struct Swept {
     held: usize,
     /// What they wait for; `None` when there are none.
     waits_for: Option<ViewHold>,
-    /// Groups this node holds whose hollow keys it has not healed, because it has
-    /// the group's entries to carry first (ADR 0094 D4). They are among `pending`,
-    /// and not among `held` unless they wait for an answer as well.
+    /// Groups this node holds whose hollow keys it has not healed, because the
+    /// group's first carry at its lease version has not answered yet (ADR 0094 D4).
+    /// They are among `pending`, and not among `held` unless they wait for an answer
+    /// as well.
     carrying: usize,
     /// The groups among `held` whose set the lease state cannot name in full.
     unnamed_sets: Vec<GroupId>,
@@ -935,7 +937,9 @@ impl CatchUp {
             // Under agreed sets the holder first carries the group's entries from
             // the sets before to the present one, and a re-commit of a key before
             // that would read them as a takeover does, once per hollow key. The
-            // carry brings them; the keys still hollow after it are healed here.
+            // carry brings them. Once the group's first carry at its lease version
+            // has answered, carried or refused, the keys still hollow are healed
+            // here.
             let carries = view.named.is_some()
                 && view.owner == self.node
                 && !hollow.heal.is_empty()

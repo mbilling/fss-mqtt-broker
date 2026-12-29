@@ -91,9 +91,14 @@ pub struct Carried {
 /// names for the group: the members of its present set and of every set of its
 /// chain, sixty-four at a time. This node's own copy is read directly, where `state`
 /// names `local`. A member is asked for the record with what its copy is; over a
-/// link that does not carry that, for the record alone. It is asked once: a member that gives
-/// no answer over a link that carries the facts is not asked again for less, so a
-/// copy reported without facts is one that did not answer or one that cannot say.
+/// link that does not carry that, for the record alone. It is asked once: a member
+/// that gives no answer over a link that carries the facts is not asked again for
+/// less, so a copy reported without facts is one that did not answer or one that
+/// cannot say. And a member that gave no answer for one group is asked for no other
+/// in the same read: the read then waits one answer's time for it and not one for
+/// every sixty-four of its groups. Whoever calls this should still not wait for it
+/// where leases are moved: a member whose link is up and does not answer costs it a
+/// request's whole timeout.
 ///
 /// A member the state holds no name for is asked nothing and is not among the
 /// copies reported. Whoever judges a set by its copies' facts holds them against the
@@ -130,18 +135,32 @@ pub async fn read_carried<T: ReplicaTransport>(
             }
         }
     }
+    // A member that gave no answer is asked for nothing more in this read: asked
+    // for each of its groups in turn, one that does not answer would cost the read a
+    // timeout for every sixty-four of them, where it cost one when all were asked
+    // at once.
+    let silent = Mutex::new(std::collections::BTreeSet::new());
+    let silent = &silent;
     let reads = asked.into_iter().map(|(group, member)| async move {
         let key = carried_key(group);
         let (record, facts) = if member == *local {
             let copy = lock_or_recover(own);
             (copy.epoch_entries(key).pop(), Some(copy.facts(group)))
+        } else if lock_or_recover(silent).contains(&member) {
+            (None, None)
         } else if transport.reads_facts(&member) {
             let vouched = transport.read_vouched(&member, key).await;
+            if vouched.is_none() {
+                lock_or_recover(silent).insert(member.clone());
+            }
             let facts = vouched.as_ref().map(|vouched| vouched.facts.clone());
             let last = vouched.and_then(|vouched| vouched.read.entries.last().cloned());
             (last, facts)
         } else {
             let plain = transport.read_replica(&member, key).await;
+            if plain.is_none() {
+                lock_or_recover(silent).insert(member.clone());
+            }
             (plain.and_then(|read| read.entries.last().cloned()), None)
         };
         (group, member, record.as_ref().and_then(named_by), facts)

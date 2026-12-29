@@ -449,3 +449,18 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   an absent member stalls the carry while the placement push still lands each tick;
   that the task is not on the driver's loop is how it is built, and the other tests
   show that it runs and stops.
+- **2026-12-29** — T8, from the review of the task that carries (three readers, each
+  finding checked by a second, read only; no fault found that loses anything, and
+  none for a broker that does not use agreed sets). Fixed: of the groups whose wait
+  was over the task took the lowest numbers first, so enough groups refused for
+  good would have kept a higher one from ever being tried again; the one ready
+  longest now goes first, after the groups never tried. A place that came free
+  stood empty until the task's next look; it is filled when the answer comes. The
+  record read, asked sixty-four at a time, waited one timeout for every sixty-four
+  groups of a member that does not answer; such a member is asked for nothing more
+  in that read. Texts that said too much: a waiting group holds one of four places,
+  not none; the passages on the sweep standing back, and on the carry being called
+  by nothing. Tests added for what had none: the task's own bookkeeping (room,
+  under way, a refusal booked), the order among waiting groups, a carry still
+  pending while it runs, the thirty-second cap, a seal ending a wait. The multi-node
+  and real-broker suites passed on the commit before (57c88c8).

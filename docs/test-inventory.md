@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 904 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 908 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -506,6 +506,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_carry_that_is_refused_stops_asking`
 - `cluster_store::tests::agreed::a_carry_that_took_every_key_over_owes_only_its_record`
 - `cluster_store::tests::agreed::a_carry_that_waits_is_tried_again_after_one_second_then_two`
+- `cluster_store::tests::agreed::a_carry_under_way_is_still_pending`
 - `cluster_store::tests::agreed::a_carry_whose_own_copy_refuses_the_fence_waits_and_says_so`
 - `cluster_store::tests::agreed::a_change_under_the_same_holder_is_carried_from_its_own_copy_and_fences_nobody`
 - `cluster_store::tests::agreed::a_copy_filled_at_the_first_agreed_epoch_does_not_count_for_the_entry_from_before`
@@ -543,6 +544,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_member_its_own_gossip_leaves_out_still_counts`
 - `cluster_store::tests::agreed::a_member_of_that_set_that_does_not_answer_holds_the_group`
 - `cluster_store::tests::agreed::a_member_on_a_link_without_the_facts_does_not_count`
+- `cluster_store::tests::agreed::a_member_that_gave_no_answer_is_asked_for_nothing_more_in_that_read`
 - `cluster_store::tests::agreed::a_member_that_is_no_longer_fenced_has_not_answered_for_the_entry_from_before`
 - `cluster_store::tests::agreed::a_member_that_is_not_needed_is_not_waited_for`
 - `cluster_store::tests::agreed::a_member_that_refuses_at_once_is_asked_again_after_half_a_second`
@@ -554,7 +556,6 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_new_holder_from_the_old_set_still_lists_others`
 - `cluster_store::tests::agreed::a_newcomer_with_rows_named_holder_before_the_first_seal_holds_the_group_and_says_why`
 - `cluster_store::tests::agreed::a_pass_drops_the_answer_of_a_group_this_node_lost`
-- `cluster_store::tests::agreed::a_pick_keeps_to_its_room_and_leaves_what_is_under_way`
 - `cluster_store::tests::agreed::a_place_that_founds_a_group_has_nothing_to_carry`
 - `cluster_store::tests::agreed::a_read_from_a_member_that_is_no_longer_fenced_does_not_count`
 - `cluster_store::tests::agreed::a_read_that_is_not_needed_is_not_waited_for`
@@ -623,6 +624,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::an_unarmed_store_carries_nothing_and_builds_no_log`
 - `cluster_store::tests::agreed::an_unfilled_store_is_carried_once_it_is_filled`
 - `cluster_store::tests::agreed::at_factor_3_one_copy_that_vouches_and_two_that_answer_merge_all_three`
+- `cluster_store::tests::agreed::four_groups_are_under_way_and_a_freed_place_is_filled`
 - `cluster_store::tests::agreed::gossips_owner_without_the_lease_is_not_the_owner`
 - `cluster_store::tests::agreed::no_more_than_16_keys_are_under_way`
 - `cluster_store::tests::agreed::only_the_witness_is_merged`
@@ -632,6 +634,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::the_answer_for_a_group_this_node_lost_goes_when_the_caller_says_so`
 - `cluster_store::tests::agreed::the_carry_is_pending_until_its_pass_has_ended`
 - `cluster_store::tests::agreed::the_entry_from_before_the_arming_asks_for_a_stamp_that_covers_its_set`
+- `cluster_store::tests::agreed::the_group_that_waited_longest_is_tried_first_after_those_never_tried`
 - `cluster_store::tests::agreed::the_holder_gone_a_member_that_holds_the_record_still_reports_it`
 - `cluster_store::tests::agreed::the_keys_of_a_group_wait_for_a_silent_member_once`
 - `cluster_store::tests::agreed::the_lease_state_is_asked_once_a_touch_armed_or_not`
@@ -642,6 +645,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::the_rigs_followers_list_a_group_in_pages_with_their_facts`
 - `cluster_store::tests::agreed::the_same_with_the_holder_hollow_honours_its_own_lazy_mark`
 - `cluster_store::tests::agreed::the_task_carries_and_says_while_it_lives_that_it_runs`
+- `cluster_store::tests::agreed::the_task_tries_a_refused_group_again_and_carries_it`
 - `cluster_store::tests::agreed::the_tick_after_a_disarming_builds_no_log_over_an_agreed_set`
 - `cluster_store::tests::agreed::the_top_of_an_earlier_try_alone_is_not_taken_for_the_key`
 - `cluster_store::tests::agreed::the_work_of_a_carry_goes_by_the_chain_the_record_and_the_own_copy`

@@ -364,11 +364,13 @@ before, with five more.
   every node's list counts: the history from before the arming can sit on any member.
 - The node asked to re-commit a hollow key is the lease state's holder. A node the
   present set does not name asks for none: the holder re-commits to the present set.
-- A holder that still has the group's entries to carry asks its store for no re-commit
-  of the group's keys: the carry brings them, and a re-commit before it would read the
-  sets before once per key. The sweep goes on while that lasts, as it does for a
-  member that does not answer, and warns of nothing. Whether a carry is pending is
-  the store's to say; until the task that calls the carry is built it says no.
+- A holder that is about to carry a group asks its store for no re-commit of the
+  group's keys: the carry brings them, and a re-commit before it would read the sets
+  before once per key. That lasts until the group's first carry at its lease version
+  has answered, a refusal too; from then on the sweep heals the group as it does
+  without a carry. While it lasts the sweep goes on, as it does for a member that
+  does not answer, and warns of nothing. Whether a carry is pending is the store's
+  to say, and a store without the task that carries says no.
 
 The sweep is armed by what armed it before, and by a change of what it reads of the
 agreed sets: a number over the groups that are the node's or that it holds a stamp
@@ -535,9 +537,9 @@ gives the whole listing up when a page does not come, when the link is gone or c
 back below 17, or when a cursor does not move. A number that is no group's lists
 nothing and vouches for nothing. The carry is its one user.
 
-**The carry. As built, 2026-12-29, called by nothing yet.** `carry_group` is what a
-holder runs for a group whose chain is not sealed. The task that calls it, the seal it
-asks for and the gauges come in the next steps; until then no broker carries.
+**The carry. As built, 2026-12-29, called by the task described below, which no
+broker starts yet.** `carry_group` is what a holder runs for a group whose chain is
+not sealed. The seal it asks for and the gauges come in the next steps.
 
 1. The record's own key is taken over first, like any key of the group. It is
    `c/` and the group's number, hashed into the group as its floor key is. Its body
@@ -617,8 +619,10 @@ others' answers go.
 **The record read, and the seal it allows. As built, 2026-12-29, called by nothing
 yet.** The lease leader does not take the holder's word that a group is carried; it
 reads the record. `read_carried` asks every copy the lease state names for a group,
-of its present set and of every set of its chain, for the record's key, all at once,
-and reads its own copy directly. A copy reports the epoch its last record names.
+of its present set and of every set of its chain, for the record's key, sixty-four
+at a time, and reads its own copy directly. A member that gives no answer is asked
+for nothing more in that read: its other groups come back without a report, and the
+next read asks again. A copy reports the epoch its last record names.
 One copy's word is enough: the record says what was done before it was written, so
 it is true wherever it is found, with the holder gone too. A record under an epoch
 below the one it names is no report; no writer leaves one. Over a link that does not
@@ -645,10 +649,14 @@ each group, whether this node holds it under agreed sets, at which lease version
 and whether earlier sets are left. A group has work where earlier sets are left, or
 where the node's own copy does not vouch for the group's epoch. Four groups are
 carried at a time, each taking sixteen keys over at a time. A carry under way is not
-waited for before the next look, so a group that waits for a member holds no other
-group. A group that was refused waits a second before its next try and twice as long
+waited for before the next look: a group that waits for a member holds one of the
+four places and no more, and a place that comes free is filled at once. Four groups
+that all wait hold the others until one of them has answered. A group that was refused waits a second before its next try and twice as long
 each time after, up to thirty seconds; a set change or a seal ends the wait, since it
-can have taken away what refused. A store that has not got its fences from the lease
+can have taken away what refused. Groups that were never tried at their version go
+first, and of those that waited the one whose wait ended first: taken in the order of
+their numbers, enough groups that are refused for good would keep the higher ones
+from ever being tried again. A store that has not got its fences from the lease
 state carries nothing: its copy can neither vouch nor take the fence.
 
 With each answer the store keeps the lease version it was asked under, read before
@@ -911,9 +919,12 @@ window closes with the group's first seal.
   spacing and then about once a minute for as long as the name is missing, and warn
   once, with the groups. The name does not come by itself: it is a state the lease
   leader never writes, and what clears it is the operator's.
-- A holder that still has a group's entries to carry heals none of the group's hollow
-  keys by itself, and its sweep does not stand down while that lasts: for about two
-  minutes at the usual spacing, then about once a minute.
+- A holder that is about to carry a group heals none of the group's hollow keys by
+  itself until the group's first carry at its lease version has answered, and its
+  sweep does not stand down while that lasts. Once the carry has answered, a refusal
+  too, the sweep heals within its usual budget and stands down. A carry that
+  succeeds later does not arm the sweep again: keys still hollow then wait for the
+  next thing that arms it, a link gained or a change of the sets.
 - A node the present set dropped, still in the set of the entry from before the
   arming, asks for no re-commit: one would go to the present set. If its copy was
   hollow it stays unstamped, and vouches for that entry no more than it did.

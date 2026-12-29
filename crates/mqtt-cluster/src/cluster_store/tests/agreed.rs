@@ -1707,11 +1707,9 @@ fn task_runs(store: &GroupRoutedLog<StateLease, Arc<PeerReplicaTransport>>) {
     store.carry_task.store(true, Ordering::SeqCst);
 }
 
-/// How many groups the task would pick now.
-fn picked(rig: &Rig, waits: &mut super::super::carry_task::Waits) -> usize {
-    let nothing_under_way = std::collections::BTreeSet::new();
-    let room = super::super::carry_task::GROUPS_AT_ONCE;
-    rig.log.picks(waits, &nothing_under_way, room).len()
+/// How many groups the task would begin now.
+fn picked(rig: &Rig, turns: &mut super::super::carry_task::Turns) -> usize {
+    turns.ready(&rig.log).len()
 }
 
 /// Without its task a store says of no group that a carry is pending: the sweep
@@ -1737,13 +1735,13 @@ async fn the_carry_is_pending_until_its_pass_has_ended() {
     let rig = Rig::armed();
     let epoch = rig.taken_from_f1();
     task_runs(&rig.log);
-    let mut waits = super::super::carry_task::Waits::default();
+    let mut turns = super::super::carry_task::Turns::default();
     assert!(rig.log.carry_pending(rig.group));
-    let carried = rig.log.carry_pass(&mut waits).await;
+    let carried = rig.log.carry_pass(&mut turns).await;
     assert_eq!(carried, [(rig.group, Carry::Carried(epoch))]);
     assert!(!rig.log.carry_pending(rig.group));
     assert!(
-        rig.log.carry_pass(&mut waits).await.is_empty(),
+        rig.log.carry_pass(&mut turns).await.is_empty(),
         "done there"
     );
 
@@ -1754,11 +1752,11 @@ async fn the_carry_is_pending_until_its_pass_has_ended() {
         !rig.log.carry_pending(rig.group),
         "sealed, and the copy vouches"
     );
-    assert!(rig.log.carry_pass(&mut waits).await.is_empty());
+    assert!(rig.log.carry_pass(&mut turns).await.is_empty());
 
     let next = rig.place(&["owner", "f2"]);
     assert!(rig.log.carry_pending(rig.group));
-    let carried = rig.log.carry_pass(&mut waits).await;
+    let carried = rig.log.carry_pass(&mut turns).await;
     assert_eq!(carried, [(rig.group, Carry::Carried(next))]);
     assert!(!rig.log.carry_pending(rig.group));
 }
@@ -1774,12 +1772,12 @@ async fn a_refill_is_pending_until_its_pass_has_ended() {
     rig.lost("owner", epoch);
     let back = rig.store(true);
     task_runs(&back);
-    let mut waits = super::super::carry_task::Waits::default();
+    let mut turns = super::super::carry_task::Turns::default();
     assert!(back.carry_pending(rig.group));
-    let filled = back.carry_pass(&mut waits).await;
+    let filled = back.carry_pass(&mut turns).await;
     assert_eq!(filled, [(rig.group, Carry::Refilled(epoch))]);
     assert!(!back.carry_pending(rig.group));
-    assert!(back.carry_pass(&mut waits).await.is_empty(), "filled once");
+    assert!(back.carry_pass(&mut turns).await.is_empty(), "filled once");
 }
 
 /// A carry that was refused ends the pending as well: the sweep goes on as it does
@@ -1794,7 +1792,7 @@ async fn a_carry_that_waits_is_tried_again_after_one_second_then_two() {
     task_runs(&rig.log);
     rig.set_silent("f1", true);
     rig.set_silent("f2", true);
-    let mut waits = super::super::carry_task::Waits::default();
+    let mut turns = super::super::carry_task::Turns::default();
     let refused = |answers: Vec<(GroupId, Carry)>| {
         matches!(
             answers[..],
@@ -1807,22 +1805,35 @@ async fn a_carry_that_waits_is_tried_again_after_one_second_then_two() {
             )]
         )
     };
-    assert!(refused(rig.log.carry_pass(&mut waits).await));
+    assert!(refused(rig.log.carry_pass(&mut turns).await));
     assert!(!rig.log.carry_pending(rig.group), "the sweep goes on");
 
-    for wait in [1000, 2000, 4000] {
-        tokio::time::sleep(Duration::from_millis(wait - 100)).await;
-        assert_eq!(picked(&rig, &mut waits), 0, "before {wait} ms are over");
+    // Twice as long each time, and never longer than thirty seconds.
+    for wait in [1, 2, 4, 8, 16, 30, 30] {
+        tokio::time::sleep(Duration::from_millis(wait * 1000 - 100)).await;
+        assert_eq!(picked(&rig, &mut turns), 0, "before {wait} s are over");
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(picked(&rig, &mut waits), 1, "after {wait} ms");
-        assert!(refused(rig.log.carry_pass(&mut waits).await));
+        assert_eq!(picked(&rig, &mut turns), 1, "after {wait} s");
+        assert!(refused(rig.log.carry_pass(&mut turns).await));
     }
-    assert_eq!(picked(&rig, &mut waits), 0);
-    rig.place(&["owner", "f2"]);
+    assert_eq!(picked(&rig, &mut turns), 0);
+    let before = rig.place(&["owner", "f2"]) - 1;
     assert_eq!(
-        picked(&rig, &mut waits),
+        picked(&rig, &mut turns),
         1,
         "a new version waits for nothing"
+    );
+    // And a seal ends a wait as a set change does: it can have taken away the very
+    // entry that could not be read.
+    assert!(refused(rig.log.carry_pass(&mut turns).await));
+    assert_eq!(picked(&rig, &mut turns), 0);
+    rig.apply(&LeaseRequest::Seal {
+        seals: vec![(rig.group, before)],
+    });
+    assert_eq!(
+        picked(&rig, &mut turns),
+        1,
+        "nor does a group that was sealed"
     );
 }
 
@@ -1834,9 +1845,9 @@ async fn a_place_that_founds_a_group_has_nothing_to_carry() {
     let rig = Rig::armed();
     rig.place(&["owner", "f1"]);
     task_runs(&rig.log);
-    let mut waits = super::super::carry_task::Waits::default();
+    let mut turns = super::super::carry_task::Turns::default();
     assert!(!rig.log.carry_pending(rig.group));
-    assert!(rig.log.carry_pass(&mut waits).await.is_empty());
+    assert!(rig.log.carry_pass(&mut turns).await.is_empty());
     assert_eq!(rig.frames(), 0);
     assert!(rig.log.carry_status().is_empty());
     assert_eq!(rig.log.carry_group(rig.group).await, Carry::Nothing);
@@ -1850,11 +1861,11 @@ async fn a_pass_drops_the_answer_of_a_group_this_node_lost() {
     let rig = Rig::armed();
     let epoch = rig.taken_from_f1();
     task_runs(&rig.log);
-    let mut waits = super::super::carry_task::Waits::default();
-    let carried = rig.log.carry_pass(&mut waits).await;
+    let mut turns = super::super::carry_task::Turns::default();
+    let carried = rig.log.carry_pass(&mut turns).await;
     assert_eq!(carried, [(rig.group, Carry::Carried(epoch))]);
     rig.place(&["f1", "f2"]);
-    assert!(rig.log.carry_pass(&mut waits).await.is_empty());
+    assert!(rig.log.carry_pass(&mut turns).await.is_empty());
     assert!(rig.log.carry_status().is_empty());
 }
 
@@ -1868,8 +1879,8 @@ async fn a_carry_called_by_hand_is_remembered_like_the_tasks() {
     assert!(rig.log.carry_pending(rig.group));
     assert_eq!(rig.log.carry_group(rig.group).await, Carry::Carried(epoch));
     assert!(!rig.log.carry_pending(rig.group));
-    let mut waits = super::super::carry_task::Waits::default();
-    assert_eq!(picked(&rig, &mut waits), 0);
+    let mut turns = super::super::carry_task::Turns::default();
+    assert_eq!(picked(&rig, &mut turns), 0);
 }
 
 /// A store that has not got its fences from the lease state yet carries nothing: its
@@ -1884,27 +1895,125 @@ async fn an_unfilled_store_is_carried_once_it_is_filled() {
     });
     let epoch = rig.taken_from_f1();
     task_runs(&rig.log);
-    let mut waits = super::super::carry_task::Waits::default();
-    assert!(rig.log.carry_pass(&mut waits).await.is_empty());
+    let mut turns = super::super::carry_task::Turns::default();
+    assert!(rig.log.carry_pass(&mut turns).await.is_empty());
     assert!(rig.log.carry_status().is_empty(), "a carry was tried");
+    // Nor is one pending: no carry would come to end it.
+    assert!(!rig.log.carry_pending(rig.group));
     assert!(rig.own.lock().unwrap().fill_fences(|_| 0));
-    let carried = rig.log.carry_pass(&mut waits).await;
+    assert!(rig.log.carry_pending(rig.group));
+    let carried = rig.log.carry_pass(&mut turns).await;
     assert_eq!(carried, [(rig.group, Carry::Carried(epoch))]);
 }
 
-/// No more groups are picked than there is room for: what is under way counts, and a
-/// group under way is not picked a second time.
+/// A lease source that says what this node holds, of as many groups as a test gives
+/// it, and grants nothing: for the task's picking, which carries nothing itself.
+#[derive(Default)]
+struct Holds(Mutex<BTreeMap<GroupId, crate::lease_raft::Held>>);
+
+#[async_trait]
+impl LeaseSource for Holds {
+    async fn epoch_for(&self, _group: GroupId) -> Result<Epoch, ReplError> {
+        Err(ReplError::NotOwner)
+    }
+
+    fn armed(&self) -> bool {
+        true
+    }
+
+    fn held(&self, group: GroupId) -> Option<crate::lease_raft::Held> {
+        self.0.lock().unwrap().get(&group).cloned()
+    }
+}
+
+/// A store over a filled copy whose lease source holds `groups`, each with earlier
+/// sets left, at one lease version.
+type Picking = GroupRoutedLog<Holds, Arc<PeerReplicaTransport>>;
+
+fn picking_over(groups: &[GroupId]) -> (Picking, crate::lease_raft::LeaseVersion) {
+    let version = LeaseMap::new().version(0);
+    let held = crate::lease_raft::Held {
+        version,
+        epoch: 2,
+        chained: true,
+    };
+    let source = Holds::default();
+    let all = groups.iter().map(|group| (*group, held.clone()));
+    source.0.lock().unwrap().extend(all);
+    let mut copy = ReplicaState::new();
+    assert!(copy.fill_fences(|_| 0));
+    let store = GroupRoutedLog::new(
+        nid("owner"),
+        Arc::new(RwLock::new(Placement::new(nid("owner"), 3))),
+        Arc::new(PeerReplicaTransport::new()),
+        source,
+        Arc::new(Mutex::new(copy)),
+    );
+    (store, held.version)
+}
+
+/// The groups a look began, without their versions.
+fn began(picked: Vec<(GroupId, crate::lease_raft::LeaseVersion)>) -> Vec<GroupId> {
+    picked.into_iter().map(|(group, _)| group).collect()
+}
+
+/// Four groups are under way at a time: what is under way counts against the room,
+/// a group under way is not begun a second time, and a place that comes free is
+/// filled by the next group.
 #[tokio::test(start_paused = true)]
-async fn a_pick_keeps_to_its_room_and_leaves_what_is_under_way() {
-    let rig = Rig::armed();
-    rig.taken_from_f1();
+async fn four_groups_are_under_way_and_a_freed_place_is_filled() {
+    let (store, version) = picking_over(&[3, 9, 20, 31, 40, 55]);
+    let mut turns = super::super::carry_task::Turns::default();
+    assert_eq!(began(turns.begin(&store)), [3, 9, 20, 31]);
+    assert_eq!(began(turns.begin(&store)), Vec::<GroupId>::new(), "no room");
+    // One of them is carried: done at its version, and its place is the next one's.
+    let done = super::super::carry::Kept {
+        answer: Carry::Carried(2),
+        version: Some(version),
+    };
+    store.carries.lock().unwrap().insert(9, done);
+    turns.ended(9, version, &Carry::Carried(2));
+    assert_eq!(began(turns.begin(&store)), [40]);
+    assert_eq!(began(turns.begin(&store)), Vec::<GroupId>::new());
+}
+
+/// Of the groups whose wait is over, the one that has been ready longest is tried
+/// first, whatever its number: taken by their numbers, enough groups that are
+/// refused for good would keep a higher one from ever being tried again. And a
+/// group that was never tried at its version goes before them all.
+#[tokio::test(start_paused = true)]
+async fn the_group_that_waited_longest_is_tried_first_after_those_never_tried() {
+    let (store, version) = picking_over(&[3, 9]);
+    let mut turns = super::super::carry_task::Turns::default();
+    assert_eq!(began(turns.begin(&store)), [3, 9]);
+    // The higher one is refused first, the lower half a second later.
+    turns.ended(9, version, &Carry::Moved);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    turns.ended(3, version, &Carry::Moved);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A group that turns up now was never tried.
+    let fresh = crate::lease_raft::Held {
+        version,
+        epoch: 2,
+        chained: true,
+    };
+    store.leases.0.lock().unwrap().insert(200, fresh);
+    assert_eq!(began(turns.begin(&store)), [200, 9, 3]);
+}
+
+/// A carry is pending while it is under way: the sweep stands back for the whole of
+/// a group's first carry, not only until it has begun.
+#[tokio::test(start_paused = true)]
+async fn a_carry_under_way_is_still_pending() {
+    let (rig, carry) = carry_held_at_its_one_key().await;
     task_runs(&rig.log);
-    let mut waits = super::super::carry_task::Waits::default();
-    let none = std::collections::BTreeSet::new();
-    let under_way = std::collections::BTreeSet::from([rig.group]);
-    assert_eq!(rig.log.picks(&mut waits, &none, 0).len(), 0);
-    assert_eq!(rig.log.picks(&mut waits, &under_way, 4).len(), 0);
-    assert_eq!(rig.log.picks(&mut waits, &none, 4).len(), 1);
+    assert!(
+        rig.log.carry_pending(rig.group),
+        "while its key is taken over"
+    );
+    rig.followers["f3"].hold.send(false).unwrap();
+    assert!(matches!(carry.await.unwrap(), Carry::Carried(_)));
+    assert!(!rig.log.carry_pending(rig.group));
 }
 
 /// The task itself, run as the driver runs it: it says that it runs, carries the
@@ -1927,6 +2036,35 @@ async fn the_task_carries_and_says_while_it_lives_that_it_runs() {
         !store.carry_task_runs(),
         "a task that is gone leaves nothing pending"
     );
+}
+
+/// The task books a refusal itself: a group whose earlier members do not answer is
+/// tried a few times in eight seconds, not at every look, and is carried once they
+/// answer again.
+#[tokio::test(start_paused = true)]
+async fn the_task_tries_a_refused_group_again_and_carries_it() {
+    let rig = Arc::new(Rig::armed());
+    let epoch = rig.taken_from_f1();
+    rig.set_silent("f1", true);
+    rig.set_silent("f2", true);
+    let store = Arc::new(rig.store(true));
+    let task = tokio::spawn(crate::cluster_store::run_carry(store.clone()));
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let waits = store.carry_status();
+    assert!(
+        matches!(waits.get(&rig.group), Some(Carry::Waiting { .. })),
+        "{waits:?}"
+    );
+    // Tried at once, then after one, two and four seconds: four times, where a try
+    // at every look would be eight.
+    let tries = rig.fences("f1", epoch);
+    assert!((3..=5).contains(&tries), "{tries} tries in eight seconds");
+    rig.set_silent("f1", false);
+    rig.set_silent("f2", false);
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let status = store.carry_status();
+    assert_eq!(status, BTreeMap::from([(rig.group, Carry::Carried(epoch))]));
+    task.abort();
 }
 
 /// What the copies say of the carry of the rig's group, read from this node as the
@@ -2060,6 +2198,33 @@ async fn a_copy_filled_at_the_groups_epoch_is_reported_as_one_that_does_not_vouc
     assert_eq!(vouches("owner"), Some(true));
     assert_eq!(vouches("f1"), Some(false));
     assert_eq!(vouches("f2"), None);
+}
+
+/// A member that gave no answer is asked for nothing more in the same read. Asked
+/// for seventy copies here, sixty-four at a time, the silent member is asked for
+/// those that were on their way when its first answer failed to come and for none
+/// after: the read waits one answer's time for it, not one for each sixty-four.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_gave_no_answer_is_asked_for_nothing_more_in_that_read() {
+    let rig = Rig::armed();
+    rig.place(&["owner", "f1", "f2"]);
+    rig.set_silent("f2", true);
+    let state = rig.state.lock().unwrap().clone();
+    let (asked, answering) = (rig.sent("f2").len(), rig.sent("f1").len());
+    let many = vec![rig.group; 70];
+    let local = nid("owner");
+    let read = read_carried(&rig.transport, &rig.own, &local, &state, &many).await;
+    assert_eq!(read.copies.len(), 3 * 70);
+    assert_eq!(
+        rig.sent("f1").len(),
+        answering + 70,
+        "one that answers is asked each time"
+    );
+    let silent = rig.sent("f2").len() - asked;
+    assert!(
+        (1..70).contains(&silent),
+        "the silent member was asked {silent} times"
+    );
 }
 
 /// Over a link that does not carry a copy's facts the record is still read, alone:
