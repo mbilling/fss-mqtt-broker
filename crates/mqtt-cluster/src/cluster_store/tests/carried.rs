@@ -50,25 +50,48 @@
 //! since a removal under an unsealed chain keeps a mark and offsets only rise; an
 //! acknowledged offset is above the mark the acknowledging node's own copy holds; the
 //! present holder serves every record of the first kind and none of the third, of
-//! every key; a node that answers that it carried the group at the present epoch
-//! holds every such record on its own copy; when a seal of an epoch takes effect,
-//! the copy of the node that held the group at that epoch holds every such record
-//! acknowledged under an earlier epoch, tagged at that epoch or later, which is what
-//! a seal says: nothing below it needs to be read again; and a copy is emptied only
-//! where no epoch the lease state still names its node at is one the copy stood for.
+//! every key, and whatever it serves at an acknowledged offset is the record that
+//! was acknowledged there; a node that answers that it carried the group at the
+//! present epoch, or that there is nothing to carry, holds every such record and
+//! every counted mark on its own copy; when a seal of an epoch takes effect, the
+//! copy of the node that held the group at that epoch and a write quorum of that
+//! epoch's set hold every such record acknowledged under an earlier epoch, tagged at
+//! that epoch or later, which is what a seal says: nothing below it needs to be read
+//! again; a copy is emptied only where no epoch the lease state still names its node
+//! at is one the copy stood for; and at the end, with every link joined, the holder
+//! of every seed serves every key, takes a write to each, and serves that.
 //!
-//! A key is removed only while the lease state its node has applied holds an unsealed
-//! chain. A removal under a sealed chain leaves no mark, and what that costs when a
-//! member of the set misses it is a limit the decision record names; a schedule that
-//! drew it would lose records by the operator's choice, as with a set of one.
+//! One seed in five begins before the arming: a group that ran by the earlier rules,
+//! with records on a majority of its set, copies with and without a stamp, one with a
+//! hole, and a node outside the set whose rows nobody collected, is armed with what
+//! it holds. In half of those the copies stand from the lease's epoch, as stores
+//! that were opened with these rules on over rows from before; in the other half
+//! from 0, as stores that had them on from the first. While the entry from before
+//! the arming stands, the node outside the set is held: checked after every step,
+//! its copy is as it was. Where that holds the group to the end, because the node is
+//! the holder or the other one of a pair, the lease group takes the exit the
+//! decision record names, and for no other refusal.
+//!
+//! What the schedules keep out, because the decision record names each as a limit
+//! and a schedule that drew it would lose records by its own doing. A key is removed
+//! only while the lease state its node has applied holds an unsealed chain, and only
+//! where its log holds something of it: a removal under a sealed chain, or of a key
+//! with nothing committed, leaves no mark, and what that costs when a member misses
+//! it, or still holds an attempt at a higher number, is such a limit. A set of one
+//! is placed only where no store is lost. The node with rows from before the arming
+//! is not given the group alone before the first seal. And no store is lost while
+//! the entry from before the arming stands, so what a member that lost its rows
+//! after the arming may answer is left to the tests of the takeover.
 //!
 //! What this world cannot show. Its steps run one after the other, and nothing is
 //! under way when a step begins: so no write lands between a carry's fence and its
 //! listing, no log is busy when it is replaced, no two touches of one key overlap,
 //! and no client touches a key while a carry is at it. The tests of the store show
 //! those. Its copies are in memory: nothing lies between a write's decision and its
-//! commit. It has no catch-up sweep, so no stamp is laid after the arming. And it
-//! does not end with a disarming.
+//! commit. It has no catch-up sweep, so no stamp is laid after the arming. No node
+//! runs by the earlier rules: the holder from before the arming does not go on
+//! acknowledging at its old epoch while the arming is on its way to it. And it does
+//! not end with a disarming.
 //!
 //! The lease group here does not hold a group back while its old set cannot be read,
 //! as a real leader would (D3): the store is what has to refuse.
@@ -284,7 +307,8 @@ enum What {
     RemovalsCounted,
     Carried,
     Refilled,
-    /// Carries that found nothing to do: the group sealed and the copy whole.
+    /// Carries by the present holder that found nothing to do: the group sealed and
+    /// its copy whole.
     NothingToCarry,
     CarriesWaiting,
     /// Records a node that carried was held to on its own copy.
@@ -296,8 +320,10 @@ enum What {
     /// Runs that ended held by a node with rows from before an arming, and took the
     /// exit.
     Exits,
-    /// Copies that were emptied.
+    /// Copies that held rows and were emptied.
     CopiesEmptied,
+    /// Copies without a row that lost a stamp nothing stood behind any more.
+    StampsCleared,
     /// Copies no set names that were kept: their fence is not below the group's
     /// present epoch.
     CopiesKept,
@@ -549,6 +575,28 @@ impl World {
         self.requests = requests;
         self.sets.insert(armed, set.clone());
         self.plant(rng, &set, before);
+        // Every node has the lease from before the arming: that state was the
+        // cluster's while it acknowledged what is planted. None has the arming yet.
+        for node in 0..NAMES.len() {
+            for request in &self.requests[..2] {
+                self.leases[node].apply(request);
+            }
+            self.fed[node] = 2;
+        }
+        // In half of these worlds the copies stand from the lease's epoch: stores
+        // that ran by the earlier rules and were opened with these rules on, their
+        // rows in place. In the other half from 0: stores that had them on at first.
+        if rng.below(2) == 0 {
+            for member in &self.cluster.members {
+                assert!(member.copy.lock().unwrap().start_from(before));
+            }
+        }
+        // What the node outside the set holds, as the arming finds it.
+        let outsider = self.before.as_ref().map(|began| began.outsider);
+        let rows = outsider.map(|node| self.rows_of(node));
+        if let (Some(began), Some(rows)) = (self.before.as_mut(), rows) {
+            began.rows = rows;
+        }
     }
 
     /// What the group acknowledged before the arming, at the epoch `before`: one to
@@ -1143,8 +1191,10 @@ impl World {
         if !chained {
             return;
         }
-        // What the node serves of the key is what its removal lets go.
-        let Some(top) = self.top_at(node, k).await else {
+        // What the node serves of the key is what its removal lets go. A key it
+        // serves nothing of is left: with nothing committed the removal keeps no
+        // mark, under a chain too.
+        let Some(top) = self.top_at(node, k).await.filter(|top| *top > 0) else {
             return;
         };
         let name = self.keys[k].name.clone();
@@ -1256,10 +1306,7 @@ impl World {
             }
             // Nothing to carry: no earlier set is left to read and the node's own
             // copy reads what there is alone. That says as much of the copy.
-            Carry::Nothing => {
-                self.counts.add(What::NothingToCarry, 1);
-                self.epoch_at(node)
-            }
+            Carry::Nothing => self.epoch_at(node),
             Carry::Waiting { .. } => return self.counts.add(What::CarriesWaiting, 1),
             Carry::NotHolder | Carry::Moved => return,
         };
@@ -1267,6 +1314,8 @@ impl World {
         if !present || !self.is_the_present_holder(node) {
             return;
         }
+        let nothing = usize::from(answer == Carry::Nothing);
+        self.counts.add(What::NothingToCarry, nothing);
         let mut held_to = 0;
         let copy = self.cluster.members[node].copy.lock().unwrap();
         for key in &self.keys {
@@ -1365,7 +1414,10 @@ impl World {
             NAMES[node],
             now.legacy
         );
-        self.counts.add(What::CopiesEmptied, 1);
+        // A copy with no row can lose its stamp alone: every node has one from the
+        // start, for a set that named it then.
+        self.counts.add(What::CopiesEmptied, usize::from(rows > 0));
+        self.counts.add(What::StampsCleared, usize::from(rows == 0));
     }
 
     /// `node` starts again: what its writer had queued and what the links had kept
@@ -1628,10 +1680,18 @@ impl World {
     /// that moved that often with nothing sealed is given to another member of that
     /// set, and where no move is taken any more it stays held.
     async fn exit_the_hold(&mut self) {
-        let Some(mut set) = self.before.as_ref().map(|before| before.set.clone()) else {
+        let Some(before) = &self.before else {
             return;
         };
-        if !self.the_entry_from_before_stands() {
+        let (mut set, outsider) = (before.set.clone(), before.outsider);
+        // Only that hold: the node with rows from before holds the group, or is the
+        // other one of a pair, whose holder then reaches no write quorum. Any other
+        // refusal with every link joined is no hold of the design's, and stands.
+        let present = self.state.view(self.cluster.group).agreed;
+        let members = present.map_or(Vec::new(), |agreed| agreed.set);
+        let me = raft_id(&nid(NAMES[outsider]));
+        let held = members.first() == Some(&me) || (members.len() == 2 && members.contains(&me));
+        if !self.gated || !held || !self.the_entry_from_before_stands() {
             return;
         }
         for _ in 0..set.len() {
@@ -1843,7 +1903,9 @@ async fn run(seed: u64, steps: usize) -> (Counts, bool) {
     for epoch in std::mem::take(&mut world.owed) {
         world.seal(epoch);
     }
+    world.reap();
     let served = world.heal_and_read().await;
+    world.reap();
     if !served {
         println!(
             "seed {seed} not served at the end: {}; {}",
@@ -1927,20 +1989,21 @@ fn holds_the_floors(total: &Counts, n: usize) {
         (What::StoresLost, 1, 6),
         (What::TruncationsCounted, 2, 5),
         (What::TruncationsLazy, 1, 5),
-        (What::Removals, 2, 5),
-        (What::RemovalsCounted, 1, 9),
+        (What::Removals, 1, 4),
+        (What::RemovalsCounted, 1, 12),
         (What::Carried, 1, 1),
         // A store that was lost, on a node that then holds the group with nothing
         // left to read.
         (What::Refilled, 1, 50),
-        (What::NothingToCarry, 3, 2),
+        (What::NothingToCarry, 2, 5),
         (What::CarriesWaiting, 3, 1),
         (What::RecordsCarried, 6, 1),
         (What::LateWrites, 3, 4),
         (What::Strays, 3, 4),
         // One seed in five begins before an arming, and some of those end held.
-        (What::Exits, 1, 40),
-        (What::CopiesEmptied, 1, 4),
+        (What::Exits, 1, 60),
+        (What::CopiesEmptied, 1, 6),
+        (What::StampsCleared, 1, 12),
         // A copy no set names whose fence is at the group's present epoch: rare.
         (What::CopiesKept, 1, 150),
         (What::GateAhead, 4, 1),

@@ -602,3 +602,24 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   step that is not built: it needs the earlier rules' recovery, the stamps a sweep
   lays and the sets brought to what gossip forms, which is the planner's procedure
   (D7) and is better tested with it.
+- **2026-12-29** — T8, the second world after a second review (one reader on what
+  had changed since the first, each finding tried by a second; nine findings, none a
+  fault of the product). One was a way a correct product could have failed the
+  world: a key with nothing committed is removed without a mark, under a chain too,
+  and a follower can then hold an attempt at a higher number than a restarted
+  holder gives out, which is a limit the decision record names. No sweep had met
+  it; the world no longer removes a key its node's log holds nothing of. The exit
+  from the hold of a node with rows from before the arming was taken for any
+  refusal while that entry stood: it is now taken only where that node holds the
+  group or is the other one of a pair, and every other refusal at the end fails the
+  seed. None does. In half of the seeds that begin before the arming the copies now
+  stand from the lease's epoch, as stores that were opened with these rules on over
+  rows from before; every node has the lease from before the arming applied. Counts
+  that said more than they showed are narrowed (a carry with nothing to do counts
+  at the present holder; an emptied copy held rows; a stamp cleared alone is
+  counted apart). The tasks of the world are looked at after the heal too. The
+  module doc says what is checked, what the seeds from before the arming are, and
+  what the schedules keep out and why. Named there and for the planner's harness
+  (T9): no node runs by the earlier rules in this world, so a holder from before
+  the arming that goes on acknowledging while the arming is on its way to it is not
+  drawn. 5,000 seeds pass.
