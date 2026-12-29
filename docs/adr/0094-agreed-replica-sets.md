@@ -393,8 +393,12 @@ counts its keys group by group: an entry, or a truncation mark above 0. A mark o
 alone, which a fence leaves, is no key. Every five seconds while its lease state is
 armed, a node reads each group's fence and what its own lease state says of the node
 there, and lists the groups whose copy is unwanted by the rule of choice 12 and holds
-a key or a stamp; a settled node pays 256 readings of its lease state for that and
-builds nothing. One task empties the listed groups, one at a time, in sections of
+something that goes; a settled node pays 256 readings of its lease state for that and
+builds nothing. A key always goes. A stamp alone goes where nothing names the node. On
+a node that a set names anew, a copy without a key holds nothing from before the gap,
+and the stamp on it can be the one the sweep has just laid for the set that names it:
+that one stays, or sweep and purge would undo each other for as long as nothing is
+written to the group. One task empties the listed groups, one at a time, in sections of
 1,024 keys. A section runs with no write of the store under way and reads the fence
 and the lease state anew, so a write that names the node again, or a lease state that
 has moved on, ends the purge where it stands. A section first clears the group's
@@ -402,7 +406,9 @@ caught-up stamp, in a write of its own, and then, in one batch, raises the copy'
 start to its fence and removes the keys, a mark of 0 with them. The fence, the start
 and the store's fill mark stay, and the fence is not raised: the copy still refuses
 what it refused, and stopped anywhere it vouches for nothing below its fence. A store
-that was never filled is not emptied.
+that was never filled is not emptied. A purge lists a group's rows by an index of
+every key the copy holds, built at the first purge and dropped when no group waits;
+while it stands every write pays a lookup for it.
 
 What goes and what stays is choice 12. Nothing goes while the entry from before the
 arming stands. A copy nothing names goes once its fence is below the group's present
@@ -417,8 +423,9 @@ can land first.
 The sweep and the purge keep out of each other's way by two rules. A stamp the sweep
 decided on before the copy was emptied of the group is not laid after it: the sweep
 waits on its peers between the two, and an emptied copy with a stamp for its set
-would never be looked at again. And each purge arms a sweep, at the usual spacing,
-which is what fills a copy that a set names anew.
+would never be looked at again. And each purge that wrote something arms a sweep,
+at the usual spacing, which is what fills a copy that a set names anew; one that
+could not write arms nothing.
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 

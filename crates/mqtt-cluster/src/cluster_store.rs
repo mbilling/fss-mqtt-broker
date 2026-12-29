@@ -1539,7 +1539,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> crate::durable_plane
         // still see one key go to a member that has just left. The chain names that
         // member until the group's seal; after it the copy is one nothing names,
         // which is emptied once its fence is below the group's present epoch
-        // (ADR 0094, choice 12; the deletion is not built yet).
+        // (ADR 0094, choice 12; `custody::purge`).
         let outside = {
             let cache = self.cache();
             let entry = cache.get(&group_of_key(key));

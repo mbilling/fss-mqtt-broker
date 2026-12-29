@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 780 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 784 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -612,6 +612,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `custody::tests::a_mark_planted_below_the_present_epoch_on_a_deleted_copy_goes_with_the_next_pass`
 - `custody::tests::a_minted_epoch_is_taken_where_the_state_is_not_armed_or_the_group_not_leased`
 - `custody::tests::a_node_behind_on_the_lease_log_keeps_the_writes_of_a_set_that_names_it`
+- `custody::tests::a_node_named_anew_without_a_key_keeps_its_stamp`
 - `custody::tests::a_node_no_set_names_keeps_a_truncation_it_took_at_the_present_epoch`
 - `custody::tests::a_pass_over_a_settled_node_builds_no_index`
 - `custody::tests::a_purge_cut_short_is_finished_by_the_next_one`
@@ -653,6 +654,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_member_that_holds_nothing_above_does_not_answer_for_one_that_did_not_say`
 - `durable_node::tests::a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going`
 - `durable_node::tests::a_member_the_present_set_dropped_asks_for_no_re_commit`
+- `durable_node::tests::a_member_the_present_set_dropped_still_waits_for_an_answer_that_decides_its_stamp`
 - `durable_node::tests::a_members_entries_below_this_copys_mark_hold_no_stamp_back`
 - `durable_node::tests::a_misnamed_holder_is_warned_of_once_and_owns_by_gossip_alone`
 - `durable_node::tests::a_name_that_does_not_hash_to_its_id_names_nobody`
@@ -686,6 +688,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::the_drivers_tick_sweeps_on_a_change_of_the_agreed_sets_and_while_a_carry_is_pending`
 - `durable_node::tests::the_pushed_epoch_moves_with_the_holder_and_not_with_its_set`
 - `durable_node::tests::the_roster_is_the_lease_groups_members_armed_or_not`
+- `durable_node::tests::the_sweep_and_the_pass_settle_on_an_empty_group_that_names_the_node_anew`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_node::tests::waiting_for_the_carry_leaves_the_one_warning_for_a_wait_there_is`
 - `durable_node::tests::without_agreed_sets_no_carry_is_asked_about`
@@ -697,6 +700,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::a_holder_that_has_not_applied_the_arming_does_not_start_a_key_over`
 - `durable_plane::tests::a_learner_is_ready_under_the_scale_out_capability`
 - `durable_plane::tests::a_node_behind_its_barrier_is_not_ready`
+- `durable_plane::tests::a_plane_that_goes_tells_its_purge_to_stop`
 - `durable_plane::tests::a_restarted_follower_opens_with_its_fences_at_the_leases_epochs`
 - `durable_plane::tests::a_restarted_node_that_hears_no_leader_stays_barred`
 - `durable_plane::tests::a_store_behind_its_barrier_refuses_a_fence`

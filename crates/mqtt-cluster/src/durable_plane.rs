@@ -390,7 +390,16 @@ async fn purge_when_asked(replicas: Arc<Mutex<ReplicaState>>, admission: Arc<Adm
             // by section, whether the plane is still there, and lets go of the store
             // when it is not.
             let go_on = || !asked.purges_stopped.load(SeqCst);
-            Some(crate::custody::purge(&copy, &*custody, group, &go_on))
+            let keys = crate::custody::purge(&copy, &*custody, group, &go_on);
+            // A purge lists the group's rows from an index of every key the copy
+            // holds, which costs every write a lookup while it stands. Nothing else
+            // lists by it yet: it goes when no group waits.
+            if asked.purges_waiting().is_empty() {
+                copy.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drop_group_index();
+            }
+            Some(keys)
         })
         .await;
         admission.purges_done.fetch_add(1, SeqCst);
@@ -1755,8 +1764,7 @@ mod tests {
 
     /// Guarding a plane's copies has the copy count its rows group by group before
     /// it takes a write: what asks whether the copy holds anything of a group, at
-    /// every pass and at every first write of an epoch, reads a number. A plane that
-    /// is not guarded keeps no count.
+    /// every pass, reads a number. A plane that is not guarded keeps no count.
     #[tokio::test]
     async fn a_guarded_plane_counts_its_rows_before_it_takes_a_write() {
         let leases = LeaseStore::new();
@@ -1798,17 +1806,29 @@ mod tests {
 
     /// The copies that are asked for are emptied by one task, a group at a time,
     /// lowest first, and a group that is asked for again while it waits is emptied
-    /// once.
-    #[tokio::test]
+    /// once. While one group is being emptied the next waits and is not looked at.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_purge_task_takes_one_group_at_a_time_and_a_group_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let leases = LeaseStore::new();
         armed_elsewhere(&leases, &[3, 9]);
         let plane = open_node_with_rows(&leases, &[3, 9, 12]).await;
-        // What the task asks of the lease state, in order.
+        // What the task asks of the lease state, in order. The reading for group 3
+        // waits until the test lets it go: the purge of group 3 is under way then.
         let asked = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        // The reading blocks on this channel: it goes on when the test sends, or
+        // when the test ends and the sender goes.
+        let (let_go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
         let (record, names, local) = (asked.clone(), leases.clone(), raft_id(&n("node-1")));
+        let inside = entered.clone();
         plane.admission().arm_custody(move |group| {
             record.lock().unwrap().push(group);
+            inside.store(true, Ordering::SeqCst);
+            if group == 3 {
+                let _ = gate.lock().unwrap().recv();
+            }
             names.naming(group, local)
         });
         for group in [9, 3, 9, 3, 3] {
@@ -1818,6 +1838,16 @@ mod tests {
 
         plane.guard_replica_writes();
         let admission = plane.admission().clone();
+        until("group 3 is being emptied", || {
+            entered.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(admission.purges_waiting(), vec![9], "the next one waits");
+        assert_eq!(*asked.lock().unwrap(), vec![3], "and is not looked at");
+        assert_eq!(admission.purges_done(), 0);
+
+        // The sender goes: this reading and every later one go on.
+        drop(let_go);
         until("both groups were emptied", || admission.purges_done() == 2).await;
         assert_eq!(
             *asked.lock().unwrap(),
@@ -1829,6 +1859,10 @@ mod tests {
             assert!(!copy.rows_held(3) && !copy.rows_held(9));
             assert!(copy.rows_held(12), "a group nobody asked for");
             assert_eq!((copy.group_fence(3), copy.start_of(3)), (1, 1));
+            assert!(
+                !copy.has_group_index(),
+                "the index the purge listed by is gone"
+            );
         }
         // A group taken by the task can be asked for again: nothing is left of it.
         admission.request_purge(3);
@@ -1838,6 +1872,22 @@ mod tests {
         .await;
         assert_eq!(asked.lock().unwrap().len(), 3);
         plane.raft().shutdown().await.unwrap();
+    }
+
+    /// A purge runs on a blocking thread, which stopping the plane's task does not
+    /// stop. When the plane goes, the purge is told so, and ends at its next section:
+    /// the store's files are not held open by a copy that is being emptied.
+    #[tokio::test]
+    async fn a_plane_that_goes_tells_its_purge_to_stop() {
+        use std::sync::atomic::Ordering;
+        let leases = LeaseStore::new();
+        let plane = open_node_with_rows(&leases, &[3]).await;
+        plane.guard_replica_writes();
+        let admission = plane.admission().clone();
+        assert!(!admission.purges_stopped.load(Ordering::SeqCst));
+        plane.raft().shutdown().await.unwrap();
+        drop(plane);
+        assert!(admission.purges_stopped.load(Ordering::SeqCst));
     }
 
     /// Wait until `done`, fifteen seconds at most.

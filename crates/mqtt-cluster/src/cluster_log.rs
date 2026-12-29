@@ -465,15 +465,18 @@ pub struct ReplicaState {
     /// 0 ([`holds_key`](Self::holds_key)). A group without one has no entry. `None`
     /// until [`count_rows`](Self::count_rows); from then on every apply keeps it, for
     /// two lookups of the op's key. A store that never counts pays one branch an op.
-    /// What asks whether a copy holds anything of a group, at every write of a new
-    /// epoch and for every group at every pass, reads a number and builds no index
-    /// (ADR 0094 D4).
+    /// What asks whether a copy holds anything of a group, for every group at every
+    /// pass (and, once the writer asks the custody rules, at a first write of an
+    /// epoch), reads a number and builds no index (ADR 0094 D4).
     counts: Option<BTreeMap<GroupId, usize>>,
     /// How often this copy was emptied of each group since the store was opened
     /// ([`purge_group`](Self::purge_group)), a section counting as one. In memory
     /// only: what decided on a caught-up stamp before a purge and lays it after
     /// compares the two readings ([`purges_of`](Self::purges_of)).
     purged: BTreeMap<GroupId, u64>,
+    /// How many of those wrote something: cleared a stamp, raised a start, removed a
+    /// key ([`purges`](Self::purges)).
+    purges_stored: u64,
     /// Set once the store was found [filled](Self::filled). A fence row is written
     /// and never taken away, so a store that is filled stays so for this value's
     /// life, and the question, which every read that carries the copy's facts asks,
@@ -752,6 +755,7 @@ impl ReplicaState {
                     by_group: None,
                     counts: None,
                     purged: BTreeMap::new(),
+                    purges_stored: 0,
                     known_filled: std::sync::atomic::AtomicBool::new(false),
                 })
             }
@@ -1258,16 +1262,25 @@ impl ReplicaState {
                 }
             }
         }
-        let holds = self.holds_key(op_key(op));
-        if let Some(counts) = self.counts.as_mut().filter(|_| held != holds) {
-            let group = group_of_key(op_key(op));
-            if holds {
-                *counts.entry(group).or_default() += 1;
-            } else if let Some(count) = counts.get_mut(&group) {
-                *count -= 1;
-                if *count == 0 {
-                    counts.remove(&group);
-                }
+        if self.counts.is_some() {
+            self.count_after(op_key(op), held);
+        }
+    }
+
+    /// Move the count of the key's group after an op: `held` is whether the copy
+    /// held the key before it.
+    fn count_after(&mut self, key: &str, held: bool) {
+        let holds = self.holds_key(key);
+        let Some(counts) = self.counts.as_mut().filter(|_| held != holds) else {
+            return;
+        };
+        let group = group_of_key(key);
+        if holds {
+            *counts.entry(group).or_default() += 1;
+        } else if let Some(count) = counts.get_mut(&group) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&group);
             }
         }
     }
@@ -1340,9 +1353,15 @@ impl ReplicaState {
             if stamped(self) {
                 return (0, true);
             }
+            self.purges_stored += 1;
         }
         let fence = self.group_fence(group);
-        let mut keys = self.rows_of_group(group);
+        // One key more than this section removes says whether another is needed.
+        // The list is not the group's: a section costs what it removes.
+        let mut keys: Vec<String> = {
+            let rows = self.group_rows(group).into_iter().flatten();
+            rows.take(at_most.saturating_add(1)).cloned().collect()
+        };
         let more = keys.len() > at_most;
         keys.truncate(at_most);
         let removes: Vec<ReplOp> = (keys.into_iter())
@@ -1362,6 +1381,7 @@ impl ReplicaState {
         for op in &removes {
             self.apply_in_memory(fence, op);
         }
+        self.purges_stored += 1;
         (removes.len(), more)
     }
 
@@ -1464,14 +1484,17 @@ impl ReplicaState {
         self.purged.get(&group).copied().unwrap_or(0)
     }
 
-    /// How often this copy was emptied of any group since the store was opened.
+    /// How many purges of any group wrote something since the store was opened: a
+    /// stamp cleared, a start raised, a key removed. One that could not write is not
+    /// among them: what waits for a copy to be emptied has nothing to do after it.
     #[must_use]
     pub fn purges(&self) -> u64 {
-        self.purged.values().sum()
+        self.purges_stored
     }
 
     /// Every key of `group` this copy holds a row for, also one whose only row is a
     /// truncation mark of 0: what emptying the copy of the group has to remove.
+    #[cfg(test)]
     pub(crate) fn rows_of_group(&mut self, group: GroupId) -> Vec<String> {
         let rows = self.group_rows(group);
         rows.into_iter().flatten().cloned().collect()

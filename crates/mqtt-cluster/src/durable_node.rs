@@ -830,13 +830,13 @@ impl CatchUp {
             else {
                 continue;
             };
-            if !view.reached {
+            if !view.reached && !hollow.heal.is_empty() {
                 // The owner re-commits to the group's present set, which does not
                 // name this node: asked at every sweep, it would re-commit every such
-                // key for nobody. The copy is stamped as it stands or not at all, and
-                // no sweep changes which: the group is not one that is pending, or
-                // the sweep would use its budget up on it, and where a member's
-                // answer is out as well it would never stand down.
+                // key for nobody. A copy with a key to heal is stamped by no sweep:
+                // the group is not one that is pending, or the sweep would use its
+                // budget up on it. One whose only trouble is a member's answer that
+                // is out is pending as ever, below: the answer decides the stamp.
                 tally.outside += 1;
                 continue;
             }
@@ -1924,8 +1924,8 @@ const UNWANTED_PASS_EVERY: u32 = 5;
 /// time. What it finds is asked of the plane's task, which empties a group at a time
 /// ([`crate::durable_plane::Admission::request_purge`]).
 ///
-/// A write that reaches a copy to be emptied asks for the same, sooner; the pass is
-/// for the copy nothing writes to.
+/// Until the writer asks the custody rules (ADR 0094, task T8), the pass is the only
+/// thing that asks: a write that reaches such a copy first is taken onto it.
 #[derive(Default)]
 struct UnwantedPass {
     /// The pass under way.
@@ -1968,7 +1968,8 @@ impl UnwantedPass {
 /// call: the applied state, not placement's copy of it, which is a tick behind. The
 /// two can disagree for that tick: the factor change stands down by this one while
 /// the sweep still goes by gossip's sets, and the other way round at a disarming.
-/// Neither order deletes or stamps anything the other would not.
+/// Neither order deletes anything the other would not; a stamp laid or shrunk by
+/// gossip's set in that tick is put right by the sweep the arming brings.
 fn armed_probe(leases: &LeaseStore) -> crate::replica_change::Armed {
     let leases = leases.clone();
     Arc::new(move || leases.is_armed())
@@ -4490,6 +4491,70 @@ mod tests {
         assert_eq!(t.asked("b").await, vec![key]);
     }
 
+    /// A node the present set dropped whose copy has no key to heal and one whose
+    /// verdict is out, because a member has not said what it holds above this copy's
+    /// mark: the answer alone decides the stamp for the set from before the arming,
+    /// so the group is pending and held as ever, and asked about again. With the
+    /// answer the copy is whole, and stamped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_the_present_set_dropped_still_waits_for_an_answer_that_decides_its_stamp() {
+        for answers in [false, true] {
+            // The mate holds entries up to this copy's mark and no further.
+            let t = MarkOnly::start(3, 0, 3, answers);
+            let group = crate::placement::group_of_key(&t.keys[0]);
+            let before = agreed_from_before(&["mate"], &["mate", "back"]);
+            (t.placement.write().unwrap()).set_agreed(Some(BTreeMap::from([(group, before)])));
+            let swept = t.sweep.sweep(&t.placement).await;
+            if answers {
+                assert_eq!((swept.pending, swept.held), (0, 0), "{swept:?}");
+                assert_eq!(t.stamped(), [true; 2]);
+            } else {
+                assert_eq!((swept.pending, swept.held), (1, 1), "{swept:?}");
+                let mate = [NodeId("mate".into())].into();
+                assert_eq!(swept.waits_for, Some(super::ViewHold::Silent(mate)));
+                assert_eq!(t.stamped(), [false; 2]);
+            }
+        }
+    }
+
+    /// The sweep and the pass for unwanted copies settle on a group without keys
+    /// whose set names this node anew: the sweep lays the stamp, the pass leaves it,
+    /// and the number that arms the sweep stays where it is. Before, the pass took
+    /// the stamp and so armed the sweep, which laid it again, every few seconds for
+    /// as long as nothing was written to the group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sweep_and_the_pass_settle_on_an_empty_group_that_names_the_node_anew() {
+        use super::stamp_targets;
+        use crate::custody::{purge, sweep_unwanted, Custody};
+        let t = ArmedSweep::start(2, &["b"]);
+        assert!(t.replicas.lock().unwrap().fill_fences(|_| 0));
+        t.replicas.lock().unwrap().count_rows();
+        t.agree(vec![(3, agreed_set(&["b", "a"]))]);
+        // The node's lease state: named at 3 and nowhere before, its fence at 0.
+        let custody = |group: u64| Custody {
+            armed: true,
+            high: 3,
+            leased: group == 3,
+            present: 3,
+            legacy: None,
+            named_at: if group == 3 { vec![3] } else { Vec::new() },
+        };
+        for round in 0..3 {
+            let swept = t.swept().await;
+            assert_eq!(swept.pending, 0, "round {round}: {swept:?}");
+            assert_eq!(t.stamped(3), Some(names(&["a", "b"])), "round {round}");
+            let number = stamp_targets(&t.placement, &t.sweep);
+            assert_eq!(sweep_unwanted(&t.replicas, &custody), Vec::<u64>::new());
+            assert_eq!(purge(&t.replicas, &custody, 3, &|| true), 0);
+            assert_eq!(t.stamped(3), Some(names(&["a", "b"])), "round {round}");
+            assert_eq!(
+                stamp_targets(&t.placement, &t.sweep),
+                number,
+                "round {round}"
+            );
+        }
+    }
+
     /// The driver's tick of the sweep, under agreed sets and with gossip's view
     /// unchanged throughout. A change of the sets the lease state names brings a
     /// sweep, which earns the stamp for a group gossip does not give this node. And a
@@ -4624,6 +4689,17 @@ mod tests {
         use super::stamp_targets;
         let t = ArmedSweep::start(2, &["b"]);
         assert!(t.replicas.lock().unwrap().fill_fences(|_| 0));
+        let key = (0..100_000)
+            .map(|i| format!("q/k{i}"))
+            .find(|key| crate::placement::group_of_key(key) == 3)
+            .unwrap();
+        let wrote = crate::cluster_log::ReplOp::Append {
+            key,
+            offset: 1,
+            seq: 1,
+            record: b"m".to_vec(),
+        };
+        assert!(t.replicas.lock().unwrap().apply(1, &wrote));
         t.agree(vec![(3, agreed_set(&["b", "a"]))]);
         let before = stamp_targets(&t.placement, &t.sweep);
         assert_eq!(
@@ -4631,10 +4707,14 @@ mod tests {
             before,
             "it is steady"
         );
-        let _ = t.replicas.lock().unwrap().purge_group(3, 10);
+        assert_eq!(t.replicas.lock().unwrap().purge_group(3, 10), (1, false));
         let after = stamp_targets(&t.placement, &t.sweep);
         assert!(before.is_some() && after.is_some());
         assert_ne!(after, before);
+        // A purge that found nothing to write moves nothing: there is nothing new
+        // for a sweep to do.
+        assert_eq!(t.replicas.lock().unwrap().purge_group(3, 10), (0, false));
+        assert_eq!(stamp_targets(&t.placement, &t.sweep), after);
         // Unarmed there is no number, emptied or not.
         t.placement.write().unwrap().set_agreed(None);
         assert_eq!(stamp_targets(&t.placement, &t.sweep), None);
@@ -4652,11 +4732,11 @@ mod tests {
             (pass.running.as_ref()).is_none_or(tokio::task::JoinHandle::is_finished)
         };
         pass.tick(armed, admission, copy).await;
-        for _ in 0..100_000 {
+        for _ in 0..5_000 {
             if ended(pass) {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert!(ended(pass), "the pass did not end");
     }

@@ -249,3 +249,11 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   decided on before a purge is not laid after it, and a purge arms a sweep. From the
   review of the armed sweep's push: a group whose present set does not name the node
   is not counted as pending, so the sweep does not use its budget up on it.
+- **2026-12-28** — T8, from the review of that push, which went up before a second
+  reader saw it: on a group without keys the sweep laid a stamp for a node its set
+  names anew and the pass took it, every few seconds for good; a stamp alone now goes
+  only where nothing names the node. A purge that could not write no longer arms the
+  sweep; a section lists only the keys it removes, and the index it lists by is
+  dropped when no group waits; a store that keeps no count pays a branch an op again,
+  where the push had it pay a lookup; a node the present set dropped still waits for
+  a member's answer when that alone decides its stamp.
