@@ -28,6 +28,7 @@ mod agreed;
 mod carry;
 mod grant;
 mod takeover;
+pub use carry::Carry;
 pub use grant::{grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
 
 use crate::cluster_log::{
@@ -286,13 +287,6 @@ pub(crate) struct NotServed {
     /// What the store's caller is answered.
     pub(crate) error: ReplError,
     /// The rule that refused: a [`RecoveryRefusal`]'s name, or the error's own.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the carry, which comes in the next commits of this step"
-        )
-    )]
     pub(crate) why: &'static str,
 }
 
@@ -377,6 +371,11 @@ struct GroupEntry<T: ReplicaTransport> {
     /// recovered here, each of them settles it ([`ClusterLog::settle`]); one with
     /// nothing under way any more is let go of.
     replaced: Mutex<Vec<Arc<ClusterLog<T>>>>,
+    /// Every key the group's copies listed has been taken over by this log once
+    /// ([`GroupRoutedLog::carry_group`]). A store that was lost never comes to vouch
+    /// for the epoch it was filled at, so without this it would be filled again at
+    /// every call.
+    taken_over: std::sync::atomic::AtomicBool,
 }
 
 /// How long a key's recovery on a group's new log waits for the appends that the log
@@ -485,6 +484,9 @@ pub struct GroupRoutedLog<S: LeaseSource, T: ReplicaTransport + Clone + 'static>
     /// whose recovery keeps refusing is named at WARN once a minute, not on every
     /// retry.
     refusals_warned: Mutex<HashMap<(GroupId, RecoveryRefusal), std::time::Instant>>,
+    /// What the last carry of each group this node holds did or found
+    /// ([`carry_group`](Self::carry_group)).
+    carries: Mutex<BTreeMap<GroupId, Carry>>,
     /// Per group, whose turn it is with the group's [floor](floor_key): to raise it, or
     /// to start a topic above it. Were the floor raised in between, a second write to
     /// the topic would start it again above the first and drop that one.
@@ -643,6 +645,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
             removals_not_sent: std::sync::atomic::AtomicU64::new(0),
             removals_not_sent_warned: Mutex::new(None),
             refusals_warned: Mutex::new(HashMap::new()),
+            carries: Mutex::new(BTreeMap::new()),
             floor_turns: (0..NUM_GROUPS)
                 .map(|_| tokio::sync::Mutex::default())
                 .collect(),
@@ -1221,6 +1224,7 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
                     .maybe_owner_writer(self.writer_for(group)),
             ),
             recovered: Mutex::new(BTreeSet::new()),
+            taken_over: std::sync::atomic::AtomicBool::new(false),
             replica_set: replica_set.to_vec(),
             joint_prefix,
             armed,

@@ -533,8 +533,68 @@ may hold no key and still be followed by more. The reader asks each page after t
 cursor the one before gave, takes what the pages say of the copy at its least, and
 gives the whole listing up when a page does not come, when the link is gone or comes
 back below 17, or when a cursor does not move. A number that is no group's lists
-nothing and vouches for nothing. Nothing asks for a listing yet: the carry is its
-first user.
+nothing and vouches for nothing. The carry is its one user.
+
+**The carry. As built, 2026-12-29, called by nothing yet.** `carry_group` is what a
+holder runs for a group whose chain is not sealed. The task that calls it, the seal it
+asks for and the gauges come in the next steps; until then no broker carries.
+
+1. The record's own key is taken over first, like any key of the group. It is
+   `c/` and the group's number, hashed into the group as its floor key is. Its body
+   is the epoch of the log that wrote it, eight bytes.
+2. The group's keys are listed. This node's own copy is listed under one lock. Each
+   member of the earlier sets is listed only after it answered this round's fence,
+   and its listing counts by the rule a key's takeover reads an entry by: the facts
+   that came with it have to vouch for the entry. A listing that does not count
+   still adds its keys; it never stands for an entry. An entry that no listing
+   stands for refuses the carry, by the name of the rule a key's touch gives.
+   A change of the set under the same holder reads every entry from the holder's
+   own copy, and nobody is fenced or listed.
+3. Every key listed is taken over, sixteen at a time, by the same touch a client's
+   first use of the key makes: read from the earlier sets, written at this epoch on
+   the holder's copy and a write quorum of the present set. A drained queue is a mark
+   and no entry, and is carried like any key. A key that is refused does not stop
+   the ones under way. After sixteen refusals no further key is begun: no record can
+   be written while one is refused.
+4. The own copy is listed once more, and what it holds that this log has not taken
+   over is. A touch that began after the first listing and stopped half way leaves
+   only the top of its re-commit there; sealed like that, the key would have nothing
+   left to read the rest from.
+5. The lease state is asked once more, with the write floor on. A set change shows
+   nowhere until somebody touches the group under it; found here, nothing is
+   recorded and the answer is that the group moved. A set below the write floor
+   leaves no record either: the seal that follows a record moves what the earlier
+   sets promised onto this set.
+6. The record is written, counted like any write, and the record below it is let go
+   of, so the key holds one value.
+
+What the record says: every append and every counted mark that an epoch below this
+one acknowledged to a quorum, and that was not let go since, was written again at
+this epoch on the holder's copy and a write quorum of this epoch's set, before the
+record was handed in. That is true whether or not the record itself reached a
+quorum, so "recorded" is read from the holder's own copy, by the body of the last
+record and never by its tag, which a later holder renews when it takes the key over.
+
+From then on a first touch of a key reads no earlier set where the holder's own copy
+holds the record of its epoch. Three conditions, each from an attack on the plan.
+The copy has to vouch for the epoch: a store that was lost and filled again holds the
+record and none of what it stands for. What the copy holds of the key at the epoch
+has to run from its mark without a hole: the top of a re-commit that stopped is not
+the key. And a holder that came back at its epoch has to hold something of the key:
+it numbers the key on from what it reads, a key it holds nothing of can still have
+an attempt at a higher number on a member, and reading the earlier sets as before is
+what finds that number. So until the seal a holder that restarted still refuses a
+key it holds nothing of, new keys included, while an earlier set cannot be read.
+
+A holder whose store was lost, with no earlier set left or with the record already
+on its copy, is filled again by the same listing and the same touches, without a
+record. Once in the life of a log: such a copy never comes to vouch for the epoch it
+was filled at. Members of the present set that missed a carry, or were named again,
+are not filled by this; that is a step of its own before the switch can ship.
+
+`carry_group` answers what it did: nothing to do, carried at an epoch, filled again,
+moved, or waiting with the rule that refused and how many keys are left. The store
+keeps the last answer for each group it holds.
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
@@ -878,6 +938,13 @@ window closes with the group's first seal.
   under way at the removal is refused to its caller and can still reach a write
   quorum afterwards. The removal from before cleared such attempts on the copies it
   reached.
+- What the carry's record does not cover. Content acknowledged at the `Local` tier
+  on the old holder alone: the listing stops once enough copies stand for an entry,
+  and a key only that holder has may not be among them. After the record such a key
+  is not looked for again at that epoch. Mark-only keys are carried at every epoch
+  and never swept. And a holder that restarts after the seal reads its own copy
+  only, so the higher attempt a member may still hold of a removed key is not found
+  there either (the point above on restarts).
 - A data directory restored from an old backup.
 - A store that lost its fences and has heard only a lease leader that has lost its
   quorum, by the time it has applied that leader's commit. That leader goes on reporting

@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 849 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 873 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -499,12 +499,18 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::a_stale_epoch_retained_write_is_fenced_not_committed`
 - `cluster_store::tests::a_store_not_built_for_agreed_sets_refuses_an_armed_grant`
 - `cluster_store::tests::a_takeover_recovers_the_retained_value_and_its_token`
+- `cluster_store::tests::agreed::a_carried_group_has_every_key_on_the_holders_copy_at_its_epoch`
+- `cluster_store::tests::agreed::a_carry_after_its_seal_has_nothing_to_do`
+- `cluster_store::tests::agreed::a_carry_that_is_refused_stops_asking`
+- `cluster_store::tests::agreed::a_carry_whose_own_copy_refuses_the_fence_waits_and_says_so`
+- `cluster_store::tests::agreed::a_change_under_the_same_holder_is_carried_from_its_own_copy_and_fences_nobody`
 - `cluster_store::tests::agreed::a_copy_filled_at_the_first_agreed_epoch_does_not_count_for_the_entry_from_before`
 - `cluster_store::tests::agreed::a_copy_is_handed_only_to_a_member_of_the_agreed_set`
 - `cluster_store::tests::agreed::a_copy_that_does_not_vouch_does_not_count`
 - `cluster_store::tests::agreed::a_copy_with_a_hole_is_no_vote_for_the_entry_from_before_the_arming`
 - `cluster_store::tests::agreed::a_delivery_that_dies_counts_as_a_no`
 - `cluster_store::tests::agreed::a_disarming_at_the_same_epoch_replaces_the_log`
+- `cluster_store::tests::agreed::a_drained_queue_is_carried_and_the_next_append_lands_above_its_mark`
 - `cluster_store::tests::agreed::a_drained_queue_the_vouching_copy_never_held_goes_on_above_the_holders_mark`
 - `cluster_store::tests::agreed::a_fenced_member_that_gives_no_read_is_fenced_again`
 - `cluster_store::tests::agreed::a_fenced_member_that_was_slow_to_give_no_read_is_left_alone_for_a_second`
@@ -513,7 +519,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_follower_hollow_at_the_arming_does_not_hold_the_group_at_factor_2`
 - `cluster_store::tests::agreed::a_follower_that_missed_the_removals_mark_holds_it_before_the_next_life_is_acknowledged`
 - `cluster_store::tests::agreed::a_holder_that_cannot_read_its_chain_reports_its_sessions_unread`
+- `cluster_store::tests::agreed::a_holder_that_comes_back_finds_its_record_or_carries_again`
+- `cluster_store::tests::agreed::a_holder_that_lost_its_store_after_the_carry_is_refilled_and_its_record_stands`
 - `cluster_store::tests::agreed::a_holder_that_lost_its_store_reads_its_own_epoch_from_every_other_member`
+- `cluster_store::tests::agreed::a_holder_that_lost_its_store_under_a_sealed_chain_is_refilled`
 - `cluster_store::tests::agreed::a_holder_whose_copy_took_a_later_epoch_is_refused`
 - `cluster_store::tests::agreed::a_key_first_touched_after_the_record_reads_no_earlier_set`
 - `cluster_store::tests::agreed::a_key_removed_and_created_again_before_the_seal_keeps_what_it_then_acknowledges`
@@ -521,6 +530,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_listing_from_before_the_fence_is_not_used`
 - `cluster_store::tests::agreed::a_listing_has_no_gap_test_for_the_entry_from_before_the_arming`
 - `cluster_store::tests::agreed::a_log_replaced_while_it_counts_a_mark_hands_the_record_on`
+- `cluster_store::tests::agreed::a_lost_store_finds_its_record_on_its_follower`
+- `cluster_store::tests::agreed::a_lost_store_without_a_record_under_a_chain_still_carries`
 - `cluster_store::tests::agreed::a_member_given_up_after_the_wait_ended_is_asked_again`
 - `cluster_store::tests::agreed::a_member_is_read_only_after_its_fence_was_answered`
 - `cluster_store::tests::agreed::a_member_its_own_gossip_leaves_out_still_counts`
@@ -539,20 +550,27 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_read_from_a_member_that_is_no_longer_fenced_does_not_count`
 - `cluster_store::tests::agreed::a_read_that_is_not_needed_is_not_waited_for`
 - `cluster_store::tests::agreed::a_recommit_that_stopped_half_way_still_merges_whole`
+- `cluster_store::tests::agreed::a_record_is_not_written_to_a_closed_log`
 - `cluster_store::tests::agreed::a_record_of_another_epoch_shortens_nothing`
 - `cluster_store::tests::agreed::a_record_on_a_copy_that_does_not_vouch_shortens_nothing`
+- `cluster_store::tests::agreed::a_record_that_reached_no_quorum_is_true_and_is_found`
 - `cluster_store::tests::agreed::a_refusal_says_which_rule_refused`
+- `cluster_store::tests::agreed::a_refused_key_holds_the_record_back`
 - `cluster_store::tests::agreed::a_refused_takeover_writes_nothing_for_the_key_and_is_tried_again`
 - `cluster_store::tests::agreed::a_removal_does_not_wait_for_an_earlier_member_that_is_gone`
 - `cluster_store::tests::agreed::a_removal_reaches_the_members_of_earlier_sets`
 - `cluster_store::tests::agreed::a_removals_mark_is_the_committed_top_and_the_next_life_writes_over_a_failed_attempt`
+- `cluster_store::tests::agreed::a_removed_key_a_stale_member_lists_is_carried_as_removed`
 - `cluster_store::tests::agreed::a_restarted_holder_counts_the_mark_at_its_first_touch`
 - `cluster_store::tests::agreed::a_restarted_holder_that_finds_its_record_reads_its_own_epoch_only`
 - `cluster_store::tests::agreed::a_restarted_holder_without_a_row_of_the_key_still_reads_the_chain`
 - `cluster_store::tests::agreed::a_retirement_waits_for_the_members_of_earlier_sets`
 - `cluster_store::tests::agreed::a_seal_keeps_the_log`
 - `cluster_store::tests::agreed::a_seal_shortens_what_the_next_key_reads`
+- `cluster_store::tests::agreed::a_second_epochs_record_replaces_the_first`
+- `cluster_store::tests::agreed::a_set_below_the_write_floor_leaves_no_record`
 - `cluster_store::tests::agreed::a_set_change_during_a_removal_takes_the_mark_from_nobody`
+- `cluster_store::tests::agreed::a_set_change_in_the_middle_writes_no_record`
 - `cluster_store::tests::agreed::a_set_in_which_no_copy_vouches_is_refused`
 - `cluster_store::tests::agreed::a_set_that_does_not_begin_with_this_node_is_refused`
 - `cluster_store::tests::agreed::a_set_that_names_a_node_twice_is_refused`
@@ -560,15 +578,19 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::a_start_counted_by_two_copies_that_do_not_vouch_is_honoured`
 - `cluster_store::tests::agreed::a_store_that_does_not_read_agreed_sets_asks_placement_first`
 - `cluster_store::tests::agreed::a_store_that_lost_its_rows_reads_its_own_epoch_once_it_has_its_fences`
+- `cluster_store::tests::agreed::a_store_without_agreed_sets_carries_nothing_and_builds_no_log`
 - `cluster_store::tests::agreed::a_takeover_goes_on_above_every_tag_it_read`
 - `cluster_store::tests::agreed::a_takeover_reads_the_old_holder_and_carries_what_it_acknowledged`
 - `cluster_store::tests::agreed::a_takeover_tried_again_numbers_above_its_first_try`
 - `cluster_store::tests::agreed::a_takeover_writes_the_mark_it_read_to_the_new_set`
 - `cluster_store::tests::agreed::a_token_taken_after_a_set_change_under_one_holder_is_above_one_taken_before`
+- `cluster_store::tests::agreed::a_top_left_after_the_listing_is_taken_over_before_the_record`
 - `cluster_store::tests::agreed::a_touch_that_cannot_be_served_does_not_wait_for_what_cannot_help`
 - `cluster_store::tests::agreed::a_touch_that_waited_for_another_keys_renewed_fence_counts_the_read_it_holds`
 - `cluster_store::tests::agreed::a_touch_waits_for_a_member_that_may_stand_from_before_the_arming`
 - `cluster_store::tests::agreed::a_truncation_the_vouching_copy_missed_is_honoured`
+- `cluster_store::tests::agreed::a_try_before_the_record_is_not_numbered_over`
+- `cluster_store::tests::agreed::a_waiting_carry_says_why_and_a_node_without_the_lease_has_no_status`
 - `cluster_store::tests::agreed::a_write_of_the_replaced_log_after_the_new_fence_reaches_nobody`
 - `cluster_store::tests::agreed::alone_on_the_chain_the_entry_from_before_asks_for_a_start_below_the_logs_epoch`
 - `cluster_store::tests::agreed::an_agreed_set_below_the_write_floor_takes_no_append`
@@ -583,8 +605,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_store::tests::agreed::an_old_holder_that_does_not_vouch_does_not_block_the_others`
 - `cluster_store::tests::agreed::an_old_member_takes_no_old_write_once_the_taker_has_read_it`
 - `cluster_store::tests::agreed::an_unarmed_store_built_for_agreed_sets_sends_what_it_sent_before`
+- `cluster_store::tests::agreed::an_unarmed_store_carries_nothing_and_builds_no_log`
 - `cluster_store::tests::agreed::at_factor_3_one_copy_that_vouches_and_two_that_answer_merge_all_three`
 - `cluster_store::tests::agreed::gossips_owner_without_the_lease_is_not_the_owner`
+- `cluster_store::tests::agreed::no_more_than_16_keys_are_under_way`
 - `cluster_store::tests::agreed::only_the_witness_is_merged`
 - `cluster_store::tests::agreed::read_from_all_the_copies_that_stand_from_before_meet_every_majority`
 - `cluster_store::tests::agreed::removals_to_an_earlier_member_do_not_pile_up`

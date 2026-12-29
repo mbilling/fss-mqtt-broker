@@ -319,13 +319,6 @@ struct Reading<'a> {
 }
 
 /// What the members of the entries are asked for once they took the fence.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "a group is asked for by the carry, which this step adds next"
-    )
-)]
 #[derive(Clone, Copy)]
 enum Ask<'a> {
     /// One key, with what the copy is: a key's touch.
@@ -337,10 +330,6 @@ enum Ask<'a> {
 }
 
 /// What a group's carry has to do, by what its lease and this node's own copy say.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the carry, which this step adds next")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Work {
     /// Nothing: no earlier set is left to read, or its record is written, and this
@@ -357,10 +346,6 @@ pub(super) enum Work {
 
 /// A group's keys as its copies list them, for the carry
 /// ([`GroupRoutedLog::list_for_carry`]).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the carry, which this step adds next")
-)]
 #[derive(Debug)]
 pub(super) struct Listed {
     /// What there is to do.
@@ -780,6 +765,10 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     ///   holds something of the key. A holder that comes back numbers the key on
     ///   from what it reads; of a key it holds nothing of, a member can still hold an
     ///   attempt, and reading the earlier sets as before is what finds its number.
+    ///
+    /// The touch that follows reads the copy again. Nothing writes the key there in
+    /// between: the copy is fenced at this epoch by then, so no earlier holder's
+    /// write lands, and this log gives the key no offset before its touch is over.
     fn carried(
         &self,
         key: &str,
@@ -848,10 +837,6 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> GroupRoutedLog<S, T>
     /// # Errors
     /// The refusals a key's touch gives: the own copy does not take the fence, or an
     /// entry has no witness among the members that listed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the carry, which this step adds next")
-    )]
     pub(super) async fn list_for_carry(
         &self,
         group: GroupId,

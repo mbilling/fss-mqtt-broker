@@ -344,3 +344,22 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   the comment and the ADR had wrong. When the index goes after listings is the
   carry's to settle: a drop at each listing's end would build it again for every
   group a member is asked for.
+- **2026-12-29** — T8, the carry (step 16 of the design), in the store and called by
+  nothing yet. In six commits: the test harnesses answer a group listing; a refusal
+  keeps the name of its rule inside the store, and the record's key and format; the
+  listing after the fence, each member's counted by the rule a key's takeover reads an
+  entry by; the shortcut for a holder whose own copy holds the record; and
+  `carry_group` with its status. The plan was written from a map of the code and
+  attacked by two readers before anything was built; twelve findings, each answered
+  in the plan. Where the build leaves the design's text: the shortcut has three
+  conditions the design did not name (the copy vouches, the key runs from its mark,
+  a holder that came back holds something of the key); a listing that does not count
+  still adds its keys; the record is written with the write floor on; the own copy is
+  listed a second time before the record; the lease state is asked again before the
+  record. Not built, and named in the ADR: the refill of members of the present set
+  that missed a carry or were named again (pending points 11 and 13), which becomes a
+  step of its own before T11; content acknowledged at the `Local` tier on the old
+  holder alone (17, T11 decides); the sweep of mark-only keys after the seal (18).
+  Left for the next steps: reading the record and the seal (17), the task that calls
+  the carry, its back-off, the idle key index and the listing's cost on the async
+  worker (18).
