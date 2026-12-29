@@ -2020,17 +2020,19 @@ impl ReplicaState {
         let mut custodies: BTreeMap<GroupId, crate::custody::Custody> = BTreeMap::new();
         for (i, (epoch, op)) in batch.iter().enumerate() {
             let group = group_of_key(op_key(op));
-            let before = self.fences.get(&group).copied().unwrap_or(0);
             let earlier = advanced.get(&group).copied();
-            if *epoch < earlier.unwrap_or(before) {
+            if *epoch < earlier.unwrap_or_else(|| self.group_fence(group)) {
                 gated.accepted.push(false);
                 continue;
             }
             if let Some(custody) = custody {
                 let c = custodies.entry(group).or_insert_with(|| custody(group));
+                let before = self.group_fence(group);
                 let append = matches!(op, ReplOp::Append { .. });
                 // An op of the group taken earlier in this batch, at a lower epoch:
-                // the copy holds rows by now, whatever the count says.
+                // the copy may hold rows by now, whatever the count says. It is taken
+                // to, also where the earlier op left none (a fence, a removal): the
+                // refusal is on the safe side, and the sender asks again.
                 let pending = earlier.is_some_and(|taken| taken < *epoch);
                 let refused =
                     match judge(c, *epoch, append, before, || self.rows_held(group), pending) {
@@ -7248,6 +7250,131 @@ mod tests {
             let an_append = [(6, append_at(&key, 1))];
             assert_eq!(gate(&an_append), (vec![false], 1, 0), "{backend:?}");
         }
+    }
+
+    /// One op of group 7 through the gate, onto a copy whose fence is `fence`, with
+    /// rows or without, under `custody`: whether it was taken, why it was refused,
+    /// whether the copy is to be emptied, and the copy's fence afterwards.
+    fn gate_one(
+        custody: &crate::custody::Custody,
+        (rows, fence): (bool, Epoch),
+        (epoch, op): (Epoch, &ReplOp),
+    ) -> (bool, Option<usize>, bool, Epoch) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = guarded(dir.path(), super::StoreBackend::Redb);
+        let key = super::op_key(op).to_owned();
+        let held = if rows {
+            append_at(&key, 1)
+        } else {
+            truncate_to(&key, 0)
+        };
+        assert!(state.lock().unwrap().apply(fence, &held));
+        assert_eq!(state.lock().unwrap().rows_held(7), rows);
+        let reading = |_| custody.clone();
+        let batch = [(epoch, op.clone())];
+        let gated = ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&reading));
+        let why = gated.refused.iter().position(|count| *count == 1);
+        assert_eq!(gated.refused.iter().sum::<u64>(), u64::from(why.is_some()));
+        let after = state.lock().unwrap().group_fence(7);
+        (gated.accepted[0], why, gated.empty.contains(&7), after)
+    }
+
+    /// Every rule of the gate, reached through the batch apply: one op against a
+    /// copy of group 7 with a fence of 4, with and without rows, under a lease state
+    /// built for the rule. What the copy answers, why it refused, whether it is to be
+    /// emptied, and that a refusal raises no fence.
+    #[test]
+    fn every_rule_of_the_gate_is_reached_through_the_batch_apply() {
+        use crate::custody::Custody;
+        let (key, _) = first_of(7);
+        let state = |legacy: Option<bool>, named_at: &[Epoch]| Custody {
+            legacy,
+            ..custody_at(10, named_at)
+        };
+        let unleased = Custody {
+            leased: false,
+            present: 0,
+            ..custody_at(10, &[])
+        };
+        let unarmed = Custody {
+            high: 10,
+            ..Custody::default()
+        };
+        let (fence, append) = (truncate_to(&key, 0), append_at(&key, 9));
+        let (rows, empty) = ((true, 4), (false, 4));
+        let taken = |at: Epoch| (true, None, false, at);
+        let refused = |why: usize| (false, Some(why), false, 4);
+        let named = state(None, &[10]);
+
+        // 1: an epoch the state has not minted.
+        assert_eq!(gate_one(&named, empty, (11, &append)), refused(0));
+        assert_eq!(gate_one(&named, rows, (11, &fence)), refused(0));
+        assert_eq!(gate_one(&named, empty, (11, &fence)), taken(11));
+        assert_eq!(
+            gate_one(&named, (true, 12), (12, &fence)),
+            taken(12),
+            "answered for"
+        );
+        // 2: a state that is not armed, a group without a lease.
+        assert_eq!(gate_one(&unarmed, rows, (10, &append)), taken(10));
+        assert_eq!(gate_one(&unleased, rows, (10, &append)), taken(10));
+        // 3: below the first epoch that names the node, which is above the fence.
+        assert_eq!(gate_one(&state(None, &[8]), empty, (6, &fence)), refused(1));
+        // 4: an append at an epoch whose set names another node.
+        assert_eq!(
+            gate_one(&state(None, &[8]), empty, (9, &append)),
+            refused(2)
+        );
+        // 5: at the fence.
+        assert_eq!(gate_one(&state(None, &[]), rows, (4, &fence)), taken(4));
+        // 6: the node is in the set from before the arming.
+        let from_before = state(Some(true), &[2, 10]);
+        assert_eq!(gate_one(&from_before, rows, (10, &append)), taken(10));
+        // 7: named at or below the fence: the ordinary new epoch of a kept copy.
+        assert_eq!(
+            gate_one(&state(None, &[3, 10]), rows, (10, &append)),
+            taken(10)
+        );
+        // 8: nothing names the node, before the first seal.
+        assert_eq!(
+            gate_one(&state(Some(false), &[]), rows, (10, &fence)),
+            taken(10)
+        );
+        // 9: named anew, and the copy holds nothing.
+        assert_eq!(gate_one(&named, empty, (10, &append)), taken(10));
+        // 10: a newcomer with rows, before the first seal.
+        let newcomer = state(Some(false), &[10]);
+        assert_eq!(gate_one(&newcomer, rows, (10, &append)), refused(3));
+        // 11: named anew, with rows: the copy is emptied first.
+        assert_eq!(
+            gate_one(&named, rows, (10, &append)),
+            (false, Some(4), true, 4)
+        );
+    }
+
+    /// One batch over two groups that the node's lease state says different things
+    /// of: each op is judged by its own group's reading. Here one group names the
+    /// node at the epoch and the other names another node there.
+    #[test]
+    fn two_groups_in_one_batch_are_each_judged_by_their_own_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = guarded(dir.path(), super::StoreBackend::Redb);
+        let (ours, _) = first_of(7);
+        // A group of the same file of the store.
+        let other = (8..crate::placement::NUM_GROUPS)
+            .find(|group| super::shard_of_group(*group, 2) == SHARD_OF_7)
+            .unwrap();
+        let (theirs, _) = first_of(other);
+        let reading = |group| custody_at(5, if group == 7 { &[5] } else { &[] });
+        for order in [[&theirs, &ours], [&ours, &theirs]] {
+            let batch = order.map(|key| (5, append_at(key, 1)));
+            let gated = ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&reading));
+            let taken = order.map(|key| *key == ours);
+            assert_eq!(gated.accepted, taken);
+            assert_eq!(gated.refused, [0, 0, 1, 0, 0]);
+        }
+        let copy = state.lock().unwrap();
+        assert_eq!((copy.group_fence(7), copy.group_fence(other)), (5, 0));
     }
 
     /// The first write of a new epoch asks whether the copy holds anything of the

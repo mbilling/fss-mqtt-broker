@@ -398,7 +398,9 @@ builds nothing. A key always goes. A stamp alone goes where nothing names the no
 a node that a set names anew, a copy without a key holds nothing from before the gap,
 and the stamp on it can be the one the sweep has just laid for the set that names it:
 that one stays, or sweep and purge would undo each other for as long as nothing is
-written to the group. One task empties the listed groups, one at a time, in sections of
+written to the group. An older stamp that outlived the gap stays too: armed, a stamp
+speaks only for the entry from before the arming, and what was written during the gap
+was written at agreed epochs. One task empties the listed groups, one at a time, in sections of
 1,024 keys. A section runs with no write of the store under way and reads the fence
 and the lease state anew, so a write that names the node again, or a lease state that
 has moved on, ends the purge where it stands. A section first clears the group's
@@ -704,8 +706,9 @@ window closes with the group's first seal.
 - A guarded copy keeps a count of its keys for every group, at two lookups of the
   key for every write it applies. And every node reads its lease state 256 times
   every five seconds while armed, to find the copies it is to empty.
-- A purge that cannot write to disk is tried again at every pass, and at every write
-  the gate refuses for it, a second apart at most, and logs each time.
+- A purge that cannot write to disk is tried again when the pass or a refused write
+  asks for it, at most once a second for that group, and logs each time. The copies
+  of other groups are emptied meanwhile.
 - A write the gate refuses is answered when its batch has been written, where a write
   below the floor is answered at once: in a batch with other writes the refusal waits
   for their fsync.

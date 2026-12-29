@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 793 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 798 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -415,6 +415,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::coalesced_truncates_equal_the_ops_applied_in_order`
 - `cluster_log::tests::completeness_is_gap_freedom_above_the_truncation_watermark`
 - `cluster_log::tests::drop_through_removes_exactly_the_prefix`
+- `cluster_log::tests::every_rule_of_the_gate_is_reached_through_the_batch_apply`
 - `cluster_log::tests::fences_persist_when_they_move_and_only_then`
 - `cluster_log::tests::live_range_reflects_committed_watermarks`
 - `cluster_log::tests::merge_does_not_resurrect_a_stale_replicas_truncated_prefix`
@@ -448,6 +449,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::the_unlocked_shard_writer_matches_apply_batch`
 - `cluster_log::tests::truncate_is_local_first_and_propagates`
 - `cluster_log::tests::truncate_succeeds_with_followers_down`
+- `cluster_log::tests::two_groups_in_one_batch_are_each_judged_by_their_own_reading`
 - `cluster_store::agreed::tests::a_member_without_a_name_never_counts`
 - `cluster_store::agreed::tests::an_agreed_entry_is_not_read_from_more_than_it_takes`
 - `cluster_store::agreed::tests::an_agreed_entry_is_read_from_its_holder_or_enough_of_the_others`
@@ -624,6 +626,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `custody::tests::a_purge_reads_the_custody_anew_at_every_section`
 - `custody::tests::a_purge_stops_when_it_is_told_to`
 - `custody::tests::a_stamp_without_a_key_is_cleared_too`
+- `custody::tests::a_store_that_is_not_filled_has_nothing_to_empty`
 - `custody::tests::above_the_fence_three_cases_are_taken_without_asking_for_rows`
 - `custody::tests::an_append_ahead_of_the_state_is_refused_whatever_the_copy_holds`
 - `custody::tests::an_append_at_an_epoch_that_does_not_name_the_node_is_refused`
@@ -702,6 +705,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent`
 - `durable_plane::tests::a_copy_takes_a_write_from_the_start_of_the_tenure_and_none_below_it`
 - `durable_plane::tests::a_fence_raise_does_not_open_a_store_that_came_up_without_its_fences`
+- `durable_plane::tests::a_group_that_is_held_back_does_not_hold_the_others`
 - `durable_plane::tests::a_guarded_plane_counts_its_rows_before_it_takes_a_write`
 - `durable_plane::tests::a_guarded_unarmed_copy_refuses_what_is_ahead_of_its_state_and_takes_it_once_applied`
 - `durable_plane::tests::a_holder_that_has_not_applied_the_arming_does_not_start_a_key_over`
@@ -729,6 +733,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::replica_writer_group_commits_a_concurrent_burst`
 - `durable_plane::tests::the_linger_is_off_unless_asked_for_and_rejects_nonsense`
 - `durable_plane::tests::the_purge_task_takes_one_group_at_a_time_and_a_group_once`
+- `durable_plane::tests::the_writer_asks_for_the_purge_before_it_answers`
 - `hrw::tests::adding_a_node_moves_only_a_minority_of_keys`
 - `hrw::tests::distribution_is_roughly_even`
 - `hrw::tests::empty_has_no_owner`

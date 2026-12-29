@@ -1,7 +1,8 @@
 //! What a node's copy of a group may take, keep and vouch for under agreed replica
 //! sets (ADR 0094 D4 and D5): the rules, as functions of what the node's own lease
 //! state says ([`Naming`]) and of what the copy is ([`CopyFacts`]). The rules take
-//! no lock and do no I/O; the two functions that empty a copy by them do both.
+//! no lock and do no I/O. [`purge`] takes the copy's lock and writes;
+//! [`sweep_unwanted`] and [`wants_emptying`] take it and read.
 //! The two rules of what a copy vouches for are what a takeover counts copies by
 //! (`cluster_store/takeover.rs`). [`unwanted`] is what a copy is emptied by
 //! ([`sweep_unwanted`], [`purge`]), and [`judge`] is what a node's replica writer
@@ -70,8 +71,8 @@ pub enum Verdict {
 /// `append` or not, onto a copy whose `fence` for the group was that before the batch
 /// the op came in. `rows` says whether the copy holds a row of the group, and is asked
 /// only where the answer decides. `pending`: an op of the group was accepted earlier
-/// in the same batch at a lower epoch, so the copy holds rows by now whatever `rows`
-/// would say.
+/// in the same batch at a lower epoch, so the copy may hold rows by now whatever
+/// `rows` would say, and is taken to.
 ///
 /// In this order, where `n` is the first epoch that names the node:
 ///
@@ -182,8 +183,17 @@ const PURGE_SECTION: usize = 1024;
 /// the gap, and the stamp on it can be the one the sweep has just laid for the very
 /// set that names it. That one stays: taken, the sweep would lay it again, and the
 /// two would undo each other for as long as nothing is written to the group.
+///
+/// An older stamp, laid before the gap and never cleared, stays as well. Under
+/// agreed sets a stamp speaks only for the entry from before the arming, and for
+/// that it also takes a copy that stands from before the arming; what was written
+/// during the gap was written at agreed epochs, which no stamp vouches for. What a
+/// disarming makes of such a stamp is the gate's to settle (ADR 0094 D7).
+///
+/// A store that was never filled is not emptied ([`ReplicaState::purge_group`]),
+/// and none of its copies is to be: asking would find nothing to do every time.
 fn to_empty(copy: &ReplicaState, group: GroupId, c: &Custody) -> bool {
-    if !unwanted(c, copy.group_fence(group)) {
+    if !copy.filled() || !unwanted(c, copy.group_fence(group)) {
         return false;
     }
     let stamped = (copy.caught_up_set(group)).is_some_and(|set| !set.is_empty());
@@ -219,8 +229,8 @@ pub fn sweep_unwanted(
 }
 
 /// Whether this node's copy of `group` is to be emptied as it stands
-/// ([`to_empty`]), under the copy's plain lock. After a purge that removed nothing
-/// it says whether the purge had nothing to do or could not write.
+/// ([`to_empty`]), under the copy's plain lock. After a purge that was not stopped
+/// it says whether the purge got to the end or could not write.
 pub fn wants_emptying(
     state: &Mutex<ReplicaState>,
     custody: &dyn Fn(GroupId) -> Custody,
@@ -1050,6 +1060,36 @@ mod tests {
         assert_eq!(super::purge(&kept.copy, &custody, G, &|| false), 0);
         assert_eq!(kept.held().0.len(), 2, "nothing went");
         assert_eq!(super::purge(&kept.copy, &custody, G, &|| true), 2);
+    }
+
+    /// A store that was never filled is not emptied, and none of its copies is
+    /// listed or asked for: a purge of it would find nothing it may do, every time.
+    #[test]
+    fn a_store_that_is_not_filled_has_nothing_to_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut copy = ReplicaState::open_store(dir.path(), 2, StoreBackend::Redb).unwrap();
+        let key = (0..1_000_000)
+            .map(|i| format!("q/k{i}"))
+            .find(|key| crate::placement::group_of_key(key) == G)
+            .unwrap();
+        assert!(copy.apply(1, &append(&key, 1)));
+        let copy = std::sync::Mutex::new(copy);
+        // The group is past this copy's fence, and nothing names the node.
+        let gone = |_| Custody {
+            armed: true,
+            high: 5,
+            leased: true,
+            present: 5,
+            legacy: None,
+            named_at: Vec::new(),
+        };
+        assert_eq!(super::sweep_unwanted(&copy, &gone), Vec::<GroupId>::new());
+        assert!(!super::wants_emptying(&copy, &gone, G));
+        assert_eq!(super::purge(&copy, &gone, G, &|| true), 0);
+        // Filled, the same copy is to go.
+        assert!(copy.lock().unwrap().fill_fences(|_| 0));
+        assert_eq!(super::sweep_unwanted(&copy, &gone), vec![G]);
+        assert!(super::wants_emptying(&copy, &gone, G));
     }
 
     /// A pass over a node whose copies are all wanted reads counts and builds no

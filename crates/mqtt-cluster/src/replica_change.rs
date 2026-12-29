@@ -542,8 +542,8 @@ pub async fn collect_round(
         // cluster's. A node that has not applied an arming yet deletes, and that is a
         // deletion before the arming as long as its copy has taken nothing of an
         // agreed epoch: a copy refuses an append of an epoch its lease state has not
-        // minted (ADR 0094, choice 10), which the writer's decision enforces once it
-        // asks the custody rules.
+        // minted (ADR 0094, choice 10): the writer of a guarded copy refuses it
+        // (`ReplicaState::apply_batch_gated`).
         let forgotten = {
             let (replicas, key, armed) = (replicas.clone(), key.clone(), armed.clone());
             tokio::task::spawn_blocking(move || {

@@ -836,7 +836,9 @@ impl CatchUp {
                 // key for nobody. A copy with a key to heal is stamped by no sweep:
                 // the group is not one that is pending, or the sweep would use its
                 // budget up on it. One whose only trouble is a member's answer that
-                // is out is pending as ever, below: the answer decides the stamp.
+                // is out is pending as ever, below: the answer decides the stamp, and
+                // the wait is what any group's wait for a silent member is, slowed to
+                // once a minute after its budget and warned of once.
                 tally.outside += 1;
                 continue;
             }
@@ -1924,8 +1926,9 @@ const UNWANTED_PASS_EVERY: u32 = 5;
 /// time. What it finds is asked of the plane's task, which empties a group at a time
 /// ([`crate::durable_plane::Admission::request_purge`]).
 ///
-/// Until the writer asks the custody rules (ADR 0094, task T8), the pass is the only
-/// thing that asks: a write that reaches such a copy first is taken onto it.
+/// The writer's gate refuses the first write onto a copy that has to be emptied and
+/// asks for the purge itself (`ReplicaState::apply_batch_gated`); the pass finds the
+/// copies nothing writes to.
 #[derive(Default)]
 struct UnwantedPass {
     /// The pass under way.

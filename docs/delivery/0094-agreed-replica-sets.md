@@ -265,3 +265,11 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   (choice 10), and a node named anew refuses the first write of that epoch until it
   is emptied (choice 12). One older test is re-cut to write at epochs the node's
   lease state has minted.
+- **2026-12-29** — T8, from the review of the writer's gate: the task that empties
+  copies no longer pauses as a whole after a purge that could not write, which let one
+  group on a failing file hold back every group after it; only that group waits. A
+  store that is not filled is not asked to empty anything. Every rule of the gate is
+  now reached through the batch apply by a test, two groups with different readings in
+  one batch among them. Still to write, from the step's list: the tests that count how
+  often the copy is asked for its rows, the one of a node that is behind at a
+  disarming, and the ones over a real two-node lease group.
