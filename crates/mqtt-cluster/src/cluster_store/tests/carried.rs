@@ -291,6 +291,9 @@ enum What {
     LateWrites,
     /// Appends that reached a node the lease state does not name at their epoch.
     Strays,
+    /// Runs that ended held by a node with rows from before an arming, and took the
+    /// exit.
+    Exits,
     /// Copies that were emptied.
     CopiesEmptied,
     /// Copies no set names that were kept: their fence is not below the group's
@@ -358,7 +361,31 @@ struct World {
     /// not applied yet. They are applied after the next step, whatever that step did
     /// to the group.
     owed: Vec<Epoch>,
+    /// In a world that began before the arming: what it began with.
+    before: Option<Before>,
 }
+
+/// How a world that began before the arming began.
+struct Before {
+    /// The group's set from before the arming, its holder first.
+    set: Vec<usize>,
+    /// A node outside that set that holds rows from before.
+    outsider: usize,
+    /// What the outsider's copy held at the arming.
+    rows: Rows,
+}
+
+/// What a copy holds of the group: its fence, its start, and every key's mark and
+/// entries.
+#[derive(Debug, PartialEq, Eq)]
+struct Rows {
+    fence: Epoch,
+    start: Epoch,
+    keys: Vec<(u64, Vec<Row>)>,
+}
+
+/// An entry of a copy: its offset, the epoch of its tag, and its record.
+type Row = (u64, Epoch, Vec<u8>);
 
 /// The keys of a seed's world: three client keys of `group`.
 fn keys_of(group: GroupId) -> Vec<Key> {
@@ -385,7 +412,7 @@ fn keys_of(group: GroupId) -> Vec<Key> {
 }
 
 impl World {
-    fn start(seed: u64) -> Self {
+    fn start(seed: u64, rng: &mut Rng) -> Self {
         let pairs = seed.is_multiple_of(4);
         let cluster = Cluster::start(if pairs { 2 } else { 3 });
         cluster.leases.lock().unwrap().gives_on_demand = false;
@@ -406,6 +433,7 @@ impl World {
             committed: 0,
             holders: BTreeMap::new(),
             owed: Vec::new(),
+            before: None,
             cluster,
         };
         if world.gated {
@@ -414,6 +442,9 @@ impl World {
                 member.copy.lock().unwrap().count_rows();
             }
         }
+        if seed % 5 == 2 {
+            world.arm_over_a_lease(rng);
+        }
         world.stores = (0..NAMES.len()).map(|node| world.store_for(node)).collect();
         for from in 0..NAMES.len() {
             for to in 0..NAMES.len() {
@@ -421,6 +452,200 @@ impl World {
             }
         }
         world
+    }
+
+    /// The world begins before the arming: the group ran by the rules from before
+    /// agreed sets, under one holder over a set, and is armed with what it holds.
+    /// The lease state then has an entry for everything the group acknowledged
+    /// before, which is read by the copies' stamps, and no copy goes while it stands.
+    fn arm_over_a_lease(&mut self, rng: &mut Rng) {
+        let group = self.cluster.group;
+        let size = if self.pairs { 2 } else { 3 };
+        let mut set = vec![rng.below(NAMES.len())];
+        while set.len() < size {
+            let more = rng.below(NAMES.len());
+            if !set.contains(&more) {
+                set.push(more);
+            }
+        }
+        let id = |node: usize| raft_id(&nid(NAMES[node]));
+        let mut state = LeaseMap::new();
+        state.apply(&LeaseRequest::SetReplicas {
+            r: u8::try_from(size).expect("a factor"),
+        });
+        state.apply(&LeaseRequest::Assign {
+            group,
+            node: id(set[0]),
+        });
+        let before = state.high_epoch();
+        state.apply(&LeaseRequest::Arm {
+            at: before,
+            names: (0..NAMES.len())
+                .map(|n| (id(n), NAMES[n].to_owned()))
+                .collect(),
+            sets: vec![(group, set.iter().map(|n| id(*n)).collect())],
+        });
+        assert!(
+            state.is_armed() && state.chain_len(group) == 1,
+            "seed {}: the arming was refused",
+            self.seed
+        );
+        let armed = state.get(group).expect("a lease").epoch;
+        {
+            let mut leases = self.cluster.leases.lock().unwrap();
+            leases.state = state.clone();
+            leases.at = BTreeMap::from([(1, state)]);
+        }
+        self.committed = 1;
+        self.holders.insert(armed, set[0]);
+        self.plant(rng, &set, before);
+    }
+
+    /// What the group acknowledged before the arming, at the epoch `before`: one to
+    /// three records of each key, each on a majority of `set`, as an acknowledgement
+    /// under the earlier rules left it.
+    ///
+    /// The first two members hold every record. The third of three holds every
+    /// record, or every record but each key's last, or, with a hole, every record
+    /// but each key's first. A copy is stamped as caught up for the set or not: all
+    /// that have no hole, or the first member alone, or the second alone. A copy
+    /// with a hole has no stamp: a sweep lays none on it.
+    ///
+    /// Where one member alone is stamped, the other of the first two holds a lazy
+    /// truncation of the queue that the stamped one missed. And where it is the
+    /// second, in a set of three it never held the drained queue: the two others
+    /// acknowledged that, and the holder has let it go to its top.
+    ///
+    /// One node outside the set holds the first record of each key and no stamp: a
+    /// node that left the set before the arming, whose copy nobody collected.
+    fn plant(&mut self, rng: &mut Rng, set: &[usize], before: Epoch) {
+        let (group, seed) = (self.cluster.group, self.seed);
+        let (third, stamps) = (rng.below(3), rng.below(3));
+        let outsider = (0..NAMES.len())
+            .find(|node| !set.contains(node))
+            .expect("a set of fewer than five");
+        let names: Vec<NodeId> = set.iter().map(|node| nid(NAMES[*node])).collect();
+        let lengths: Vec<u64> = (self.keys.iter())
+            .map(|_| 1 + u64::try_from(rng.below(3)).expect("a few records"))
+            .collect();
+        let stamped = |place: usize| match stamps {
+            0 => place < 2 || third != 2,
+            only => place + 1 == only,
+        };
+        // The drained queue that the one stamped member, the second, never held.
+        let never_held = |key: &Key| key.kind == Kind::Drained && stamps == 2 && set.len() == 3;
+        // Whether the member at `place` holds a key's record at `offset` of `last`.
+        let holds = |place: usize, key: &Key, offset: u64, last: u64| {
+            if never_held(key) {
+                return place != 1;
+            }
+            match (place, third) {
+                (0 | 1, _) | (_, 0) => true,
+                (_, 1) => offset < last,
+                _ => offset > 1,
+            }
+        };
+        // The mark the member at `place` holds of a key: none is 0.
+        let mark = |place: usize, key: &Key, last: u64| {
+            let lazy = key.kind == Kind::Queue && stamps != 0 && last > 1;
+            match place {
+                0 if never_held(key) => last,
+                0 | 1 if lazy && !stamped(place) => 1,
+                _ => 0,
+            }
+        };
+        for (place, node) in set.iter().enumerate() {
+            let mut copy = self.cluster.members[*node].copy.lock().unwrap();
+            for (key, last) in self.keys.iter().zip(&lengths) {
+                for offset in (1..=*last).filter(|offset| holds(place, key, *offset, *last)) {
+                    assert!(copy.apply(before, &planted(seed, key, offset)));
+                }
+                let up_to = mark(place, key, *last);
+                let let_go = ReplOp::Truncate {
+                    key: key.name.clone(),
+                    up_to,
+                };
+                assert!(up_to == 0 || copy.apply(before, &let_go));
+            }
+            let stamp = if stamped(place) {
+                names.clone()
+            } else {
+                Vec::new()
+            };
+            copy.mark_groups_current(&[(group, stamp)]);
+        }
+        {
+            let mut copy = self.cluster.members[outsider].copy.lock().unwrap();
+            for key in &self.keys {
+                assert!(copy.apply(before, &planted(seed, key, 1)));
+            }
+            copy.mark_groups_current(&[(group, Vec::new())]);
+        }
+        let marks: Vec<u64> = (self.keys.iter().zip(&lengths))
+            .map(|(key, last)| mark(0, key, *last).max(mark(1, key, *last)))
+            .collect();
+        for ((key, last), mark) in self.keys.iter_mut().zip(&lengths).zip(marks) {
+            for offset in 1..=*last {
+                let ReplOp::Append { record, .. } = planted(seed, key, offset) else {
+                    unreachable!("an append was planted");
+                };
+                key.acked.insert(offset, (record, before));
+            }
+            // A mark on a copy that does not vouch is honoured or not.
+            key.maybe_gone = mark;
+        }
+        self.before = Some(Before {
+            set: set.to_vec(),
+            outsider,
+            rows: self.rows_of(outsider),
+        });
+    }
+
+    /// What `node`'s copy holds of the group.
+    fn rows_of(&self, node: usize) -> Rows {
+        let group = self.cluster.group;
+        let copy = self.cluster.members[node].copy.lock().unwrap();
+        let entries = |key: &Key| {
+            let held = copy.epoch_entries(&key.name).into_iter();
+            let held = held.map(|e| (e.offset, e.epoch, e.record)).collect();
+            (copy.watermark(&key.name), held)
+        };
+        Rows {
+            fence: copy.group_fence(group),
+            start: copy.start_of(group),
+            keys: self.keys.iter().map(entries).collect(),
+        }
+    }
+
+    /// Whether the entry from before the arming stands on the group's chain.
+    fn the_entry_from_before_stands(&self) -> bool {
+        let group = self.cluster.group;
+        let leases = self.cluster.leases.lock().unwrap();
+        leases.state.naming(group, 0).legacy.is_some()
+    }
+
+    /// While the entry from before the arming stands, a node with rows from before
+    /// that no set of that entry names keeps its copy as it is: named again, as a
+    /// follower or as the holder, its gate takes nothing onto those rows and nothing
+    /// empties them, since the lease state's reading of the set from before may be
+    /// wrong, and those rows what was acknowledged. That holds the group where the
+    /// node is needed, until a seal or another move ends it.
+    fn the_outsider_holds(&self) {
+        let Some(Before { outsider, rows, .. }) = &self.before else {
+            return;
+        };
+        if !self.gated || !self.the_entry_from_before_stands() {
+            return;
+        }
+        let node = outsider;
+        assert_eq!(
+            &self.rows_of(*node),
+            rows,
+            "seed {}: {} holds rows from before the arming, and its copy changed while the \
+             entry from before the arming stands",
+            self.seed,
+            NAMES[*node]
+        );
     }
 
     /// How `node` takes a write.
@@ -1037,6 +1262,7 @@ impl World {
                 self.empty(node);
             }
         }
+        self.the_outsider_holds();
     }
 
     /// What one step does: half of them are a client's, a quarter the lease
@@ -1100,6 +1326,17 @@ impl World {
                         set.push(more);
                     }
                 }
+                // The node with rows from before the arming is not given the group
+                // alone while the entry from before stands: it is held, so that
+                // epoch could never be read, by it or by anybody after it, and with
+                // nothing carried yet nothing could seal. No planner may propose
+                // that; a schedule that drew it would hold the group for good.
+                let held_alone = (self.before.as_ref())
+                    .is_some_and(|before| set == [before.outsider])
+                    && self.the_entry_from_before_stands();
+                if held_alone {
+                    return;
+                }
                 // Two in three of its members apply the state that names them at
                 // once: a node that is behind takes no append of the new epoch.
                 let prompt: Vec<usize> = (set.iter().copied())
@@ -1141,7 +1378,11 @@ impl World {
                 // Half the time it is the holder that loses its store.
                 let holder = self.lease().filter(|_| rng.below(2) == 0);
                 let node = holder.map_or(node, |(holder, _)| holder);
-                if self.may_lose_a_store && self.lost.is_empty() {
+                // No store is lost while the entry from before the arming stands:
+                // it is read by the copies that stand from before, and a schedule
+                // that lost the one stamped copy would hold the group for good.
+                let may = self.may_lose_a_store && !self.the_entry_from_before_stands();
+                if may && self.lost.is_empty() {
                     self.restart(node, true);
                 }
             }
@@ -1150,7 +1391,8 @@ impl World {
 
     /// Every link is joined, every node applies the lease state and empties its copy
     /// where that state says so, and the holder reads every key. Whether it served
-    /// them all.
+    /// them all. Where it does not and the entry from before an arming stands, the
+    /// lease group takes the exit from that hold, and the new holder reads.
     async fn heal_and_read(&mut self) -> bool {
         for from in 0..NAMES.len() {
             for to in 0..NAMES.len() {
@@ -1158,9 +1400,6 @@ impl World {
             }
             self.apply(from);
         }
-        let Some((holder, _)) = self.lease() else {
-            return false;
-        };
         for _ in 0..3 {
             // A copy that is named again is emptied before it takes a write, and
             // only a write that was refused asks for that: so again at every turn.
@@ -1169,14 +1408,46 @@ impl World {
             }
             // Past the moment a member that was slow to answer is left alone for.
             tokio::time::sleep(super::super::takeover::FENCE_RETRY).await;
+            let Some((holder, _)) = self.lease() else {
+                return false;
+            };
             if self.read_all(holder).await {
                 return true;
             }
+            self.exit_the_hold().await;
         }
         false
     }
 
-    /// Why the holder does not serve, by the refusals its store has recorded.
+    /// The exit from the hold of a node with rows from before the arming, which the
+    /// lease group named before the group's first seal: it gives the group back to
+    /// the set from before the arming. Its holder reads the entry from before by the
+    /// copies' stamps and carries the group, and the seal its record allows ends the
+    /// hold. Nothing happens where no entry from before an arming stands.
+    async fn exit_the_hold(&mut self) {
+        let Some(set) = self.before.as_ref().map(|before| before.set.clone()) else {
+            return;
+        };
+        if !self.the_entry_from_before_stands() {
+            return;
+        }
+        self.place(&set);
+        for node in 0..NAMES.len() {
+            self.apply(node);
+        }
+        self.carry(set[0]).await;
+        self.report(set[1]).await;
+        for epoch in std::mem::take(&mut self.owed) {
+            self.seal(epoch);
+        }
+        for node in 0..NAMES.len() {
+            self.apply(node);
+        }
+        self.counts.add(What::Exits, 1);
+    }
+
+    /// Why the holder does not serve: the refusals its store has recorded, the
+    /// group's unsealed sets, and the node that holds rows from before an arming.
     fn why_not_served(&self) -> String {
         let Some((holder, epoch)) = self.lease() else {
             return "no lease".to_owned();
@@ -1184,9 +1455,25 @@ impl World {
         let why: Vec<&str> = (refusals(&self.stores[holder]).iter())
             .map(|(_, why)| why.as_str())
             .collect();
+        let view = (self.cluster.leases.lock().unwrap().state).view(self.cluster.group);
+        let name = |id: &u64| {
+            let node = (0..NAMES.len()).find(|n| raft_id(&nid(NAMES[*n])) == *id);
+            node.map_or("?", |node| NAMES[node])
+        };
+        let chain: Vec<String> = (view.agreed.iter())
+            .flat_map(|agreed| &agreed.chain)
+            .map(|link| {
+                let set: Vec<&str> = link.set.iter().map(name).collect();
+                format!("{}{:?}", link.epoch, set)
+            })
+            .collect();
         format!(
-            "{} at epoch {epoch}: {why:?}, stores lost {:?}, gated {}",
-            NAMES[holder], self.lost, self.gated
+            "{} at epoch {epoch}: {why:?}; unsealed {chain:?}; rows from before on {:?}; \
+             stores lost {:?}; gated {}",
+            NAMES[holder],
+            self.before.as_ref().map(|before| NAMES[before.outsider]),
+            self.lost,
+            self.gated
         )
     }
 
@@ -1204,13 +1491,28 @@ impl World {
         for (what, n) in whys.into_iter().zip(refused) {
             self.counts.add(what, usize::try_from(n).expect("a count"));
         }
-        // No rows are held until a first seal here: no state of this world holds an
-        // entry from before an arming.
-        assert_eq!(self.counts.of(What::GateHeld), 0, "seed {}", self.seed);
+        // Rows are held until a first seal only in a world that began before the
+        // arming: no other state holds an entry from before one.
+        let held = self.counts.of(What::GateHeld);
+        assert!(
+            held == 0 || self.before.is_some(),
+            "seed {}: {held}",
+            self.seed
+        );
         self.counts.add(
             What::GateBelowTenure,
             usize::try_from(below).expect("a count"),
         );
+    }
+}
+
+/// A record the group acknowledged before the arming.
+fn planted(seed: u64, key: &Key, offset: u64) -> ReplOp {
+    ReplOp::Append {
+        key: key.name.clone(),
+        offset,
+        seq: offset,
+        record: format!("s{seed}-before-{offset}").into_bytes(),
     }
 }
 
@@ -1274,7 +1576,7 @@ async fn link(
 /// once every link was back.
 async fn run(seed: u64, steps: usize) -> (Counts, bool) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut world = World::start(seed);
+    let mut world = World::start(seed, &mut rng);
     for _ in 0..steps {
         world.step(&mut rng).await;
     }
@@ -1368,6 +1670,9 @@ fn holds_the_floors(total: &Counts, n: usize) {
         (What::RecordsCarried, 3, 1),
         (What::LateWrites, 4, 5),
         (What::Strays, 3, 4),
+        // One seed in five begins before an arming, and some of those end held.
+        (What::Exits, 1, 60),
+        (What::GateHeld, 4, 5),
         (What::CopiesEmptied, 1, 4),
         // A copy no set names whose fence is at the group's present epoch: rare.
         (What::CopiesKept, 1, 500),

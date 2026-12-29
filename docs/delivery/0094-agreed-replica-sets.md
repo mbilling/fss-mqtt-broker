@@ -537,3 +537,25 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   sealed chain (a limit the decision record names); a rule that needs a write to
   land in the middle of a carry (the steps run one after the other); the real
   catch-up sweep (private to the node's driver).
+- **2026-12-29** — T8, the second world: seeds that begin before the arming (the
+  third part). One seed in five starts with a group that ran by the earlier rules:
+  one to three records of each key on a majority of its set, the third copy whole,
+  short of each key's last record, or with a hole; the copies stamped all, or one
+  alone; where one alone is stamped, a lazy truncation it missed, and a drained
+  queue it never held; and one node outside the set with rows nobody collected.
+  The group is then armed over that set. Both expected holds of the design show.
+  A node with rows from before that the entry from before the arming does not name
+  takes nothing and is not emptied while that entry stands: checked after every
+  step, its copy is as it was at the arming. And where such a node is needed, the
+  group is held: half of the gated seeds of this kind ended held, the holder
+  refusing by its own copy, or its re-commit short, or the chain unread.
+  **For the planner (T9), found here:** a set in which that node is the only member
+  can never be read before the group's first seal, by it or by anybody after it,
+  and with nothing carried yet nothing can seal: the group is held for good. The
+  design names "another move" as the exit, and it is one only where the held node
+  is not needed to read a set. The world does not draw that set, and at the end it
+  takes the exit the design names: the lease group gives the group back to the set
+  from before the arming, whose holder reads the entry by the copies' stamps,
+  carries, and a seal ends the hold. No store is lost while the entry stands.
+  2,500 seeds pass with every key served at the end; the hold is counted (rows
+  held until the seal, 1.8 a seed; exits, one seed in 27).
