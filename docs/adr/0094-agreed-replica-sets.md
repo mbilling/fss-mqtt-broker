@@ -1347,6 +1347,85 @@ maintainer took the recommended one in all eight.
    The planner's rule on who may be named is the same one: a node the leader's
    replication has not reached is not named.
 
+### The planner's rule, as built
+
+`planner::rule::plan` is a pure function. From the lease state, the nodes the leader may
+use, what is known of the copies, the records of carries and a few counts of ticks, it
+gives the one request to propose next and the groups it leaves as they are, each with a
+reason. Nothing in a broker calls it yet. What follows is the rule as it stands in code,
+where it says more than D3 and the choices above. It was reviewed by three readers after
+it was built, and what they found is in it.
+
+**A seal goes first and alone.** While the records allow a seal, that is the whole
+request, and set changes come with the round after it.
+
+**Changes a group cannot wait for** all go into one request: a first set for a group
+without a lease; a dead holder's group to the first live member, in the order the set
+stands in, that is not known to have lost its copy; a live holder that cannot serve
+hands over to a follower that follows the lease log and is known to vouch for the
+present epoch; a live holder with too few members to write gets a spare for each that
+is missing. Each waits one tick for the nodes it leans on, which are the present set
+and the new one, so a node that is gone and back the next tick moves nothing.
+
+**Changes that can wait** need an empty chain and ten ticks of an unchanged view of the
+nodes they lean on: a follower whose copy was lost, a dead member of a group that still
+writes, and the move toward the set the ring wishes for. Sixteen groups with unsealed
+sets stop further wishes and thirty-two stop further repairs; repairs go first where
+room is short. A group that is held does not count. And a change that can wait never
+hands a group to a member that does not follow the lease log: that member would not
+learn of it, and a group that served would serve no more.
+
+**The tests** between any of these and the request: the store's own read rule finds no
+epoch a holder could not read; the members of the new set that can take a write are a
+write quorum of it; the chain is below its limit. A change that cannot wait and fails
+one is a hold with the reason, named with the epoch where that is the reason. One that
+can wait is dropped without a word: the group serves as it is.
+
+**What vouching means.** A copy vouches for an epoch when it stands from before it. For
+the set from before the arming the store's bound is the first agreed epoch and not that
+set's own: the copies were filled while the lease stood there, and stand from that
+epoch. The planner ranks the members by that bound, and asks a follower that is to
+take a group from a live holder for the present epoch only; whether the older sets can
+be read is the read rule's to say.
+
+**Every group that is held back is said.** A change that is due and waits, for the
+seal that goes first, for the planner to be let move, or for a node it leans on to
+stand still, is held as due with its reason. Unsealed sets that have stood for thirty
+ticks with no record of a carry are said too; where their holder does not follow the
+lease log it is taken not to know of the group, and a follower that vouches takes it.
+
+**The limits of a chain.** Up to eleven unsealed sets a group that cannot write gets its
+spares under the same holder. From twelve it goes to another holder, a follower that
+follows the lease log or else a spare with the old holder second. From twenty-four a
+group whose holder lives is left to its seal, and from thirty-one a dead holder's group
+as well. From eight on a change that cannot wait still waits, one tick more for each
+further set, for the nodes it leans on to stand still.
+
+**The way to the wish** takes two changes at most, and the holder after a change is
+always a member before it: a node enters as a follower. Where the wished holder is a
+member it holds after the first change. Where it is not, the present holder stays for
+one change with the wished holder among the newcomers; a holder that is not wished and
+has only wished followers hands over to the first of them, and the newcomer takes its
+place. The order of the followers is not compared. A leaving member is dropped only
+down to two members; below that it stays. A wished node that cannot be named is waited
+for, and the next of the order does not take its place. Where a member is leaving, or
+the set is narrower than the factor, that wait ends after thirty ticks and the nodes
+that cannot be named are passed over. A leaver that cannot leave is reported, though
+its group serves.
+
+**Stores without fences.** A store that has not got its fences takes no write and is
+handed no group. That passes within moments of a node's start, so it is waited for, and
+said where it keeps the group from writing. One that has been so for thirty ticks is
+counted with the dead: a holder hands over, a follower's place goes to a spare. The
+count is the store's own and not the group's age. D3 does not speak of this case.
+
+**Not here.** The write floor is no input yet, so "two members and the write floor" is
+two members; the operations task (T10) brings the floor with the leaving nodes. A
+member of whose store nothing is known is taken to serve; nothing by the planner's own
+wish moves until every member's store is known. And the rule is told what it sees: the
+reads that bring the facts, the counts of ticks and the task that proposes are the
+next steps of T9.
+
 ## Alternatives
 
 - **A lease that expires, or a check with the lease leader before each

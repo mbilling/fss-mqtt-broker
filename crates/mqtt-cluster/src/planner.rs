@@ -1,11 +1,12 @@
-//! The lease leader's planner (ADR 0094 D3): what it looks at, and who may be named.
+//! The lease leader's planner (ADR 0094 D3): what it looks at, who may be named, and
+//! its rule.
 //!
 //! Under agreed sets a group moves by a set change, and only the lease leader
 //! proposes one. This module is the pure part of that: given what the leader sees,
-//! what it may propose. What is here waits for none of the choices the task put to
-//! the maintainer (ADR 0094, "The choices of task T9"): which nodes the leader may
-//! use at all, who may newly enter a set, the names a request has to carry, and what
-//! is known of a copy. Nothing calls it yet.
+//! what it may propose. Here is what the leader looks at: which nodes it may use at
+//! all, who may newly enter a set, the names a request has to carry, and what is
+//! known of a copy. The rule that makes the one next request of these is in
+//! [`rule`]. Nothing calls it yet.
 //!
 //! The planner never decides safety. A set change it gets wrong is stopped by the
 //! store, which fences and reads the earlier sets before it serves (D4). What these
@@ -20,6 +21,8 @@ use crate::lease_raft::{Counted, GroupId, LeaseMap, RaftNodeId, SetChange, NAME_
 use crate::node_registry::{named, raft_id};
 use crate::NodeId;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub mod rule;
 
 /// What the leader has learned of the members' copies: what each copy of a group
 /// said it is, and whether a node's store has its fences, which is one fact for all
@@ -175,33 +178,46 @@ pub fn nameable(look: &Look<'_>, group: GroupId, node: RaftNodeId) -> bool {
     usable && filled && !look.leaving.contains(&node) && before
 }
 
+/// What [`names_for`] gives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Named {
+    /// The names the request carries: one for every member of a change it carries.
+    pub names: Vec<(RaftNodeId, String)>,
+    /// The changes it can carry.
+    pub changes: Vec<SetChange>,
+    /// The groups whose change was left out, each with the first member that has no
+    /// name.
+    pub unnamed: Vec<(GroupId, RaftNodeId)>,
+}
+
 /// The names a request with `changes` has to carry, and the changes it can carry:
 /// for every member of a change its name, the one the state holds for it or else
 /// the one of the node the leader uses under that id. A change with a member that
 /// has no name, or whose name is not that of its id, is left out, and so are the
 /// names only it would have needed.
 #[must_use]
-pub fn names_for(
-    look: &Look<'_>,
-    changes: Vec<SetChange>,
-) -> (Vec<(RaftNodeId, String)>, Vec<SetChange>) {
+pub fn names_for(look: &Look<'_>, changes: Vec<SetChange>) -> Named {
     let name_of = |id: RaftNodeId| -> Option<String> {
         let name =
             (look.state.name_of(id)).or_else(|| look.alive.get(&id).map(|node| node.0.as_str()))?;
         named(id, name).map(|node| node.0)
     };
     let mut names: BTreeMap<RaftNodeId, String> = BTreeMap::new();
-    let mut kept = Vec::with_capacity(changes.len());
+    let mut out = Named::default();
     for change in changes {
-        let found: Option<Vec<(RaftNodeId, String)>> = (change.set.iter())
-            .map(|id| name_of(*id).map(|name| (*id, name)))
+        let found: Result<Vec<(RaftNodeId, String)>, RaftNodeId> = (change.set.iter())
+            .map(|id| name_of(*id).map(|name| (*id, name)).ok_or(*id))
             .collect();
-        if let Some(found) = found {
-            names.extend(found);
-            kept.push(change);
+        match found {
+            Ok(found) => {
+                names.extend(found);
+                out.changes.push(change);
+            }
+            Err(id) => out.unnamed.push((change.group, id)),
         }
     }
-    (names.into_iter().collect(), kept)
+    out.names = names.into_iter().collect();
+    out
 }
 
 /// What is known of `node`'s copy of `group`, for the epochs from `below` on. It is
@@ -550,12 +566,13 @@ mod tests {
             change(3, vec![id("d"), 1]),
             change(4, ids(&["c", "b"])),
         ];
-        let (names, kept) = names_for(&seen.look(), changes);
-        let groups: Vec<GroupId> = kept.iter().map(|change| change.group).collect();
+        let named = names_for(&seen.look(), changes);
+        let groups: Vec<GroupId> = named.changes.iter().map(|change| change.group).collect();
         assert_eq!(groups, [1, 4]);
         let mut wanted = pairs(&["a", "b", "c"]);
         wanted.sort();
-        assert_eq!(names, wanted);
+        assert_eq!(named.names, wanted);
+        assert_eq!(named.unnamed, [(2, id("gone")), (3, 1)]);
     }
 
     /// The state's own name for an id goes before the name of the node the leader
@@ -581,12 +598,13 @@ mod tests {
             set,
         };
         let changes = vec![change(1, ids(&["x", "z"])), change(2, ids(&["y", "z"]))];
-        let (names, kept) = names_for(&seen.look(), changes);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].group, 2);
+        let named = names_for(&seen.look(), changes);
+        assert_eq!(named.changes.len(), 1);
+        assert_eq!(named.changes[0].group, 2);
         let mut wanted = pairs(&["y", "z"]);
         wanted.sort();
-        assert_eq!(names, wanted);
+        assert_eq!(named.names, wanted);
+        assert_eq!(named.unnamed, [(1, id("x"))]);
     }
 
     /// What the read rule is told of each member: a node the leader may not use is

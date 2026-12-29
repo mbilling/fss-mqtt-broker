@@ -1566,6 +1566,31 @@ mod tests {
         assert_eq!(chain(&map, 4), []);
     }
 
+    /// The same members with the followers in another order are another set. The
+    /// change applies and mints an epoch, the set it replaces goes onto the chain,
+    /// and the tenure stays, since the holder does. The planner turns a set around
+    /// in this way for a follower whose copy was lost (the choices of task T9, 2).
+    /// The same order once more is no change.
+    #[test]
+    fn the_same_members_in_another_order_are_a_set_change_that_keeps_the_tenure() {
+        let mut map = armed();
+        map.apply(&moved(&[(9, 5, &[1, 2, 5])]));
+        map.apply(&seal(&[(9, 7)]));
+        let tenure = map.tenure_start(9);
+        assert_eq!((lease(&map, 9), chain(&map, 9)), ((1, 7), vec![]));
+        let turned = moved(&[(9, 7, &[1, 5, 2])]);
+        assert_eq!(map.refusal(&turned), None);
+        let before = map.clone();
+        map.apply(&turned);
+        assert_eq!(check_lease_step(&before, &turned, &map), []);
+        assert_eq!(map.view(9).agreed.expect("an agreed group").set, [1, 5, 2]);
+        assert_eq!(lease(&map, 9), (1, 8));
+        assert_eq!(chain(&map, 9), [(7, vec![1, 2, 5])]);
+        assert_eq!(map.tenure_start(9), tenure);
+        let again = moved(&[(9, 8, &[1, 5, 2])]);
+        assert_eq!(map.refusal(&again), Some(Refusal::Nothing));
+    }
+
     /// The tenure begins with the holder and stays through the changes of its own
     /// set. A node that gets a group back begins a new one. And the start of the
     /// tenure, as a copy's floor reads it, never falls: not at an arming, and not at

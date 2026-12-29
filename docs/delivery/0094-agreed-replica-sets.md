@@ -1044,3 +1044,40 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   the detach, which is one second before a deadline made anew would pass. Checked
   both ways: with the slow restart it passes, and with the detach's write taken out
   the control fails. The test takes 1.3 s where it took 3.
+- **2026-12-29** — T9: the planner's rule (steps 4 to 7 of the design). Nothing in
+  a broker calls it.
+  `planner::rule::plan` gives, from what a lease leader sees, the one request to
+  propose next and the groups it leaves as they are, each with a reason. What the
+  rule is stands in ADR 0094, "The planner's rule, as built"; the tests are named
+  for the rules, one each and more for the limits.
+  It was built from the design and then read by three readers, each finding
+  confirmed by a second (twenty-one findings, one of them a blocker). What they
+  found, and what was done:
+  A holder that could not serve was held for good where its followers had joined
+  since the oldest unsealed set, or stood from the epoch before the arming: the
+  planner asked them to stand from before the oldest set's own epoch, which the
+  store does not ask. Followers are asked for the present epoch now, the read rule
+  says whether the older sets can be read, and the set from before the arming is
+  bounded as the store bounds it.
+  The wait for a store without fences was measured by the group's age, so on a
+  group that had stood for an hour there was no wait at all: every group of a
+  node whose store came back empty moved at once. The count is the store's own
+  now (`Round::unfilled`).
+  A change that could not wait and waited all the same, for a seal, for the
+  planner standing still or for a node that had just come or gone, left its group
+  out of the plan altogether. It is held as due now. And it leaned on every node
+  of the chain, so one node of an old set that came and went held a dead holder's
+  group back without end; it leans on the present set and the new one.
+  A change that could wait handed a group that served to a member that did not
+  follow the lease log, which then served no more. It does not now.
+  A leaving node stayed for good, and silently, where the wished node could not
+  be named. It is reported, and after thirty ticks the nodes that cannot be named
+  are passed over.
+  Unsealed sets that stood without a carry were only left out of the count. They
+  are said now, and a holder that does not follow the lease log hands over.
+  A held holder's group went to the first live member of the old set whatever
+  its store. It goes to the member a dead holder's group would go to.
+  And thirteen rules had no test that failed without them; each has one now.
+  76 tests in the rule's module. 76 mutations, each a rule taken out or turned
+  round and run against those tests: 74 caught at once, and two after a test and
+  one mutation's own text were corrected.
