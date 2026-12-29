@@ -75,7 +75,11 @@ quorum lease throughout bring-up.
   blocks until the learner catches up — but it is invoked with the same membership desire that
   was computed before the link was up, so it can still target an unreachable node and stall.
   Gating the *desire* on reachability is the cleaner, earlier cut; learner-then-promote still
-  happens underneath for the admitted set.
+  happens underneath for the admitted set. (Under openraft 0.9 that wait let a member
+  pass that had acknowledged nothing, so a node admitted with its link up that hung or
+  died just then was made a voter all the same. Since 1.4.0 a member is promoted only
+  once the leader's replication has reached it, and the wait for it is bounded:
+  `lease_membership::LEARNER_WAIT`, `RaftView::caught_up`.)
 - **Slow the driver tick / widen raft timeouts further.** Treats the symptom (re-election
   cadence) not the cause (unreachable voters), and trades away failover responsiveness. ADR
   0026 already widened the timing as far as is reasonable.

@@ -1277,6 +1277,76 @@ maintainer took the recommended one in all twelve.
     disarming its marks fall under the unarmed rules. Whether a disarming mints epochs,
     which would let the copies go at once, is the gate's to decide.
 
+### The choices of task T9. Put to the maintainer 2026-12-29: not decided
+
+The design of the leader's planner (D3) was written from a map of the leader's side and
+attacked by two readers. No schedule was found in which the planner as designed loses an
+acknowledged write or lets both sides of a cut acknowledge: a wrong change is stopped by
+the store, which fences and reads before it serves (D4). What the attacks found is holds,
+waits and tests that could not fail, and the design was repaired for them. Eight choices
+are the maintainer's. Each is given with its options and the one recommended. Until they
+are decided, only what waits for none of them is built.
+
+1. **What says that an old set can be read, and who takes over.** D3 says "the members it
+   sees alive can read every set"; the store counts only copies that vouch. (a) Liveness
+   alone: no read is needed first, and the leader can propose a takeover the store then
+   refuses, after the copies it reached are fenced. (b) The copies' facts required: every
+   takeover waits for a read, up to five seconds for a silent member. (c) Liveness decides
+   and a known fact vetoes: a copy known to have lost its rows does not count, one nobody
+   has heard from does, and the first live member is passed over where it is known to have
+   lost its copy. **Recommended: (c).**
+2. **A new epoch for a group whose follower lost its store.** The records say "by a change
+   of holder among the same members". The state machine refuses only the same order of
+   the same members. (a) As written: a new tenure, and the group's sessions move. (b) At
+   three members and more, turn the followers around under the same holder: one epoch,
+   the tenure stays. (c) Swap the empty follower for a spare: the tenure stays at every
+   factor, all rows go to a third node. **Recommended: (b) at three and more; at two, (c)
+   where a spare can be named and (a) only without one.** The member that lost its copy is
+   never made the holder while a spare is there.
+3. **A buried node that a set or a chain still names stays in the lease group**, demoted
+   from voter, while armed. Else a node buried by mistake with its links up refuses
+   fences until it is taken in again. The cost is waits: a group's first caught-up stamp,
+   a retained topic's last record and the reap of cleared topics wait for that node, and
+   the derived write floor does not follow the cluster down. **Recommended: yes.**
+4. **A voluntary move brings a node in as a follower first** and makes it the holder
+   after the carry and the seal: two epochs and two carries, about twice the time of a
+   rebalance. In one step the new holder would be empty and read every first touch from
+   others, and a cut in that time would hold the group. **Recommended: in two steps**, for
+   rebalancing and for a leaving holder alike.
+5. **The drain.** Nothing tells the leader that a node is leaving: the flag is local to
+   the process. (a) This task adds the signal, which is format work in front of the gate.
+   (b) The planner takes the set of leaving nodes as an input, empty in a broker, and the
+   operations task (T10) fills it. A leaver without a spare is dropped from its sets
+   where two members and the write floor remain, and is held otherwise. A leaving
+   follower may be replaced under the same live holder while the chain stands, which
+   goes past the letter of D3 and gets a sentence here when decided. **Recommended: (b).**
+6. **The numbers**, as constants with a test each and no settings: a move that is not
+   urgent waits for ten ticks of an unchanged view of the nodes it touches; at most
+   sixteen groups open by the planner's own wish, with repairs counted apart; the same
+   holder up to twelve unsealed sets, any change up to twenty-four where the holder
+   lives and thirty-one where it is dead; a held holder's group is given back after
+   thirty ticks; records are read every two seconds and all facts once a minute. Urgent
+   changes keep today's pace and are not capped. The cost: a node that joins or leaves a
+   cluster of 256 groups is rebalanced over some minutes, and a store lost behind a link
+   that never dropped can go unseen for a minute. **Recommended: as given.**
+7. **What of the arming, and of "no PUBACK on the side that cannot serve", is this
+   task's.** Recommended: this task builds the Arm and Disarm requests as pure functions
+   and the standing still, called by tests only; the gate's task (T11) builds the
+   trigger, the checks over the wire, the proposing and the way back. And this task shows
+   the store's half of the PUBACK case, that an append on that side is refused for as
+   long as the cut stands; the hub's half goes to T10, whose work on held groups changes
+   what the hub answers.
+8. **A member the lease log has not reached.** The review of this task's design found
+   that the driver waited without a bound for a member it takes into the lease group,
+   and the review of that fix found more of the kind: 1.3.0 makes such a member a voter
+   and gives it leases though it has acknowledged nothing, and since the move to
+   openraft 0.10 a request of the lease group has no deadline. (a) Fix them now, by
+   themselves. (b) Record them as known limits and make the fixes a condition of the
+   gate. **Recommended and built: (a)**, since they are defects of the broker as it is
+   and the planner's spare nodes come from that loop. See the release notes of 1.4.0.
+   The planner's rule on who may be named is the same one: a node the leader's
+   replication has not reached is not named.
+
 ## Alternatives
 
 - **A lease that expires, or a check with the lease leader before each

@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 923 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 930 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -869,6 +869,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease::tests::quorum_is_a_majority`
 - `lease::tests::superseded_holder_is_fenced`
 - `lease_assign::tests::a_fresh_cluster_is_founded_at_the_configured_factor_before_any_lease`
+- `lease_assign::tests::a_node_the_lease_log_has_not_reached_gets_no_lease`
 - `lease_assign::tests::an_armed_empty_store_is_founded_before_anything_is_placed`
 - `lease_assign::tests::an_armed_empty_store_waits_for_its_factor_and_gets_no_lease_meanwhile`
 - `lease_assign::tests::an_armed_store_gets_no_assignment_though_a_holder_is_not_the_ring_owner`
@@ -881,18 +882,23 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_group::tests::a_write_waits_until_the_leader_is_ready`
 - `lease_group::tests::single_node_group_elects_and_commits_a_lease`
 - `lease_group::tests::three_node_group_replicates_a_committed_lease`
+- `lease_membership::tests::a_dead_voter_is_dropped_though_the_only_spare_is_silent`
 - `lease_membership::tests::a_dead_voter_is_replaced_by_the_lowest_id_learner`
 - `lease_membership::tests::a_dead_voter_is_replaced_preferring_a_fresh_domain`
 - `lease_membership::tests::a_departed_learner_is_dropped`
 - `lease_membership::tests::a_high_id_join_becomes_a_learner_without_changing_voters`
 - `lease_membership::tests::a_leader_does_not_re_propose_while_a_change_is_in_flight`
+- `lease_membership::tests::a_learner_that_has_not_caught_up_fills_no_vacancy`
 - `lease_membership::tests::a_live_voter_is_never_demoted_just_because_a_node_joins`
 - `lease_membership::tests::a_live_voter_stays_even_if_its_domain_is_over_represented`
+- `lease_membership::tests::a_member_that_does_not_answer_does_not_hold_the_reconcile`
 - `lease_membership::tests::a_non_founder_never_bootstraps`
 - `lease_membership::tests::a_steady_bounded_group_is_a_noop`
+- `lease_membership::tests::a_voter_that_is_behind_keeps_its_seat`
 - `lease_membership::tests::a_zero_cap_is_clamped_to_a_single_voter`
 - `lease_membership::tests::an_all_voters_cluster_shrinks_to_the_cap`
 - `lease_membership::tests::any_founder_bootstraps_with_itself_regardless_of_id_rank`
+- `lease_membership::tests::caught_up_is_an_acknowledgement_of_the_present_membership_within_the_lag`
 - `lease_membership::tests::empty_eligible_is_a_noop`
 - `lease_membership::tests::more_than_n_members_yield_exactly_n_voters`
 - `lease_membership::tests::n_equals_one_keeps_a_single_voter`
@@ -1046,6 +1052,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `raft_mesh::tests::a_member_far_behind_large_entries_catches_up_over_the_wire`
 - `raft_mesh::tests::a_new_member_catches_up_from_a_snapshot_over_the_wire`
 - `raft_mesh::tests::a_prev_log_id_newer_than_the_applied_entry_at_or_below_its_index_contradicts`
+- `raft_mesh::tests::a_request_that_gets_no_reply_ends_at_its_deadline`
 - `raft_mesh::tests::the_raft_rpcs_keep_the_1_3_wire`
 - `raft_mesh::tests::two_nodes_elect_and_replicate_over_the_wire`
 - `repl_net::tests::a_cursor_that_does_not_move_fails_the_listing`

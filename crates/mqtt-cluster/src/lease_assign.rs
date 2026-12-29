@@ -187,7 +187,10 @@ impl LeaseAssigner {
     /// in a **single** batched consensus write. Returns how many were assigned. A
     /// **no-op on a follower** (only the leader can `client_write`), when nothing
     /// is pending (so reconcile stays idempotent — no empty entries appended), and
-    /// on a lease state that holds agreed sets, after its factor is founded.
+    /// on a lease state that holds agreed sets, after its factor is founded. A group
+    /// whose placement owner the leader's replication has not reached
+    /// ([`RaftView::caught_up`](crate::lease_membership::RaftView::caught_up)) is
+    /// left with its holder until it has.
     ///
     /// Batching matters at scale: a fresh leader sees every group unassigned, and a
     /// membership change moves many groups at once. One `AssignMany` entry replaces
@@ -200,7 +203,8 @@ impl LeaseAssigner {
         raft: &LeaseRaft,
         store: &LeaseStore,
     ) -> Result<usize, AssignError> {
-        if !raft_view(raft).is_leader {
+        let view = raft_view(raft);
+        if !view.is_leader {
             return Ok(0);
         }
         if !self.found(raft, store).await? {
@@ -213,7 +217,19 @@ impl LeaseAssigner {
         if store.is_armed() {
             return Ok(0);
         }
-        let assignments = self.pending(store);
+        // A group is given only to a node this leader's replication has reached. One
+        // it has not reached does not learn of the lease: it would refuse the group as
+        // not its own while every other node routed to it. The group stays where it is
+        // and is assigned by a later pass, once the node has the lease log.
+        let mut assignments = self.pending(store);
+        let wanted = assignments.len();
+        assignments.retain(|(_, node)| view.caught_up.contains(node));
+        if assignments.len() < wanted {
+            tracing::debug!(
+                held = wanted - assignments.len(),
+                "leases for nodes that have not caught up on the lease log are held"
+            );
+        }
         if assignments.is_empty() {
             return Ok(0);
         }
@@ -421,11 +437,48 @@ mod tests {
         assert!(store.is_armed(), "the arming was refused");
     }
 
+    /// A node the lease log has not reached is given no lease, though the ring names
+    /// it the owner of some groups: it could not know of them, and would refuse them
+    /// as not its own while every other node routed to it. Its groups stay where they
+    /// are, here with nobody on a fresh cluster, and the others are assigned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_the_lease_log_has_not_reached_gets_no_lease() {
+        use crate::swim::MemberState;
+        let (raft, store, placement) = leading("reached-node").await;
+        let joined = nid("unreached-node");
+        (placement.write().unwrap()).observe(&joined, MemberState::Alive, "u:7000", None);
+        let assigner = LeaseAssigner::new(placement);
+        let all = usize::try_from(NUM_GROUPS).unwrap();
+        let its: Vec<_> = (assigner.pending(&store).into_iter())
+            .filter(|(_, node)| *node == raft_id(&joined))
+            .map(|(group, _)| group)
+            .collect();
+        assert!(!its.is_empty() && its.len() < all, "{} groups", its.len());
+
+        let made = assigner.reconcile(&raft, &store).await.unwrap();
+        assert_eq!(made, all - its.len());
+        let me = raft_id(&nid("reached-node"));
+        for group in 0..NUM_GROUPS {
+            let holder = store.current_lease(group).map(|lease| lease.holder);
+            let wanted = (!its.contains(&group)).then_some(me);
+            assert_eq!(holder, wanted, "group {group}");
+        }
+        // They stay pending, and a later pass proposes nothing for them either.
+        let before = last_entry(&raft);
+        assert_eq!(assigner.reconcile(&raft, &store).await.unwrap(), 0);
+        assert_eq!(last_entry(&raft), before);
+        assert_eq!(assigner.pending(&store).len(), its.len());
+        raft.shutdown().await.unwrap();
+    }
+
     /// On a lease state that holds agreed sets the assigner proposes nothing, though
     /// the ring names another owner for half the groups: a group moves by a set
     /// change there, and an assignment is refused. Proposed all the same, it would
     /// be an entry in the lease log at every tick. The same ring on a state that is
-    /// not armed is assigned as ever.
+    /// not armed is assigned as ever. (The node that joins the ring here is not in the
+    /// lease group, so the rule that a node the log has not reached gets no lease
+    /// holds these groups as well. The two tests of an armed empty state are the ones
+    /// that fail without the guard for agreed sets.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_armed_store_gets_no_assignment_though_a_holder_is_not_the_ring_owner() {
         use crate::swim::MemberState;
