@@ -4,7 +4,9 @@
 //! no lock and do no I/O; the two functions that empty a copy by them do both.
 //! The two rules of what a copy vouches for are what a takeover counts copies by
 //! (`cluster_store/takeover.rs`). [`unwanted`] is what a copy is emptied by
-//! ([`sweep_unwanted`], [`purge`]); [`judge`] has no caller yet.
+//! ([`sweep_unwanted`], [`purge`]), and [`judge`] is what a node's replica writer
+//! puts every write to before its copy takes it
+//! ([`ReplicaState::apply_batch_gated`]).
 //!
 //! A copy has custody of a group at the epochs whose sets name its node. Between two
 //! such epochs the node may have been named nowhere, and what became of the group
@@ -214,6 +216,20 @@ pub fn sweep_unwanted(
     (0..crate::placement::NUM_GROUPS)
         .filter(unwanted_here)
         .collect()
+}
+
+/// Whether this node's copy of `group` is to be emptied as it stands
+/// ([`to_empty`]), under the copy's plain lock. After a purge that removed nothing
+/// it says whether the purge had nothing to do or could not write.
+pub fn wants_emptying(
+    state: &Mutex<ReplicaState>,
+    custody: &dyn Fn(GroupId) -> Custody,
+    group: GroupId,
+) -> bool {
+    let copy = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    to_empty(&copy, group, &custody(group))
 }
 
 /// Empty this node's copy of `group`, if it is to be emptied still ([`to_empty`]).

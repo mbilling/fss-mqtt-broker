@@ -466,8 +466,8 @@ pub struct ReplicaState {
     /// until [`count_rows`](Self::count_rows); from then on every apply keeps it, for
     /// two lookups of the op's key. A store that never counts pays one branch an op.
     /// What asks whether a copy holds anything of a group, for every group at every
-    /// pass (and, once the writer asks the custody rules, at a first write of an
-    /// epoch), reads a number and builds no index (ADR 0094 D4).
+    /// pass and at a first write of an epoch, reads a number and builds no index
+    /// (ADR 0094 D4).
     counts: Option<BTreeMap<GroupId, usize>>,
     /// How often this copy was emptied of each group since the store was opened
     /// ([`purge_group`](Self::purge_group)), a section counting as one. In memory
@@ -555,6 +555,46 @@ struct ShardPlan<'a> {
     /// The per-key truncation low-water each `Truncate` op must write, computed
     /// under the lock so the commit itself needs no state access.
     watermarks: BTreeMap<String, Offset>,
+}
+
+/// What a node's lease state says of the node in a group, asked while a batch is
+/// decided ([`ReplicaState::apply_batch_gated`]).
+pub type CustodyGate<'a> = &'a (dyn Fn(GroupId) -> crate::custody::Custody + Sync);
+
+/// What became of a batch that was put to the custody rules
+/// ([`ReplicaState::apply_batch_gated`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Gated {
+    /// Op by op, whether the copy took it.
+    pub accepted: Vec<bool>,
+    /// The groups whose copy has to be emptied before it takes what was refused.
+    pub empty: BTreeSet<GroupId>,
+    /// How many ops the custody rules refused, by why ([`Gated::WHY`]).
+    pub refused: [u64; 5],
+}
+
+impl Gated {
+    /// What each count of [`refused`](Self::refused) is for: an epoch ahead of this
+    /// node's lease state; below the first epoch that names the node; an append at
+    /// an epoch whose set does not name it; rows held by a newcomer until the
+    /// group's first seal; a copy that is emptied first.
+    pub const WHY: [&'static str; 5] = [
+        "ahead of the lease state",
+        "below the naming epoch",
+        "not named at the epoch",
+        "held until the seal",
+        "being emptied",
+    ];
+}
+
+/// What phase 1 of a sharded batch decided, under the state lock.
+struct Decided<'a> {
+    gated: Gated,
+    /// Ops that are late duplicates of a superseded attempt: accepted, not applied.
+    superseded: Vec<bool>,
+    advanced: Fences,
+    plan: ShardPlan<'a>,
+    db: Option<Shard>,
 }
 
 impl ReplicaState {
@@ -1884,6 +1924,32 @@ impl ReplicaState {
         shard: usize,
         batch: &[(Epoch, ReplOp)],
     ) -> Vec<bool> {
+        Self::apply_batch_gated(state, shard, batch, None).accepted
+    }
+
+    /// [`apply_batch_sharded`](Self::apply_batch_sharded), every op first put to the
+    /// custody rules when `custody` is given (ADR 0094 D4, [`crate::custody::judge`]).
+    /// Without it no custody is read and no row is asked for: it is that function.
+    ///
+    /// Op by op, in the order they came, inside the decision: an op the fence
+    /// refuses is refused as ever, and one the fence would take is judged by what
+    /// this node's own lease state says of the node in the op's group, by the
+    /// group's fence as it stood before the batch, and by whether the copy holds
+    /// anything of the group. An op that is refused, or that needs the copy emptied
+    /// first, is not stored and raises no fence: the copy has answered for nothing
+    /// by it. The custody of a group is read once a batch, under the state lock, the
+    /// copy first and then the lease state; whether the copy holds rows is a count
+    /// ([`rows_held`](Self::rows_held)) and builds nothing.
+    ///
+    /// Nothing is remembered between two batches: a batch whose commit failed has
+    /// admitted nothing for a later one.
+    #[must_use]
+    pub fn apply_batch_gated(
+        state: &std::sync::Mutex<Self>,
+        shard: usize,
+        batch: &[(Epoch, ReplOp)],
+        custody: Option<CustodyGate<'_>>,
+    ) -> Gated {
         let lock = || {
             state
                 .lock()
@@ -1894,40 +1960,13 @@ impl ReplicaState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // ── phase 1: decide (locked) ────────────────────────────────────────
-        let (accepted, superseded, advanced, plan, db) = {
-            let this = lock();
-            let mut accepted = Vec::with_capacity(batch.len());
-            let mut superseded = vec![false; batch.len()];
-            let mut advanced = Fences::new();
-            let mut plan = ShardPlan::default();
-            for (i, (epoch, op)) in batch.iter().enumerate() {
-                let group = group_of_key(op_key(op));
-                let running = advanced
-                    .get(&group)
-                    .or_else(|| this.fences.get(&group))
-                    .copied()
-                    .unwrap_or(0);
-                if *epoch < running {
-                    accepted.push(false);
-                } else if this.is_stale_attempt(*epoch, op) {
-                    advanced.insert(group, *epoch);
-                    superseded[i] = true;
-                    accepted.push(true);
-                } else {
-                    advanced.insert(group, *epoch);
-                    if let ReplOp::Truncate { key, .. } = op {
-                        if !plan.watermarks.contains_key(key) {
-                            plan.watermarks.insert(key.clone(), this.watermark(key));
-                        }
-                    }
-                    plan.ops.push((*epoch, op));
-                    accepted.push(true);
-                }
-            }
-            plan.advanced = this.unpersisted(&advanced);
-            let db = this.dbs.get(shard).cloned();
-            (accepted, superseded, advanced, plan, db)
-        };
+        let Decided {
+            mut gated,
+            superseded,
+            advanced,
+            plan,
+            db,
+        } = lock().decide(shard, batch, custody);
         #[cfg(test)]
         AFTER_DECIDE.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -1936,7 +1975,7 @@ impl ReplicaState {
         });
         if plan.ops.is_empty() {
             lock().raise(&advanced, None);
-            return accepted;
+            return gated;
         }
         // ── phase 2: commit (UNLOCKED — this is the win) ────────────────────
         if let Some(db) = &db {
@@ -1945,19 +1984,93 @@ impl ReplicaState {
                     error = %e, shard,
                     "replica batch persist failed; not acking the batch"
                 );
-                return vec![false; batch.len()];
+                gated.accepted = vec![false; batch.len()];
+                return gated;
             }
         }
         // ── phase 3: apply (locked) ─────────────────────────────────────────
         let mut this = lock();
         this.raise(&advanced, db.is_some().then_some(&plan.advanced));
-        for (i, ((epoch, op), ok)) in batch.iter().zip(&accepted).enumerate() {
+        for (i, ((epoch, op), ok)) in batch.iter().zip(&gated.accepted).enumerate() {
             if *ok && !superseded[i] {
                 this.apply_in_memory(*epoch, op);
             }
         }
         this.reclaim_shard(shard);
-        accepted
+        gated
+    }
+
+    /// Phase 1 of a sharded batch: which ops the copy takes, the fences they
+    /// advance and what is to be stored. Called with the state locked.
+    fn decide<'a>(
+        &self,
+        shard: usize,
+        batch: &'a [(Epoch, ReplOp)],
+        custody: Option<CustodyGate<'_>>,
+    ) -> Decided<'a> {
+        use crate::custody::{judge, Verdict, Why};
+        let mut gated = Gated {
+            accepted: Vec::with_capacity(batch.len()),
+            ..Gated::default()
+        };
+        let mut superseded = vec![false; batch.len()];
+        let mut advanced = Fences::new();
+        let mut plan = ShardPlan::default();
+        // What the lease state says of this node, once a group of the batch.
+        let mut custodies: BTreeMap<GroupId, crate::custody::Custody> = BTreeMap::new();
+        for (i, (epoch, op)) in batch.iter().enumerate() {
+            let group = group_of_key(op_key(op));
+            let before = self.fences.get(&group).copied().unwrap_or(0);
+            let earlier = advanced.get(&group).copied();
+            if *epoch < earlier.unwrap_or(before) {
+                gated.accepted.push(false);
+                continue;
+            }
+            if let Some(custody) = custody {
+                let c = custodies.entry(group).or_insert_with(|| custody(group));
+                let append = matches!(op, ReplOp::Append { .. });
+                // An op of the group taken earlier in this batch, at a lower epoch:
+                // the copy holds rows by now, whatever the count says.
+                let pending = earlier.is_some_and(|taken| taken < *epoch);
+                let refused =
+                    match judge(c, *epoch, append, before, || self.rows_held(group), pending) {
+                        Verdict::Admit => None,
+                        Verdict::Refuse(Why::Ahead) => Some(0),
+                        Verdict::Refuse(Why::BelowNaming) => Some(1),
+                        Verdict::Refuse(Why::NotNamedAt) => Some(2),
+                        Verdict::Refuse(Why::HeldUntilSeal) => Some(3),
+                        Verdict::Empty => {
+                            gated.empty.insert(group);
+                            Some(4)
+                        }
+                    };
+                if let Some(why) = refused {
+                    gated.refused[why] += 1;
+                    gated.accepted.push(false);
+                    continue;
+                }
+            }
+            advanced.insert(group, *epoch);
+            gated.accepted.push(true);
+            if self.is_stale_attempt(*epoch, op) {
+                superseded[i] = true;
+                continue;
+            }
+            if let ReplOp::Truncate { key, .. } = op {
+                if !plan.watermarks.contains_key(key) {
+                    plan.watermarks.insert(key.clone(), self.watermark(key));
+                }
+            }
+            plan.ops.push((*epoch, op));
+        }
+        plan.advanced = self.unpersisted(&advanced);
+        Decided {
+            gated,
+            superseded,
+            advanced,
+            plan,
+            db: self.dbs.get(shard).cloned(),
+        }
     }
 
     /// Give a log shard's dead space back (ADR 0078 T3) — a no-op for redb.
@@ -6966,6 +7079,239 @@ mod tests {
                 assert!(r.group_current(8, &set), "{which}: another group's stamp");
             }
         }
+    }
+
+    /// An armed lease state that has minted up to `high`, for a leased group at
+    /// `high` whose entry from before the arming is sealed, naming this node at
+    /// `named_at`.
+    fn custody_at(high: Epoch, named_at: &[Epoch]) -> crate::custody::Custody {
+        crate::custody::Custody {
+            armed: true,
+            high,
+            leased: true,
+            present: high,
+            legacy: None,
+            named_at: named_at.to_vec(),
+        }
+    }
+
+    /// The file of a two-file store that holds group 7, which a batch for it names.
+    const SHARD_OF_7: usize = 1;
+
+    /// A filled store that counts its rows, as a guarded node's is.
+    fn guarded(dir: &std::path::Path, backend: super::StoreBackend) -> Mutex<ReplicaState> {
+        assert_eq!(super::shard_of_group(7, 2), SHARD_OF_7);
+        let mut r = ReplicaState::open_store(dir, 2, backend).unwrap();
+        assert!(r.fill_fences(|_| 0));
+        r.count_rows();
+        Mutex::new(r)
+    }
+
+    /// The gated apply with no custody is the sharded apply, and so is one under a
+    /// lease state that is not armed and has minted every epoch it is asked about:
+    /// over seeded batches of appends, truncations, removals and stale epochs, the
+    /// same answers, and the same rows on disk, as the batch apply that decides and
+    /// writes under one lock gives. The sharded apply is the gated one by now, and
+    /// would be no measure of it. Both backends.
+    #[test]
+    fn the_gated_apply_with_no_custody_is_the_sharded_apply() {
+        let unarmed = |_| crate::custody::Custody {
+            high: u64::MAX,
+            ..crate::custody::Custody::default()
+        };
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+            let keys: Vec<String> = (0..9).map(|i| format!("q/g{i}")).collect();
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let mut batches = Vec::new();
+            for _ in 0..60 {
+                let batch: Vec<(Epoch, ReplOp)> = (0..=next(4))
+                    .map(|_| {
+                        let key = &keys[usize::try_from(next(9)).unwrap()];
+                        let op = match next(10) {
+                            0..=5 => append_at(key, next(6) + 1),
+                            6..=8 => truncate_to(key, next(7)),
+                            _ => ReplOp::Remove { key: key.clone() },
+                        };
+                        (next(4) + 1, op)
+                    })
+                    .collect();
+                batches.push(batch);
+            }
+            let content = |r: &ReplicaState| {
+                let of =
+                    |key: &String| (r.epoch_entries(key), r.watermark(key), r.fence_for_key(key));
+                keys.iter().map(of).collect::<Vec<_>>()
+            };
+            let mut answers = Vec::new();
+            for (way, dir) in dirs.iter().enumerate() {
+                let state = Mutex::new(ReplicaState::open_store(dir.path(), 1, backend).unwrap());
+                let mut said = Vec::new();
+                for batch in &batches {
+                    said.push(match way {
+                        0 => state.lock().unwrap().apply_batch(batch),
+                        1 => ReplicaState::apply_batch_gated(&state, 0, batch, None).accepted,
+                        _ => {
+                            let gated =
+                                ReplicaState::apply_batch_gated(&state, 0, batch, Some(&unarmed));
+                            assert_eq!((gated.empty.len(), gated.refused), (0, [0; 5]));
+                            gated.accepted
+                        }
+                    });
+                }
+                drop(state);
+                let reopened = ReplicaState::open_store(dir.path(), 1, backend).unwrap();
+                answers.push((said, content(&reopened)));
+            }
+            assert!(answers[0].0.iter().flatten().any(|taken| *taken));
+            assert!(answers[0].0.iter().flatten().any(|taken| !*taken));
+            assert_eq!(answers[0], answers[1], "{backend:?}: no custody");
+            assert_eq!(
+                answers[0], answers[2],
+                "{backend:?}: a state that is not armed"
+            );
+        }
+    }
+
+    /// An older op that is in line before the first write of the epoch that names
+    /// the node: a truncation at the old epoch, then an append at the new one. On a
+    /// copy without rows the truncation is refused and leaves no mark, and the
+    /// append is taken. On a copy with rows both are refused, and the group is to be
+    /// emptied first. Neither refusal raises the fence. Both backends.
+    #[test]
+    fn an_older_op_queued_before_the_first_write_of_the_naming_epoch_leaves_no_mark() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            for rows in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (key, _) = first_of(7);
+                let state = guarded(dir.path(), backend);
+                if rows {
+                    assert!(state.lock().unwrap().apply(2, &append_at(&key, 1)));
+                }
+                let custody = |_| custody_at(5, &[5]);
+                let batch = [(2, truncate_to(&key, 9)), (5, append_at(&key, 1))];
+                let gated =
+                    ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&custody));
+                let which = format!("{backend:?}, rows {rows}");
+                let r = state.lock().unwrap();
+                if rows {
+                    assert_eq!(gated.accepted, [false, false], "{which}");
+                    assert_eq!(gated.empty, BTreeSet::from([7]), "{which}");
+                    assert_eq!(gated.refused, [0, 1, 0, 0, 1], "{which}");
+                    assert_eq!(r.group_fence(7), 2, "{which}: no fence was raised");
+                } else {
+                    assert_eq!(gated.accepted, [false, true], "{which}");
+                    assert!(gated.empty.is_empty(), "{which}");
+                    assert_eq!(gated.refused, [0, 1, 0, 0, 0], "{which}");
+                    assert_eq!((r.watermark(&key), r.group_fence(7)), (0, 5), "{which}");
+                    assert_eq!(r.entries(&key).len(), 1, "{which}");
+                }
+            }
+        }
+    }
+
+    /// Two new epochs of one group in one batch, on a node whose lease state has
+    /// minted the first only: the second is ahead of the state, which cannot say
+    /// whom it names, and an append of it is refused. So is any op ahead of the
+    /// state that follows a lower one taken in the same batch: the copy holds rows
+    /// by then. Alone on an empty copy, an op ahead that is no append is taken, a
+    /// fence among them, and an append is not.
+    #[test]
+    fn an_op_ahead_of_the_state_is_taken_only_as_no_append_onto_an_empty_copy() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let (key, _) = first_of(7);
+            let custody = |_| custody_at(5, &[5]);
+            let gate = |batch: &[(Epoch, ReplOp)]| {
+                let dir = tempfile::tempdir().unwrap();
+                let state = guarded(dir.path(), backend);
+                let gated =
+                    ReplicaState::apply_batch_gated(&state, SHARD_OF_7, batch, Some(&custody));
+                let fence = state.lock().unwrap().group_fence(7);
+                (gated.accepted, gated.refused[0], fence)
+            };
+            let two_epochs = [(5, append_at(&key, 1)), (6, append_at(&key, 2))];
+            assert_eq!(gate(&two_epochs), (vec![true, false], 1, 5), "{backend:?}");
+            let then_a_fence = [(5, append_at(&key, 1)), (6, truncate_to(&key, 0))];
+            assert_eq!(
+                gate(&then_a_fence),
+                (vec![true, false], 1, 5),
+                "{backend:?}"
+            );
+            let a_fence = [(6, truncate_to(&key, 0))];
+            assert_eq!(gate(&a_fence), (vec![true], 0, 6), "{backend:?}");
+            let an_append = [(6, append_at(&key, 1))];
+            assert_eq!(gate(&an_append), (vec![false], 1, 0), "{backend:?}");
+        }
+    }
+
+    /// The first write of a new epoch asks whether the copy holds anything of the
+    /// group. It reads a count: the index of the keys is not built for it.
+    #[test]
+    fn a_first_write_of_a_new_epoch_on_a_copy_whose_index_was_dropped_builds_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, wrote) = first_of(7);
+        let state = guarded(dir.path(), super::StoreBackend::Redb);
+        assert!(state.lock().unwrap().apply(2, &wrote));
+        let _ = state.lock().unwrap().keys_of_group(7);
+        state.lock().unwrap().drop_group_index();
+        // Named from 5 on a copy with rows: the rows decide, and are asked for.
+        let custody = |_| custody_at(5, &[5]);
+        let batch = [(5, append_at(&key, 2))];
+        let gated = ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&custody));
+        assert_eq!((gated.accepted, gated.refused[4]), (vec![false], 1));
+        assert!(!state.lock().unwrap().has_group_index());
+    }
+
+    /// A purge empties a copy from outside the shard writers. One that ran between
+    /// a batch's decision and its apply would leave what the batch had decided on
+    /// behind, in a copy that was emptied: a mark with nothing under it. The purge
+    /// waits for the batch, and takes what the batch wrote with the rest.
+    #[test]
+    fn a_write_decided_while_a_purge_runs_lands_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, wrote) = first_of(7);
+        {
+            let state = Arc::new(guarded(dir.path(), super::StoreBackend::Redb));
+            assert!(state.lock().unwrap().apply(2, &wrote));
+            let (start, started) = std::sync::mpsc::channel::<()>();
+            let (purged, done) = std::sync::mpsc::channel::<()>();
+            // The group is past this copy's fence, and nothing names the node.
+            let custody = |_| custody_at(5, &[]);
+            let purge = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    started.recv().unwrap();
+                    let keys = crate::custody::purge(&state, &custody, 7, &|| true);
+                    let _ = purged.send(());
+                    keys
+                })
+            };
+            super::AFTER_DECIDE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    start.send(()).unwrap();
+                    // SETTLE(purge-waits-for-batch): the purge has to wait for this
+                    // batch, and a purge that is waiting shows nothing to poll. Were it
+                    // to go ahead here it would answer at once and end the wait early;
+                    // as built the wait runs out and the batch goes on.
+                    let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+                }));
+            });
+            // A truncation at the epoch the copy has answered for: taken.
+            let batch = [(2, truncate_to(&key, 1))];
+            let gated = ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&custody));
+            assert_eq!(gated.accepted, [true], "decided before the purge");
+            assert_eq!(purge.join().unwrap(), 1, "the purge took the key");
+            let mut r = state.lock().unwrap();
+            assert!(r.rows_of_group(7).is_empty(), "a mark was left behind");
+        }
+        let mut r = ReplicaState::open_store(dir.path(), 2, super::StoreBackend::Redb).unwrap();
+        assert!(r.rows_of_group(7).is_empty(), "and on disk");
     }
 
     /// What a count of the rows has to come to: for every group, the keys the copy

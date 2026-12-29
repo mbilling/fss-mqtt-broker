@@ -20,7 +20,7 @@
 //! the hub actor's serial command loop. Wiring it into `mqttd`'s peer pump is the
 //! final integration step (4f).
 
-use crate::cluster_log::{op_key, ReplicaState};
+use crate::cluster_log::{op_key, CustodyGate, Gated, ReplicaState};
 use crate::lease::Epoch;
 use crate::lease_group::LeaseRaft;
 use crate::lease_raft::GroupId;
@@ -97,6 +97,11 @@ pub struct Admission {
     purge_asked: tokio::sync::Notify,
     /// How many requests the task has been through.
     purges_done: std::sync::atomic::AtomicU64,
+    /// How many writes the custody rules refused, by why
+    /// ([`Gated::WHY`](crate::cluster_log::Gated::WHY)).
+    by_gate: [std::sync::atomic::AtomicU64; 5],
+    /// The ten seconds a refusal by the custody rules was last logged in.
+    gate_logged: std::sync::atomic::AtomicU64,
     /// Set when the plane is dropped: a purge under way stops at its next section.
     purges_stopped: std::sync::atomic::AtomicBool,
     barred: std::sync::atomic::AtomicBool,
@@ -117,6 +122,8 @@ impl Default for Admission {
             purges: Mutex::new(std::collections::BTreeSet::new()),
             purge_asked: tokio::sync::Notify::new(),
             purges_done: std::sync::atomic::AtomicU64::new(0),
+            by_gate: Default::default(),
+            gate_logged: std::sync::atomic::AtomicU64::new(0),
             purges_stopped: std::sync::atomic::AtomicBool::new(false),
             barred: std::sync::atomic::AtomicBool::new(false),
             below_floor: std::sync::atomic::AtomicU64::new(0),
@@ -166,6 +173,49 @@ impl Admission {
     #[must_use]
     pub fn custody(&self) -> Option<Arc<CustodyOf>> {
         self.custody.get().cloned()
+    }
+
+    /// How many writes the custody rules have refused (ADR 0094 D4), by why: ahead
+    /// of this node's lease state, below the first epoch that names the node, an
+    /// append at an epoch whose set does not name it, rows held until the group's
+    /// first seal, and a copy that is emptied first
+    /// ([`Gated::WHY`](crate::cluster_log::Gated::WHY)). The floor's and the
+    /// barrier's refusals are [`refused`](Self::refused).
+    #[must_use]
+    pub fn refused_by_gate(&self) -> [u64; 5] {
+        use std::sync::atomic::Ordering::Relaxed;
+        std::array::from_fn(|why| self.by_gate[why].load(Relaxed))
+    }
+
+    /// Count what the custody rules refused of one batch, and say so, one line for
+    /// each ten seconds that have a refusal. The sender sees the same `false` a
+    /// fence gives.
+    fn count_gate(&self, refused: [u64; 5]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if refused == [0; 5] {
+            return;
+        }
+        for (count, more) in self.by_gate.iter().zip(refused) {
+            count.fetch_add(more, Relaxed);
+        }
+        let slot = self.since.elapsed().as_secs() / 10 + 1;
+        if self.gate_logged.fetch_max(slot, Relaxed) >= slot {
+            return;
+        }
+        let [ahead, below_naming, not_named, held_until_seal, being_emptied] =
+            self.refused_by_gate();
+        tracing::warn!(
+            ahead,
+            below_naming,
+            not_named,
+            held_until_seal,
+            being_emptied,
+            "replicated writes were refused by what this node's lease state says of the \
+             node in their group (ADR 0094): of an epoch the state has not minted, below \
+             the first epoch that names the node, an append at an epoch whose set does not \
+             name it, onto rows a newcomer holds until the group's first seal, or onto a \
+             copy that is emptied first. The counts are since the start"
+        );
     }
 
     /// How many requests to empty a copy the plane's task has been through, whether
@@ -374,6 +424,12 @@ async fn lift_when_current(
     );
 }
 
+/// How long the task that empties copies pauses after a purge that could not write.
+/// A write refused for a copy that has to be emptied first asks for the purge again,
+/// at the rate the writes come: without the pause a store that takes no write would
+/// have the task hold every writer back in a tight loop.
+const PURGE_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Empty the copies this node's lease state no longer wants (ADR 0094 D4), one group
 /// at a time, as they are asked for ([`Admission::request_purge`]). Each on a blocking
 /// thread: a purge holds the copy a section at a time and writes to disk
@@ -391,6 +447,10 @@ async fn purge_when_asked(replicas: Arc<Mutex<ReplicaState>>, admission: Arc<Adm
             // when it is not.
             let go_on = || !asked.purges_stopped.load(SeqCst);
             let keys = crate::custody::purge(&copy, &*custody, group, &go_on);
+            // Nothing went and the copy is to be emptied still: the store did not
+            // take the write.
+            let stuck =
+                keys == 0 && go_on() && crate::custody::wants_emptying(&copy, &*custody, group);
             // A purge lists the group's rows from an index of every key the copy
             // holds, which costs every write a lookup while it stands. Nothing else
             // lists by it yet: it goes when no group waits.
@@ -399,17 +459,25 @@ async fn purge_when_asked(replicas: Arc<Mutex<ReplicaState>>, admission: Arc<Adm
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .drop_group_index();
             }
-            Some(keys)
+            Some((keys, stuck))
         })
         .await;
         admission.purges_done.fetch_add(1, SeqCst);
         match emptied {
-            Ok(Some(keys)) if keys > 0 => tracing::info!(
+            Ok(Some((keys, _))) if keys > 0 => tracing::info!(
                 group,
                 keys,
                 "this node's copy of a group was emptied: its lease state names the node \
                  for it nowhere, or anew after a time it did not (ADR 0094)"
             ),
+            Ok(Some((_, true))) => {
+                tracing::warn!(
+                    group,
+                    "this node's copy of a group could not be emptied: the store did not \
+                     take the write. It is tried again (ADR 0094)"
+                );
+                tokio::time::sleep(PURGE_RETRY).await;
+            }
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(group, error = %e, "emptying a copy failed; it is asked again");
@@ -1388,6 +1456,8 @@ fn spawn_replica_writer(
             stats.ops.fetch_add(n as u64, Relaxed);
             stats.max_batch.fetch_max(n as u64, Relaxed);
             let replicas = replicas.clone();
+            // Asked at every batch: the custody is given after the writers start.
+            let custody = admission.custody();
             let commit_started = std::time::Instant::now();
             // ADR 0076 T2: `apply_batch_sharded` takes the state lock only to
             // decide and to apply — the fsync itself runs against this shard's
@@ -1396,11 +1466,26 @@ fn spawn_replica_writer(
             // a shard's groups have exactly one writer, and the two writes that
             // come from elsewhere (the factor change's fences, the collection's
             // delete) wait for the batch (`ReplicaState::alone`).
-            let results = tokio::task::spawn_blocking(move || {
-                ReplicaState::apply_batch_sharded(&replicas, shard, &ops)
+            //
+            // ADR 0094 D4: with the custody given, every op is also put to what this
+            // node's lease state says of the node in the op's group, inside the
+            // decision and in the order the ops came.
+            let gated = tokio::task::spawn_blocking(move || {
+                let custody = custody.as_deref().map(|custody| custody as CustodyGate<'_>);
+                ReplicaState::apply_batch_gated(&replicas, shard, &ops, custody)
             })
             .await
-            .unwrap_or_else(|_| vec![false; n]);
+            .unwrap_or_else(|_| Gated {
+                accepted: vec![false; n],
+                ..Gated::default()
+            });
+            // Before the answers go out: a sender that hears no finds the purge
+            // asked for already.
+            admission.count_gate(gated.refused);
+            for group in &gated.empty {
+                admission.request_purge(*group);
+            }
+            let results = gated.accepted;
             let commit = commit_started.elapsed();
             crate::stage_timing::record(crate::stage_timing::Stage::Commit, commit);
             stats.commit_nanos.fetch_add(
@@ -1762,6 +1847,166 @@ mod tests {
         }
     }
 
+    /// One write through the plane's own writers, as the holder's own copy takes
+    /// it: whether the copy took it.
+    async fn written(plane: &DurablePlane, epoch: u64, op: &ReplOp) -> bool {
+        let (reply, stored) = tokio::sync::oneshot::channel();
+        let own = (
+            epoch,
+            op.clone(),
+            crate::cluster_log::WriteReply::Oneshot(reply),
+        );
+        let writer = plane.writer_for_key(crate::cluster_log::op_key(op));
+        writer.send(own).unwrap();
+        stored.await.unwrap()
+    }
+
+    /// The copy's fence for group 3 and how many keys of it the copy lists.
+    fn fence_and_keys(plane: &DurablePlane) -> (u64, usize) {
+        let mut copy = plane.replicas.lock().unwrap();
+        (copy.group_fence(3), copy.keys_of_group(3).len())
+    }
+
+    /// A writer whose copies are not guarded asks the custody rules nothing: it
+    /// takes whatever the fence takes, at any epoch, as it always has.
+    #[tokio::test]
+    async fn an_unguarded_writer_asks_nothing() {
+        let leases = LeaseStore::new();
+        let plane = open_node_with_rows(&leases, &[3]).await;
+        assert!(plane.admission().custody().is_none());
+        let op = append_in(3);
+        assert!(
+            written(&plane, 40, &op).await,
+            "an epoch no state has minted"
+        );
+        assert!(written(&plane, 41, &fence_for(&op)).await);
+        assert_eq!(plane.admission().refused_by_gate(), [0; 5]);
+        assert_eq!(fence_and_keys(&plane), (41, 1));
+        plane.raft().shutdown().await.unwrap();
+    }
+
+    /// A guarded copy on a node whose lease state is not armed refuses what is ahead
+    /// of that state (choice 10): an append of an epoch the state has not minted,
+    /// since it cannot say whom that epoch names, and onto rows a fence of such an
+    /// epoch as well. Once the state has applied the epoch, the same write is taken.
+    #[tokio::test]
+    async fn a_guarded_unarmed_copy_refuses_what_is_ahead_of_its_state_and_takes_it_once_applied() {
+        let leases = LeaseStore::new();
+        let mint = || {
+            leases.apply(&LeaseRequest::Assign {
+                group: 3,
+                node: raft_id(&n("a")),
+            });
+        };
+        mint();
+        let plane = open_node_with_rows(&leases, &[3]).await;
+        plane.guard_replica_writes();
+        let op = append_in(3);
+        assert!(
+            written(&plane, 1, &op).await,
+            "an epoch the state has minted"
+        );
+        assert!(
+            !written(&plane, 2, &op).await,
+            "an append ahead of the state"
+        );
+        assert!(
+            !written(&plane, 2, &fence_for(&op)).await,
+            "a fence ahead, onto rows"
+        );
+        assert_eq!(plane.admission().refused_by_gate(), [2, 0, 0, 0, 0]);
+        assert_eq!(
+            plane.admission().refused(),
+            (0, 0),
+            "the floor refused nothing"
+        );
+        assert_eq!(fence_and_keys(&plane), (1, 1), "a refusal raises no fence");
+
+        mint();
+        assert!(
+            written(&plane, 2, &op).await,
+            "the state has applied the epoch"
+        );
+        assert_eq!(fence_and_keys(&plane), (2, 1));
+        assert!(plane.admission().purges_waiting().is_empty());
+        plane.raft().shutdown().await.unwrap();
+    }
+
+    /// An empty copy takes a fence that is ahead of its lease state: it holds
+    /// nothing the fence could be wrong about, and a takeover must be able to fence
+    /// a member that is behind. An append ahead of the state it does not take.
+    #[tokio::test]
+    async fn an_empty_copy_takes_a_fence_ahead_of_its_state_and_no_append() {
+        let leases = LeaseStore::new();
+        let plane = open_node_with_rows(&leases, &[]).await;
+        plane.guard_replica_writes();
+        let op = append_in(3);
+        assert!(written(&plane, 7, &fence_for(&op)).await);
+        assert_eq!(fence_and_keys(&plane), (7, 0));
+        assert!(!written(&plane, 8, &op).await);
+        assert_eq!(plane.admission().refused_by_gate(), [1, 0, 0, 0, 0]);
+        assert_eq!(fence_and_keys(&plane), (7, 0));
+        plane.raft().shutdown().await.unwrap();
+    }
+
+    /// A node that a set names anew, holding rows from before: the first write of
+    /// the epoch that names it is refused, the copy is emptied by the plane's task,
+    /// which the writer asked before it answered, and the same write is then taken
+    /// onto a copy that holds nothing else and stands from its old fence.
+    #[tokio::test]
+    async fn a_copy_named_anew_refuses_the_first_write_and_takes_it_once_emptied() {
+        let leases = LeaseStore::new();
+        armed_elsewhere(&leases, &[3]);
+        let local = raft_id(&n("node-1"));
+        let before = leases.naming(3, local).present;
+        leases.apply(&LeaseRequest::Place {
+            names: vec![(raft_id(&n("a")), "a".into()), (local, "node-1".into())],
+            changes: vec![crate::lease_raft::SetChange {
+                group: 3,
+                expect: before,
+                set: vec![raft_id(&n("a")), local],
+            }],
+        });
+        let naming = leases.naming(3, local);
+        assert_eq!(naming.named_at, vec![before + 1], "{naming:?}");
+        let plane = open_node_with_rows(&leases, &[3]).await;
+        plane.guard_replica_writes();
+
+        let held = append_in(3);
+        let key = crate::cluster_log::op_key(&held).to_owned();
+        let new = ReplOp::Append {
+            key: key.clone(),
+            offset: 7,
+            seq: 7,
+            record: b"new".to_vec(),
+        };
+        assert!(
+            !written(&plane, before + 1, &new).await,
+            "onto rows from before"
+        );
+        assert_eq!(plane.admission().refused_by_gate(), [0, 0, 0, 0, 1]);
+        let admission = plane.admission().clone();
+        until("the copy was emptied", || admission.purges_done() >= 1).await;
+        assert_eq!(
+            fence_and_keys(&plane),
+            (1, 0),
+            "emptied, its fence where it was"
+        );
+
+        assert!(
+            written(&plane, before + 1, &new).await,
+            "onto the emptied copy"
+        );
+        {
+            let copy = plane.replicas.lock().unwrap();
+            let offsets: Vec<u64> = copy.entries(&key).iter().map(|e| e.offset).collect();
+            assert_eq!(offsets, vec![7], "the write, and nothing from before");
+            assert!(crate::custody::vouches_for(&copy.facts(3), before + 1));
+        }
+        assert_eq!(admission.refused_by_gate(), [0, 0, 0, 0, 1], "refused once");
+        plane.raft().shutdown().await.unwrap();
+    }
+
     /// Guarding a plane's copies has the copy count its rows group by group before
     /// it takes a write: what asks whether the copy holds anything of a group, at
     /// every pass, reads a number. A plane that is not guarded keeps no count.
@@ -1870,7 +2115,9 @@ mod tests {
             admission.purges_done() == 3
         })
         .await;
-        assert_eq!(asked.lock().unwrap().len(), 3);
+        // Asked once by the purge, and once more to tell a purge that had nothing
+        // to do from one that could not write.
+        assert_eq!(*asked.lock().unwrap(), vec![3, 9, 3, 3]);
         plane.raft().shutdown().await.unwrap();
     }
 
@@ -2090,7 +2337,9 @@ mod tests {
     /// a fence from any node: it asks its floor and its fence, not who sends or whether
     /// that node holds anything. And a fence is ordered against the writes on the same
     /// link: one sent before it is in the copy when the fence is answered, and one sent
-    /// after it at an older epoch is refused.
+    /// after it at an older epoch is refused. All of it on a guarded node, at epochs
+    /// the node's lease state has minted: one ahead of that state is another matter
+    /// (ADR 0094, choice 10).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent() {
         let p1 = node("node-1").await;
@@ -2108,6 +2357,21 @@ mod tests {
         let leases = p2.lease_store.clone().unwrap();
         until("node-2 never applied its lease", || {
             leases.current_lease(3).is_some()
+        })
+        .await;
+        // The epochs up to 9 are minted on another group, for node-1: group 3's
+        // lease, its floor and its holder stay as they are.
+        for _ in 0..8 {
+            let request = LeaseRequest::Assign {
+                group: 4,
+                node: raft_id(&n("node-1")),
+            };
+            crate::lease_group::propose(p1.raft(), request)
+                .await
+                .unwrap();
+        }
+        until("node-2 never applied the epochs", || {
+            leases.high_epoch() == 9
         })
         .await;
 

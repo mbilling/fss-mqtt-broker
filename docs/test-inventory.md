@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 784 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 793 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -356,6 +356,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_fence_raised_while_a_batch_is_written_does_not_fall`
 - `cluster_log::tests::a_filled_store_holds_a_fence_for_every_group_and_keeps_them`
 - `cluster_log::tests::a_filled_store_starts_every_group_at_the_fill`
+- `cluster_log::tests::a_first_write_of_a_new_epoch_on_a_copy_whose_index_was_dropped_builds_none`
 - `cluster_log::tests::a_follower_that_refuses_the_top_of_a_recommit_is_sent_nothing_below_it`
 - `cluster_log::tests::a_foreign_replica_schema_version_fails_closed`
 - `cluster_log::tests::a_group_fenced_before_the_fill_still_gets_its_start`
@@ -389,6 +390,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_takeover_writes_the_mark_it_read`
 - `cluster_log::tests::a_truncation_to_zero_raises_the_groups_fence_and_changes_no_data`
 - `cluster_log::tests::a_wait_that_outlived_its_key_does_not_commit_into_its_next_life`
+- `cluster_log::tests::a_write_decided_while_a_purge_runs_lands_whole_or_not_at_all`
 - `cluster_log::tests::a_write_the_holders_copy_did_not_take_is_not_counted_and_goes_to_nobody`
 - `cluster_log::tests::a_write_the_holders_copy_took_is_counted_as_before`
 - `cluster_log::tests::an_append_whose_wait_is_dropped_is_no_longer_under_way`
@@ -397,6 +399,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::an_empty_recovered_log_still_fences_the_old_owner`
 - `cluster_log::tests::an_empty_set_is_never_current`
 - `cluster_log::tests::an_existing_single_file_store_is_never_resharded`
+- `cluster_log::tests::an_older_op_queued_before_the_first_write_of_the_naming_epoch_leaves_no_mark`
+- `cluster_log::tests::an_op_ahead_of_the_state_is_taken_only_as_no_append_onto_an_empty_copy`
 - `cluster_log::tests::an_unguarded_store_keeps_no_count`
 - `cluster_log::tests::append_below_quorum_is_rejected_and_leaves_no_committed_hole`
 - `cluster_log::tests::append_commits_at_quorum_without_waiting_on_a_wedged_replica`
@@ -432,6 +436,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::stale_leader_is_fenced`
 - `cluster_log::tests::the_default_layout_is_a_single_file_under_its_original_name`
 - `cluster_log::tests::the_facts_of_a_copy_are_its_fill_its_start_and_its_stamp`
+- `cluster_log::tests::the_gated_apply_with_no_custody_is_the_sharded_apply`
 - `cluster_log::tests::the_group_index_follows_every_apply`
 - `cluster_log::tests::the_group_index_keeps_no_empty_group_and_can_be_dropped`
 - `cluster_log::tests::the_holder_fences_its_own_copy_at_its_epoch`
@@ -692,11 +697,13 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_node::tests::waiting_for_the_carry_leaves_the_one_warning_for_a_wait_there_is`
 - `durable_node::tests::without_agreed_sets_no_carry_is_asked_about`
+- `durable_plane::tests::a_copy_named_anew_refuses_the_first_write_and_takes_it_once_emptied`
 - `durable_plane::tests::a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group`
 - `durable_plane::tests::a_copy_takes_a_fence_from_any_node_in_the_order_it_was_sent`
 - `durable_plane::tests::a_copy_takes_a_write_from_the_start_of_the_tenure_and_none_below_it`
 - `durable_plane::tests::a_fence_raise_does_not_open_a_store_that_came_up_without_its_fences`
 - `durable_plane::tests::a_guarded_plane_counts_its_rows_before_it_takes_a_write`
+- `durable_plane::tests::a_guarded_unarmed_copy_refuses_what_is_ahead_of_its_state_and_takes_it_once_applied`
 - `durable_plane::tests::a_holder_that_has_not_applied_the_arming_does_not_start_a_key_over`
 - `durable_plane::tests::a_learner_is_ready_under_the_scale_out_capability`
 - `durable_plane::tests::a_node_behind_its_barrier_is_not_ready`
@@ -709,7 +716,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::admission_is_off_until_armed_then_bars_and_then_floors`
 - `durable_plane::tests::an_armed_plane_answers_the_old_read_frames_as_before`
 - `durable_plane::tests::an_armed_plane_answers_the_old_read_frames_by_the_gossip_set`
+- `durable_plane::tests::an_empty_copy_takes_a_fence_ahead_of_its_state_and_no_append`
 - `durable_plane::tests::an_unarmed_guarded_plane_purges_nothing`
+- `durable_plane::tests::an_unguarded_writer_asks_nothing`
 - `durable_plane::tests::deliver_to_unregistered_peer_is_unreachable`
 - `durable_plane::tests::lease_group_ready_tracks_leadership_and_voter_membership`
 - `durable_plane::tests::lease_group_ready_waits_for_the_first_lease`

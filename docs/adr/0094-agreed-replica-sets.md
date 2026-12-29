@@ -385,8 +385,8 @@ and not sent, the leader starts no verification round, the list of groups to col
 is dropped, and a deletion that was queued before the arming asks the lease store,
 with the copy held, and deletes nothing after it. The store it asks is the node's
 own, which can be behind: a node that has not applied the arming still deletes, and
-that is safe once a copy refuses an append of an epoch its state has not minted
-(choice 10, with the writer's decision in task T8).
+that is safe because a guarded copy refuses an append of an epoch its state has not
+minted (choice 10, the writer's gate).
 
 **A copy that is emptied. As built, 2026-12-28, off in the broker.** A guarded copy
 counts its keys group by group: an entry, or a truncation mark above 0. A mark of 0
@@ -416,9 +416,9 @@ epoch, and one whose fence stands at that epoch stays, a fence that came with no
 write included: that only delays it by an epoch. A copy named only above its fence,
 a node that a set names again after a time nothing did, is emptied before it stands
 for the epoch that names it. A node behind on the lease log keeps what it took above
-its own state's counter. Until the writer's gate refuses the first write of the
-naming epoch onto such a copy (task T8), it is the pass that finds it, and a write
-can land first.
+its own state's counter. The first write of the naming epoch onto a copy named anew
+is refused by the writer's gate, below, which asks for the purge at once; the pass
+finds the copies nothing writes to.
 
 The sweep and the purge keep out of each other's way by two rules. A stamp the sweep
 decided on before the copy was emptied of the group is not laid after it: the sweep
@@ -426,6 +426,33 @@ waits on its peers between the two, and an emptied copy with a stamp for its set
 would never be looked at again. And each purge that wrote something arms a sweep,
 at the usual spacing, which is what fills a copy that a set names anew; one that
 could not write arms nothing.
+
+**The writer's gate. As built, 2026-12-29, off in the broker.** With its copies
+guarded, a node's replica writer puts every write to the custody rules before the
+copy takes it, a follower's and the holder's own: op by op, in the order they came,
+inside the batch's decision. An op the fence refuses is refused as ever. One the
+fence would take is judged by what the node's own lease state says of the node in
+the op's group, by the group's fence as it stood before the batch, and by whether the
+copy holds anything of the group, which is a count. What is refused is not stored and
+raises no fence: the copy has answered for nothing by it. Where a copy has to be
+emptied before it takes the write, the writer asks for the purge before it answers.
+Refusals are counted by reason, and logged once in ten seconds.
+
+As a sender sees it (choices 10 and 12): an append of an epoch the node's lease state
+has not minted is refused, on any copy and whether or not the state is armed, since
+the state cannot say whom that epoch names; a fence of such an epoch is taken onto an
+empty copy, so that a takeover can fence a member that is behind, and refused onto
+rows. A node a set names anew, holding rows from before, refuses the first write of
+that epoch, is emptied, and takes the same write then, onto a copy that stands from
+its old fence. An append at an epoch whose set does not name the node is refused
+whatever the fence; a newcomer that holds rows is refused until the group's first
+seal. Two ops of one group in one batch are judged against the fence before the
+batch, so a second new epoch in the same batch on a node that is behind is refused
+with the first taken. Nothing is remembered between two batches.
+
+The gate sits in the writer, so it covers what goes through the writer: every write
+of a broker node, its own copy's included. A store built without a writer applies
+its own copy's writes directly and is not gated; no broker node is built so.
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
@@ -677,7 +704,11 @@ window closes with the group's first seal.
 - A guarded copy keeps a count of its keys for every group, at two lookups of the
   key for every write it applies. And every node reads its lease state 256 times
   every five seconds while armed, to find the copies it is to empty.
-- A purge that cannot write to disk is tried again at every pass, and logs each time.
+- A purge that cannot write to disk is tried again at every pass, and at every write
+  the gate refuses for it, a second apart at most, and logs each time.
+- A write the gate refuses is answered when its batch has been written, where a write
+  below the floor is answered at once: in a batch with other writes the refusal waits
+  for their fsync.
 - A copy that is being emptied holds the store's write gate for a section of 1,024
   keys at a time: no write of any group of the node is decided meanwhile.
 - Until a group is sealed, letting go of a retained topic's last record waits for the
