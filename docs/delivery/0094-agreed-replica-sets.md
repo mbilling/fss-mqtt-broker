@@ -1027,3 +1027,20 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   mutations, each caught. The review's other point stands as it was: a new leader
   that finds the group between two sets is not played by a test, and goes to the
   same harness.
+- **2026-12-29** — A test that failed once in CI, on 4252cf7.
+  `a_session_that_disconnected_before_a_crash_expires_after_restart`
+  (mqttd, from 2026-11-03, nothing of this work in it) failed: "the restarted
+  node never reported the recovered session". Its control wrote a deadline two
+  seconds after the detach, in whole seconds, and the restarted node had to be seen
+  holding the session before it passed, by a gauge that is refreshed once a second
+  after the sweep that expires. A restart late in the wall clock's second, or a
+  slow one, failed it: with the restart made 2.1 s slower it failed every time with
+  that message. A first repair gave the control six seconds; a reader showed that
+  this only moved the race, and that the control passed just as well when the
+  detach wrote no deadline at all, since a record without one gets its interval
+  from the restart. Both lifetimes now run on one clock that the test moves. One
+  second passes while the node is down; the restarted node is seen holding the
+  session for as long as the test lets it; then the clock goes to the deadline of
+  the detach, which is one second before a deadline made anew would pass. Checked
+  both ways: with the slow restart it passes, and with the detach's write taken out
+  the control fails. The test takes 1.3 s where it took 3.
