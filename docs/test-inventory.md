@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 901 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 904 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -769,6 +769,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::admit_desired_keeps_a_current_voter_through_a_link_blip`
 - `durable_node::tests::an_armed_driver_starts_no_round_and_drops_its_collection`
 - `durable_node::tests::an_armed_first_stamp_waits_for_a_dead_member_of_the_set_from_before`
+- `durable_node::tests::an_armed_single_node_carries_and_leaves_its_record`
 - `durable_node::tests::an_armed_sweep_asks_the_lease_holder`
 - `durable_node::tests::an_armed_sweep_earns_the_stamp_for_the_set_the_chain_names`
 - `durable_node::tests::an_armed_sweep_repeats_until_clean_or_out_of_budget`
@@ -776,6 +777,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::current_and_pure_shrink_still_apply_while_the_node_stays_in_the_set`
 - `durable_node::tests::linked_members_that_do_not_answer_are_what_the_sweep_waits_for`
 - `durable_node::tests::single_node_durable_store_bootstraps_and_serves`
+- `durable_node::tests::stopping_the_driver_stops_the_carry`
 - `durable_node::tests::ten_changes_in_ten_ticks_give_one_sweep`
 - `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
 - `durable_node::tests::the_driver_pushes_the_sets_the_lease_state_names`
@@ -791,6 +793,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_node::tests::waiting_for_the_carry_leaves_the_one_warning_for_a_wait_there_is`
 - `durable_node::tests::without_agreed_sets_no_carry_is_asked_about`
+- `durable_node::tests::without_guarded_copies_no_carry_task_runs`
 - `durable_plane::tests::a_copy_emptied_between_two_pages_shows_in_the_start`
 - `durable_plane::tests::a_copy_named_anew_refuses_the_first_write_and_takes_it_once_emptied`
 - `durable_plane::tests::a_copy_refuses_a_write_below_its_nodes_lease_epoch_for_the_group`

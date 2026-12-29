@@ -638,8 +638,8 @@ too: from that the lease leader sees which copy does not vouch for the group's
 epoch, a store that was lost and filled again, before it lets the group rest on it.
 Nothing proposes a seal yet. The leader's planner does (task T9).
 
-**The task that carries. As built, 2026-12-29, in the store; the driver does not
-start it yet.** Nobody asks a holder to carry: the lease state changes, and a task of
+**The task that carries. As built, 2026-12-29; the driver starts it where copies
+are guarded, which no broker does yet.** Nobody asks a holder to carry: the lease state changes, and a task of
 the store that reads it once a second sees the work. It asks the lease state, for
 each group, whether this node holds it under agreed sets, at which lease version,
 and whether earlier sets are left. A group has work where earlier sets are left, or
@@ -676,6 +676,16 @@ ticks where the copies are guarded, once nothing has read it between two checks:
 listing, a carry and a purge build and use it, and it holds every key's text a second
 time. The purge task still lets it go at the end of a pass of its own; a carry that
 runs beside a purge builds it once more and misses no key.
+
+The driver owns the task and does not run it in its loop. It is started only where
+the copies are guarded, and is kept in a set the driver's own function holds, so that
+stopping the driver stops it: a handle that is let go of would leave it running with
+the store's files open, and the node could not start again over its data directory.
+A task that ends takes back its word that it runs, and the driver logs it. On one
+real node the whole path runs in a test: the node founds its cluster and arms its
+lease state, the task carries a group and leaves its record at the group's epoch,
+the record read as the lease leader reads it allows the seal, the seal empties the
+chain, and nothing is left to carry or pending.
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 

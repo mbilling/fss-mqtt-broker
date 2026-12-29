@@ -437,3 +437,15 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   (`a_write_the_holders_copy_did_not_take_is_not_counted_and_goes_to_nobody` and
   four more fail with it taken out); the seed list now says so, and finding a seed
   for it stays with step 20. Not built: a rotating start for the carry's keys.
+- **2026-12-29** — T8, the driver owns the task that carries (step 18, second part).
+  The node builder's body moves into a function that returns the node's parts, so
+  that tests on the real driver reach the store, the lease state and the copies;
+  the public builder keeps its signature and what it returns. The driver gets the
+  task where the copies are guarded and keeps it in a set of its own. Three tests
+  on a real node: no task without guarded copies; a node that founds its cluster,
+  arms, carries, is sealed by what its record allows and has nothing left to carry;
+  stopping the driver stops the task, and the node starts again over its data
+  directory. Not built from the design's list: the test in which a Place that names
+  an absent member stalls the carry while the placement push still lands each tick;
+  that the task is not on the driver's loop is how it is built, and the other tests
+  show that it runs and stops.

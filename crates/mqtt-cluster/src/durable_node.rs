@@ -23,7 +23,7 @@
 //! retained handle (to hand the hub) and the plane (to attach to the hub).
 
 use crate::cluster_log::ReplicaState;
-use crate::cluster_store::{GroupRoutedLog, LocalLeaseSource};
+use crate::cluster_store::{run_carry, GroupRoutedLog, LocalLeaseSource};
 use crate::durable_plane::DurablePlane;
 use crate::lease_assign::LeaseAssigner;
 use crate::lease_group::{config as lease_config, propose, LeaseRaft};
@@ -210,6 +210,75 @@ pub async fn build_durable_node_with(
     DurablePlane,
     tokio::task::JoinHandle<()>,
 ) {
+    let parts = build_node(
+        node_id,
+        placement,
+        can_bootstrap,
+        voter_cap,
+        failure_domains,
+        data_dir,
+        commit_delay,
+        allow_relaxed_publish,
+        ownership_domain_all,
+        store_shards,
+        replica_store,
+        founding,
+        guard_copies,
+    )
+    .await;
+    (parts.store, parts.retained, parts.plane, parts.driver)
+}
+
+/// The group-routed store of a durable node.
+type NodeLog = GroupRoutedLog<LocalLeaseSource, Arc<PeerReplicaTransport>>;
+
+/// What a durable node is made of. [`build_durable_node_with`] hands on the first
+/// four; the tests on the real driver also reach what lies under them.
+struct NodeParts {
+    store: Arc<dyn SessionStore>,
+    retained: Arc<dyn DurableRetained>,
+    plane: DurablePlane,
+    driver: tokio::task::JoinHandle<()>,
+    /// The store all of the above write through.
+    #[cfg(test)]
+    group_log: Arc<NodeLog>,
+    /// The node's lease state.
+    #[cfg(test)]
+    lease_store: LeaseStore,
+    /// The node's own copies.
+    #[cfg(test)]
+    replicas: Arc<Mutex<ReplicaState>>,
+}
+
+/// The task that carries the groups this node holds (ADR 0094 D4), where its copies
+/// are guarded; no task otherwise, and the store then says of no group that a carry
+/// is pending.
+fn carry_task(guard_copies: bool, log: &Arc<NodeLog>) -> Option<CarryTask> {
+    let log = log.clone();
+    guard_copies.then(|| -> CarryTask { Box::pin(run_carry(log)) })
+}
+
+/// A task the driver owns for as long as it runs.
+type CarryTask = futures_util::future::BoxFuture<'static, ()>;
+
+// One straight assembly of a node's parts in the order they depend on each other,
+// long by the number of parts and not by branching, like the driver it starts.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn build_node(
+    node_id: NodeId,
+    placement: Arc<RwLock<Placement>>,
+    can_bootstrap: bool,
+    voter_cap: usize,
+    failure_domains: &BTreeMap<NodeId, FailureDomain>,
+    data_dir: Option<&std::path::Path>,
+    commit_delay: Option<Arc<std::sync::atomic::AtomicU64>>,
+    allow_relaxed_publish: bool,
+    ownership_domain_all: Arc<std::sync::atomic::AtomicBool>,
+    store_shards: Option<usize>,
+    replica_store: crate::cluster_log::StoreBackend,
+    founding: Option<crate::lease_assign::Founding>,
+    guard_copies: bool,
+) -> NodeParts {
     let local = raft_id(&node_id);
 
     // --- lease consensus group + durable-plane endpoint ---
@@ -320,6 +389,9 @@ pub async fn build_durable_node_with(
         source: group_log.clone(),
     });
     let armed = armed_probe(&lease_store);
+    let carry = carry_task(guard_copies, &group_log);
+    #[cfg(test)]
+    let under = (group_log.clone(), lease_store.clone(), replicas.clone());
     let driver = tokio::spawn(run_driver(
         raft,
         network,
@@ -345,9 +417,21 @@ pub async fn build_durable_node_with(
             plane.admission().clone(),
             armed,
         ),
+        carry,
     ));
 
-    (store, retained, plane, driver)
+    NodeParts {
+        store,
+        retained,
+        plane,
+        driver,
+        #[cfg(test)]
+        group_log: under.0,
+        #[cfg(test)]
+        lease_store: under.1,
+        #[cfg(test)]
+        replicas: under.2,
+    }
 }
 
 /// The desired lease-group voter set: placement `members`, with a member **admitted** only
@@ -1302,7 +1386,17 @@ async fn run_driver(
     ownership_domain_all: Arc<std::sync::atomic::AtomicBool>,
     catch_up: CatchUp,
     mut change: ChangeDriver,
+    carry: Option<CarryTask>,
 ) {
+    // The carry of this node's groups (ADR 0094 D4) runs beside this loop and not in
+    // it: a carry that waits for a member holds no lease, no placement push and no
+    // sweep. It is kept in a set this function owns, so that it stops when the
+    // driver is stopped; a handle that is let go of would leave it running, with the
+    // store's files open.
+    let mut tasks = tokio::task::JoinSet::new();
+    if let Some(carry) = carry {
+        tasks.spawn(carry);
+    }
     // A one-tick debounce: only act once the desired set is stable across a tick, so
     // a flapping member does not churn the voter set.
     let mut prev_desired: BTreeSet<RaftNodeId> = BTreeSet::new();
@@ -1560,6 +1654,11 @@ async fn run_driver(
             .await;
         let guarded = change.admission.custody().is_some();
         index_check.tick(guarded, &catch_up.replicas);
+        if let Some(ended) = tasks.try_join_next() {
+            // It runs for as long as the driver does. Ended, it has taken its word
+            // back, and the sweep heals as it does without a carry.
+            tracing::error!(?ended, "the task that carries this node's groups ended");
+        }
     }
 }
 
@@ -2918,6 +3017,205 @@ mod tests {
         driver.abort();
         let _ = driver.await;
         plane.raft().shutdown().await.unwrap();
+    }
+
+    /// One solo node that would found its own cluster, in memory or over `dir`, with
+    /// its copies guarded or not, and everything it is made of.
+    async fn solo(node: &NodeId, dir: Option<&std::path::Path>, guard: bool) -> super::NodeParts {
+        let placement = Arc::new(RwLock::new(Placement::new(node.clone(), DEFAULT_REPLICAS)));
+        super::build_node(
+            node.clone(),
+            placement,
+            true,
+            5,
+            &BTreeMap::new(),
+            dir,
+            None,
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Some(4),
+            crate::cluster_log::StoreBackend::Redb,
+            None,
+            guard,
+        )
+        .await
+    }
+
+    /// Poll until `done` says so, or fail with `what` after `secs`.
+    async fn wait_until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Stop a node: its driver, with what the driver owns, and its lease group.
+    async fn stop(parts: &super::NodeParts) {
+        parts.driver.abort();
+        parts.plane.raft().shutdown().await.unwrap();
+    }
+
+    /// A guarded solo node that leads itself, holds every group, has its copies
+    /// stamped by its sweep and then arms its lease state: each group's set is this
+    /// node alone, named, in group order, from one applied state. A lease that lands
+    /// between the read and the arming makes the arming do nothing, and it is
+    /// proposed again.
+    async fn armed_solo(node: &NodeId, dir: Option<&std::path::Path>) -> super::NodeParts {
+        let parts = solo(node, dir, true).await;
+        let client = ClientId("c".into());
+        let msg = Message::new(
+            "t".to_string(),
+            bytes::Bytes::from_static(b"durable"),
+            QoS::AtLeastOnce,
+            false,
+        );
+        wait_writable(&parts.store, &client, &msg).await;
+        // The entry from before the arming is read by this copy's stamp: the sweep
+        // has to have laid it before the arming.
+        let stamped = |copy: &super::ReplicaState| {
+            let all = 0..crate::placement::NUM_GROUPS;
+            all.into_iter()
+                .all(|g| copy.caught_up_set(g).is_some_and(|set| set.contains(node)))
+        };
+        wait_until("the sweep never stamped the node's copies", 20, || {
+            parts.plane.with_copies(stamped)
+        })
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !parts.lease_store.is_armed() {
+            assert!(Instant::now() < deadline, "the lease state was never armed");
+            let state = parts.lease_store.state();
+            let sets: Vec<_> = state.leases().map(|(g, l)| (g, vec![l.holder])).collect();
+            if sets.len() == usize::try_from(crate::placement::NUM_GROUPS).unwrap() {
+                let arm = super::LeaseRequest::Arm {
+                    at: state.high_epoch(),
+                    names: vec![(super::raft_id(node), node.0.clone())],
+                    sets,
+                };
+                let _ = crate::lease_group::propose(parts.plane.raft(), arm).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        parts
+    }
+
+    /// The record of `group`'s carry on the node's own copy names `epoch`.
+    fn recorded(
+        parts: &super::NodeParts,
+        group: super::GroupId,
+        epoch: crate::lease::Epoch,
+    ) -> bool {
+        use crate::cluster_store::{carried_key, encode_carried};
+        let last = |copy: &super::ReplicaState| copy.epoch_entries(carried_key(group)).pop();
+        let last = parts.plane.with_copies(last);
+        last.is_some_and(|entry| entry.record == encode_carried(epoch))
+    }
+
+    /// The task that carries runs only where the copies are guarded. Elsewhere the
+    /// driver starts none, the store says of no group that a carry is pending, and
+    /// the catch-up sweep is as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn without_guarded_copies_no_carry_task_runs() {
+        let client = ClientId("c".into());
+        let msg = Message::new(
+            "t".to_string(),
+            bytes::Bytes::from_static(b"durable"),
+            QoS::AtLeastOnce,
+            false,
+        );
+        let plain = solo(&NodeId("plain-solo".into()), None, false).await;
+        // Writable: the driver has ticked, and would have started a task by now.
+        wait_writable(&plain.store, &client, &msg).await;
+        assert!(!plain.group_log.carry_task_runs());
+        assert!(!plain.group_log.carry_pending(7));
+        stop(&plain).await;
+
+        let guarded = solo(&NodeId("guarded-solo".into()), None, true).await;
+        wait_until("no carry task on a guarded node", 15, || {
+            guarded.group_log.carry_task_runs()
+        })
+        .await;
+        stop(&guarded).await;
+    }
+
+    /// The whole of it on one real node. It founds its cluster and arms its lease
+    /// state; each group then has the entry from before the arming on its chain. The
+    /// task carries the group and leaves its record at the group's epoch. Read as the
+    /// lease leader reads it, the record allows the seal, which empties the chain.
+    /// After that there is nothing to carry and nothing pending.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_armed_single_node_carries_and_leaves_its_record() {
+        use crate::cluster_store::{read_carried, seals_for, Carry};
+        let node = NodeId("armed-solo".into());
+        let parts = armed_solo(&node, None).await;
+        let group: super::GroupId = 7;
+        let state = parts.lease_store.state();
+        let epoch = state.get(group).expect("a lease").epoch;
+        assert_eq!(
+            state.chain_len(group),
+            1,
+            "the entry from before the arming"
+        );
+
+        wait_until("the group was never carried", 20, || {
+            recorded(&parts, group, epoch)
+        })
+        .await;
+        let (links, copy) = (parts.plane.transport(), &parts.replicas);
+        let read = read_carried(links, copy, &node, &state, &[group]).await;
+        let seals = seals_for(&state, &read.reports);
+        assert_eq!(seals, [(group, epoch)]);
+        let seal = super::LeaseRequest::Seal { seals };
+        crate::lease_group::propose(parts.plane.raft(), seal)
+            .await
+            .unwrap();
+        wait_until("the seal never emptied the chain", 15, || {
+            parts.lease_store.state().chain_len(group) == 0
+        })
+        .await;
+        assert_eq!(parts.group_log.carry_group(group).await, Carry::Nothing);
+        assert!(!parts.group_log.carry_pending(group));
+        stop(&parts).await;
+    }
+
+    /// Stopping the driver stops the carry: the task is the driver's, and goes with
+    /// it. A task left running would keep the store open, and the node could not be
+    /// started again over its data directory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stopping_the_driver_stops_the_carry() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = NodeId("carry-stop".into());
+        let parts = armed_solo(&node, Some(dir.path())).await;
+        // Until a carry has left its first record: the task is at work.
+        let groups = 0..crate::placement::NUM_GROUPS;
+        let epochs: Vec<_> = (groups.clone())
+            .map(|g| parts.lease_store.current_lease(g).expect("a lease").epoch)
+            .collect();
+        wait_until("no group was carried", 20, || {
+            (groups.clone().zip(&epochs)).any(|(g, epoch)| recorded(&parts, g, *epoch))
+        })
+        .await;
+        assert!(parts.group_log.carry_task_runs());
+
+        stop(&parts).await;
+        let _ = (&mut { parts.driver }).await;
+        let log = parts.group_log;
+        wait_until("the carry outlived its driver", 15, || {
+            !log.carry_task_runs()
+        })
+        .await;
+        drop((log, parts.store, parts.retained, parts.plane));
+        drop((parts.lease_store, parts.replicas));
+
+        // The directory opens again, and the node is the armed holder it was.
+        let again = solo(&node, Some(dir.path()), true).await;
+        assert!(again.lease_store.is_armed());
+        wait_until("no carry task after the restart", 15, || {
+            again.group_log.carry_task_runs()
+        })
+        .await;
+        stop(&again).await;
     }
 
     /// The fence raise for an open factor change waits for the barrier (ADR 0094 D5).
