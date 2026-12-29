@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 912 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 918 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -728,8 +728,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `custody::tests::below_the_first_naming_epoch_is_refused_until_the_copy_answered_for_it`
 - `custody::tests::no_copy_goes_while_the_entry_from_before_the_arming_stands`
 - `custody::tests::the_new_order_gives_the_earlier_orders_verdicts`
+- `decommission::tests::a_drain_begun_before_the_sets_are_pushed_waits_for_them`
 - `decommission::tests::a_solo_drain_completes_immediately`
 - `decommission::tests::a_successor_with_divergent_content_is_not_sufficient`
+- `decommission::tests::an_armed_drain_still_verifies_a_key_of_a_group_without_an_agreed_set`
 - `decommission::tests::an_armed_drain_waits_while_a_set_or_chain_names_the_node_and_sends_nothing`
 - `decommission::tests::the_drain_hands_off_and_verifies_a_held_key`
 - `durable_node::tests::a_catch_up_stamp_waits_for_a_view_of_every_committed_member`
@@ -808,6 +810,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::a_group_listing_crosses_a_real_link_in_pages_with_the_copys_facts`
 - `durable_plane::tests::a_group_that_is_held_back_does_not_hold_the_others`
 - `durable_plane::tests::a_group_whose_set_cannot_be_named_is_not_current_and_not_outside_custody`
+- `durable_plane::tests::a_group_without_an_agreed_set_is_read_by_gossip_in_an_armed_state`
 - `durable_plane::tests::a_guarded_plane_counts_its_rows_before_it_takes_a_write`
 - `durable_plane::tests::a_guarded_unarmed_copy_refuses_what_is_ahead_of_its_state_and_takes_it_once_applied`
 - `durable_plane::tests::a_holder_that_has_not_applied_the_arming_does_not_start_a_key_over`
@@ -825,6 +828,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::an_empty_copy_takes_a_fence_ahead_of_its_state_and_no_append`
 - `durable_plane::tests::an_unarmed_guarded_plane_purges_nothing`
 - `durable_plane::tests::an_unguarded_writer_asks_nothing`
+- `durable_plane::tests::armed_a_copy_is_caught_up_by_what_it_is`
 - `durable_plane::tests::armed_custody_goes_by_the_lease_state`
 - `durable_plane::tests::deliver_to_unregistered_peer_is_unreachable`
 - `durable_plane::tests::lease_group_ready_tracks_leadership_and_voter_membership`
@@ -835,6 +839,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_plane::tests::recovery_read_returns_a_replicas_log_over_the_wire`
 - `durable_plane::tests::replica_writer_group_commits_a_concurrent_burst`
 - `durable_plane::tests::the_linger_is_off_unless_asked_for_and_rejects_nonsense`
+- `durable_plane::tests::the_planes_drain_waits_for_agreed_sets_placement_was_not_given_yet`
 - `durable_plane::tests::the_purge_task_takes_one_group_at_a_time_and_a_group_once`
 - `durable_plane::tests::the_record_is_read_over_a_real_link_and_its_seal_empties_the_chain`
 - `durable_plane::tests::the_writer_asks_for_the_purge_before_it_answers`
@@ -993,6 +998,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::a_view_covers_the_roster_only_when_it_names_every_member_and_this_node`
 - `placement::tests::alive_and_suspect_are_eligible_dead_is_removed`
 - `placement::tests::alone_this_node_owns_everything`
+- `placement::tests::an_agreed_set_stays_short_when_the_roster_has_dropped_its_dead`
 - `placement::tests::an_agreed_set_with_a_dead_member_reads_as_under_replicated`
 - `placement::tests::an_empty_durable_roster_is_not_a_membership_witness`
 - `placement::tests::an_empty_lease_map_leaves_the_hrw_ring_unchanged`

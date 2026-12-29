@@ -1355,10 +1355,11 @@ fn report_replication_health(placement: &Arc<RwLock<Placement>>, last: &mut Opti
         tracing::warn!(
             desired = health.desired,
             min_actual = health.min_actual,
-            "UNDER-REPLICATED: at least one placement group holds fewer copies than the \
-             configured replication factor — durable appends there commit on a smaller \
-             quorum. Usually too few nodes are alive; restore capacity to return to the \
-             configured factor."
+            "UNDER-REPLICATED: at least one placement group holds fewer living copies \
+             than it should — durable appends there commit on a smaller quorum, or \
+             under agreed replica sets stop once the set no longer makes one. Usually \
+             too few nodes are alive; restore capacity to return to the configured \
+             factor."
         );
     } else if last.is_some() {
         tracing::info!(
@@ -2324,9 +2325,10 @@ fn push_committed_lease_owners(
 
 /// A group's agreed sets as placement holds them, from what the lease state says of
 /// the group. Every node is named by the name the state holds for it, checked against
-/// its id, and one without a usable name is not named. Such members are counted for
+/// its id, and one without a usable name is not named. Such members are counted: for
 /// the present set and for the set of the entry from before the arming, the two a
-/// stamp target is made of; an earlier agreed set is only shorter by them.
+/// stamp target is made of, and for the chain's other sets together, so that whoever
+/// asks whether a set may still name a node can tell.
 fn agreed_group(
     lease: &crate::lease_raft::LeaseRecord,
     agreed: &crate::lease_raft::AgreedLease,
@@ -2346,6 +2348,8 @@ fn agreed_group(
             debug_assert!(group.legacy.is_none(), "two entries from before the arming");
             group.legacy_unnamed = link.set.len() - members.len();
             group.legacy = Some(members.clone());
+        } else {
+            group.earlier_unnamed += link.set.len() - members.len();
         }
         (group.earlier).extend(members.into_iter().filter(|node| !set.contains(node)));
     }
@@ -2576,7 +2580,7 @@ mod tests {
         assert_eq!(group.earlier, BTreeSet::from([node("c")]));
         assert_eq!(group.target(), None);
         // An earlier agreed set with a member that has no usable name is shorter by
-        // it, and nothing counts it: the stamp target is the present set.
+        // it, and the member is counted: the stamp target is the present set.
         let later = AgreedLease {
             set: vec![id("a"), id("c")],
             chain: vec![link(3, &["a", "b"], Counted::Agreed)],
@@ -2588,6 +2592,7 @@ mod tests {
             (0, 0, 1)
         );
         assert!(group.earlier.is_empty() && group.legacy.is_none());
+        assert_eq!(group.earlier_unnamed, 1);
         assert_eq!(group.target(), Some(&[node("a"), node("c")][..]));
         // The holder's own name wrong: no holder.
         let wrong = AgreedLease {

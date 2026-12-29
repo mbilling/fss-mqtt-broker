@@ -705,21 +705,34 @@ before.
   says nothing; a member gossip has buried holds no copy that takes a write, and
   neither does one without a usable name. The number is no longer "a group commits
   on fewer copies": an agreed group never does. It stops committing where its set no
-  longer makes a quorum, and the number says how near that is.
+  longer makes a quorum, and the number says how near that is. The factor a group is
+  held to follows the roster down a few ticks after a member is buried, and gossip's
+  sets close ranks with it; an agreed set does not. So a set with a member that is
+  not alive is held to its own size where that is above the factor, and five members
+  with two dead do not read as whole at three.
 - A copy's stamp is current for the set the lease state gives for it. A group whose
   set cannot be named in full is tracked and not current, and its stamp is not
   reported as outside custody: nobody can say that such a set excludes the node.
 - A copy is outside custody where neither the group's present set nor a set of its
-  chain names the node and the entry from before the arming no longer stands. Such a
+  chain names the node, every member of those sets has a usable name (one without
+  can be this node), and the entry from before the arming no longer stands. Such a
   copy is emptied only once its fence is below the group's present epoch (choice 12),
   so in a settled group it can stay, and it shows until then.
-- A copy is caught up when it holds something and vouches for the group's present
-  epoch: by what it is, not by a stamp.
+- A copy is caught up by what it is, not by a stamp: the group's present set names
+  the node, no earlier set is left unsealed, and the copy holds something, has no gap
+  and vouches for the group's present epoch. While an earlier set is unsealed it is
+  not: a takeover judges those sets' entries by rules of their own, and the carry has
+  yet to bring what they hold.
 - A decommission drain hands nothing off and reads no peer. A hand-off would put a
   copy on a node the set does not name. It waits while a group's present set or a
   set of its chain names the node, while the entry from before the arming stands, and
-  while a set has a member without a usable name, since a drain is about to let the
-  node's copies go and nobody can say that such a set does not name it. Nothing in
+  while a set, the present one or one of the chain, has a member without a usable
+  name, since a drain is about to let the node's copies go and nobody can say that
+  such a set does not name it. Whether the state is armed it asks of the lease state
+  itself: placement is given the sets a tick after a start, and an armed node that
+  has not been given them yet counts every group. A group the lease state holds no
+  set for has no lease there and is not under agreed sets: a key of it on the node is
+  verified and handed off as before, never let go unverified. Nothing in
   this task moves a draining node out of its sets; the lease leader's planner does
   (task T9), and until then an armed drain only waits. A node alone in its cluster is
   done at once, as before.

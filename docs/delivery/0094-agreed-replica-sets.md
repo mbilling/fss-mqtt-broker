@@ -481,3 +481,33 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   have no metric of their own. From the review bot's notes on the commit before: the
   task looks at no group when every place is taken; the record read's doc says what
   one answer that fails to come costs the rest of the read.
+- **2026-12-29** — T8, the review of step 19 (two readers, each finding tried by a
+  second; twelve findings, none an acknowledged write lost, none reachable on a
+  broker that is not armed). Fixed: a member without a usable name in a set of the
+  chain was counted nowhere, so the drain could finish and the copy read as outside
+  custody while such a set could still name the node (the view now counts them; the
+  drain and the gauge read the count); a drain begun in the tick before the driver
+  first pushes the sets took an armed state for unarmed (it now asks the lease state
+  itself, and counts every group until the sets are there); the health read as
+  recovered once the roster had dropped a dead member of an agreed set, which does
+  not shrink (a short set is held to its own size); "caught up" was true for a copy
+  with a gap, on a node no set names, and while an earlier set was unsealed (it now
+  needs the present set to name the node, no unsealed set, and no gap); the copies
+  outside custody reported a copy on a member without a usable name. Tests: the armed
+  "caught up" test passed with a rule that went by the stamp, and now does not; the
+  stamp gauges while the entry from before the arming stands; a group without an
+  agreed set in an armed state, on a ring where gossip's set excludes the node.
+  Texts: the under-replication warning, the drain's docs and log line. Left for the
+  operations task (T10), beside the health texts: the help of
+  `mqttd_decommission_pending` and the drain's start log, which still speak of
+  hand-offs alone.
+  From the pull request's review of the same commit: an armed drain returned its
+  count before it looked at any key, so a key of a group the lease state holds no
+  set for was neither counted nor handed off. An Arm gives every leased group a set,
+  so such a group has no lease in the state, and data in it needs a lease state that
+  was lost and founded again; the drain is where that is not left to chance, and it
+  now verifies such a key as an unarmed drain does. For T9, from the same review: an
+  armed drain waits for every group whose entry from before the arming stands,
+  whoever that entry names, and for the sets to move off the node. The planner has
+  to seal what was carried and move the sets of a draining node, or a drain never
+  finishes.

@@ -46,19 +46,24 @@ pub const NUM_GROUPS: u64 = 256;
 pub struct ReplicationHealth {
     /// The replication factor a group should hold now: the configured factor R, capped
     /// by the cluster size this node knows it belongs to (1 on a node that never knew a
-    /// peer).
+    /// peer). Under agreed sets (ADR 0094) it is raised to the size of the widest set
+    /// that has a member which is not alive.
     pub desired: usize,
     /// The smallest replica-set size across all groups right now — the worst-case
     /// durability. `min_actual < desired` means at least one group commits with fewer
     /// copies than configured. Under agreed sets (ADR 0094) a group's size is how many
     /// members of its agreed set gossip holds alive: such a group does not commit on
     /// fewer copies, it stops committing where its set no longer makes a quorum, and
-    /// the number says how near that is.
+    /// the number says how near that is. An agreed set that is whole and narrower
+    /// than the factor reads as under-replicated too: it holds fewer copies than
+    /// configured.
     pub min_actual: usize,
 }
 
 impl ReplicationHealth {
-    /// Whether any group is under-replicated (committing on fewer copies than configured).
+    /// Whether any group is under-replicated: committing on fewer copies than
+    /// configured, or under agreed sets (ADR 0094) with fewer living copies than its
+    /// set names.
     #[must_use]
     pub fn is_under_replicated(&self) -> bool {
         self.min_actual < self.desired
@@ -168,6 +173,9 @@ pub struct AgreedGroup {
     pub legacy: Option<Vec<NodeId>>,
     /// How many members of that set have no usable name.
     pub legacy_unnamed: usize,
+    /// How many members of the chain's other sets have no usable name. They are not
+    /// in `earlier`, and nobody can say of such a member that it is not this node.
+    pub earlier_unnamed: usize,
     /// How many entries the chain holds.
     pub chain: usize,
 }
@@ -1162,6 +1170,12 @@ impl Placement {
     /// write, and neither does one the lease state has no usable name for. A group
     /// without an agreed set, and every group of a state that is not armed, is read by
     /// the set gossip forms, as before.
+    ///
+    /// The factor a group is held to follows the roster down a few ticks after a
+    /// member is buried, and gossip's sets close ranks with it. An agreed set does
+    /// not. So an agreed set with a member that is not alive is held to its own size
+    /// where that is above the factor: `desired` is then the size of the widest such
+    /// set, and five members with two dead do not read as whole at three.
     #[must_use]
     pub fn replication_health(&self) -> ReplicationHealth {
         // The factor a group can be held to: R, capped by the cluster this node knows it
@@ -1175,11 +1189,18 @@ impl Placement {
         // ONCE here and threaded into the misses, so a cold sweep costs no more than it
         // did before the memo existed.
         let nodes = self.nodes();
+        // The widest agreed set that has a member which is not alive.
+        let mut widest_short = 0;
         let min_actual = (0..NUM_GROUPS)
             .map(|g| {
                 if let Some(agreed) = self.agreed(g) {
                     let alive = |member: &&NodeId| self.eligible.contains(*member);
-                    return agreed.set.iter().filter(alive).count();
+                    let alive = agreed.set.iter().filter(alive).count();
+                    let size = agreed.set.len() + agreed.unnamed;
+                    if alive < size {
+                        widest_short = widest_short.max(size);
+                    }
+                    return alive;
                 }
                 if let Some(set) = self.memo_get(g) {
                     return set.len();
@@ -1191,7 +1212,7 @@ impl Placement {
             .min()
             .unwrap_or(0);
         ReplicationHealth {
-            desired,
+            desired: desired.max(widest_short),
             min_actual,
         }
     }
@@ -1784,6 +1805,41 @@ mod tests {
         unnamed.unnamed = 1;
         p.set_agreed(Some(view(7, unnamed)));
         assert_eq!(p.replication_health().min_actual, 2);
+    }
+
+    /// The factor a group is held to follows the roster down once the lease leader
+    /// has dropped a buried member, and gossip's sets close ranks with it. An agreed
+    /// set does not: five members with two dead still needs three of five, and one
+    /// more death stops it. So a set that is short is held to its own size, and the
+    /// health does not read as recovered while it is. A member without a usable name
+    /// makes a set short the same way.
+    #[test]
+    fn an_agreed_set_stays_short_when_the_roster_has_dropped_its_dead() {
+        let mut p = Placement::new(node("a"), 5);
+        for peer in ["b", "c", "d", "e"] {
+            p.observe(&node(peer), MemberState::Alive, "", None);
+        }
+        p.set_agreed(Some(view(7, agreed_of(9, &["a", "b", "c", "d", "e"]))));
+        let whole = p.replication_health();
+        assert_eq!((whole.desired, whole.min_actual), (5, 5));
+        for dead in ["b", "c"] {
+            p.observe(&node(dead), MemberState::Dead, "", None);
+        }
+        p.set_durable_roster(["a", "d", "e"].into_iter().map(node).collect(), 0);
+        let short = p.replication_health();
+        assert_eq!((short.desired, short.min_actual), (5, 3));
+        assert!(short.is_under_replicated());
+        // Three living named members and one without a name: short of four.
+        let mut unnamed = agreed_of(9, &["a", "d", "e"]);
+        unnamed.unnamed = 1;
+        p.set_agreed(Some(view(7, unnamed)));
+        let short = p.replication_health();
+        assert_eq!((short.desired, short.min_actual), (4, 3));
+        // A whole set of three is what the roster wants, and so are gossip's sets.
+        p.set_agreed(Some(view(7, agreed_of(9, &["a", "d", "e"]))));
+        assert!(!p.replication_health().is_under_replicated());
+        p.set_agreed(None);
+        assert!(!p.replication_health().is_under_replicated());
     }
 
     /// With a view, the owner is the holder the lease state names: not the HRW owner,
