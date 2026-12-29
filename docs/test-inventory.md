@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 831 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 833 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -349,6 +349,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_collected_key_raises_its_groups_start_on_a_filled_store_and_writes_no_row_on_another`
 - `cluster_log::tests::a_copy_deleted_while_a_batch_is_written_stays_deleted_or_whole`
 - `cluster_log::tests::a_count_below_the_mark_does_not_free_the_key`
+- `cluster_log::tests::a_count_that_ran_ahead_once_is_kept_through_every_later_removal`
 - `cluster_log::tests::a_drained_queue_is_listed_by_its_mark`
 - `cluster_log::tests::a_dropped_same_epoch_tail_still_bounds_the_next_seq`
 - `cluster_log::tests::a_dropped_wait_leaves_the_life_after_a_removals_mark_alone`
@@ -369,6 +370,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::tests::a_key_let_go_with_a_quorum_may_live_again_at_once`
 - `cluster_log::tests::a_key_let_go_without_a_quorum_gets_no_offset_before_its_mark_is_counted`
 - `cluster_log::tests::a_key_lives_in_exactly_one_shard`
+- `cluster_log::tests::a_key_on_a_log_with_a_base_is_numbered_from_the_base_again`
 - `cluster_log::tests::a_key_that_never_reached_an_offset_is_removed_as_before`
 - `cluster_log::tests::a_key_whose_every_attempt_was_committed_is_numbered_from_1_again`
 - `cluster_log::tests::a_local_failure_after_an_early_fan_out_ends_as_the_serial_path_does`

@@ -408,6 +408,10 @@ pub struct KeysPage {
 /// The keys a copy holds of a group, with what the copy is
 /// ([`ReplicaTransport::list_group`]): for a reader that judges copies by their facts
 /// (ADR 0094 D4), as a [`VouchedRead`] is for one key.
+///
+/// It is no snapshot. A key that comes to be at or before a page's cursor while the
+/// listing runs is not in it, and the facts do not show that. Whoever lists a copy
+/// fences it first, so that nothing of an earlier epoch can still land on it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupListing {
     /// Every key the copy holds of the group with an entry or a truncation mark above
@@ -2516,6 +2520,7 @@ pub trait ReplicaTransport: Send + Sync {
     /// ([`GroupListing`]): for a holder that carries a group's keys forward (ADR 0094
     /// D4). `None` if the replica is unreachable, did not answer every page, or cannot
     /// be asked, as for [`read_vouched`](Self::read_vouched). The default asks nobody.
+    /// To be asked only of a copy the caller has fenced: see [`GroupListing`].
     async fn list_group(&self, _replica: &NodeId, _group: GroupId) -> Option<GroupListing> {
         None
     }
@@ -3729,18 +3734,22 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
     async fn remove_plain(&self, key: &str) -> Result<(), ReplError> {
         {
             let mut state = self.state.lock().await;
-            // The count of the key's attempts outlives it where the key had an
-            // attempt beyond what was committed, one that failed or is under way. A
-            // copy that misses this removal can hold that attempt, at a tag a count
-            // begun again would come to only later: it would answer for the next
-            // life's first record and not store it (`is_stale_attempt`). A key whose
-            // every attempt was committed begins at 1 again: the tags a copy can
-            // still hold are then the ones the next life gives, and it takes a
-            // write at an equal tag.
-            let seq = state.remove(key).map(|ks| (ks.seq, ks.committed));
-            if let Some((seq, _)) = seq.filter(|(seq, committed)| seq > committed) {
+            // Whether the key's count of attempts outlives it. A count begun again
+            // gives the record at offset k an attempt number of k or more above the
+            // log's base. A copy that misses this removal keeps the old life's tags,
+            // and it takes the next life's record at an equal or higher tag only: at
+            // a lower one it answers for the record and stores nothing
+            // (`is_stale_attempt`). So the count can go where every tag the old life
+            // left is at most its offset above the base, which is so exactly while
+            // the count has not run ahead of the committed top: no attempt failed
+            // or is under way, in this life or in an earlier one whose count was
+            // kept. Else it stays, and the next life is numbered on from it. A key
+            // that once had a failed attempt therefore keeps its count through
+            // every later removal on this log, and has to.
+            let ahead = |ks: &KeyState| ks.seq.saturating_sub(self.seq_base) > ks.committed;
+            if let Some(ks) = state.remove(key).filter(ahead) {
                 let count = KeyState {
-                    seq,
+                    seq: ks.seq,
                     ..KeyState::default()
                 };
                 state.insert(key.to_owned(), count);
@@ -8744,6 +8753,60 @@ mod tests {
         log.remove(&key).await.unwrap();
         log.append(&key, b"new".to_vec()).await.unwrap();
         assert_eq!(first_tag(&key), Some((1, 1)), "from 1 again");
+    }
+
+    /// A key that once had a failed attempt keeps its count of attempts through every
+    /// later removal, also one of a life in which every attempt was committed: that
+    /// life's records carry tags above their offsets on every copy, and a count
+    /// begun again would number the next life below them.
+    #[tokio::test]
+    async fn a_count_that_ran_ahead_once_is_kept_through_every_later_removal() {
+        let (log, sim, followers) = group(1);
+        let key = "q/x".to_string();
+        let first_tag = || {
+            let read = sim.read(&followers[0], &key);
+            read.entries.first().map(|e| (e.offset, e.seq))
+        };
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        assert!(log.append(&key, b"lost".to_vec()).await.is_err());
+        sim.up(&followers[0]);
+        sim.up(&followers[1]);
+        log.remove(&key).await.unwrap();
+        // A life in which every attempt is committed, numbered on from the first.
+        log.append(&key, b"second".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 2)));
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"third".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 3)), "the count was begun again");
+    }
+
+    /// On a log that numbers above a base, which is every log that replaced another,
+    /// a key's first record carries the base plus one. Its count has not run ahead by
+    /// that, and goes with the key as on any log: the next life is numbered from the
+    /// base again.
+    #[tokio::test]
+    async fn a_key_on_a_log_with_a_base_is_numbered_from_the_base_again() {
+        let followers = vec![n("b"), n("c")];
+        let set = vec![n("a"), n("b"), n("c")];
+        let sim = SimCluster::new(&followers);
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let log = ClusterLog::new(n("a"), lease, &set, sim.clone()).with_seq_base(100);
+        let key = "q/x".to_string();
+        let first_tag = || {
+            let read = sim.read(&followers[0], &key);
+            read.entries.first().map(|e| (e.offset, e.seq))
+        };
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        assert_eq!(first_tag(), Some((1, 101)));
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"new".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 101)), "numbered on from the old life");
     }
 
     /// An append under way at a removal is an attempt beyond what was committed: the
