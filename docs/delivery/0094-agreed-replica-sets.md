@@ -863,24 +863,36 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   groups following when it follows the log; and no test holds the wait for a
   member about to be promoted: in both tests that run the executor the member
   promoted is the one that was added.
-  One failure on the way, and what was done about it. On the first run of the
-  multi-node suites over this follow-up,
-  `a_replica_serves_the_session_after_the_owner_dies` failed: the surviving nodes
-  never took the session over in two minutes. Its output was not kept, and it did
-  not fail again in 130 further runs of that test or its binary, with and without
-  load on the machine. The likely cause is in the test's own wait and is older
-  than this work. It waits until every node counts three lease voters and then
-  stops the session's owner, and `voter_count` gave the union of the old and the
-  new voters while a change of voters was in flight: a group growing from one
-  voter to three read three in the moment in which it still could not lose the
-  first one. Stopped then, the first node leaves a group that can elect nobody.
-  That is not shown to be what happened; it is a way the test could fail, the only
-  one found, and it fits a failure that needs the stop to fall into a few
-  milliseconds. `voter_count` now gives the smaller of the two sets during a
-  change, which is what its use as a readiness signal and the alert on fewer than
-  three voters mean; every test that waits on it before it stops a node waits for
-  the settled group with it. The suites' script keeps the full output from here
-  on.
+  One failure on the way, twice, and its cause is not found.
+  `a_replica_serves_the_session_after_the_owner_dies` failed on the first run of
+  the multi-node suites over this follow-up, and once in CI on 5f8fbab, which
+  holds the fix of abec493 and not this follow-up: the survivors never took the
+  session over in two minutes. Neither run kept enough to say why. It did not
+  fail in about 160 further runs of the test or its binary here: alone, in three
+  streams at once, under load, and pinned to one and to two cores. CI was green
+  on abec493 and on 8141b0d with the same code. What is known: the session's
+  owner in that test is always the founder, which leads the lease group, so
+  every run of it is a failover of the lease leader; and in a run that passes
+  the survivors elect a leader about four seconds after the stop and move the
+  group in that leader's first pass.
+  Two holes in the test were found while looking, and closed. Neither is shown
+  to be what happened. The test waits until every node counts three lease
+  voters before it stops the owner, and `voter_count` gave the union of the old
+  and the new voters during a change: a group growing from one voter to three
+  read three while it still could not lose the first one. It gives the smaller
+  set now, which is also what the alert on fewer than three voters means. (In
+  the runs looked at the group had settled long before that wait.) And the
+  test's stop of a node aborted the node's tasks and left its member of the
+  lease group running, with the link tasks that serve it: a stopped leader went
+  on believing it led. Until a request of the lease group had a deadline
+  (b1a3574), the request such a node had out when its links dropped never ended,
+  which kept it silent; with the deadline its requests end and go out again over
+  any link that is left. No run was seen in which a link was left. The stress
+  suite's nodes already stop their member of the lease group when they are
+  killed, and these do now.
+  So that a next failure says more: the test's message gives what the new owner
+  answered and what each node's member of the lease group says of itself, and
+  the suites' script keeps the full output.
   The table of settling delays. A helper that is a method of a trait
   implementation is named with its trait beside its count: where the trait is the
   broker's, the code under test calls it in every test that mounts the type. A
