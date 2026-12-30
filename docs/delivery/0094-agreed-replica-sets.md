@@ -1114,3 +1114,11 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   state checks that every chain is empty, and the builder that every set has
   the members and the holder the unarmed rules form, which the lease state
   cannot know. Five tests.
+- **2026-12-30** — T9: a node the lease state names stays in the lease group
+  (step 10 of the design; the choices of the task, 3). No broker's behaviour
+  changes: a state that is not armed names nobody.
+  `keep_named` takes the nodes that a set or an unsealed earlier set names out
+  of the driver's removal of departed members. A voter among them is demoted
+  as before. The removal comes after the seal that takes away the node's last
+  mention. One line in the driver. Four tests of the function; the line itself
+  waits for the harness.

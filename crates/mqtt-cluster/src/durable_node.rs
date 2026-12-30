@@ -27,7 +27,9 @@ use crate::cluster_store::{run_carry, GroupRoutedLog, LocalLeaseSource};
 use crate::durable_plane::DurablePlane;
 use crate::lease_assign::LeaseAssigner;
 use crate::lease_group::{config as lease_config, propose, LeaseRaft};
-use crate::lease_membership::{apply_action, raft_view, FailureDomain, MembershipReconciler};
+use crate::lease_membership::{
+    apply_action, keep_named, raft_view, FailureDomain, MembershipReconciler,
+};
 use crate::lease_raft::{GroupId, LeaseRequest, RaftNodeId, ReplicaChange, ReplicationRecord};
 use crate::lease_store::LeaseStore;
 use crate::node_registry::raft_id;
@@ -1630,7 +1632,14 @@ async fn run_driver(
             }
             let mut effective = domains.clone();
             effective.extend(live_domains);
-            let action = reconciler.decide_with_domains(&view, &desired, &effective);
+            // Under agreed sets a node that a set still names stays in the group
+            // though it has left the cluster (ADR 0094, the choices of task T9, 3).
+            // A state that is not armed names nobody.
+            let named: BTreeSet<RaftNodeId> = lease_store.node_names().into_keys().collect();
+            let action = keep_named(
+                reconciler.decide_with_domains(&view, &desired, &effective),
+                &named,
+            );
             if let Err(e) = apply_action(&raft, &action).await {
                 warn!(error = %e, "lease-group membership reconcile failed");
             }

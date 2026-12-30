@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1046 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1050 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -894,6 +894,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_group::tests::a_write_waits_until_the_leader_is_ready`
 - `lease_group::tests::single_node_group_elects_and_commits_a_lease`
 - `lease_group::tests::three_node_group_replicates_a_committed_lease`
+- `lease_membership::tests::a_buried_node_a_chain_names_is_not_dropped`
+- `lease_membership::tests::a_buried_voter_is_demoted_though_it_is_named`
 - `lease_membership::tests::a_change_left_between_its_two_entries_is_completed_before_anything_else`
 - `lease_membership::tests::a_change_of_voters_cut_between_its_two_entries_is_completed`
 - `lease_membership::tests::a_dead_voter_is_dropped_though_the_only_spare_is_silent`
@@ -917,6 +919,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_membership::tests::caught_up_is_an_acknowledgement_of_the_present_membership_within_the_lag`
 - `lease_membership::tests::completing_a_change_does_not_hold_the_tick_while_the_new_voters_are_silent`
 - `lease_membership::tests::empty_eligible_is_a_noop`
+- `lease_membership::tests::it_is_dropped_after_the_seal_that_removes_its_last_mention`
 - `lease_membership::tests::more_than_n_members_yield_exactly_n_voters`
 - `lease_membership::tests::n_equals_one_keeps_a_single_voter`
 - `lease_membership::tests::n_larger_than_the_cluster_makes_every_member_a_voter`
@@ -925,6 +928,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_membership::tests::reconciler_bootstraps_then_grows_the_group`
 - `lease_membership::tests::the_upgrade_shrink_is_also_domain_balanced`
 - `lease_membership::tests::vacancy_fill_spreads_across_failure_domains`
+- `lease_membership::tests::with_no_names_every_membership_action_is_the_one_decided`
 - `lease_membership::tests::within_a_domain_ties_break_by_lowest_id`
 - `lease_raft::agreed::tests::a_chain_takes_sixteen_changes_that_keep_the_holder_and_thirty_two_in_all`
 - `lease_raft::agreed::tests::a_disarming_waits_for_every_chain_and_gives_back_the_old_bytes`

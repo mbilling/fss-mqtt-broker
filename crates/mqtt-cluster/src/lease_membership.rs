@@ -62,6 +62,29 @@ pub enum MembershipAction {
     Complete(BTreeSet<RaftNodeId>),
 }
 
+/// What `action` becomes while the lease state names the nodes of `named` (ADR
+/// 0094, the choices of task T9, 3): a node that a set or an unsealed earlier set
+/// still names is not removed from the lease group, though it has left the cluster.
+/// It stays a learner, so the lease log reaches it when it is back. A node buried by
+/// mistake, with its links up, would otherwise take no fence until it was taken in
+/// again, and a holder that could not fence it could not serve. A voter among them
+/// is demoted as before; only the removal waits, for the seal that takes away the
+/// last set that names the node.
+///
+/// A state that is not armed names nobody, and every action is the one decided.
+#[must_use]
+pub fn keep_named(action: MembershipAction, named: &BTreeSet<RaftNodeId>) -> MembershipAction {
+    let MembershipAction::Drop(departed) = action else {
+        return action;
+    };
+    let departed: BTreeSet<RaftNodeId> = departed.difference(named).copied().collect();
+    if departed.is_empty() {
+        MembershipAction::None
+    } else {
+        MembershipAction::Drop(departed)
+    }
+}
+
 /// A snapshot of the local raft node's membership-relevant state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RaftView {
@@ -562,8 +585,8 @@ pub async fn apply_action(
 
 #[cfg(test)]
 mod tests {
-    use super::COMPLETE_WAIT;
     use super::{apply_action, raft_view, MembershipAction, MembershipReconciler, RaftView};
+    use super::{keep_named, COMPLETE_WAIT};
     use crate::cluster_log::ReplicaState;
     use crate::durable_plane::DurablePlane;
     use crate::lease_group::{config, LeaseRaft};
@@ -1429,6 +1452,102 @@ mod tests {
             recon,
             _silent: kept,
         }
+    }
+
+    /// A lease state that is not armed names no node, and with no names every
+    /// action is the one that was decided: the driver of a broker without agreed
+    /// sets does what it did.
+    #[test]
+    fn with_no_names_every_membership_action_is_the_one_decided() {
+        let actions = [
+            MembershipAction::None,
+            MembershipAction::Initialize(set(&[1])),
+            MembershipAction::Reconcile {
+                target_voters: set(&[1, 2, 3]),
+                add_as_learner: set(&[4]),
+            },
+            MembershipAction::Drop(set(&[5, 6])),
+            MembershipAction::Complete(set(&[1, 2, 3])),
+        ];
+        assert_eq!(crate::lease_raft::LeaseMap::new().names().count(), 0);
+        for action in actions {
+            assert_eq!(keep_named(action.clone(), &BTreeSet::new()), action);
+        }
+    }
+
+    /// A node that has left the cluster and that a set still names is not dropped
+    /// from the lease group; the ones nobody names are. Where all of them are
+    /// named there is nothing to do.
+    #[test]
+    fn a_buried_node_a_chain_names_is_not_dropped() {
+        let named = set(&[5, 9]);
+        let dropped = keep_named(MembershipAction::Drop(set(&[5, 6])), &named);
+        assert_eq!(dropped, MembershipAction::Drop(set(&[6])));
+        let kept = keep_named(MembershipAction::Drop(set(&[5, 9])), &named);
+        assert_eq!(kept, MembershipAction::None);
+    }
+
+    /// The names are the lease state's own: every node a set or an unsealed earlier
+    /// set mentions. The seal that takes away the last set naming a node takes its
+    /// name too, and the node is dropped with the next reconcile.
+    #[test]
+    fn it_is_dropped_after_the_seal_that_removes_its_last_mention() {
+        let mut state = crate::lease_raft::LeaseMap::new();
+        state.apply(&LeaseRequest::Assign { group: 0, node: 7 });
+        let pairs = |ids: &[RaftNodeId]| -> Vec<(RaftNodeId, String)> {
+            ids.iter().map(|id| (*id, format!("node-{id}"))).collect()
+        };
+        state.apply(&LeaseRequest::Arm {
+            at: state.high_epoch(),
+            names: pairs(&[7, 8]),
+            sets: vec![(0, vec![7, 8])],
+        });
+        // 7 is buried: its group goes to 8 with a new member, and the set from
+        // before still names it.
+        let moved = LeaseRequest::Place {
+            names: pairs(&[8, 9]),
+            changes: vec![crate::lease_raft::SetChange {
+                group: 0,
+                expect: state.get(0).expect("a lease").epoch,
+                set: vec![8, 9],
+            }],
+        };
+        state.apply(&moved);
+        let mentioned = |state: &crate::lease_raft::LeaseMap| -> BTreeSet<RaftNodeId> {
+            state.names().map(|(id, _)| id).collect()
+        };
+        assert_eq!(mentioned(&state), set(&[7, 8, 9]));
+        let drop = MembershipAction::Drop(set(&[7]));
+        assert_eq!(
+            keep_named(drop.clone(), &mentioned(&state)),
+            MembershipAction::None
+        );
+        let carried = state.get(0).expect("a lease").epoch;
+        state.apply(&LeaseRequest::Seal {
+            seals: vec![(0, carried)],
+        });
+        assert_eq!(mentioned(&state), set(&[8, 9]));
+        assert_eq!(keep_named(drop.clone(), &mentioned(&state)), drop);
+    }
+
+    /// A buried voter is demoted though the lease state names it: the reconcile
+    /// that reshapes the voters is passed through, and only the removal waits.
+    #[test]
+    fn a_buried_voter_is_demoted_though_it_is_named() {
+        let recon = MembershipReconciler::new(1, true, 3);
+        // 3 has left the cluster; 4 can take its seat.
+        let view = leader(&[1, 2, 3], &[1, 2, 3, 4]);
+        let decided = recon.decide(&view, &set(&[1, 2, 4]));
+        let MembershipAction::Reconcile { target_voters, .. } = &decided else {
+            panic!("not a reconcile: {decided:?}");
+        };
+        assert_eq!(*target_voters, set(&[1, 2, 4]));
+        assert_eq!(keep_named(decided.clone(), &set(&[3])), decided);
+        // Demoted, it is a learner nobody wants any more, and it stays for its name.
+        let view = leader(&[1, 2, 4], &[1, 2, 3, 4]);
+        let then = recon.decide(&view, &set(&[1, 2, 4]));
+        assert_eq!(then, MembershipAction::Drop(set(&[3])));
+        assert_eq!(keep_named(then, &set(&[3])), MembershipAction::None);
     }
 
     /// One decide and apply on `plane`, as a driver's tick does, within `bound`.
