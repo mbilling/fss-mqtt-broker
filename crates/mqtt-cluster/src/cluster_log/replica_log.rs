@@ -524,7 +524,8 @@ impl LogShard {
 
     /// Append `recs` as one batch — one write, one flush — rolling first, with
     /// a restated head, when the batch would overflow the active segment; then
-    /// track what was written.
+    /// track what was written. The batch follows the head in one segment even
+    /// when it is larger than that segment.
     ///
     /// # Errors
     /// An I/O failure: the batch is then NOT durable and must not be acked.
@@ -537,8 +538,13 @@ impl LogShard {
             let head = self.head();
             let head: Vec<(u8, &[u8])> = head.iter().map(|(k, p)| (*k, p.as_slice())).collect();
             self.log.roll(&head).map_err(|e| lg(&e))?;
+            // Into the segment that head began, however large the batch: left to roll
+            // again it would land in a segment with no head, and the one that held only
+            // the head would be dropped as dead.
+            self.log.append_here(&batch).map_err(|e| lg(&e))?;
+        } else {
+            self.log.append(&batch).map_err(|e| lg(&e))?;
         }
-        self.log.append(&batch).map_err(|e| lg(&e))?;
         let seg = self.log.segments().last().map_or(1, |s| s.first);
         for (kind, payload) in recs {
             // The records were just encoded by this build; decoding is the same
@@ -1235,6 +1241,147 @@ mod tests {
         assert_eq!(snap(&r), before);
     }
 
+    /// The one segment file of a one-shard log store under `dir`, and how much of it
+    /// is written.
+    fn written(dir: &Path) -> (std::path::PathBuf, Vec<u8>, usize) {
+        let seg = std::fs::read_dir(shard_dir(dir, 0))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .next()
+            .unwrap();
+        let bytes = std::fs::read(&seg).unwrap();
+        let used = bytes.iter().rposition(|b| *b != 0).unwrap() + 1;
+        (seg, bytes, used)
+    }
+
+    /// A fill that is cut anywhere leaves a store that either does not read as filled,
+    /// or has a start for every group. The starts are flushed before the fences and
+    /// the mark for that: a store that holds the mark and a fence for every group, and
+    /// lacks a start, would be taken for one that stood from the beginning. And a fill
+    /// tried again on what the cut left ends with the starts the whole fill gives.
+    #[test]
+    fn a_fill_cut_at_any_record_never_leaves_a_filled_store_without_its_starts() {
+        const SEG: u64 = 1 << 16;
+        let epoch_of = |group: u64| group % 5 + 2;
+        let dir = tempfile::tempdir().unwrap();
+        let open = |dir: &Path| ReplicaState::open_store_with(dir, 1, StoreBackend::Log, SEG);
+        let before = {
+            let mut r = open(dir.path()).unwrap();
+            assert!(r.apply(3, &ap("q/t", 1, 1, b"a")));
+            drop(r);
+            written(dir.path()).2
+        };
+        let whole: Vec<Epoch> = {
+            let mut r = open(dir.path()).unwrap();
+            assert!(r.fill_fences(epoch_of));
+            (0..crate::placement::NUM_GROUPS)
+                .map(|g| r.start_of(g))
+                .collect()
+        };
+        let (seg, bytes, used) = written(dir.path());
+        assert!(
+            used > before + 513 * 16,
+            "the fill wrote {} bytes",
+            used - before
+        );
+        let mut cut_states = [0_usize; 3];
+        for cut in (before..used).step_by(5).chain([used]) {
+            let mut torn = bytes.clone();
+            torn[cut..].fill(0);
+            std::fs::write(&seg, &torn).unwrap();
+            let mut r = open(dir.path()).unwrap();
+            let started = (0..crate::placement::NUM_GROUPS)
+                .filter(|g| r.fences.contains_key(&(ReplicaState::START_BASE + g)))
+                .count();
+            if r.filled() {
+                assert_eq!(started, 256, "cut at {cut}: filled, with {started} starts");
+            }
+            cut_states[usize::from(started == 256) + usize::from(r.filled())] += 1;
+            assert!(r.fill_fences(epoch_of), "cut at {cut}");
+            let again: Vec<Epoch> = (0..crate::placement::NUM_GROUPS)
+                .map(|g| r.start_of(g))
+                .collect();
+            assert_eq!(again, whole, "cut at {cut}");
+            assert!(r.filled());
+            drop(r);
+            std::fs::write(&seg, &bytes).unwrap();
+        }
+        // Cuts before the starts were whole, after them, and after the whole fill.
+        assert!(cut_states.iter().all(|n| *n > 0), "{cut_states:?}");
+    }
+
+    /// 1.3.0's reader of a record, its decode of a fence record (kind 5) and what its
+    /// replay does with one, word for word.
+    fn fences_as_1_3(dir: &Path, shards: usize) -> BTreeMap<u64, u64> {
+        struct Reader<'a> {
+            b: &'a [u8],
+        }
+        impl<'a> Reader<'a> {
+            fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+                if self.b.len() < n {
+                    return Err(format!("{n} bytes wanted, {} left", self.b.len()));
+                }
+                let (head, rest) = self.b.split_at(n);
+                self.b = rest;
+                Ok(head)
+            }
+            fn u64(&mut self) -> Result<u64, String> {
+                Ok(u64::from_be_bytes(self.take(8)?.try_into().expect("8")))
+            }
+        }
+        const K_FENCE: u8 = 5;
+        let mut fences = BTreeMap::new();
+        for shard in 0..shards {
+            SegmentLog::open(shard_dir(dir, shard), 1 << 20, |_, kind, payload| {
+                if kind == K_FENCE {
+                    let mut r = Reader { b: payload };
+                    let (group, epoch) = (r.u64().unwrap(), r.u64().unwrap());
+                    assert!(r.b.is_empty(), "a fence record of another length");
+                    fences.insert(group, epoch);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        fences
+    }
+
+    /// What a 1.3.0 binary makes of a log store that holds the fill's mark and the
+    /// starts: fence records of groups it does not have, which it keeps and never asks
+    /// for. Every group it has reads the fence it had, also after the segment's head
+    /// was written again with every row in it.
+    #[test]
+    fn a_1_3_binary_reads_the_start_rows_as_fences_of_groups_it_does_not_have() {
+        use crate::placement::NUM_GROUPS;
+        let dir = tempfile::tempdir().unwrap();
+        let had: Vec<Epoch> = {
+            let mut r =
+                ReplicaState::open_store_with(dir.path(), 2, StoreBackend::Log, 1 << 20).unwrap();
+            assert!(r.apply(90, &ap("q/t", 1, 1, b"a")));
+            assert!(r.fill_fences(|group| group + 3));
+            (0..NUM_GROUPS).map(|g| r.group_fence(g)).collect()
+        };
+        let wrote = crate::placement::group_of_key("q/t");
+        let fences = fences_as_1_3(dir.path(), 2);
+        for group in 0..NUM_GROUPS {
+            assert_eq!(
+                fences.get(&group),
+                Some(&had[usize::try_from(group).unwrap()])
+            );
+            let start = if group == wrote { 90 } else { group + 3 };
+            assert_eq!(fences.get(&(840 + group)), Some(&start), "group {group}");
+        }
+        let beyond: Vec<_> = fences.keys().filter(|g| **g >= NUM_GROUPS).collect();
+        assert_eq!(
+            beyond.len(),
+            257,
+            "the mark and a start a group, and nothing else"
+        );
+        assert!(beyond
+            .iter()
+            .all(|g| **g == 256 || (840..840 + 256).contains(*g)));
+    }
+
     /// ADR 0078 §6 criterion 5: replay time at open, per GB of log. Writes
     /// `MQTTD_REPLAY_BENCH_MB` (default 1024) of LIVE appends (nothing truncated, so
     /// every byte is replayed: the worst case) over 10,000 sessions in batches of
@@ -1411,6 +1558,100 @@ mod tests {
             ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg).unwrap();
         assert_eq!(reopened.entries("q/slow").len(), 400);
         assert_eq!(snap(&reopened), reference(ops));
+    }
+
+    /// A batch larger than a whole segment goes into the segment the roll began, right
+    /// after its head. It used to roll a second time, into a segment with no head; the
+    /// one that held only the head was then dropped as dead, and until the next roll
+    /// the log held no format stamp, no fence, no caught-up stamp and no low-water. A
+    /// restart in between could not open the store.
+    #[test]
+    fn a_batch_larger_than_a_segment_keeps_the_head_it_rolled_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = 16 << 10;
+        let group = crate::placement::group_of_key("q/meta");
+        let ops = |s: &std::sync::Mutex<ReplicaState>| {
+            // What a head restates, written once: a fence, a low-water, a stamp. All
+            // that the first segment holds is dead after it.
+            assert!(ReplicaState::apply_batch_sharded(
+                s,
+                0,
+                &[
+                    (9, ap("q/meta", 1, 1, b"m")),
+                    (9, ap("q/meta", 2, 2, b"m")),
+                    (9, tr("q/meta", 2))
+                ]
+            )
+            .iter()
+            .all(|ok| *ok));
+            s.lock()
+                .unwrap()
+                .mark_groups_current(&[(group, vec![crate::NodeId("n1".into())])]);
+            // One batch of three records, each half a segment.
+            let big = vec![0x33; 8 << 10];
+            let batch: Vec<(Epoch, ReplOp)> =
+                (1..=3).map(|o| (9, ap("q/big", o, o, &big))).collect();
+            assert!(ReplicaState::apply_batch_sharded(s, 0, &batch)
+                .iter()
+                .all(|ok| *ok));
+        };
+        let state = std::sync::Mutex::new(
+            ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg).unwrap(),
+        );
+        ops(&state);
+        let (_, _, _, first) = log_stats(&state);
+        drop(state);
+        let reopened = ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg)
+            .expect("the store opens again");
+        assert_eq!(snap(&reopened), reference(ops));
+        assert_eq!(reopened.fence_for_key("q/meta"), 9);
+        assert_eq!(reopened.watermark("q/meta"), 2);
+        assert!(reopened.caught_up_set(group).is_some());
+        // Only meaningful if the segment they were written in is gone.
+        assert!(first > 1, "the first segment was dropped");
+    }
+
+    /// A head longer than a segment is written once for a segment's room of batches,
+    /// not once for every batch. A store with a low-water for each of very many keys
+    /// has such a head. With the segment sized to its room alone the head filled it,
+    /// and every later batch rolled again and restated every low-water.
+    #[test]
+    fn a_head_longer_than_a_segment_is_not_restated_for_every_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = 16 << 10;
+        let state = std::sync::Mutex::new(
+            ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg).unwrap(),
+        );
+        let apply = |ops: &[(Epoch, ReplOp)]| {
+            let taken = ReplicaState::apply_batch_sharded(&state, 0, ops);
+            assert!(taken.iter().all(|ok| *ok));
+        };
+        // A low-water for each of a thousand keys: some forty KiB of head.
+        for i in 0..1000 {
+            let key = format!("q/drained-{i:04}");
+            apply(&[(9, ap(&key, 1, 1, b"m")), (9, tr(&key, 1))]);
+        }
+        // Where the active segment begins: another value is another roll.
+        let active = || {
+            let r = state.lock().unwrap();
+            let super::super::Shard::Log(l) = &r.dbs[0] else {
+                panic!("a log store")
+            };
+            let l = l.lock().unwrap();
+            l.log.segments().last().map(|segment| segment.first)
+        };
+        // Two hundred small batches, some ten KiB in all: less than a segment's room.
+        let mut begun = std::collections::BTreeSet::new();
+        for offset in 1..=200 {
+            apply(&[(9, ap("q/live", offset, offset, b"a record"))]);
+            begun.insert(active());
+        }
+        assert!(begun.len() <= 2, "{} segments begun", begun.len());
+        drop(state);
+        let reopened = ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg)
+            .expect("the store opens again");
+        assert_eq!(reopened.entries("q/live").len(), 200);
+        assert_eq!(reopened.watermark("q/drained-0999"), 1);
     }
 
     /// Metadata written once, early — a fence, a caught-up stamp, a low-water —

@@ -126,14 +126,16 @@ taken to be exactly the set of nodes that may still return holding pre-clear sta
 not: see the correction below). Once every roster member's digest has matched
 after a clear was observed, and a full anti-entropy period has passed, the fence is
 redundant by construction: each node discharges its in-memory token independently off
-the same signals, and the topic's group owner also removes the keyspace record (a
-record resurfacing from an old replica merely re-arms a redundant fence). The
-`retained_tombstones` gauge counts fences still held — sustained growth means an absent
-roster member or chronic divergence, both alert-worthy on their own. Re-attaching a
-DECOMMISSIONED node's old data dir is outside this contract (its departure was drained
-and content-verified; the wipe-and-rejoin posture applies).
+the same signals, and the topic's group owner also removes the keyspace record (how, is
+below: "Letting go of a clear"), but only beyond a number of clears that are kept in any
+case (below: "Keeping the newest clears"). The
+`retained_tombstones` gauge counts fences still held — sustained growth beyond the number
+kept means a member that is connected but not in the lease group, one that does not
+converge, or one that does not confirm the removal, all alert-worthy on their own.
+Re-attaching a DECOMMISSIONED node's old data dir is outside this contract (its departure
+was drained and content-verified; the wipe-and-rejoin posture applies).
 
-**Correction (2026-12-22): a cleared value can come back with a node that was away.** This
+**Correction (2026-12-22): a cleared value could come back with a node that was away.** This
 section used to say that a crashed member stays on the roster until it is decommissioned.
 It does not. The lease leader's reconcile drops a member a few ticks after gossip buries
 it, and it did so in 1.3.0 too; only a group without a leader keeps it, so at the default
@@ -148,23 +150,134 @@ durable cluster of three or more:
    others accept it: with the fence and the record gone there is nothing to refuse it
    with. New subscribers are sent the value that was cleared.
 
-What follows depends on how the node was away. One that restarted has forgotten the
-value's token, and clearing the topic again removes the value. One that was only cut off
-still offers the token. The reap has also reset the topic's offsets, so what is written
-after it gets a lower token than the old value's: at the heal the old value replaces a
-newer one that was committed meanwhile, and a second clear is committed, acknowledged and
-then ignored as stale, until enough writes have passed the old offset or the topic's group
-changes its lease epoch. The restart, the cut, the newer value and the ignored clear were
-each shown on one node's hub over an in-memory log, not on a cluster.
+Shown on 2026-12-23 on three spawned 1.3.0 brokers: one was killed, twelve topics were
+cleared, and after its return all twelve old values were retained again on every node.
 
-Two more ways in, from reading the code and not tried. A returning node's replica log can
-still hold the value, and the catch-up sweep of the topic's owner would commit it again.
-And a node that restarts before the reap offers the value without a token, which a member
-that does not own the topic takes although it holds the fence; it serves the value until
-the next digest round, 30 s at most.
+**Keeping the newest clears (2026-12-26).** Agreement among the members that are here says
+nothing about one that is away, and nobody can list who that may be: the roster forgets, and
+a node may have been away since before an upgrade. Only the clear itself can refuse the old
+value. So agreement no longer lets go of a clear. Each node keeps the newest 4,096, token
+and, for the topics it owns, record, however old they are. Beyond that number the oldest go,
+under the rule above. How long a node can be away is thus a matter of how many topics are
+cleared meanwhile, not of time.
 
-Open. A fix has to keep something of a reaped topic that outranks an older token: its last
-offset, or a mark for the whole group.
+The number stays 4,096 in 1.4.0, and it is a constant, not a setting (decided by the
+maintainer on 2026-12-28).
+
+- **The number is a constant.** A topic counts once, however often it is cleared, and no
+  longer once it is retained again. The clears that a Message Expiry Interval commits count
+  like any other.
+- **A node that is here but not on the roster holds everything** while no more than twice the
+  number are held. It may be the one that was away, and it is not asked to confirm (see
+  "Letting go of a clear"). Beyond that the roster alone decides, so that a node which never
+  joins the lease group cannot make the clears grow for ever.
+- **Agreement is each member's latest word, up to twice the number.** A member has agreed
+  when its digest matched this node's after the clear, and a later digest that differs
+  takes that back: the member may have sent the matching one before it had the value at
+  all. But two retained sets that change all the time are seldom the same at the moment
+  they are compared, and every member's would have to be at once. So beyond twice the
+  number a clear goes on one match, whatever the member's later digests say, if this node
+  saw the match a full period after it came to hold the clear. The period is counted from
+  when the digest arrived, not from when the member sent it. That is a trade: for those
+  oldest clears a member can have matched because it held neither the value nor the
+  clear, and be given the value later by a node that was away. A cluster whose retained
+  traffic never lets two nodes hold the same set at all lets go of nothing beyond the
+  number kept, in 1.3.0 too; the gauge then grows with every cleared topic.
+- **What a node hears of late counts as old.** Two nodes never hold quite the same clears, and
+  at each digest that differs they tell each other theirs. Counted as new, those would push
+  out the clears a node saw committed, a few at a time and without a single topic being
+  cleared. So a clear learnt from the log or from a snapshot goes before all that were seen
+  committed, and a node that holds its number takes none for a topic it knows nothing of.
+  A clear that takes a value or an older clear away here is news, however it came, and
+  counts as new.
+- **None are kept while a member is known to speak a peer protocol below 16**, linked or a
+  member of the placement view. A 1.3.0 owner lets go of every clear and starts the topic at
+  offset 1; a node that kept the clear would refuse the new value. A member whose protocol is
+  not known does not count as one. One that was away and comes back upgraded has ten seconds
+  to say so before its old release counts; one that is back within a second counts until its
+  first handshake. A node that comes back on 1.3.0 is waited for all the
+  same: until it is on the roster and has agreed, only the clears of topics that a 1.3.0
+  member owns are let go of.
+- **A clear held while such a member is there is never kept,** also after that member has
+  gone. The owner may have removed the record and started the topic over by then. One node
+  that kept the clear, because it was a digest round behind or cut off, would refuse the next
+  value, take it from the others with its snapshot, and leave them holding the clear for
+  good: an acknowledged value that nobody serves. So such a clear is marked, goes once
+  everybody has agreed, and the value in the log is read again. The mark travels with it: a
+  clear's entry in a snapshot carries 1 in the QoS field, which a clear does not use and
+  1.3.0 does not look at. What a 1.3.0 member tells of clears itself counts as marked.
+
+Rejected: a list of the members that were ever there, with every clear held until each has
+returned or been given up. It misses the nodes nobody remembers, holds everything for a node
+that never returns, and needs a register and an operator command. Also rejected: one mark per
+group that outranks what an absent node offers. It can take away an acknowledged value that
+nobody cleared, when both sides of a partition have written.
+
+What remains:
+
+- More than 4,096 topics cleared during one absence: the oldest of them can come back, if
+  they have not been retained since. Clearing them again removes them everywhere.
+- A node that has restarted knows only the clears of the topics it owns. It can take the old
+  value from the returning node and serve it until its next digest exchange with a node that
+  knows the clear, normally 30 s at most. It takes longer, until the topic's next write, if
+  every other node has restarted within those 30 s and the returning node becomes the
+  topic's owner before one of them has read the clear back: it holds a token, and so does
+  not ask the log. 1.3.0 has this too.
+- After a restart a node no longer knows in which order the clears it reads back were made.
+  They count as older than any it sees committed from then on, so of these one can go long
+  before 4,096 newer ones were made.
+- While a 1.3.0 member is known, a node that is away then is not covered, as in 1.3.0.
+- If durable sessions are switched off and on again on the same data directory, the log wins
+  over what was retained in between: its last value, as before, or its clear, now for up to
+  4,096 topics and no longer for those of the last minute only.
+- A node that is cut off while another one goes back to 1.3.0 and forward again never learns
+  of that time. Its clears come back without the mark and can hide what was retained on
+  those topics meanwhile, until they have been written as often as before or their group
+  gets a new lease epoch.
+- A restarted node reads its topics' records back 32 at a time, on the hub loop, and there
+  are now up to 4,096 clears among them, shared out over the nodes. A member that is linked
+  but does not confirm writes costs each 32 the full 5 s timeout: in a cluster of three,
+  over three minutes for the clears alone, in which the node serves nobody. 1.3.0 waits as
+  long for some 40 values, which it reads one by one.
+- The first node that goes back to 1.3.0 takes over the clears that were kept until then one
+  at a time, with a flush for each, and handles nothing else meanwhile. By reading, not
+  measured: up to about 20 s on a disk that needs 5 ms for a flush.
+
+**Letting go of a clear (2026-12-23).** The reap also reset the topic's offsets. What was
+retained next got a token below the old value's within the same lease epoch, and in the log
+the damage was worse than in the caches: a recovery drops everything at or below the highest
+truncation mark of any copy it reads, so the copy of a returning node dropped the newer
+value and put its own in its place. On the same three brokers, with the topics retained
+anew before the node returned, seven of the twelve had their old value back once every
+node had restarted, although the newer one had been acknowledged. The rules now:
+
+- **A clear is retired, not removed.** The owner commits a *floor* for the topic's group,
+  above the clear's offset. Then every member on the durable roster, in the topic's replica
+  set or not, confirms that it dropped what came before the clear. If one does not, the
+  clear stays and the next try is a period later. Only then does the record go.
+- **A topic without a record starts above its group's floor**, on a write quorum before its
+  first value. So a topic's tokens rise for as long as the cluster lives, also over a clear.
+- **The floor is a key of the group,** `f/` and the smallest decimal number that hashes into
+  the group; its record is the floor, 8 bytes big-endian. It is raised in steps of 1024. It
+  is never used to discard a record: a live topic may well have a lower offset.
+- **The removal takes the retained commit slot**, off the hub loop. Beside a commit for the
+  same topic it could delete the value just committed.
+- **A match is ordered against the clear by this node's own sequence**, not by its clock,
+  and a digest that differs takes an earlier match back.
+- **The log has the last word.** A value taken from a peer while the topic's log could not
+  be read is held against the log as soon as it can be. A held clear refuses a value that
+  comes without a token.
+
+*Mixed clusters.* 1.3.0 replicates the `f/` keys like any other and does not heed them. As
+the owner of a topic that starts above a floor it can lose an acknowledged value: it removes
+a clear's record with one message that is not confirmed, starts the topic at offset 1, and
+the mark of a member that missed the message then drops what is retained there. That hazard
+is 1.3.0's own, but it ends once the topic has been written as often as before, and after a
+floor that is a thousand writes. So while a member speaks a peer protocol below 16
+(`PROTO_RETAINED_FLOORS`), a clear's record is removed as 1.3.0 removes it and no floor is
+raised. A cluster that goes back to 1.3.0 after a floor was raised keeps the hazard. It is
+raised where more clears were made than are kept, and for the topics cleared in about the
+last minute before the last 1.3.0 member went.
 
 ### 5. Partition semantics: queue-until-heal (CP, bounded)
 
@@ -326,7 +439,8 @@ The clock:
 - **Repair.** The digest exchange of ADR 0014 T6/T8 and its 2026-08-06 amendment still runs
   at link-up and every 30 seconds. It is re-based on stamps, so each topic converges to its
   highest stamp.
-- **Clears** are stamped tombstones, discharged by §4's convergence-gated rule (#229).
+- **Clears** are stamped tombstones, kept and let go of by §4's rule as corrected in 2026-12:
+  the newest 4,096 stay (#229).
 
 **4. Eventual: what a crash keeps.** A writer task off the hub loop persists the cache in
 batches, one redb transaction and one flush per batch. A retained publish's ack waits for
@@ -467,6 +581,17 @@ loop.
 - **Order supplied by the publisher,** as a later opt-in. An MQTT 5 user property carrying
   the source's own sequence or timestamp, used when present, would order a single writer's
   topics by the source's own order. It needs the edge to set it.
+- **A subscriber between the live copy and the stored one.** With the durable store on, a
+  retained publish reaches the subscribers that are there at once, and is its topic's
+  retained message only when it is committed. A client that subscribes in between gets
+  neither copy. On an idle node that is about 2.5 ms (measured 2026-12-30 with a client
+  that subscribes right after the live copy: 300 misses of 300; the same in 1.3.0). It is
+  longer on a busy node or a slow store. A publisher that waits for its acknowledgement
+  can at least tell when the value is stored. A Will has no publisher: nothing waits for
+  it and nothing tells. Closing it means holding the live copy until the commit, or
+  giving a new subscriber the value that is on its way. Not decided. The Will scenarios
+  of `demo/rules-live/feeds/wills.py` look again until the Will is stored, and warn when
+  the first look missed it.
 
 ### Delivery
 
