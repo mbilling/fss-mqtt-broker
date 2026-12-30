@@ -429,27 +429,41 @@ def compare_props(want: dict, got: dict) -> list[str]:
 
 
 def retained_check(run: Run) -> list[str]:
-    """A fresh subscriber must get the Will as a retained message; then clear it."""
+    """A fresh subscriber must get the Will as a retained message; then clear it.
+
+    The Will reaches the subscribers that are there at once. It is the retained message
+    of its topic from the moment the broker has stored it, and with the durable session
+    store that is a commit: a few milliseconds later, more on a busy machine, and nothing
+    waits for it, since a Will has no publisher to answer. A subscriber that comes in
+    between gets neither. So a fresh subscriber is tried again until one gets the Will,
+    for two seconds.
+    """
     topic = f"{ROOT}/{run.scenario.name}/will"
-    c = Client(run.host, run.port, f"wills-retained-{run.scenario.name}-{os.getpid()}",
-               timeout=5)
-    try:
-        c.connect()
-        c.subscribe([(topic, 1)])
-        m = c.poll(2.0)
-        if m is None or not m.retain:
-            return ["a fresh subscriber did not get the Will as a retained message"]
+    deadline = time.monotonic() + 2.0
+    attempt = 0
+    while True:
+        attempt += 1
+        name = f"wills-retained-{run.scenario.name}-{os.getpid()}-{attempt}"
+        c = Client(run.host, run.port, name, timeout=5)
         try:
-            if json.loads(m.payload).get("token") != run.token:
-                return ["the retained message is not this Will"]
-        except ValueError:
-            return ["the retained message is not this Will"]
-        c.publish(topic, b"", qos=1, retain=True)  # clear it for the next round
-        return []
-    except (MqttError, OSError) as e:
-        return [f"the retained check failed: {e}"]
-    finally:
-        c.disconnect()
+            c.connect()
+            c.subscribe([(topic, 1)])
+            m = c.poll(0.3)
+            if m is not None and m.retain:
+                try:
+                    if json.loads(m.payload).get("token") != run.token:
+                        return ["the retained message is not this Will"]
+                except ValueError:
+                    return ["the retained message is not this Will"]
+                c.publish(topic, b"", qos=1, retain=True)  # clear it for the next round
+                return []
+        except (MqttError, OSError) as e:
+            return [f"the retained check failed: {e}"]
+        finally:
+            c.disconnect()
+        if time.monotonic() >= deadline:
+            return ["a fresh subscriber did not get the Will as a retained message"]
+        time.sleep(0.05)
 
 
 class Reporter:
