@@ -1903,3 +1903,27 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   at once more when the drain has ended, so that "exactly one new epoch" does
   not lean on the seal coming a tick before the end. The last check names
   the group that fails it. `leave` says that a node built later is not told.
+- **2026-12-30** — Answers to the review of 627942b. Test code and text only.
+  The guard of the unserved-groups case compared two optional numbers, and
+  "none" is below any number, so it also passed where the leader kept no
+  book of the node at all: where it does not lead, or the node is no member.
+  It now passes only while the leader keeps its book of the node and that
+  book holds less than before. Which of the two trips it is asserted: the
+  acknowledgement taken back to none. That is the library's answer to a
+  shorter log while the node's leave stands. The ADR's "keeps the old
+  acknowledgement" is the other case, a shorter log with no leave.
+  **How to run the limit again.** No test in the tree does. In the case
+  `a_holder_that_stops_before_the_new_epoch`, leave out the wait for the
+  leader to hear of the loss, so that the holder is stopped right after the
+  lost node is healed behind its slow lease store. In a debug build the
+  leader's lease task then stops on the library's assertion. With
+  `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false` and
+  `CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false` the test does not end: it uses
+  a whole processor and its clock stands still.
+  Not done: an ignored test for it. Here an ignored test is declared with
+  the tier that runs it, and no tier could run this one: in the build it is
+  about it has no end, and a watch that gave up after some seconds would
+  leave its thread turning for the rest of the run. The test belongs with
+  the mending, in T10 or T11, where it has an end.
+  Not done either, and not mine to do unasked: an issue for the limit. The
+  delivery record and the ADR hold it; an issue is the owner's call.

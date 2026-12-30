@@ -2650,14 +2650,28 @@ mod tests {
         a_member_that_lost_its_stores(2).await;
     }
 
-    /// Up to which entry of the lease log the leader, node 0, holds an
-    /// acknowledgement of node `at`; `None` where it holds none.
-    fn acknowledged(cluster: &Cluster, at: usize) -> Option<u64> {
+    /// What a leader's replication holds of a member.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Book {
+        /// It keeps no book of the node: it does not lead, or the node is no member.
+        Missing,
+        /// The node has acknowledged no entry of the lease log.
+        Nothing,
+        /// The node has acknowledged the log up to this entry.
+        UpTo(u64),
+    }
+
+    /// What the leader, node 0, holds of node `at` in its replication.
+    fn acknowledged(cluster: &Cluster, at: usize) -> Book {
         let id = raft_id(&cluster.nodes[at].name);
         let metrics = cluster.nodes[0].parts.plane.raft().metrics();
         let metrics = metrics.borrow_watched();
-        let of = metrics.replication.as_ref()?.get(&id)?;
-        of.as_ref().map(|entry| entry.index)
+        let of = (metrics.replication.as_ref()).and_then(|books| books.get(&id));
+        match of {
+            None => Book::Missing,
+            Some(None) => Book::Nothing,
+            Some(Some(entry)) => Book::UpTo(entry.index),
+        }
     }
 
     /// The groups node `holder` holds, by `sets`: those that name node `lost`, and
@@ -2777,24 +2791,32 @@ mod tests {
 
         let others: Vec<usize> = (0..6).filter(|at| *at != lost).collect();
         let had = acknowledged(&cluster, lost);
-        assert!(
-            had.is_some(),
-            "the leader holds no acknowledgement of the node"
-        );
+        assert!(matches!(had, Book::UpTo(_)), "no acknowledgement: {had:?}");
         cluster.rebuild(lost, factor).await;
         cluster.never_lead(&[lost]);
         cluster.heal(&[lost], &others);
         // Its lease store is slow, so that its store is without its fences for
         // some ticks after the leader has heard that its lease log is gone. The
-        // leader has heard of it when the acknowledgement it holds of the node is
-        // below the one from before: nothing else takes one back.
+        // leader has heard of it when its book of the node, which it still keeps,
+        // holds another thing than before. With the node's leave standing the
+        // library takes the acknowledgement back to nothing. A book that is not
+        // there says nothing of the node, and is waited out.
         cluster.slow_lease_store(lost, Duration::from_secs(2));
+        let mut heard = had;
         until(
             "the leader never heard that the node's lease log is gone",
             60,
-            || acknowledged(&cluster, lost) < had,
+            || {
+                heard = acknowledged(&cluster, lost);
+                heard != had && heard != Book::Missing
+            },
         )
         .await;
+        assert_eq!(
+            heard,
+            Book::Nothing,
+            "the acknowledgement was not taken back"
+        );
         let fenced = |cluster: &Cluster| {
             let plane = &cluster.nodes[lost].parts.plane;
             plane.with_copies(ReplicaState::filled)
