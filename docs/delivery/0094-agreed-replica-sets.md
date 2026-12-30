@@ -1615,3 +1615,21 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   checked by a second one, went over the case before the push: five findings,
   none above minor, one refuted, four taken.
   Case H4 of the design is whole with this and the case of the lost disk.
+- **2026-12-30** — T9: the reviews of c5272c9, 2cd2788, a802f1b and 41d0960.
+  Tests, comments and the decision record; outside the tests one check at
+  build time and no line that runs.
+  The case of an absent member measures the placement from the moment the
+  lease state changed: before, the two or eight ticks began after an append
+  that may take as long. It holds the placement against the lease state as it
+  is at each look, so a second change of the group would be followed. The case
+  without a quorum asks for at least one request in the leader's log, where it
+  asked for exactly one. The case of one read at a time asks for six reads and
+  more in the twenty ticks before the silence, and for thirteen at the most in
+  the sixty after, which is what its comment worked out. The case of the node
+  behind takes its count of refused writes when the count has stood for three
+  seconds, looks at the key that was cut back on the way too, and says in its
+  text that nothing makes its last append come before the pass that empties
+  the copy. The two tests of a voter that loses its lease log share the code
+  that takes the log away. The build now fails where the second in which a
+  step tells the lease group is no shorter than an election; ADR 0094 says why
+  two elections would be needed, and from when one is counted.

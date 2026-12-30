@@ -1519,8 +1519,10 @@ voter, before the leader has heard of the loss, is made one with the leave taken
 and is then such a voter. And the step reads the voters once, before it tells the
 group, which takes a second at the most: a node made a voter under another leader
 within that second, with this node leading again by its end, would still be given a
-leave. No election ends within a second, one takes a second and a half at the least,
-so this is said for completeness.
+leave. For that this node has to lose the lead and win it again inside the second, two
+elections, and one alone takes a second and a half at the least, counted from the last
+word a follower had of its leader. The code holds the two constants against each other
+when it is built. So this is said for completeness.
 
 **What leans on the task.** A node that a set names stays in the lease group, and in
 the roster that the catch-up sweep, a group's first stamp and the reap wait for, until
@@ -1536,8 +1538,8 @@ T11).
 holds up every node's driver: the catch-up sweep waits five seconds for its answer inside
 the driver's loop, in each round that asks it, and the leader's driver waits two seconds
 more, once, for a member it has just added. What the loop does once a round waits with
-it, the push of the lease state's sets to placement among it: eight seconds at the most
-where it is one otherwise. The store asks the lease state itself and does not lean on
+it, the push of the lease state's sets to placement among it: a round of up to eight
+seconds instead of one. The store asks the lease state itself and does not lean on
 that push. The planner has its own task and its rounds go on; its reads wait five seconds
 for the silent node too, and the seals with them. A node whose link is gone costs none of
 this, every request to it fails at once. None of it is new with agreed sets: the sweep

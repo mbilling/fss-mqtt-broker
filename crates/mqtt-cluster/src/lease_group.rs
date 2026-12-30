@@ -37,7 +37,7 @@ pub type LeaseRaft = openraft::Raft<LeaseConfig, LeaseStore>;
 pub type WriteError = RaftError<LeaseConfig, ClientWriteError<LeaseConfig>>;
 
 pub(crate) const HEARTBEAT_MS: u64 = 500;
-const ELECTION_TIMEOUT_MIN_MS: u64 = 1500;
+pub(crate) const ELECTION_TIMEOUT_MIN_MS: u64 = 1500;
 const ELECTION_TIMEOUT_MAX_MS: u64 = 3000;
 
 /// How long a write waits for this leader's lease (see [`leased`]): the longest

@@ -146,6 +146,14 @@ pub fn step(
 /// log may start over.
 pub const START_OVER_WAIT: Duration = Duration::from_secs(1);
 
+// A step reads the group's voters once and then tells the lease group, within this
+// wait ([`apply_step`]). No node is to lose the lead and win it again in that time,
+// with a node made a voter between: one election alone takes longer.
+const _: () = assert!(
+    START_OVER_WAIT.as_millis() < crate::lease_group::ELECTION_TIMEOUT_MIN_MS as u128,
+    "a step's tellings must end before an election can"
+);
+
 /// What the lease group answered when it was told whether a member's lease log may
 /// start over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1907,17 +1915,26 @@ mod tests {
         }
 
         // As a voter it loses its lease log, and is not fed.
+        let fed = fed_after_losing_its_log(&pair, names).await;
+        assert!(!fed, "a voter's lost log was started over");
+    }
+
+    /// The second node of `pair` loses its lease log and comes back under its name,
+    /// and the leader is given a second to feed it: whether it was fed. Both lease
+    /// groups are stopped at the end.
+    async fn fed_after_losing_its_log(pair: &Pair, names: [&str; 2]) -> bool {
         pair.planes[1].raft().shutdown().await.unwrap();
         let (p3, s3) = node(names[1]).await;
         link(&pair.planes[0], names[0], &p3, names[1]);
-        // SETTLE(start-over-withdrawn): the claim is a negative, that a leader with no
-        // leave feeds a voter whose log went backwards nothing. With the leave the
-        // node is fed within a tenth of this second.
+        // SETTLE(start-over-withdrawn): the claim of both callers is a negative, that
+        // a leader that holds no leave feeds a voter whose log went backwards
+        // nothing. With a leave the node is fed within a tenth of this second.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(!s3.is_armed(), "a voter's lost log was started over");
+        let fed = s3.is_armed();
         for raft in [pair.leader(), p3.raft()] {
             let _ = raft.shutdown().await;
         }
+        fed
     }
 
     /// One tick of the keeper against a real lease group, which is given a long
@@ -2102,17 +2119,8 @@ mod tests {
 
         // And the lease group itself holds none: the node loses its lease log, as a
         // voter, and is fed nothing.
-        pair.planes[1].raft().shutdown().await.unwrap();
-        let (p3, s3) = node(names[1]).await;
-        link(&pair.planes[0], names[0], &p3, names[1]);
-        // SETTLE(start-over-not-given): the claim is a negative, that a leader that
-        // gave no leave feeds a voter whose log went backwards nothing. With a leave
-        // the node is fed within a tenth of this second.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(!s3.is_armed(), "a voter's lost log was started over");
-        for raft in [pair.leader(), p3.raft()] {
-            let _ = raft.shutdown().await;
-        }
+        let fed = fed_after_losing_its_log(&pair, names).await;
+        assert!(!fed, "a voter's lost log was started over");
     }
 
     /// What the lease group is told in one tick, by a script of its answers, and

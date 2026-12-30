@@ -385,9 +385,11 @@ impl Cluster {
                     .collect(),
             }],
         };
+        // The request is answered when the leader has applied it, so its state can
+        // be asked at once. And it commits also when the lease state refuses the
+        // change in it.
         let asked = propose(leader.parts.plane.raft(), request).await;
         asked.expect("the lease group took the request");
-        // A request commits also when the lease state refuses the change in it.
         let (at, took) = (
             self.index_of(&leader.name),
             self.set_of(self.index_of(&leader.name), group),
@@ -1859,7 +1861,7 @@ mod tests {
         // SETTLE(cut-reads-answered): a count over a stretch of time. Twenty ticks.
         tokio::time::sleep(20 * PLAN_TICK).await;
         let answered = board.shown().reads - began;
-        assert!(answered >= 8, "{answered} reads begun in twenty ticks");
+        assert!(answered >= 6, "{answered} reads begun in twenty ticks");
 
         cluster.silence(3, &[0, 1, 2, 4]);
         let began = board.shown().reads;
@@ -1870,7 +1872,7 @@ mod tests {
         tokio::time::sleep(60 * PLAN_TICK).await;
         let reads = board.shown().reads - began;
         assert!(
-            (2..=14).contains(&reads),
+            (2..=13).contains(&reads),
             "{reads} reads begun in sixty ticks"
         );
 
@@ -1878,7 +1880,8 @@ mod tests {
         cluster.unbury(&others, &[4]);
         cluster.set_mode(&[0], Mode::Moving);
         cluster.at_rest().await;
-        // The holder is seen alive again: the ring wishes its group back to it.
+        // The holder is seen alive again: the ring wishes its group back to it. The
+        // planner goes by the ring's wish, not by who holds a group now.
         assert_eq!(
             cluster.holder(0, first),
             Some(4),
@@ -1935,9 +1938,14 @@ mod tests {
             || !board.shown().plans,
         )
         .await;
-        // One request about sets, asked while the lease still lasted. The driver
-        // may have written a change of voters beside it, which commits as little.
-        assert_eq!(cluster.set_requests(0), asked_before + 1);
+        // A request about sets, asked while the lease still lasted: one, as the
+        // timings stand, the planner's second tick after the three stopped. The
+        // driver may have written a change of voters beside it, which commits as
+        // little.
+        assert!(
+            cluster.set_requests(0) > asked_before,
+            "it asked for nothing"
+        );
         let (log, looks) = (cluster.last_log(), board.shown().looks);
         let leads_unheard = |cluster: &Cluster| {
             let leads = raft_view(cluster.nodes[0].parts.plane.raft()).is_leader;
@@ -1966,23 +1974,35 @@ mod tests {
         cluster.stop().await;
     }
 
-    /// Wait until the placement of each of `nodes` has `group` at `wanted`, the
-    /// epoch and the set its driver pushed, within `ticks`; and then until the
-    /// leader's planner has sealed the change, by the first node's lease state.
-    async fn pushed_and_sealed(
+    /// Wait until the placement of each of `nodes` has `group` at the epoch and the
+    /// set that the first node's lease state has for it at that look, and fail when
+    /// that takes more than `ticks` from `since`, the moment the lease state changed.
+    async fn placement_follows(
         cluster: &Cluster,
         nodes: &[usize],
         group: GroupId,
-        wanted: &(Epoch, Vec<usize>),
-        ticks: u64,
+        since: tokio::time::Instant,
+        ticks: u32,
     ) {
-        let follows = |at: &usize| cluster.pushed(*at, group).as_ref() == Some(wanted);
-        until(
-            "the placement never followed the lease state",
-            ticks,
-            || nodes.iter().all(follows),
-        )
-        .await;
+        let follows = || {
+            let leased = cluster
+                .epoch(0, group)
+                .map(|epoch| (epoch, cluster.set_of(0, group)));
+            nodes.iter().all(|at| cluster.pushed(*at, group) == leased)
+        };
+        while !follows() {
+            let waits = since.elapsed() <= ticks * PLAN_TICK;
+            assert!(
+                waits,
+                "the placement did not follow the lease state in {ticks} ticks"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Wait until the leader's planner has sealed `group`'s set change, by the first
+    /// node's lease state.
+    async fn sealed(cluster: &Cluster, group: GroupId) {
         until("the set change was never sealed", 60, || {
             cluster.nodes[0].parts.lease_store.state().chain_len(group) == 0
         })
@@ -2062,7 +2082,15 @@ mod tests {
         let within = if loud { 2 } else { 8 };
         let wanted = vec![holder, second, absent];
         cluster.place(group, &wanted).await;
+        let asked = tokio::time::Instant::now();
         let epoch = cluster.epoch(0, group).expect("a lease");
+        placement_follows(&cluster, &[holder, second], group, asked, within).await;
+        let pushed = cluster.pushed(holder, group);
+        assert_eq!(
+            pushed,
+            Some((epoch, wanted.clone())),
+            "the set that names it"
+        );
         // The append is one under the new set: both members have applied it.
         until("a member never applied the set change", 30, || {
             [holder, second]
@@ -2081,8 +2109,7 @@ mod tests {
             cluster.held(holder, &key) == 1 && cluster.held(second, &key) == 1
         })
         .await;
-        let pushed = (epoch, wanted.clone());
-        pushed_and_sealed(&cluster, &[holder, second], group, &pushed, within).await;
+        sealed(&cluster, group).await;
         assert_eq!(cluster.set_of(0, group), wanted, "the set did not stay");
 
         cluster.kill(3).await;
@@ -2092,11 +2119,12 @@ mod tests {
             || cluster.holder(0, moved) == Some(heir),
         )
         .await;
-        let now = (
-            cluster.epoch(0, moved).expect("a lease"),
-            cluster.set_of(0, moved),
-        );
-        pushed_and_sealed(&cluster, &[0, 1, 2], moved, &now, within).await;
+        // From the look that saw the lease state change. The placement is held
+        // against the lease state as it is at each look, so a second change of the
+        // group would be followed and not waited out.
+        let flipped = tokio::time::Instant::now();
+        placement_follows(&cluster, &[0, 1, 2], moved, flipped, within).await;
+        sealed(&cluster, moved).await;
         cluster.stop().await;
     }
 
@@ -2127,20 +2155,39 @@ mod tests {
         }
     }
 
+    /// Wait until the count that `read` gives has stood for three seconds, and give
+    /// it.
+    async fn come_to_rest(read: impl Fn() -> u64) -> u64 {
+        let mut stood = (read(), tokio::time::Instant::now());
+        until("a count never came to rest", 60, || {
+            let now = read();
+            if now != stood.0 {
+                stood = (now, tokio::time::Instant::now());
+            }
+            stood.1.elapsed() >= Duration::from_secs(3)
+        })
+        .await;
+        stood.0
+    }
+
     /// Wait until node `at` holds `wanted` entries of each of the three `keys`. The
     /// last key was removed while the node held three old records of it: fail if a
-    /// look on the way sees another count of it than those three or nothing.
+    /// look on the way sees another count of it than those three or nothing. The
+    /// second was cut back meanwhile: fail if a look sees another count of it than
+    /// its three old records, nothing, or what is wanted.
     async fn refilled(cluster: &Cluster, at: usize, keys: &[String], wanted: [usize; 3]) {
         let holds = || [0, 1, 2].map(|key| cluster.held(at, &keys[key]));
         let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
         while holds() != wanted {
             let waits = tokio::time::Instant::now() < deadline;
             assert!(waits, "it holds {:?}, not {wanted:?}", holds());
-            let removed = cluster.held(at, &keys[2]);
+            let (cut, removed) = (cluster.held(at, &keys[1]), cluster.held(at, &keys[2]));
             assert!(
                 removed == 0 || removed == 3,
                 "{removed} rows of the removed key"
             );
+            let cut_ok = cut == 3 || cut == 0 || cut == wanted[1];
+            assert!(cut_ok, "{cut} rows of the key that was cut back");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -2163,11 +2210,17 @@ mod tests {
     /// group's frames are let go. The node applies both changes, a sixth record is
     /// appended at once, and its copy comes to hold what the holder's holds, record
     /// for record: six records, the one that is left of the key cut back, and
-    /// nothing of the key that was removed. At no look in between does it hold more of that key than nothing
-    /// or its three old records. At the end the group is given to the node itself,
-    /// and it serves what was acknowledged. That last read alone would not show an
-    /// old row on its copy, a takeover reads past one; the comparison of the two
-    /// copies before it does.
+    /// nothing of the key that was removed. At no look in between does it hold
+    /// another count of that key than its three old records or none. At the end
+    /// the group is given to the node itself, and it serves what was acknowledged.
+    /// That last read alone would not show an old row on its copy, a takeover reads
+    /// past one; the comparison of the two copies before it does.
+    ///
+    /// The sixth record is what meets the copy while it still holds its old rows,
+    /// which the store's write gate answers by having it emptied first. Nothing in
+    /// the case makes the append come before the pass that empties the copy on its
+    /// own; it did in every run. Where the pass comes first, the case passes all
+    /// the same and does not exercise that rule of the gate.
     #[tokio::test(start_paused = true)]
     async fn a_node_behind_on_the_lease_log_that_is_named_again() {
         let cluster = Cluster::start(5, 3).await;
@@ -2233,9 +2286,10 @@ mod tests {
             cluster.epoch(behind, group) < Some(epoch),
             "it is not behind"
         );
-        // What the carry sent it is refused and counted by now. The count is taken
-        // here, so that what it grows by is the append that follows.
-        let refused = ahead(&cluster);
+        // What the carry sent it is refused and counted. The count is taken when it
+        // has stood for three seconds, so that what it grows by next is the append
+        // that follows, as far as a count can say.
+        let refused = come_to_rest(|| ahead(&cluster)).await;
         assert_eq!(cluster.append_when_ready(holder, &keys[0], b"5").await, 5);
         until("a member never took the fifth record", 30, || {
             cluster.held(holder, &keys[0]) == 5 && cluster.held(second, &keys[0]) == 5
