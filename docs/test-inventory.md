@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1041 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1046 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -1067,6 +1067,11 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `placement::tests::visiting_the_member_set_never_calls_the_allocating_one`
 - `placement::tests::voter_restricted_owner_is_always_a_voter`
 - `placement::tests::with_a_view_the_holder_is_the_lease_states`
+- `planner::arm::tests::a_disarming_is_not_built_while_a_set_differs_from_the_one_gossip_forms`
+- `planner::arm::tests::an_arming_names_every_leased_group_with_its_holder_first`
+- `planner::arm::tests::an_arming_over_a_node_outside_the_lease_group_is_not_built`
+- `planner::arm::tests::an_arming_the_state_refuses_is_not_built`
+- `planner::arm::tests::an_arming_whose_set_begins_with_another_node_is_not_built`
 - `planner::rule::tests::a_chain_no_holder_could_read_is_said_after_it_has_stood`
 - `planner::rule::tests::a_chain_that_has_stood_long_does_not_use_up_the_cap`
 - `planner::rule::tests::a_change_that_needs_a_name_too_many_is_left_out_and_said`

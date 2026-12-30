@@ -1104,3 +1104,13 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   takeover without its spare is repaired some ticks later. Both are caught by a
   test of the rule. A third, a newcomer handed a group by the planner's own wish,
   was caught only after the world was given that check.
+- **2026-12-30** — T9: the arming and the disarming as requests (step 9 of the
+  design). Nothing in a broker calls them.
+  `planner::arm::arm_request` makes the request that arms a lease state from
+  the sets the unarmed rules form, and is not built where a group has no set,
+  where a set does not begin with the holder, where a member does not follow the
+  lease log, or where two members share an id. `disarm_request` makes the
+  request that puts the state back where that changes no group: the lease
+  state checks that every chain is empty, and the builder that every set has
+  the members and the holder the unarmed rules form, which the lease state
+  cannot know. Five tests.

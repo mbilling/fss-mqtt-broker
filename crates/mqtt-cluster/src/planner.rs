@@ -22,6 +22,7 @@ use crate::node_registry::{named, raft_id};
 use crate::NodeId;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod arm;
 pub mod rule;
 #[cfg(test)]
 mod world;
