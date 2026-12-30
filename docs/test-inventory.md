@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1126 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1147 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -333,6 +333,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::replica_log::tests::a_log_whose_consumers_keep_up_stays_bounded`
 - `cluster_log::replica_log::tests::a_redb_store_is_imported_once_and_retired`
 - `cluster_log::replica_log::tests::a_slow_consumer_is_compacted_forward_not_left_to_pin_the_log`
+- `cluster_log::replica_log::tests::a_store_goes_on_after_a_step_of_its_log_failed`
+- `cluster_log::replica_log::tests::a_store_that_is_opened_has_its_next_segment_prepared_for_its_head`
 - `cluster_log::replica_log::tests::a_torn_last_batch_reopens_to_the_state_before_it`
 - `cluster_log::replica_log::tests::a_tracked_entry_the_state_lacks_does_not_wedge_reclamation`
 - `cluster_log::replica_log::tests::an_interrupted_import_is_redone`
@@ -1280,14 +1282,30 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `replica_change::tests::a_round_finds_an_entry_short_of_the_new_set_and_the_recommit_fixes_it`
 - `replica_change::tests::the_status_fragment_reports_progress_and_notes`
 - `segment_log::tests::a_batch_appended_here_stays_with_the_head_it_follows`
+- `segment_log::tests::a_batch_cut_short_past_the_end_of_its_segment_gives_the_room_back`
 - `segment_log::tests::a_batch_larger_than_a_segment_still_lands_whole`
+- `segment_log::tests::a_batch_that_was_refused_is_cleared_at_once`
+- `segment_log::tests::a_batch_that_was_refused_is_not_read_back_behind_a_shorter_one`
+- `segment_log::tests::a_clearing_whose_flush_failed_is_done_again_from_the_zeros`
+- `segment_log::tests::a_directory_that_cannot_be_flushed_closes_the_log_to_writes`
+- `segment_log::tests::a_disk_without_room_for_a_whole_segment_gets_a_small_one`
+- `segment_log::tests::a_drop_whose_directory_cannot_be_flushed_closes_the_log_to_writes`
 - `segment_log::tests::a_first_segment_cut_short_while_zeroing_is_filled_out`
+- `segment_log::tests::a_first_segment_that_cannot_be_made_is_not_named`
 - `segment_log::tests::a_gap_between_segments_is_corruption`
+- `segment_log::tests::a_head_that_fails_leaves_the_log_in_the_segment_it_had`
 - `segment_log::tests::a_log_rolls_segments_and_replays_across_them_with_heads`
+- `segment_log::tests::a_log_told_its_head_prepares_the_next_segment_for_it`
+- `segment_log::tests::a_roll_clears_what_a_refused_batch_left_in_the_segment_it_leaves`
+- `segment_log::tests::a_roll_from_an_empty_segment_takes_its_place`
+- `segment_log::tests::a_roll_that_cannot_make_its_segment_leaves_nothing_behind`
 - `segment_log::tests::a_segment_has_its_room_behind_a_head_of_any_length`
+- `segment_log::tests::a_segment_that_cannot_be_removed_is_not_forgotten`
+- `segment_log::tests::a_segment_that_holds_only_its_head_is_not_rolled_from`
 - `segment_log::tests::a_spare_serves_a_head_that_changed_a_little`
 - `segment_log::tests::a_torn_tail_is_discarded_and_the_log_resumes_there`
 - `segment_log::tests::an_empty_segment_from_a_crashed_roll_is_removed`
+- `segment_log::tests::an_open_flushes_what_it_read_back`
 - `segment_log::tests::batches_replay_in_order_across_a_reopen`
 - `segment_log::tests::corruption_before_the_tail_fails_the_open`
 - `segment_log::tests::crc32c_matches_the_standard_check_value`
@@ -1297,6 +1315,9 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `segment_log::tests::reserved_kinds_and_oversized_payloads_are_refused_unwritten`
 - `segment_log::tests::segments_are_zeroed_not_sparse_even_after_a_torn_tail` — only when `cfg(unix)`
 - `segment_log::tests::segments_double_from_the_first_size_up_to_the_configured_one`
+- `segment_log::tests::the_tail_of_the_segment_before_an_empty_last_one_is_cleared`
+- `segment_log::tests::whichever_step_fails_the_log_opens_with_what_it_acknowledged`
+- `segment_log::tests::writes_wait_while_a_refused_batch_cannot_be_cleared`
 - `stage_timing::tests::a_normal_build_never_simulates`
 - `stage_timing::tests::labels_are_the_documented_bounded_set`
 - `swim::tests::a_changed_routing_address_is_surfaced_even_when_the_state_is_unchanged`

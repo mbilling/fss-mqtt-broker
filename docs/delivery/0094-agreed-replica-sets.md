@@ -1995,3 +1995,10 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   the wait and have a member taken for silent; and the time on the driver's
   loop has no end by the clock. Both end with the sweep in a task of its own
   (T10).
+- **2026-12-30** — Of what the entry above left for the next pull request, the
+  segment log's part is done but for one point: a roll that fails leaves nothing
+  behind, and the first prepared segment after a restart has room for the head. The
+  record is with the segment log's own (ADR 0078 §3 and its delivery record). Still
+  open there: the compaction's trigger counts heads as dead bytes. Still open here:
+  the sweep's questions are counted and not weighed, and its time on the driver's
+  loop has no end by the clock.

@@ -163,6 +163,52 @@ are low-volume or out of scope for the clustered durable path.
   today. The key is then recovered the way a lost replica is today: the new
   owner's quorum merge of replica logs (`merge_replica_logs_tagged`).
 
+**A step that fails while the broker runs** (added 2026-12-30, for 1.4.0). The rules
+above are about a crash. A full disk, a descriptor that is not to be had or a device
+error stop one step and leave the process running, and 1.3.0 went on over what the
+step had left: a segment's file under its name without its zeros or its head, the
+bytes of a refused batch behind the valid end, a file that was not removed and was
+forgotten. Each could make a later open refuse the directory, or lose the metadata a
+head restates. Since 1.4.0:
+
+- A roll builds its segment under the spare's name, head included, and names it when
+  it is whole and flushed. Nothing in memory changes before the name. So a roll that
+  fails leaves the log as it was, and a segment that has its name has its whole
+  head, also after a power cut.
+- A batch that fails is zeroed out of its segment before the next write and before
+  the segment stops being the last, and a write that made the file longer gives the
+  length back. While that cannot be done the log refuses writes; when it can, it goes
+  on. The zeros are written again at every try: a flush that failed proves nothing.
+- A flush of the directory that fails, after a name was made or removed, closes the
+  log to writes until it is opened again. Whether the name outlives a power cut is
+  then not known, and a later flush that succeeds does not say. The directory is held
+  open for the log's life, so that this flush cannot fail for want of a descriptor.
+- A dropped prefix is forgotten file by file, each once it is gone.
+- Where the disk has no room for a whole segment, a roll makes one of the first
+  size. The log then takes the removals that give room back.
+- An open flushes the active segment and the directory before it returns.
+
+Every state these rules leave is one a 1.3.0 binary opens: no new file name, no new
+record. A test fails each step of the writer's file work once, in a script of
+batches, rolls and drops, and opens the directory by both releases' rules.
+
+Not covered, and written down so that it has an owner:
+
+- A directory that an older build already left in one of those states is not
+  repaired. It is refused as before.
+- An open reads through the page cache. After a flush that failed, a restart on the
+  same boot can read back bytes that are not on the disk, and its own flush then has
+  nothing to write. Reading the file past the cache at an open would close this.
+- A store that is closed, or whose clearing keeps failing, logs a warning for every
+  batch it refuses, and no metric counts them.
+- With more than one shard, a shard that refuses writes holds back a change of the
+  replication factor, which raises its fences in every shard or in none.
+- A catch-up stamp whose write fails is not tried again until the sweep has another
+  reason to run. Older than this change.
+- A new store's shard directories are made one after another with the first already
+  stamped; a crash between them needs the directory removed by hand. Older than this
+  change, and nothing is lost by it.
+
 ### 4. Space reclamation
 
 - Each segment keeps an in-memory count of its **live** Appends (not yet

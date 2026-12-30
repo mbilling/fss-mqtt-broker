@@ -461,6 +461,11 @@ impl LogShard {
         shard.fences = replay.fences.clone();
         shard.caught = replay.caught_up.clone();
         shard.lows = replay.truncated.clone();
+        // The log has seen no head since it was opened: say how long the next one
+        // is, so that the segment it prepares ahead has room for it.
+        let head = shard.head();
+        let head: Vec<(u8, &[u8])> = head.iter().map(|(k, p)| (*k, p.as_slice())).collect();
+        shard.log.expect_head(SegmentLog::encoded_len(&head));
         shard
     }
 
@@ -534,6 +539,9 @@ impl LogShard {
             return Ok(());
         }
         let batch: Vec<(u8, &[u8])> = recs.iter().map(|(k, p)| (*k, p.as_slice())).collect();
+        // Before a segment is begun for it: a batch the log will not take would
+        // leave a segment with a head and nothing else, one for every time it came.
+        SegmentLog::check(&batch).map_err(|e| lg(&e))?;
         if self.log.would_roll(SegmentLog::encoded_len(&batch)) {
             let head = self.head();
             let head: Vec<(u8, &[u8])> = head.iter().map(|(k, p)| (*k, p.as_slice())).collect();
@@ -733,10 +741,13 @@ impl LogShard {
             cut = Some(w[1].first);
         }
         let Some(cut) = cut else { return Ok(0) };
-        let n = self.log.drop_before(cut).map_err(|e| lg(&e))?;
-        self.live.retain(|seg, _| *seg >= cut);
-        self.appended.retain(|seg, _| *seg >= cut);
-        Ok(n)
+        let dropped = self.log.drop_before(cut).map_err(|e| lg(&e));
+        // By what the log still lists: a drop that failed half way has let go of
+        // the segments before the one it could not remove.
+        let oldest = self.log.segments().first().map_or(cut, |s| s.first);
+        self.live.retain(|seg, _| *seg >= oldest);
+        self.appended.retain(|seg, _| *seg >= oldest);
+        dropped
     }
 }
 
@@ -1749,10 +1760,18 @@ mod tests {
         let seg = 16 << 10;
         let state = pinned_log(dir.path(), seg);
         let oldest = with_shard(&state, |l| l.log.segments()[0].first);
+        let segments = with_shard(&state, |l| l.segment_count());
         let huge = vec![0u8; crate::segment_log::MAX_PAYLOAD + 1];
         // An oversized record fails the append before anything is written.
         let err = with_shard(&state, |l| l.reclaim(|_, _| Some((4, 1, huge.as_slice()))));
         assert!(err.is_err());
+        // Before a segment is begun for it, too: refused after the roll, it left a
+        // segment with a head and nothing else, one for every time it was tried.
+        assert_eq!(
+            with_shard(&state, |l| l.segment_count()),
+            segments,
+            "a segment was begun for a batch the log does not take"
+        );
         let r = state.lock().unwrap();
         let values: BTreeMap<(String, Offset), Vec<u8>> = r
             .logs
@@ -1778,6 +1797,140 @@ mod tests {
             first > oldest,
             "the pinned segment was compacted and dropped after the failure"
         );
+    }
+
+    /// The store goes on after a step of its log's file work failed: a segment
+    /// that could not be zeroed, a flush that failed, a segment file that could not
+    /// be removed. A batch that met one of the first two in its own write is
+    /// refused and is taken when it comes again; a removal that failed, and any
+    /// fault in the reclamation after a batch, costs no batch. A restart reads back what the
+    /// store held: every key's entries, and the low-water of every key, also of
+    /// keys whose only truncation was in a segment that has been dropped since,
+    /// which a restart has from the heads alone.
+    #[test]
+    fn a_store_goes_on_after_a_step_of_its_log_failed() {
+        use crate::segment_log::fault::{self, Step};
+        let dir = tempfile::tempdir().unwrap();
+        let seg = 16 << 10;
+        let state = pinned_log(dir.path(), seg);
+        let _faults = fault::scope();
+        let store = |b: &[(Epoch, ReplOp)]| -> bool {
+            ReplicaState::apply_batch_sharded(&state, 0, b)
+                .iter()
+                .all(|ok| *ok)
+        };
+        // Keys written and truncated once, now: their low-waters are soon in
+        // dropped segments only, and in every head.
+        for k in 0..20 {
+            let key = format!("q/once{k}");
+            assert!(store(&[(4, ap(&key, 1, 1, &[0x33; 60])), (4, tr(&key, 1))]));
+        }
+        let first = with_shard(&state, |l| l.log.segments()[0].first);
+        let round = |n: u64| -> Vec<(Epoch, ReplOp)> {
+            let mut b = Vec::new();
+            for k in 0..8 {
+                let key = format!("q/c{k}");
+                b.push((4, ap(&key, n, n, &[0x42; 200])));
+                b.push((4, tr(&key, n - 1)));
+            }
+            b
+        };
+        let mut fired = Vec::new();
+        let mut refused = 0;
+        for n in 61..=200_u64 {
+            // Every segment is made at its roll, on this thread, where the plan is.
+            fault::clear();
+            fault::no_spare();
+            match n % 3 {
+                0 => fault::at(Step::Zero, 1),
+                1 => fault::at(Step::Flush, 1),
+                _ => fault::at(Step::Unlink, 1),
+            }
+            let b = round(n);
+            let taken = store(&b);
+            fired.extend(fault::fired());
+            if !taken {
+                refused += 1;
+                fault::clear();
+                fault::no_spare();
+                assert!(store(&b), "round {n} is refused twice");
+            }
+        }
+        fault::clear();
+        for step in [Step::Zero, Step::Flush, Step::Unlink] {
+            let times = fired.iter().filter(|f| **f == step).count();
+            assert!(times > 0, "no {step:?} failed in the rounds: {fired:?}");
+        }
+        // A fault in the batch's own write refuses it. One in the reclamation
+        // that follows a batch, in a copy forward or its roll, costs no batch.
+        let others = fired.iter().filter(|f| **f != Step::Unlink).count();
+        assert!(refused > 10 && refused <= others, "{refused} of {others}");
+        assert!(
+            with_shard(&state, |l| l.log.segments()[0].first) > first,
+            "no segment was dropped: the heads were not needed"
+        );
+        // A key that holds a low-water and no entry is in `logs` for as long as
+        // the process lives, and after a restart only if a record of it is still
+        // in a segment: the same key either way, so empty ones are left out.
+        let held = |r: &ReplicaState| {
+            let entries: BTreeMap<_, _> = r
+                .logs
+                .iter()
+                .filter(|(_, entries)| !entries.is_empty())
+                .map(|(key, entries)| (key.clone(), entries.clone()))
+                .collect();
+            (entries, r.truncated.clone())
+        };
+        let want = held(&state.lock().unwrap());
+        assert_eq!(want.1.get("q/once7"), Some(&1));
+        assert_eq!(want.0.get("q/slow").map(BTreeMap::len), Some(60));
+        drop(state);
+        let again = ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg).unwrap();
+        assert_eq!(held(&again), want);
+    }
+
+    /// A store that is opened tells its log how long its head is, and the segment
+    /// the log prepares ahead has room for it: the first roll after a start takes
+    /// that segment. Untold, the log prepares one without room for a head.
+    #[test]
+    fn a_store_that_is_opened_has_its_next_segment_prepared_for_its_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = 16 << 10;
+        let state = std::sync::Mutex::new(
+            ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg).unwrap(),
+        );
+        // A hundred keys with a low-water each: a head of some kilobytes.
+        for k in 0..100 {
+            let key = format!("q/c{k}");
+            let b = [(4, ap(&key, 1, 1, &[0x42; 60])), (4, tr(&key, 1))];
+            assert!(state.lock().unwrap().apply_batch(&b).iter().all(|ok| *ok));
+        }
+        drop(state);
+        let state = std::sync::Mutex::new(
+            ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg).unwrap(),
+        );
+        let (told, segments) = with_shard(&state, |l| {
+            let head = l.head();
+            let head: Vec<(u8, &[u8])> = head.iter().map(|(k, p)| (*k, p.as_slice())).collect();
+            (SegmentLog::encoded_len(&head), l.segment_count())
+        });
+        assert!(told > 2048, "a head of {told} bytes");
+        // Until the log rolls. Each batch adds a key with a low-water, so the head
+        // at the roll is not the one that was told, and a segment made at the roll
+        // would not have the prepared one's length.
+        let mut n = 0;
+        while with_shard(&state, |l| l.segment_count()) == segments {
+            n += 1;
+            assert!(n < 1000, "the log never rolled");
+            let key = format!("q/late{n}");
+            let b = [(4, ap(&key, 1, 1, &[0x17; 200])), (4, tr(&key, 1))];
+            assert!(state.lock().unwrap().apply_batch(&b).iter().all(|ok| *ok));
+        }
+        let rolled = with_shard(&state, |l| {
+            let last = l.log.segments().last().unwrap().path.clone();
+            std::fs::metadata(last).unwrap().len()
+        });
+        assert_eq!(rolled, seg + told, "the prepared segment was not taken");
     }
 
     /// An entry tracked as live that the state no longer holds is dead, not a

@@ -72,3 +72,26 @@ frontmatter above · this file is the plan, progress log, and changelog.
   per-op cost was musl's allocator under contention. §6 criterion 1 amended:
   DISK-BOUND cannot hold at saturation under group commit; the verdict is now
   DISK-BOUND / WRITER-BOUND / NOT STORE-BOUND.
+- 2026-12-30 — A step of the log's file work that fails while the broker runs
+  (ADR 0078 §3, the paragraph added today). Found by the review before pull request
+  1286 was merged, which named one case: a roll that fails on a full disk leaves its
+  segment's file behind. Three readers then mapped every failing step of the write
+  path, the callers and the open, each checked by a second: the same class had four
+  more members, all in 1.3.0. Mended in the segment log: a roll builds its segment
+  under the spare's name with its head and names it last; a refused batch is zeroed
+  out before the next write; a failed flush of the directory closes the log to writes;
+  a dropped prefix is forgotten file by file; a small segment where a whole one has
+  no room; an open flushes what it read. In the replica log: a batch is checked before
+  a segment is begun for it, a segment that holds only its head is not rolled from,
+  and an opened store tells the log how long its head is, so that the segment prepared
+  ahead has room for it. Tests fail each step by a hook that exists in test builds
+  only; one of them fails every step of a script once and opens the result by this
+  tree's rules and by 1.3.0's. Each part was taken out once and a test failed.
+  Reviewed by three readers, each checked by a second: no finding against what is
+  written to the disk; the review's points on what an operator sees, on a disk that
+  stays almost full and on five tests that showed less than they said are taken. Not
+  done, and listed in the ADR: the repair of directories an older build left damaged,
+  the open's read through the page cache, a count of refused batches, the fence raise
+  across shards, the stamp that is not tried again, the first start's shard window.
+  Not done either: the compaction's trigger still counts heads as dead bytes
+  (delivery record of ADR 0094, 2026-12-30).
