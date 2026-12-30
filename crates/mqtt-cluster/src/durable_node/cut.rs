@@ -39,6 +39,8 @@ pub(super) struct Node {
 pub(super) struct Cluster {
     pub(super) nodes: Vec<Node>,
     links: BTreeMap<(usize, usize), Link>,
+    /// The nodes that were stopped for good.
+    stopped: BTreeSet<usize>,
 }
 
 /// A key of `group`.
@@ -109,7 +111,28 @@ impl Cluster {
                 ring.observe(&of.name, MemberState::Alive, "", None);
             }
         }
-        Cluster { nodes, links }
+        Cluster {
+            nodes,
+            links,
+            stopped: BTreeSet::new(),
+        }
+    }
+
+    /// The nodes that run.
+    pub(super) fn running(&self) -> Vec<usize> {
+        let all = 0..self.nodes.len();
+        all.filter(|at| !self.stopped.contains(at)).collect()
+    }
+
+    /// Node `at` stops for good: its links drop, its driver and its lease group
+    /// member end, and every other node sees it dead.
+    pub(super) async fn kill(&mut self, at: usize) {
+        self.stopped.insert(at);
+        let others = self.running();
+        self.cut(&[at], &others);
+        self.nodes[at].parts.driver.abort();
+        let _ = self.nodes[at].parts.plane.raft().shutdown().await;
+        self.bury(&others, &[at]);
     }
 
     /// Wait until the lease group has `wanted` voters and every node has applied a
@@ -132,24 +155,23 @@ impl Cluster {
 
     /// The node that leads the lease group, if one says that it does.
     pub(super) fn leader(&self) -> Option<&Node> {
-        let leads = |node: &&Node| raft_view(node.parts.plane.raft()).is_leader;
-        self.nodes.iter().find(leads)
+        self.leader_among(&self.running())
     }
 
     /// The index of the last entry in the lease log of the node that has most.
     pub(super) fn last_log(&self) -> u64 {
-        let last = |node: &Node| {
-            let metrics = node.parts.plane.raft().metrics();
+        let last = |at: &usize| {
+            let metrics = self.nodes[*at].parts.plane.raft().metrics();
             let last = metrics.borrow_watched().last_log_index;
             last.unwrap_or(0)
         };
-        self.nodes.iter().map(last).max().unwrap_or(0)
+        self.running().iter().map(last).max().unwrap_or(0)
     }
 
     /// The set each group's holder counts over by the unarmed rules, holder first:
-    /// the ring's, as the first node has it.
+    /// the ring's, as the first node that runs has it.
     fn ring_sets(&self) -> BTreeMap<GroupId, Vec<NodeId>> {
-        let ring = self.nodes[0].placement.read();
+        let ring = self.nodes[self.running()[0]].placement.read();
         let ring = ring.unwrap_or_else(PoisonError::into_inner);
         (0..NUM_GROUPS)
             .map(|group| (group, ring.group_replica_set(group)))
@@ -284,12 +306,18 @@ impl Cluster {
     /// chain sealed, on every node, and the lease log has stood for five seconds.
     pub(super) async fn at_rest(&self) {
         let deadline = tokio::time::Instant::now() + Duration::from_mins(10);
-        while !(0..self.nodes.len()).all(|at| self.off_wish(at).is_empty()) {
+        while !self
+            .running()
+            .iter()
+            .all(|at| self.off_wish(*at).is_empty())
+        {
             if tokio::time::Instant::now() >= deadline {
                 let leader = self
                     .leader()
                     .map(|node| (&node.name, node.parts.planner.shown()));
-                let off: Vec<_> = (0..self.nodes.len()).map(|at| self.off_wish(at)).collect();
+                let off: Vec<_> = (self.running().iter())
+                    .map(|at| self.off_wish(*at))
+                    .collect();
                 panic!("the sets never came back to the ring's wish: {off:?}; {leader:?}");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -375,8 +403,8 @@ impl Cluster {
     /// five seconds.
     pub(super) async fn settle(&self) {
         let sealed = || {
-            let empty = |node: &Node| node.parts.lease_store.state().chains_empty();
-            self.nodes.iter().all(empty)
+            let empty = |at: &usize| self.nodes[*at].parts.lease_store.state().chains_empty();
+            self.running().iter().all(empty)
         };
         until("a chain was never sealed", 300, sealed).await;
         let mut last = (self.last_log(), tokio::time::Instant::now());
@@ -406,9 +434,12 @@ impl Cluster {
 mod tests {
     use super::{key_in, until, Cluster};
     use crate::lease_raft::GroupId;
-    use crate::planner::rule::Hold;
+    use crate::node_registry::raft_id;
+    use crate::placement::NUM_GROUPS;
+    use crate::planner::rule::{Hold, OPEN_CHAINS_MAX};
     use crate::planner::run::PLAN_TICK;
     use crate::NodeId;
+    use std::collections::BTreeMap;
     use std::time::Duration;
 
     /// A lease group of real nodes forms under a paused clock, with three nodes and
@@ -688,6 +719,123 @@ mod tests {
             },
         ];
         each_side_of_a_cut(2, &rows).await;
+    }
+
+    /// A holder's node stops for good, on five armed nodes at `factor`. Within a few
+    /// ticks every group it held is held by the first of its other members, and
+    /// that node serves what the dead holder had acknowledged. The test proposes
+    /// nothing: the leader's planner moves each group, the new holders carry, the
+    /// planner reads their records and seals. The dead holder's groups are moved at
+    /// once, however many they are, and at factor 2 so are the groups it followed
+    /// in, which cannot write without a second copy. At factor 3 the places the
+    /// dead node had as a follower can wait, and are given to others at most
+    /// sixteen groups at a time;
+    /// there, in some tick, a seal and the set change behind it are both made: the
+    /// planner plans once more after a seal has committed. At the end every group
+    /// is at the ring's wish without the dead node, every chain is sealed, and
+    /// nothing more is written.
+    async fn a_dead_holder(factor: u8) {
+        let mut cluster = Cluster::start(5, factor).await;
+        cluster.formed(5).await;
+        cluster.never_lead(&[4]);
+        cluster.arm().await;
+        cluster.settle().await;
+        let before = cluster.ring_sets();
+        let held: Vec<(GroupId, usize)> = (before.iter())
+            .filter(|(_, set)| cluster.index_of(&set[0]) == 4)
+            .map(|(group, set)| (*group, cluster.index_of(&set[1])))
+            .collect();
+        assert!(held.len() > 20, "{} groups", held.len());
+        // Records the dead holder will have acknowledged, on three of its groups.
+        let keys: Vec<(GroupId, String, usize)> = (held.iter().take(3))
+            .map(|(group, heir)| (*group, key_in(*group), *heir))
+            .collect();
+        for (_, key, _) in &keys {
+            assert_eq!(cluster.append_when_ready(4, key, b"before").await, 1);
+            assert_eq!(cluster.append_when_ready(4, key, b"and again").await, 2);
+        }
+
+        cluster.kill(4).await;
+        // The first live member has each group, and serves what was acknowledged.
+        until("a dead holder's group was not taken over", 30, || {
+            (held.iter()).all(|(group, heir)| cluster.holder(0, *group) == Some(*heir))
+        })
+        .await;
+        for (_, key, heir) in &keys {
+            assert_eq!(cluster.append_when_ready(*heir, key, b"after").await, 3);
+            let served = cluster.read(*heir, key).await.expect("a read");
+            let records: Vec<&[u8]> = served.iter().map(|(_, record)| record.as_slice()).collect();
+            assert_eq!(records, [&b"before"[..], b"and again", b"after"]);
+        }
+        // To the end, looking at the leader's board at every step: how many requests
+        // had committed when each of its ticks was first seen.
+        let mut first: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut open = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(10);
+        let rests = |cluster: &Cluster| {
+            let state = cluster.nodes[0].parts.lease_store.state();
+            cluster.off_wish(0).is_empty() && state.chains_empty()
+        };
+        while !rests(&cluster) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the cluster never came to rest"
+            );
+            let leader = cluster.leader().expect("a leader");
+            let shown = leader.parts.planner.shown();
+            first.entry(shown.looks).or_insert(shown.proposed);
+            let state = leader.parts.lease_store.state();
+            let chained = (0..NUM_GROUPS).filter(|group| state.chain_len(*group) > 0);
+            open = open.max(chained.count());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cluster.at_rest().await;
+        let ticks: Vec<(&u64, &u64)> = first.iter().collect();
+        let two =
+            |pair: &[(&u64, &u64)]| *pair[1].0 == *pair[0].0 + 1 && *pair[1].1 >= *pair[0].1 + 2;
+        if factor == 3 {
+            let twice = ticks.windows(2).any(two);
+            assert!(twice, "no tick with two requests: {first:?}");
+        }
+        // A pair that lost its follower cannot write, so at factor 2 every group that
+        // named the dead node is moved at once; at factor 3 only those it held.
+        let named = |set: &&Vec<NodeId>| set.iter().any(|name| cluster.index_of(name) == 4);
+        let most = match factor {
+            2 => before.values().filter(named).count(),
+            _ => held.len() + OPEN_CHAINS_MAX,
+        };
+        let bounds = held.len()..=most;
+        assert!(bounds.contains(&open), "{open} groups were open at once");
+        // Nobody is where the dead node was, and nothing more is written.
+        let state = cluster.nodes[0].parts.lease_store.state();
+        let dead = raft_id(&cluster.nodes[4].name);
+        let names_dead = |group: GroupId| {
+            let agreed = state.view(group).agreed;
+            agreed.is_some_and(|agreed| agreed.set.contains(&dead))
+        };
+        assert!(!(0..NUM_GROUPS).any(names_dead));
+        let last = cluster.last_log();
+        // SETTLE(cut-dead-holder-rests): the claim is a negative, that nothing more
+        // is written once every group is moved and sealed. Ten ticks pass.
+        tokio::time::sleep(PLAN_TICK * 10).await;
+        assert_eq!(cluster.last_log(), last, "the lease log grew at rest");
+        for (_, key, heir) in &keys {
+            assert_eq!(cluster.held(*heir, key), 3);
+        }
+        cluster.stop().await;
+    }
+
+    /// A dead holder's groups are taken over, sealed and left alone, at factor 3.
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_holders_groups_are_taken_over_sealed_and_left_alone_at_factor_3() {
+        a_dead_holder(3).await;
+    }
+
+    /// The same at factor 2, where the dead holder's one follower has the only
+    /// other copy.
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_holders_groups_are_taken_over_sealed_and_left_alone_at_factor_2() {
+        a_dead_holder(2).await;
     }
 
     /// Five nodes at factor 3, armed, with nothing done by hand after the arming:

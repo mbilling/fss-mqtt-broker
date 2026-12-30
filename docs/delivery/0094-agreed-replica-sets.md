@@ -1296,3 +1296,24 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   With this the limit of issue 1030 is shown closed on real nodes for a lease
   state that is armed, and shown open for one that is not (the test before).
   No broker arms a state yet.
+- **2026-12-30** — T9: a dead holder's groups, on five real nodes (case H2 of
+  the design). Test code only.
+  `a_dead_holders_groups_are_taken_over_sealed_and_left_alone_at_factor_3` and
+  `_at_factor_2`: a node that holds some fifty groups stops for good and the
+  others bury it. The test proposes nothing. Within the bound every group the
+  dead node held is held by the first of its other members, which serves what
+  the dead holder had acknowledged and takes the next append at the next
+  offset. The new holders carry, the leader's planner reads their records over
+  the links and seals. At the end every group is at the ring's wish without
+  the dead node, every chain is sealed, no set names the dead node, and no
+  entry follows over ten ticks.
+  What the case found about the rule, as it is written: the dead holder's
+  groups are moved at once, however many, and at factor 2 so are the groups the
+  dead node followed in, since a pair without its second copy cannot write. At
+  factor 3 the follower's places can wait and are given out sixteen groups at
+  a time. There a seal and the set change behind it are made in one tick, which
+  shows the planner's second round after a seal: with that round taken out,
+  the case fails. It also fails with a read's result not taken, and with the
+  last live member taking the group in place of the first.
+  The harness can stop a node for good. Its seven tests passed twenty times in
+  a row.
