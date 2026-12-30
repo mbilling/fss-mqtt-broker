@@ -1590,3 +1590,28 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   edition. That was written without trying it, and it is wrong: it compiles
   and passes the lints. The closure is one expression now, as the review
   asked.
+- **2026-12-30** — T9: the first half of case H4. Test code only.
+  `a_node_behind_on_the_lease_log_that_is_named_again`. Five armed nodes at
+  factor 3; the planner seals and changes no set. A group over three nodes
+  holds three records in each of three keys. From here the third node hears
+  nothing of the lease group. The case gives the group another third member;
+  one key gets a record, one is cut back, one is removed. Then the case gives
+  the group its first set again, which the holder carries and the planner
+  seals without the node that is behind.
+  Shown: the node that is behind refuses an append under that set, its store
+  counts one more write ahead of its lease state, and its rows are as they
+  were. When the lease group's frames are let go it applies both changes, and
+  with an append that comes at once its copy becomes the holder's, record for
+  record, with nothing of the removed key; at no look does it hold another
+  count of that key than its three old records or none. Given the group, it
+  serves what was acknowledged.
+  Three rules of the store's custody taken out, each caught: an append ahead
+  of the lease state taken; a copy that is named again with rows written to
+  as it is; a copy named again after a gap not taken for unwanted. The second
+  one is caught because the append after the release meets the copy before
+  the pass that empties it; the case does not force that order, and it was so
+  in every run.
+  The harness's sixteen tests passed twenty times in a row. Two readers, each
+  checked by a second one, went over the case before the push: five findings,
+  none above minor, one refuted, four taken.
+  Case H4 of the design is whole with this and the case of the lost disk.

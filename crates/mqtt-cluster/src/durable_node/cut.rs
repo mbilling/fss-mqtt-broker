@@ -2112,6 +2112,182 @@ mod tests {
         an_absent_member(false).await;
     }
 
+    /// Append three records to each of `keys` through `holder`, and wait until every
+    /// node of `set` holds them.
+    async fn three_records(cluster: &Cluster, holder: usize, set: &[usize], keys: &[String]) {
+        for key in keys {
+            for (n, record) in [b"1", b"2", b"3"].into_iter().enumerate() {
+                let offset = cluster.append_when_ready(holder, key, record).await;
+                assert_eq!(usize::try_from(offset), Ok(n + 1), "{key}");
+            }
+            until("a member never took the three records", 60, || {
+                set.iter().all(|at| cluster.held(*at, key) == 3)
+            })
+            .await;
+        }
+    }
+
+    /// Wait until node `at` holds `wanted` entries of each of the three `keys`. The
+    /// last key was removed while the node held three old records of it: fail if a
+    /// look on the way sees another count of it than those three or nothing.
+    async fn refilled(cluster: &Cluster, at: usize, keys: &[String], wanted: [usize; 3]) {
+        let holds = || [0, 1, 2].map(|key| cluster.held(at, &keys[key]));
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
+        while holds() != wanted {
+            let waits = tokio::time::Instant::now() < deadline;
+            assert!(waits, "it holds {:?}, not {wanted:?}", holds());
+            let removed = cluster.held(at, &keys[2]);
+            assert!(
+                removed == 0 || removed == 3,
+                "{removed} rows of the removed key"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A node that is behind on the lease log is named again: it takes no append
+    /// of an epoch its lease state has not seen, and when it has caught up it is
+    /// emptied of what it held from before, and filled anew.
+    ///
+    /// A group over three nodes holds three records in each of three keys. From
+    /// here the third node hears nothing of the lease group: what the others send
+    /// it there is kept, and everything else passes. The case gives the group
+    /// another third member, and the planner, which is told to change no set,
+    /// seals that. One key gets a record more, one is cut back, one is removed; the
+    /// node that is behind still holds three records of each. Then the case gives
+    /// the group its first set again; the holder carries the group there and the
+    /// planner seals, and what the carry sent the node that is behind is refused.
+    /// The holder and the second member acknowledge an append under the set. The
+    /// node that is behind refuses it: its store counts one more write that is
+    /// ahead of its lease state, and its rows are as they were. Then the lease
+    /// group's frames are let go. The node applies both changes, a sixth record is
+    /// appended at once, and its copy comes to hold what the holder's holds, record
+    /// for record: six records, the one that is left of the key cut back, and
+    /// nothing of the key that was removed. At no look in between does it hold more of that key than nothing
+    /// or its three old records. At the end the group is given to the node itself,
+    /// and it serves what was acknowledged. That last read alone would not show an
+    /// old row on its copy, a takeover reads past one; the comparison of the two
+    /// copies before it does.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_behind_on_the_lease_log_that_is_named_again() {
+        let cluster = Cluster::start(5, 3).await;
+        cluster.never_lead(&[1, 2, 3, 4]);
+        cluster.formed(5).await;
+        cluster.arm().await;
+        cluster.settle().await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        // A group with node 4 in the third place, and a node that is not in it.
+        let before = cluster.ring_sets();
+        let third = |set: &&Vec<NodeId>| cluster.index_of(&set[2]) == 4;
+        let (group, set) = before.iter().find(|(_, set)| third(set)).expect("a group");
+        let set: Vec<usize> = set.iter().map(|name| cluster.index_of(name)).collect();
+        let (group, holder, second, behind) = (*group, set[0], set[1], 4);
+        let other = (0..4)
+            .find(|at| !set.contains(at))
+            .expect("a node not in the set");
+        let keys = keys_in(group, 3);
+        three_records(&cluster, holder, &set, &keys).await;
+        let chain = |cluster: &Cluster| cluster.nodes[0].parts.lease_store.state().chain_len(group);
+
+        // The planner seals, and changes no set: the sets are the case's.
+        cluster.set_mode(&[0], Mode::Still);
+        let others = [0, 1, 2, 3];
+        for from in others {
+            cluster.keep_leases(from, &[behind]);
+        }
+        cluster.place(group, &[holder, second, other]).await;
+        until("the change away from the node was never sealed", 60, || {
+            chain(&cluster) == 0
+        })
+        .await;
+        assert_eq!(cluster.append_when_ready(holder, &keys[0], b"4").await, 4);
+        cluster
+            .truncate(holder, &keys[1], 2)
+            .await
+            .expect("a truncation");
+        cluster.remove(holder, &keys[2]).await.expect("a removal");
+        until("the new member never took the fourth record", 60, || {
+            cluster.held(other, &keys[0]) == 4
+        })
+        .await;
+        for key in &keys {
+            assert_eq!(cluster.held(behind, key), 3, "{key}");
+        }
+
+        // Named again, while it is behind. The holder carries the group to the new
+        // epoch and the planner seals; neither needs the node that is behind.
+        let ahead = |cluster: &Cluster| {
+            let admission = cluster.nodes[behind].parts.plane.admission();
+            admission.refused_by_gate()[0]
+        };
+        cluster.place(group, &[holder, second, behind]).await;
+        let epoch = cluster.epoch(0, group).expect("a lease");
+        until("the change back to the node was never sealed", 60, || {
+            chain(&cluster) == 0
+        })
+        .await;
+        assert!(
+            cluster.epoch(behind, group) < Some(epoch),
+            "it is not behind"
+        );
+        // What the carry sent it is refused and counted by now. The count is taken
+        // here, so that what it grows by is the append that follows.
+        let refused = ahead(&cluster);
+        assert_eq!(cluster.append_when_ready(holder, &keys[0], b"5").await, 5);
+        until("a member never took the fifth record", 30, || {
+            cluster.held(holder, &keys[0]) == 5 && cluster.held(second, &keys[0]) == 5
+        })
+        .await;
+        until(
+            "the node behind never refused the append ahead of its lease state",
+            30,
+            || ahead(&cluster) > refused,
+        )
+        .await;
+        for key in &keys {
+            assert_eq!(cluster.held(behind, key), 3, "{key}: its rows changed");
+        }
+
+        // It catches up: emptied of what it held, and filled with what the holder
+        // holds, record for record.
+        for from in others {
+            cluster.let_go(from, &[behind]);
+        }
+        until("the node behind never applied the set change", 30, || {
+            cluster.epoch(behind, group) == Some(epoch)
+        })
+        .await;
+        // An append at once, which as a rule meets its copy before the pass that
+        // empties it has come round: the copy is named again with rows of before,
+        // and takes no write until it is emptied.
+        assert_eq!(cluster.append_when_ready(holder, &keys[0], b"6").await, 6);
+        let wanted = [6, cluster.held(holder, &keys[1]), 0];
+        refilled(&cluster, behind, &keys, wanted).await;
+        let rows = |at: usize, key: &String| {
+            let plane = &cluster.nodes[at].parts.plane;
+            plane.with_copies(|copy| copy.entries(key))
+        };
+        for key in &keys {
+            assert_eq!(rows(behind, key), rows(holder, key), "{key}");
+        }
+
+        // The group can be its own: it serves what was acknowledged.
+        cluster.place(group, &[behind, holder, second]).await;
+        let record = |offset: u64, record: &[u8]| (offset, record.to_vec());
+        let served = cluster.read_when_ready(behind, &keys[0]).await;
+        let all = [b"1", b"2", b"3", b"4", b"5", b"6"].map(|text| text.to_vec());
+        assert_eq!(served, (1..).zip(all).collect::<Vec<_>>());
+        let cut_back = cluster.read_when_ready(behind, &keys[1]).await;
+        assert_eq!(cut_back, [record(3, b"3")]);
+        assert_eq!(cluster.read_when_ready(behind, &keys[2]).await, []);
+        cluster.set_mode(&[0], Mode::Moving);
+        cluster.at_rest().await;
+        cluster.stop().await;
+    }
+
     /// A dead holder's groups are taken over, sealed and left alone, at factor 3.
     #[tokio::test(start_paused = true)]
     async fn a_dead_holders_groups_are_taken_over_sealed_and_left_alone_at_factor_3() {
