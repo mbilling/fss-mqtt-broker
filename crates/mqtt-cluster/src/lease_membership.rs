@@ -289,7 +289,14 @@ pub async fn apply_step(
     start_over: &mut StartOver,
     step: &Step,
 ) -> Result<Applied, MembershipError> {
-    let unsure = start_over.tick(raft, &step.start_over).await;
+    // A leave goes to no node that votes now. The step was decided on a view from
+    // the top of the driver's tick, and the driver has waited since: had this node
+    // lost the lead and won it again meanwhile, with the node made a voter under
+    // the leader between, the step would name a voter, and the lease group gives a
+    // leave to whoever it is asked for.
+    let votes = raft_view(raft).voters;
+    let may = step.start_over.difference(&votes).copied().collect();
+    let unsure = start_over.tick(raft, &may).await;
     if !promotes(&step.action, &unsure, &raft_view(raft).voters) {
         let waited = std::mem::take(&mut start_over.held_for);
         if waited > 0 {
@@ -332,6 +339,15 @@ pub const HOLD_WARN_EVERY: u32 = 10;
 /// it by this driver's books is asked for again all the same. A change that is
 /// being completed makes no voter either: the nodes it is on its way to vote since
 /// its first entry, which went through this gate.
+///
+/// So a change of voters around an unsure node that votes is not held, a removal of
+/// other voters neither, though the node weighs more among fewer. No leave stands
+/// for it at the lease group: a leave is given to a node that does not vote
+/// ([`apply_step`]), this driver makes a node a voter only after the group has
+/// answered that the leave is taken back, and a leader that is elected holds none.
+/// Such a node was made a voter under another leader, and the books are behind.
+/// Holding the removal would keep a dead voter in the quorum for as long as the
+/// group does not answer, and take no leave away.
 #[must_use]
 pub fn promotes(
     action: &MembershipAction,
@@ -2038,6 +2054,50 @@ mod tests {
         assert_eq!(start_over.held_for, 0);
         assert_eq!(start_over.given, set(&ids[1..]), "it is asked for again");
         pair.planes[1].raft().shutdown().await.unwrap();
+    }
+
+    /// A step that names a node that votes gives it no leave: the step reads the
+    /// group's voters before it tells anything. Such a step comes of a view that is
+    /// behind, where the node was made a voter under another leader meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_votes_gets_no_leave_from_a_step_that_is_behind() {
+        let names = ["sy1", "sy2"];
+        let pair = Pair::start(names).await;
+        let ids = pair.ids;
+        pair.arm(names).await;
+        let mut start_over = StartOver::default();
+        let both = Step {
+            action: MembershipAction::Reconcile {
+                target_voters: set(&ids),
+                add_as_learner: set(&[]),
+            },
+            start_over: set(&[]),
+        };
+        let bound = Duration::from_secs(15);
+        let change = apply_step(pair.leader(), &mut start_over, &both);
+        let change = tokio::time::timeout(bound, change).await;
+        assert_eq!(change.expect("the promotion ended").unwrap(), Applied::Done);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let settled = || {
+            let view = raft_view(pair.leader());
+            view.voters == set(&ids) && !view.changing
+        };
+        while !settled() {
+            assert!(std::time::Instant::now() < deadline, "it was not promoted");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // The step of a view from before: the second node as a named non-voter.
+        let behind = Step {
+            action: MembershipAction::None,
+            start_over: set(&ids[1..]),
+        };
+        let applied = apply_step(pair.leader(), &mut start_over, &behind).await;
+        assert_eq!(applied.unwrap(), Applied::Done);
+        assert_eq!(start_over.given, set(&[]), "a leave for a node that votes");
+        for plane in &pair.planes {
+            plane.raft().shutdown().await.unwrap();
+        }
     }
 
     /// What the lease group is told in one tick, by a script of its answers, and

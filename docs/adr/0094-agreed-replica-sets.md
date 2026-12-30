@@ -1504,8 +1504,19 @@ no longer held. A node that votes already is made a voter by no step, so a leave
 may stand for such a node by the driver's books holds nothing back: it is asked for
 again all the same. That covers the completing of a change of voters, which is never
 held: the nodes it is on its way to vote since its first entry, and that entry went
-through the same gate. A voter that loses its lease log is not covered, armed or
-not; that is as it was.
+through the same gate. It covers a removal of other voters around such a node as well,
+though the node weighs more among fewer. No leave stands for it at the lease group: a
+leave is given only to a node that does not vote, by the group's voters as the step
+reads them at the moment it gives; this driver makes a node a voter only after the
+group has answered that the leave is taken back; the leader keeps the leave across a
+change of members, which is why that answer is waited for; and a leader that is elected
+holds none. A node that is unsure and votes was made a voter under another leader, and
+the driver's books are behind. Holding the removal would keep a dead voter in the
+quorum for as long as the group does not answer, and take no leave away. Two limits
+remain. A voter that loses its lease log is not covered, armed or not; that is as it
+was. And a non-voter that loses its lease log in the half second before it is made a
+voter, before the leader has heard of the loss, is made one with the leave taken back,
+and is then such a voter.
 
 **What leans on the task.** A node that a set names stays in the lease group, and in
 the roster that the catch-up sweep, a group's first stamp and the reap wait for, until
@@ -1530,10 +1541,13 @@ dies between a set change and its seal: the node that leads next has a slow leas
 leads with a quorum answering it for seconds before an entry of its own term is applied,
 and plans nothing in them. The lead that is lost, by the case of a leader cut off with a
 set change on its way: its board comes to rest, and what it had on its way changes
-nothing when it arrives. That a read under way is dropped with the lead is not looked at
-there: the case sees the board, and no read. And one read at a time, by a case in which
-one member is silent and every read waits five seconds for it: over sixty ticks, with a
-read due at every second one, twelve begin.
+nothing when it arrives. And one read at a time, by a case in which one member is silent
+and every read waits five seconds for it: over sixty ticks, with a read due at every
+second one, twelve begin.
+
+**Not shown.** That a read under way is dropped when the lead is lost. The case of the
+lost lead sees the planner's board, and no read. The read is a task the lead owns and
+goes with it; no test fails if it were kept.
 
 ## Alternatives
 

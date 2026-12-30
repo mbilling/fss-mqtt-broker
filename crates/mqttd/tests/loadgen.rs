@@ -826,6 +826,11 @@ async fn measured_latency_reflects_an_injected_delay() {
             over.push(format!("direct baseline {base_ack}/{base_e2e} us"));
         }
         if over.is_empty() {
+            // Said also when the test passes: noise that comes more often shows
+            // in the log before it fails a run.
+            if !noisy.is_empty() {
+                eprintln!("pairs before this one that were off: {noisy:#?}");
+            }
             return;
         }
         noisy.push(format!("pair {pair}: {}", over.join("; ")));

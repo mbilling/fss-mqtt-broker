@@ -394,7 +394,9 @@ impl Cluster {
     }
 
     /// How many requests about agreed sets the lease log of node `at` holds: the
-    /// arming, every set change and every seal, committed or not.
+    /// arming, every set change and every seal, committed or not. The whole log, as
+    /// long as nothing of it was let go behind a snapshot: no case writes enough
+    /// entries for one.
     pub(super) fn set_requests(&self, at: usize) -> usize {
         let store = &self.nodes[at].parts.lease_store;
         store.older_release_blockers().entries
@@ -1121,9 +1123,11 @@ mod tests {
         let seen = watch.end();
         // One set change moved every group the dead node held.
         assert_eq!(seen.for_dead_holder, held.len(), "{seen:?}");
-        // A pair that lost its follower cannot write, so at factor 2 every group that
-        // named the dead node is open at once. At factor 3 those it held are, and a
-        // place it had as a follower is given out, a repair, only while fewer than
+        // What is looked at is the most that were open at one of the watch's looks,
+        // against the most that the rule allows. A pair that lost its follower
+        // cannot write, so at factor 2 the rule opens every group that named the
+        // dead node, at once. At factor 3 it opens those the node held, and gives
+        // out a place it had as a follower, a repair, only while fewer than
         // thirty-two groups are open.
         let named = |set: &&Vec<NodeId>| set.iter().any(|name| cluster.index_of(name) == 4);
         let most = match factor {
@@ -1359,7 +1363,10 @@ mod tests {
         })
         .await;
         // One new epoch, and not a second: the epoch is taken here, before the
-        // cluster comes to rest, and compared at the end.
+        // cluster comes to rest, and compared at the end. Two cannot lie between
+        // two of these looks: a change for a lost copy is made only with no chain
+        // open, so a second one needs the seal of the first, and a seal needs a
+        // read of the carry's record at a later tick.
         let epoch = cluster.epoch(0, *group);
         assert_eq!(cluster.holder(0, *group), Some(0), "the holder changed");
         cluster.at_rest().await;
@@ -1373,7 +1380,9 @@ mod tests {
         assert_eq!(leads.name, leader);
         assert_eq!(term(&cluster), term_before, "an election in between");
         // It was fed the log itself, from the first entry: the leader has let go
-        // of no entry, and the node holds no snapshot.
+        // of no entry, and the node holds no snapshot. Neither node writes enough
+        // entries here for a snapshot of its own; a snapshot policy that fires
+        // sooner would fail these two lines, and not the rule.
         let of = |at: usize| cluster.nodes[at].parts.plane.raft().metrics();
         let leaders = of(cluster.index_of(&leader)).borrow_watched().clone();
         assert_eq!(leaders.purged, None, "the leader had let entries go");
@@ -1412,7 +1421,9 @@ mod tests {
         let leads = || raft_view(cluster.nodes[at].parts.plane.raft()).is_leader;
         let (mut waited, mut looks, mut slowed) = (0, 0, false);
         let mut answered: Option<u64> = None;
-        let deadline = tokio::time::Instant::now() + 6 * slow;
+        // The election, and then a handful of slow writes: the vote, the first
+        // entry, what is applied, and an entry of the driver's between them.
+        let deadline = tokio::time::Instant::now() + 10 * slow;
         while !(leads() && cluster.applied_own_term(at)) {
             if term_of(cluster, at) > before && !slowed {
                 cluster.slow_lease_store(at, slow);
@@ -1640,6 +1651,9 @@ mod tests {
         .await;
         let old = cluster.nodes[0].parts.planner.clone();
         until("the leader does not plan", 30, || old.shown().plans).await;
+        // Nothing of the leader's is on its way when the cut comes: the lease log
+        // has stood, and no wait lies between this look and the cut.
+        cluster.log_stands().await;
         let proposed = old.shown().proposed;
 
         cluster.keep_leases(0, &[1, 2, 3]);
@@ -1714,12 +1728,17 @@ mod tests {
             || versions(&cluster, 0) == versions(&cluster, 1),
         )
         .await;
-        // Its log holds as many requests as the new leader's: its own is gone.
-        until(
-            "the old leader's own request is still in its log",
-            60,
-            || cluster.set_requests(0) == cluster.set_requests(1),
-        )
+        // Its log is the new leader's: the last entry each has applied is the
+        // same one, and it holds as many requests. Its own is gone.
+        let applied = |cluster: &Cluster, at: usize| {
+            let metrics = cluster.nodes[at].parts.plane.raft().metrics();
+            let last = metrics.borrow_watched().last_applied;
+            last
+        };
+        until("the old leader's log is not the new leader's", 60, || {
+            let same = applied(&cluster, 0) == applied(&cluster, 1);
+            same && cluster.set_requests(0) == cluster.set_requests(1)
+        })
         .await;
         let holder = cluster.holder(1, first).expect("a holder");
         let served = cluster.read_when_ready(holder, &key).await;

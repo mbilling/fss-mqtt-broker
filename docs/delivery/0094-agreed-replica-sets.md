@@ -1506,3 +1506,32 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   that a read under way is dropped when the lead is lost.
   The harness can make a node silent, and let the others see a node alive
   again. Its twelve tests passed twenty times in a row.
+- **2026-12-30** — T9: the reviews of 38fc8af, a38e2f9 and e87dd08.
+  **A leave goes to no node that votes at the moment it is given.** The
+  review asked whether a removal of voters around an unsure node that votes
+  should be held, as it was before a38e2f9: the node weighs more among fewer.
+  Two readers went through the lease group's library and the driver for a way
+  that a leave stands for a voter, each checked by a second one. Under one
+  unbroken lead there is none: a leave is given to a non-voter, the driver
+  makes a node a voter only after the group answered that the leave is taken
+  back, the leader keeps the leave across a change of members, and a leader
+  that is elected holds none. Holding the removal would protect nothing and
+  keep a dead voter in the quorum while the group does not answer; it stays
+  unheld. Both found one way across leads, by reading and not by a run: the
+  step is decided on a view from the top of the driver's tick, and where the
+  driver waits after that while this node loses the lead and wins it again,
+  with the node made a voter between, the step gave a leave to a voter. The
+  step now reads the group's voters just before it gives, and a node that
+  votes gets none. A test shows it, and fails with the filter out. ADR 0094
+  states the rule and two limits: a voter that loses its lease log, as before,
+  and a non-voter that loses it in the half second before it is made a voter.
+  **Tests.** The latency test of the load generator prints the pairs that
+  were off also when it passes. In the harness: the count of requests in a
+  lease log says that it leans on nothing being let go behind a snapshot, and
+  so do the two lines about a log fed from the first entry; the case of the
+  lost lead waits for a lease log that stands before its cut, and compares
+  the last applied entry of the old and the new leader at the end; the wait
+  for the new leader's first entry is longer; why two new epochs cannot lie
+  between two looks is said. ADR 0094 lists the one thing still not shown in
+  a paragraph of its own.
+  The wide suites passed on it.
