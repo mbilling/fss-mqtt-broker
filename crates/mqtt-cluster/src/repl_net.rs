@@ -887,11 +887,12 @@ mod tests {
     use super::PeerReplicaTransport;
     use crate::cluster_log::{ReplOp, ReplicaState, ReplicaTransport};
     use crate::peer::{self, PeerMessage};
+    use crate::testlink::read_frame;
     use crate::NodeId;
     use bytes::BytesMut;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc;
 
     fn n(s: &str) -> NodeId {
@@ -972,21 +973,6 @@ mod tests {
                 }
             }
         });
-    }
-
-    async fn read_frame(
-        rh: &mut (impl tokio::io::AsyncRead + Unpin),
-        buf: &mut BytesMut,
-    ) -> Option<PeerMessage> {
-        loop {
-            if let Ok(Some(msg)) = peer::decode(buf) {
-                return Some(msg);
-            }
-            let n = rh.read_buf(buf).await.ok()?;
-            if n == 0 {
-                return None;
-            }
-        }
     }
 
     /// Connect a leader transport to one follower replica over a duplex link and

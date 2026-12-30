@@ -39,6 +39,8 @@ pub mod stage_timing;
 pub mod swim;
 pub mod swim_auth;
 pub mod swim_driver;
+#[cfg(test)]
+mod testlink;
 
 use mqtt_core::Message;
 

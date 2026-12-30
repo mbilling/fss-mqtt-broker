@@ -1205,3 +1205,22 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   condition on a real change of leader (H6); one read at a time and the wait for
   a request (H7, an absent member); the nodes that are left out, said from the
   loop (H4).
+- **2026-12-30** — T9: a link for tests with a switch for each direction and each
+  plane (step 14 of the design). Test code only.
+  `testlink::join` joins two nodes' durable planes by a link that carries their
+  frames as bytes. The lease group's frames are one plane and everything else is
+  the copies' plane; for each plane and each direction a switch is open, loses
+  what arrives, or keeps it in order until it is opened. `Link::silence` is a
+  peer that has stopped answering and has not timed out: both nodes stay
+  registered. `Link::cut` is a link that dropped: each node fails the other.
+  The receiving end does what the broker's own reader does: an append goes to
+  its shard's writer from the reader's loop, an acknowledgement wakes its
+  append in place, every other frame gets a task. The helpers the modules had
+  wait for each frame to be handled before they read on, which holds a catch-up
+  whose acknowledgements come over the same link. The frame reader those four
+  modules each had a copy of is now the one in this module.
+  Four tests, on two real nodes each: a silenced link stays registered and
+  delivers nothing, and a cut link holds nothing of the nodes; kept frames
+  arrive in their order, shown by the copy's fence; the lease group is cut
+  while the copies answer, and the other way round; a catch-up over a link does
+  not wait for itself. Mutations: 16, all caught.

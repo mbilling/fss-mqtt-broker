@@ -674,6 +674,7 @@ mod tests {
     use crate::peer::{self, PeerMessage};
     use crate::raft_mesh::MeshRaftNetwork;
     use crate::repl_net::PeerReplicaTransport;
+    use crate::testlink::read_frame;
     use crate::NodeId;
     use bytes::BytesMut;
     use openraft::async_runtime::WatchReceiver;
@@ -681,7 +682,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc;
 
     fn n(s: &str) -> NodeId {
@@ -1248,20 +1249,6 @@ mod tests {
             ))),
         );
         (plane, store)
-    }
-
-    async fn read_frame(
-        rh: &mut (impl tokio::io::AsyncRead + Unpin),
-        buf: &mut BytesMut,
-    ) -> Option<PeerMessage> {
-        loop {
-            if let Ok(Some(msg)) = peer::decode(buf) {
-                return Some(msg);
-            }
-            if rh.read_buf(buf).await.ok()? == 0 {
-                return None;
-            }
-        }
     }
 
     fn spawn_link(

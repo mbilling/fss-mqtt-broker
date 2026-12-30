@@ -1697,13 +1697,14 @@ mod tests {
     use crate::placement::group_of_key;
     use crate::raft_mesh::MeshRaftNetwork;
     use crate::repl_net::PeerReplicaTransport;
+    use crate::testlink::read_frame;
     use crate::NodeId;
     use bytes::BytesMut;
     use openraft::{BasicNode, Raft, ServerState};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc;
 
     /// A group in the middle of a change of voters counts as the smaller of its two
@@ -1785,20 +1786,6 @@ mod tests {
                 crate::placement::DEFAULT_REPLICAS,
             ))),
         )
-    }
-
-    async fn read_frame(
-        rh: &mut (impl tokio::io::AsyncRead + Unpin),
-        buf: &mut BytesMut,
-    ) -> Option<PeerMessage> {
-        loop {
-            if let Ok(Some(msg)) = peer::decode(buf) {
-                return Some(msg);
-            }
-            if rh.read_buf(buf).await.ok()? == 0 {
-                return None;
-            }
-        }
     }
 
     /// Drive one peer link for `plane`: drain its outbound channel to the wire, and

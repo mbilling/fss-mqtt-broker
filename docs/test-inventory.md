@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1084 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1088 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -1403,6 +1403,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `swim_driver::tests::an_agreeing_self_claim_passes_and_an_unattested_one_is_kept`
 - `swim_driver::tests::an_attested_domain_overrides_and_fills_the_self_claims`
 - `swim_driver::tests::an_unsigned_message_passes_through_unchanged`
+- `testlink::tests::a_catch_up_over_a_link_does_not_wait_for_itself`
+- `testlink::tests::a_silenced_link_stays_registered_and_delivers_nothing`
+- `testlink::tests::kept_frames_arrive_in_order_when_the_link_opens`
+- `testlink::tests::the_lease_group_can_be_cut_while_the_copies_are_not`
 
 ## `crates/mqtt-cluster/tests/durable_sim.rs` — 8 test(s)
 

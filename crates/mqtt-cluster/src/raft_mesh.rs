@@ -502,6 +502,7 @@ mod tests {
     use crate::lease_raft::{LeaseConfig, LeaseRecord, LeaseRequest};
     use crate::lease_store::LeaseStore;
     use crate::peer::{self, PeerMessage};
+    use crate::testlink::read_frame;
     use bytes::BytesMut;
     use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
     use openraft::type_config::alias::EntryOf;
@@ -511,7 +512,7 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc;
 
     type NodeId = u64;
@@ -643,20 +644,6 @@ mod tests {
         let rpc: VoteRequest<LeaseConfig> = wire.into();
         assert_eq!(rpc, VoteRequest::new(vote(4, 2), Some(log_id(3, 1, 10))));
         assert_eq!(rpc.leadership_transfer_from, None);
-    }
-
-    async fn read_frame(
-        rh: &mut (impl tokio::io::AsyncRead + Unpin),
-        buf: &mut BytesMut,
-    ) -> Option<PeerMessage> {
-        loop {
-            if let Ok(Some(msg)) = peer::decode(buf) {
-                return Some(msg);
-            }
-            if rh.read_buf(buf).await.ok()? == 0 {
-                return None;
-            }
-        }
     }
 
     /// Wire a node's link to one peer: drain its outbound channel to the wire, and
