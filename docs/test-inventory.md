@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1113 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1115 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -751,6 +751,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::cut::tests::a_leader_that_dies_between_a_set_change_and_its_seal`
 - `durable_node::cut::tests::a_leader_that_lost_the_lead_rests_and_its_late_request_changes_nothing`
 - `durable_node::cut::tests::a_lease_group_forms_under_a_paused_clock`
+- `durable_node::cut::tests::a_member_that_lost_its_stores_gets_its_groups_a_new_epoch_at_factor_2`
+- `durable_node::cut::tests::a_member_that_lost_its_stores_gets_its_groups_a_new_epoch_at_factor_3`
 - `durable_node::cut::tests::a_named_node_that_lost_its_disk_is_fed_again_and_filled`
 - `durable_node::cut::tests::a_node_behind_on_the_lease_log_that_is_named_again`
 - `durable_node::cut::tests::a_set_change_that_names_a_node_that_is_cut_off_stops_nothing_else`

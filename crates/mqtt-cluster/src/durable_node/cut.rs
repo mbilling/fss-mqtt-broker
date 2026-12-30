@@ -61,7 +61,11 @@ impl Node {
             None,
             Some(delay.clone()),
             false,
-            Arc::new(AtomicBool::new(false)),
+            // Any member may hold a group, one that does not vote in the lease
+            // group too: as in a cluster whose every node has that capability,
+            // which a cluster that arms is taken to be. Without it the ring wishes
+            // no group under a non-voter, and one that holds some loses them.
+            Arc::new(AtomicBool::new(true)),
             Some(4),
             StoreBackend::Redb,
             Some(Founding::new(factor, capable)),
@@ -83,6 +87,8 @@ pub(super) struct Cluster {
     links: BTreeMap<(usize, usize), Link>,
     /// The nodes that were stopped for good.
     stopped: BTreeSet<usize>,
+    /// The replication factor the cluster was founded with.
+    factor: u8,
 }
 
 /// A key of `group`.
@@ -187,6 +193,7 @@ impl Cluster {
             nodes,
             links,
             stopped: BTreeSet::new(),
+            factor,
         }
     }
 
@@ -576,12 +583,27 @@ impl Cluster {
             .collect())
     }
 
-    /// The groups that are not at the set the ring wishes for them, by the lease
+    /// The set the lease leader's planner wishes for each group, holder first: the
+    /// first nodes of the group's order, as many as the factor, by the ring of the
+    /// first node that runs. Not [`ring_sets`](Self::ring_sets), which begins with
+    /// whoever holds the group now and so says nothing of the holder.
+    fn wished_sets(&self) -> BTreeMap<GroupId, Vec<NodeId>> {
+        let ring = self.nodes[self.running()[0]].placement.read();
+        let ring = ring.unwrap_or_else(PoisonError::into_inner);
+        let wished = |group| {
+            let mut order = ring.order_for_agreed_sets(group);
+            order.truncate(usize::from(self.factor));
+            (group, order)
+        };
+        (0..NUM_GROUPS).map(wished).collect()
+    }
+
+    /// The groups that are not at the set the planner wishes for them, by the lease
     /// state node `at` has applied: the wished holder, and the wished members in any
     /// order, which is as far as the planner's rule compares.
     pub(super) fn off_wish(&self, at: usize) -> Vec<GroupId> {
         let state = self.nodes[at].parts.lease_store.state();
-        let wished = self.ring_sets();
+        let wished = self.wished_sets();
         let differs = |(group, set): (&GroupId, &Vec<NodeId>)| {
             let ids: Vec<_> = set.iter().map(raft_id).collect();
             let agreed = state.view(*group).agreed;
@@ -2340,6 +2362,248 @@ mod tests {
         cluster.set_mode(&[0], Mode::Moving);
         cluster.at_rest().await;
         cluster.stop().await;
+    }
+
+    /// Which node does not vote in the lease group, by the first node's view of it.
+    fn non_voter(cluster: &Cluster) -> usize {
+        let voters = raft_view(cluster.nodes[0].parts.plane.raft()).voters;
+        let is_one = |at: &usize| voters.contains(&raft_id(&cluster.nodes[*at].name));
+        let found = (0..cluster.nodes.len()).find(|at| !is_one(at));
+        found.expect("a node that does not vote")
+    }
+
+    /// The epoch of each of `groups`, by the first node's lease state.
+    fn epochs_of(cluster: &Cluster, groups: &[GroupId]) -> Vec<Option<Epoch>> {
+        groups
+            .iter()
+            .map(|group| cluster.epoch(0, *group))
+            .collect()
+    }
+
+    /// Watch `groups` until each has had `wanted` new epochs, its chain is sealed
+    /// and the lease log has stood for five seconds. Fail if a look sees one of
+    /// them under another holder than `sets` gives it, no tenure changes, or with
+    /// more new epochs than that. Two new epochs of one group cannot lie between
+    /// two looks: a second change waits for the seal of the first, and a seal for
+    /// a read at a later tick.
+    async fn epochs_under_the_same_holder(
+        cluster: &Cluster,
+        groups: &[GroupId],
+        sets: &BTreeMap<GroupId, Vec<usize>>,
+        wanted: usize,
+    ) {
+        let mut seen: Vec<Vec<Option<Epoch>>> = (epochs_of(cluster, groups).into_iter())
+            .map(|epoch| vec![epoch])
+            .collect();
+        let mut log = (cluster.last_log(), tokio::time::Instant::now());
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(20);
+        loop {
+            for (n, group) in groups.iter().enumerate() {
+                let holder = cluster.holder(0, *group);
+                assert_eq!(
+                    holder,
+                    Some(sets[group][0]),
+                    "group {group}: another holder"
+                );
+                let epoch = cluster.epoch(0, *group);
+                if seen[n].last() != Some(&epoch) {
+                    seen[n].push(epoch);
+                }
+            }
+            let last = cluster.last_log();
+            if last != log.0 {
+                log = (last, tokio::time::Instant::now());
+            }
+            let counted: Vec<usize> = seen.iter().map(|epochs| epochs.len() - 1).collect();
+            assert!(counted.iter().all(|new| *new <= wanted), "{counted:?}");
+            let state = cluster.nodes[0].parts.lease_store.state();
+            let sealed = groups.iter().all(|group| state.chain_len(*group) == 0);
+            let stands = log.1.elapsed() >= Duration::from_secs(5);
+            if stands && sealed && counted.iter().all(|new| *new == wanted) {
+                break;
+            }
+            let waits = tokio::time::Instant::now() < deadline;
+            assert!(
+                waits,
+                "new epochs of the groups: {counted:?}, wanted {wanted}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Wait until the store of node `lost` has its fences. Fail if a look before
+    /// that sees one of the groups `named`, which name the node, at another epoch
+    /// than it `stood` at, or if at no look the leader's planner held every group
+    /// of `holds`, which the node holds, for a store without fences.
+    async fn nothing_changes_until_fenced(
+        cluster: &Cluster,
+        lost: usize,
+        (named, stood): (&[GroupId], &[Option<Epoch>]),
+        holds: &[GroupId],
+    ) {
+        let board = cluster.nodes[0].parts.planner.clone();
+        let waits_for_fences = || {
+            let held = board.shown().holds;
+            let waits = |group: &GroupId| held.get(group) == Some(&Hold::NotFilled);
+            holds.iter().all(waits)
+        };
+        let fenced = || {
+            cluster.nodes[lost]
+                .parts
+                .plane
+                .with_copies(ReplicaState::filled)
+        };
+        let mut held = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
+        while !fenced() {
+            let waits = tokio::time::Instant::now() < deadline;
+            assert!(waits, "its store never got its fences");
+            let stands = epochs_of(cluster, named) == stood;
+            assert!(stands, "a set change before its store had its fences");
+            held |= waits_for_fences();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            held,
+            "the planner never held its groups for a store without fences"
+        );
+    }
+
+    /// The ring's sets as they stand, holder first, by where each node stands among
+    /// the cluster's nodes.
+    fn sets_by_index(cluster: &Cluster) -> BTreeMap<GroupId, Vec<usize>> {
+        let at = |name: &NodeId| cluster.index_of(name);
+        let indexed = |(group, set): (GroupId, Vec<NodeId>)| (group, set.iter().map(at).collect());
+        cluster.ring_sets().into_iter().map(indexed).collect()
+    }
+
+    /// A member that lost its stores and is back at once, with nobody having seen
+    /// it gone.
+    ///
+    /// Six armed nodes, of which five vote in the lease group. The sixth loses its
+    /// lease log and its copies and comes back under its name in the same moment:
+    /// no node sees it dead. As a named non-voter it is fed the lease log again,
+    /// slowly, by a lease store the case slows for that time. Until its store has
+    /// its fences, no group that names it gets a new epoch, and the planner holds
+    /// every group it holds for a store without fences.
+    /// Then every group it follows in does, under the holder it had, at every look.
+    /// At factor 3 that is one new epoch each, with the followers turned round. At
+    /// factor 2 it is two: the lost follower is swapped for a spare, and the ring
+    /// brings it back when its copy can be named again. No further one follows in
+    /// seventy ticks. Never are more groups open than the node held, or
+    /// thirty-two. The cluster comes to rest at the planner's wish: the groups the
+    /// node held were handed over and are its own again. The node holds again a
+    /// record that was acknowledged before. Then
+    /// the holder of that record's group is stopped: the group is taken over and
+    /// the record is served, for which the copy that was lost has to vouch, at
+    /// factor 2 as the only one that is left.
+    async fn a_member_that_lost_its_stores(factor: u8) {
+        let mut cluster = Cluster::start(6, factor).await;
+        cluster.never_lead(&[1, 2, 3, 4, 5]);
+        cluster.formed(5).await;
+        cluster.arm().await;
+        cluster.settle().await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        let lost = non_voter(&cluster);
+        let sets = sets_by_index(&cluster);
+        let groups = |named: fn(&[usize], usize) -> bool| -> Vec<GroupId> {
+            let named = sets.iter().filter(|(_, set)| named(set, lost));
+            named.map(|(group, _)| *group).collect()
+        };
+        let follows = groups(|set, lost| set[1..].contains(&lost));
+        let holds = groups(|set, lost| set[0] == lost);
+        assert!(
+            follows.len() > 20 && holds.len() > 20,
+            "{} and {}",
+            follows.len(),
+            holds.len()
+        );
+        // A record in a group it follows in, whose holder is not the lease leader.
+        let group = *follows
+            .iter()
+            .find(|group| sets[*group][0] != 0)
+            .expect("a group");
+        let (holder, key) = (sets[&group][0], key_in(group));
+        assert_eq!(cluster.append_when_ready(holder, &key, b"before").await, 1);
+        until("a member never took the record", 60, || {
+            sets[&group].iter().all(|at| cluster.held(*at, &key) == 1)
+        })
+        .await;
+        let named: Vec<GroupId> = follows.iter().chain(&holds).copied().collect();
+        let stood = epochs_of(&cluster, &named);
+        let watch = cluster.watch();
+
+        let others: Vec<usize> = (0..6).filter(|at| *at != lost).collect();
+        cluster.rebuild(lost, factor).await;
+        cluster.never_lead(&[lost]);
+        cluster.heal(&[lost], &others);
+        // Its lease store is slow while it catches up, so that its copies are
+        // without their fences for some ticks and the planner sees them so: the
+        // groups it holds are held for that, and not handed over.
+        cluster.slow_lease_store(lost, Duration::from_secs(2));
+        nothing_changes_until_fenced(&cluster, lost, (&named, &stood), &holds).await;
+        cluster.slow_lease_store(lost, Duration::ZERO);
+        let wanted = if factor == 2 { 2 } else { 1 };
+        epochs_under_the_same_holder(&cluster, &follows, &sets, wanted).await;
+        cluster.at_rest().await;
+        // The groups it held were handed over while its copy was lost, and are its
+        // own again: the ring wishes them there, and the cluster is at rest.
+        let handed: Vec<_> = holds.iter().map(|group| cluster.epoch(0, *group)).collect();
+        let was = &stood[follows.len()..];
+        assert!(
+            handed.iter().zip(was).all(|(now, was)| now > was),
+            "a group it held kept its epoch"
+        );
+        assert!(holds
+            .iter()
+            .all(|group| cluster.holder(0, *group) == Some(lost)));
+        // No further epoch for the groups it follows in, also when the copies have
+        // been read once more.
+        let counted = epochs_of(&cluster, &follows);
+        // SETTLE(cut-lost-stores-no-more): the claim is a negative. More ticks pass
+        // than lie between two reads of the copies.
+        tokio::time::sleep(70 * PLAN_TICK).await;
+        assert!(
+            epochs_of(&cluster, &follows) == counted,
+            "a further new epoch"
+        );
+        let open = watch.end().open;
+        assert!(
+            open <= holds.len().max(OPEN_REPAIRS_MAX),
+            "{open} groups open"
+        );
+        until("the node's copy was never filled again", 60, || {
+            cluster.held(lost, &key) == 1
+        })
+        .await;
+
+        cluster.kill(holder).await;
+        until(
+            "the group of the stopped holder was never taken over",
+            60,
+            || cluster.holder(0, group).is_some_and(|now| now != holder),
+        )
+        .await;
+        let heir = cluster.holder(0, group).expect("a holder");
+        assert!(factor != 2 || heir == lost, "node {heir} took it over");
+        let served = cluster.read_when_ready(heir, &key).await;
+        assert_eq!(served, [(1, b"before".to_vec())]);
+        cluster.stop().await;
+    }
+
+    /// A member that lost its stores gets its groups a new epoch, at factor 3.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_that_lost_its_stores_gets_its_groups_a_new_epoch_at_factor_3() {
+        a_member_that_lost_its_stores(3).await;
+    }
+
+    /// The same at factor 2, where the lost follower is swapped out and comes back.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_that_lost_its_stores_gets_its_groups_a_new_epoch_at_factor_2() {
+        a_member_that_lost_its_stores(2).await;
     }
 
     /// A dead holder's groups are taken over, sealed and left alone, at factor 3.

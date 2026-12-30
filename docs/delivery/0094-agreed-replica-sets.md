@@ -1633,3 +1633,41 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   that takes the log away. The build now fails where the second in which a
   step tells the lease group is no shorter than an election; ADR 0094 says why
   two elections would be needed, and from when one is counted.
+- **2026-12-30** — T9: case H5, and a fault in the harness that its review
+  found. Test code only.
+  **The harness measured the wrong wish.** `at_rest` and `off_wish` held each
+  group against the ring's set as placement gives it, and that set begins with
+  whoever holds the group now. So the holder was compared with itself, and only
+  the members were held against the ring. Every case that ended "at the ring's
+  wish" had checked the members and not the holder. They now go by the
+  planner's own wish, the first nodes of the group's order, as many as the
+  factor. All eighteen cases pass with it. The nodes of the harness are also
+  built so that any member may hold a group, one that does not vote in the
+  lease group too, as in a cluster that arms: without that the ring wishes no
+  group under a non-voter.
+  `a_member_that_lost_its_stores_gets_its_groups_a_new_epoch_at_factor_3` and
+  `..._at_factor_2`. Six armed nodes, of which five vote. The sixth loses its
+  lease log and its copies and is back in the same moment: nobody sees it
+  dead. As a named non-voter it is fed the lease log again, through a lease
+  store the case slows for that time.
+  Shown: until its store has its fences no group that names it gets a new
+  epoch, and the planner holds every group it holds for a store without
+  fences. Then every group it follows in gets a new epoch under the holder it
+  had, at every look: one at factor 3, with the followers turned round; two at
+  factor 2, where the follower is swapped for a spare and comes back. No
+  further one follows in seventy ticks. The groups it held are handed over and
+  are its own again at the end. No more groups are open at a time than the
+  node held, or thirty-two. The node holds again a record that was
+  acknowledged before, and when that record's holder is stopped the group is
+  taken over and the record served, at factor 2 by the node itself, whose copy
+  is then the only one left.
+  Five rules taken out, each caught: a lost copy brings no new epoch; at two
+  members the lost copy becomes the holder though a spare is there; a holder
+  whose store has no fences yet hands over at once; a holder that lost its
+  copy keeps the group; the step gives no leave.
+  Not shown: that the group could not have been taken over before the new
+  epoch. The case shows that it can be after.
+  Two readers, each checked by a second one, went over the case before the
+  push: nine findings, three of them major, all taken. The major ones are the
+  harness's wish above, twice, and a setup that held only by timing: the node
+  that does not vote held groups that the ring did not wish under it.
