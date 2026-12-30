@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1096 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1101 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -917,6 +917,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_membership::tests::a_leader_does_not_re_propose_while_a_change_is_in_flight`
 - `lease_membership::tests::a_learner_behind_on_the_membership_follows_the_log_and_has_not_caught_up`
 - `lease_membership::tests::a_learner_that_has_not_caught_up_fills_no_vacancy`
+- `lease_membership::tests::a_leave_given_with_no_answer_is_remembered`
+- `lease_membership::tests::a_leave_whose_taking_back_got_no_answer_is_taken_back_again`
 - `lease_membership::tests::a_live_voter_is_never_demoted_just_because_a_node_joins`
 - `lease_membership::tests::a_live_voter_stays_even_if_its_domain_is_over_represented`
 - `lease_membership::tests::a_member_that_does_not_answer_does_not_hold_the_reconcile`
@@ -927,6 +929,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_membership::tests::a_steady_bounded_group_is_a_noop`
 - `lease_membership::tests::a_voter_that_is_behind_keeps_its_seat`
 - `lease_membership::tests::a_zero_cap_is_clamped_to_a_single_voter`
+- `lease_membership::tests::an_action_that_makes_an_unsure_node_a_voter_is_seen`
 - `lease_membership::tests::an_all_voters_cluster_shrinks_to_the_cap`
 - `lease_membership::tests::any_founder_bootstraps_with_itself_regardless_of_id_rank`
 - `lease_membership::tests::caught_up_is_an_acknowledgement_of_the_present_membership_within_the_lag`
@@ -939,8 +942,10 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_membership::tests::no_domains_matches_the_lowest_id_fill`
 - `lease_membership::tests::only_the_leader_reconciles_membership`
 - `lease_membership::tests::reconciler_bootstraps_then_grows_the_group`
+- `lease_membership::tests::the_drivers_step_holds_a_promotion_back_while_a_leave_may_stand`
 - `lease_membership::tests::the_upgrade_shrink_is_also_domain_balanced`
 - `lease_membership::tests::vacancy_fill_spreads_across_failure_domains`
+- `lease_membership::tests::what_the_lease_group_answers_about_a_leave_is_read_as_it_is`
 - `lease_membership::tests::with_no_names_every_membership_action_is_the_one_decided`
 - `lease_membership::tests::within_a_domain_ties_break_by_lowest_id`
 - `lease_raft::agreed::tests::a_chain_takes_sixteen_changes_that_keep_the_holder_and_thirty_two_in_all`

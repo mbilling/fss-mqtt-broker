@@ -109,7 +109,10 @@ pub struct Step {
 /// of the group, so nothing that was decided leans on what it had acknowledged. A
 /// voter is another matter and is not among these, and neither is a node that the
 /// action decided here makes a voter: the leader keeps what it was told about a
-/// member across the change that promotes it.
+/// member across the change that promotes it. Only a `Reconcile` makes a non-voter a
+/// voter. A change that is being completed has made its new voters voters already,
+/// in the view this goes by. An action that came to add voters in another way would
+/// need the same care here.
 #[must_use]
 pub fn step(
     reconciler: &MembershipReconciler,
@@ -143,17 +146,35 @@ pub fn step(
 /// log may start over.
 pub const START_OVER_WAIT: Duration = Duration::from_secs(1);
 
+/// What the lease group answered when it was told whether a member's lease log may
+/// start over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// It took note.
+    Noted,
+    /// It holds no such leave and can hold none: this node does not lead, or the
+    /// node is no member.
+    Nothing,
+    /// No answer in time, or the lease group's task has ended: what it holds is not
+    /// known.
+    Unknown,
+}
+
 /// Which members' lease log this node's driver has let start over.
 ///
 /// The leader keeps such a permission until a log that started over uses it up, and
 /// keeps it across a change of the group's members. So the driver takes back, at
 /// every tick, each one it gave that the tick's step no longer names: the node is a
 /// voter now, or about to be made one, or the lease state names it no longer, or
-/// this node does not lead. A voter's log is never let start over by a permission
+/// this node does not lead. A leave whose taking back got no answer is taken back
+/// again at the next tick, and until it is, no action that makes its node a voter is
+/// applied ([`apply_step`]). A voter's log is never let start over by a permission
 /// its node was given as a non-voter.
 #[derive(Debug, Default)]
 pub struct StartOver {
     given: BTreeSet<RaftNodeId>,
+    /// Whether the last step was held back, so that a hold is said once.
+    holding: bool,
 }
 
 impl StartOver {
@@ -164,25 +185,135 @@ impl StartOver {
     /// permission is used up; it is given again at the next tick. A call on a node
     /// that does not lead changes nothing, and a new leader holds no permission
     /// until its own driver has given one.
-    pub async fn tick(&mut self, raft: &LeaseRaft, nodes: &BTreeSet<RaftNodeId>) {
+    ///
+    /// Gives the nodes whose leave may still stand though it was to be taken back:
+    /// the lease group did not answer within [`START_OVER_WAIT`], counted for the
+    /// whole tick.
+    #[must_use]
+    pub async fn tick(
+        &mut self,
+        raft: &LeaseRaft,
+        nodes: &BTreeSet<RaftNodeId>,
+    ) -> BTreeSet<RaftNodeId> {
+        let answers = self.tell(raft, nodes, START_OVER_WAIT).await;
+        self.heard(nodes, &answers)
+    }
+
+    /// Tell the lease group what a tick that names `nodes` has to tell it
+    /// ([`tellings`](Self::tellings)), and give each telling with its answer. All of
+    /// it within `wait`: a telling that is not answered by then is not known to
+    /// have been heard, and neither is any after it.
+    async fn tell(
+        &self,
+        raft: &LeaseRaft,
+        nodes: &BTreeSet<RaftNodeId>,
+        wait: Duration,
+    ) -> Vec<((RaftNodeId, bool), Told)> {
         let trigger = raft.trigger();
-        let taken: Vec<RaftNodeId> = self.given.difference(nodes).copied().collect();
-        let all = async {
-            let said = taken.iter().map(|node| (node, false));
-            for (node, allow) in said.chain(nodes.iter().map(|node| (node, true))) {
-                let told = trigger.allow_next_revert(node, allow).await;
-                let fault = match told {
-                    Ok(Ok(())) => continue,
-                    Ok(Err(error)) => error.to_string(),
-                    Err(error) => error.to_string(),
-                };
-                tracing::debug!(node, allow, %fault, "lease group: not told of a log's start");
-            }
-        };
-        if tokio::time::timeout(START_OVER_WAIT, all).await.is_err() {
-            tracing::debug!(?nodes, "lease group: no answer on whose log may start over");
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut answers = Vec::new();
+        for (node, allow) in self.tellings(nodes) {
+            let told = trigger.allow_next_revert(&node, allow);
+            let answer = match tokio::time::timeout_at(deadline, told).await {
+                Ok(Ok(Ok(()))) => Told::Noted,
+                Ok(Ok(Err(refused))) => {
+                    tracing::debug!(node, allow, %refused, "lease group: no leave to start over");
+                    Told::Nothing
+                }
+                Ok(Err(_)) | Err(_) => {
+                    tracing::debug!(node, allow, "lease group: no answer on a log's start");
+                    Told::Unknown
+                }
+            };
+            answers.push(((node, allow), answer));
         }
-        self.given.clone_from(nodes);
+        answers
+    }
+
+    /// What the lease group is to be told in a tick that names `nodes`, in order:
+    /// each leave to take back, then each to give, so that what little time a tick
+    /// has goes to the taking back first.
+    fn tellings(&self, nodes: &BTreeSet<RaftNodeId>) -> Vec<(RaftNodeId, bool)> {
+        let taken = self.given.difference(nodes).map(|node| (*node, false));
+        let given = nodes.iter().map(|node| (*node, true));
+        taken.chain(given).collect()
+    }
+
+    /// Take note of the lease group's `answers` to a tick's tellings, and give the
+    /// nodes whose leave may still stand though it was to be taken back. Those are
+    /// kept, to be taken back again. A node that was to be given a leave is kept
+    /// whatever the answer: a telling that got no answer may have been heard.
+    fn heard(
+        &mut self,
+        nodes: &BTreeSet<RaftNodeId>,
+        answers: &[((RaftNodeId, bool), Told)],
+    ) -> BTreeSet<RaftNodeId> {
+        let lost =
+            |((_, allow), told): &&((RaftNodeId, bool), Told)| !allow && *told == Told::Unknown;
+        let unsure: BTreeSet<RaftNodeId> = (answers.iter().filter(lost))
+            .map(|((node, _), _)| *node)
+            .collect();
+        self.given = nodes.union(&unsure).copied().collect();
+        unsure
+    }
+}
+
+/// What became of one step of the driver ([`apply_step`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Applied {
+    /// The step's action was applied.
+    Done,
+    /// The action was not applied in this tick: it makes one of these nodes a
+    /// voter, and the leave each had for its log to start over may still stand.
+    Held(BTreeSet<RaftNodeId>),
+}
+
+/// Do what one step of the driver says about the lease group's members: tell the
+/// lease group whose log may start over, taking back the leaves that are due
+/// ([`StartOver::tick`]), and then apply the step's action.
+///
+/// The action is not applied while a node it makes a voter may still hold a leave
+/// ([`promotes`]): the taking back got no answer. Nothing of the action is applied
+/// then, also not the part that concerns other nodes, and it is decided anew at the
+/// next tick, when the leave is asked for again. That lasts for as long as the lease
+/// group does not answer within [`START_OVER_WAIT`], which a group that works does.
+/// The hold is said once when it begins, and once when it ends.
+///
+/// # Errors
+/// What [`apply_action`] gives for the step's action.
+pub async fn apply_step(
+    raft: &LeaseRaft,
+    start_over: &mut StartOver,
+    step: &Step,
+) -> Result<Applied, MembershipError> {
+    let unsure = start_over.tick(raft, &step.start_over).await;
+    let held = promotes(&step.action, &unsure);
+    if held != start_over.holding {
+        start_over.holding = held;
+        tracing::info!(
+            ?unsure,
+            held,
+            "lease group: a change of voters waits while a leave for a member's log to \
+             start over may stand; it goes on when the leave is taken back"
+        );
+    }
+    if held {
+        return Ok(Applied::Held(unsure));
+    }
+    apply_action(raft, &step.action)
+        .await
+        .map(|()| Applied::Done)
+}
+
+/// Whether `action` makes one of `nodes` a voter, or completes a change that does.
+#[must_use]
+pub fn promotes(action: &MembershipAction, nodes: &BTreeSet<RaftNodeId>) -> bool {
+    match action {
+        MembershipAction::Reconcile { target_voters, .. } => !target_voters.is_disjoint(nodes),
+        MembershipAction::Complete(voters) => !voters.is_disjoint(nodes),
+        MembershipAction::None | MembershipAction::Initialize(_) | MembershipAction::Drop(_) => {
+            false
+        }
     }
 }
 
@@ -687,7 +818,8 @@ pub async fn apply_action(
 #[cfg(test)]
 mod tests {
     use super::{apply_action, raft_view, MembershipAction, MembershipReconciler, RaftView};
-    use super::{keep_named, step, StartOver, Step, COMPLETE_WAIT};
+    use super::{apply_step, keep_named, promotes, step, COMPLETE_WAIT};
+    use super::{Applied, StartOver, Step, Told};
     use crate::cluster_log::ReplicaState;
     use crate::durable_plane::DurablePlane;
     use crate::lease_group::{config, LeaseRaft};
@@ -1604,7 +1736,13 @@ mod tests {
             propose(arm).await.unwrap();
             assert!(self.stores[0].is_armed());
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while !self.stores[1].is_armed() {
+            // The learner has applied it, and the leader has its acknowledgement:
+            // a step that makes the learner a voter goes by the leader's record.
+            let fed = || {
+                let acked = raft_view(self.leader()).caught_up.contains(&self.ids[1]);
+                self.stores[1].is_armed() && acked
+            };
+            while !fed() {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the learner was not fed"
@@ -1650,7 +1788,8 @@ mod tests {
         pair.planes[1].raft().shutdown().await.unwrap();
         let (p3, s3) = node(names[1]).await;
         let mut start_over = StartOver::default();
-        start_over.tick(pair.leader(), &armed.start_over).await;
+        let given = ticked(&mut start_over, pair.leader(), &armed.start_over).await;
+        assert_eq!(given, (vec![Told::Noted], set(&[])));
         link(&pair.planes[0], names[0], &p3, names[1]);
         // One entry more, from after the node was back: the seal of the one group.
         let leases = &pair.stores[0];
@@ -1687,9 +1826,9 @@ mod tests {
         let ids = pair.ids;
         pair.arm(names).await;
         let mut start_over = StartOver::default();
-        start_over
-            .tick(pair.leader(), &pair.step(&ids[..1]).start_over)
-            .await;
+        let learner = pair.step(&ids[..1]).start_over;
+        let given = ticked(&mut start_over, pair.leader(), &learner).await;
+        assert_eq!(given, (vec![Told::Noted], set(&[])));
 
         let both = set(&ids);
         let step = pair.step(&ids);
@@ -1698,10 +1837,14 @@ mod tests {
             add_as_learner: set(&[]),
         };
         assert_eq!((&step.action, &step.start_over), (&wanted, &set(&[])));
-        start_over.tick(pair.leader(), &step.start_over).await;
+        // The leave is taken back, and the lease group says that it took note:
+        // nothing holds the promotion, and the driver's step applies it.
+        let taken = ticked(&mut start_over, pair.leader(), &step.start_over).await;
+        assert_eq!(taken, (vec![Told::Noted], set(&[])));
         let bound = Duration::from_secs(15);
-        let change = tokio::time::timeout(bound, apply_action(pair.leader(), &step.action));
-        change.await.expect("the promotion ended").unwrap();
+        let change = apply_step(pair.leader(), &mut start_over, &step);
+        let change = tokio::time::timeout(bound, change).await;
+        assert_eq!(change.expect("the promotion ended").unwrap(), Applied::Done);
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let settled = || {
             let view = raft_view(pair.leader());
@@ -1723,6 +1866,183 @@ mod tests {
         assert!(!s3.is_armed(), "a voter's lost log was started over");
         for raft in [pair.leader(), p3.raft()] {
             let _ = raft.shutdown().await;
+        }
+    }
+
+    /// One tick of the keeper against a real lease group, which is given a long
+    /// time to answer where the driver gives it a second: the answers in the order
+    /// of the tellings, and the nodes the tick leaves unsure.
+    async fn ticked(
+        keeper: &mut StartOver,
+        raft: &LeaseRaft,
+        nodes: &BTreeSet<RaftNodeId>,
+    ) -> (Vec<Told>, BTreeSet<RaftNodeId>) {
+        let answers = keeper.tell(raft, nodes, Duration::from_secs(15)).await;
+        let unsure = keeper.heard(nodes, &answers);
+        (answers.into_iter().map(|(_, told)| told).collect(), unsure)
+    }
+
+    /// What the real lease group answers, read as it is. The leader takes note for a
+    /// member, when a leave is given and when it is taken back. For a node that is
+    /// no member it holds nothing, and a node that does not lead holds nothing for
+    /// anyone: neither leaves a node unsure. A lease group whose task has ended
+    /// gives no answer: the leave may stand, and is asked for again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_the_lease_group_answers_about_a_leave_is_read_as_it_is() {
+        let pair = Pair::start(["sw1", "sw2"]).await;
+        let (ids, none) = (pair.ids, set(&[]));
+        let (member, stranger) = (set(&ids[1..]), set(&[99]));
+        let mut leader = StartOver::default();
+        let given = ticked(&mut leader, pair.leader(), &member).await;
+        assert_eq!(given, (vec![Told::Noted], none.clone()));
+        let taken = ticked(&mut leader, pair.leader(), &stranger).await;
+        assert_eq!(taken, (vec![Told::Noted, Told::Nothing], none.clone()));
+        let gone = ticked(&mut leader, pair.leader(), &none).await;
+        assert_eq!(gone, (vec![Told::Nothing], none.clone()));
+
+        let follower = pair.planes[1].raft();
+        let mut other = StartOver::default();
+        let given = ticked(&mut other, follower, &set(&ids[..1])).await;
+        assert_eq!(given, (vec![Told::Nothing], none.clone()));
+        let taken = ticked(&mut other, follower, &none).await;
+        assert_eq!(taken, (vec![Told::Nothing], none.clone()));
+
+        let mut ended = StartOver::default();
+        let given = ticked(&mut ended, pair.leader(), &member).await;
+        assert_eq!(given, (vec![Told::Noted], none.clone()));
+        pair.leader().shutdown().await.unwrap();
+        // The driver's own tick, with its one second: the answer comes at once.
+        assert_eq!(ended.tick(pair.leader(), &none).await, member);
+        // And the leave is asked for again at the next tick.
+        let again = ticked(&mut ended, pair.leader(), &none).await;
+        assert_eq!(again, (vec![Told::Unknown], member));
+        follower.shutdown().await.unwrap();
+    }
+
+    /// The driver's step holds a change of voters back while the node it promotes
+    /// may still hold a leave, and applies whatever promotes no such node. Here the
+    /// lease group's task has ended, so the taking back gets no answer; had the
+    /// change been applied all the same, the step would have ended in the error of a
+    /// lease group that is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_drivers_step_holds_a_promotion_back_while_a_leave_may_stand() {
+        let names = ["sx1", "sx2"];
+        let pair = Pair::start(names).await;
+        let ids = pair.ids;
+        pair.arm(names).await;
+        let mut start_over = StartOver::default();
+        // The learner is named and not wished for: it stays, with a leave.
+        let kept = pair.step(&ids[..1]);
+        let applied = apply_step(pair.leader(), &mut start_over, &kept).await;
+        assert_eq!(applied.unwrap(), Applied::Done);
+        assert_eq!(start_over.given, set(&ids[1..]));
+
+        pair.leader().shutdown().await.unwrap();
+        let promoting = Step {
+            action: MembershipAction::Reconcile {
+                target_voters: set(&ids),
+                add_as_learner: set(&[]),
+            },
+            start_over: set(&[]),
+        };
+        for _ in 0..2 {
+            let held = apply_step(pair.leader(), &mut start_over, &promoting).await;
+            assert_eq!(held.unwrap(), Applied::Held(set(&ids[1..])));
+        }
+        // What makes no unsure node a voter is not held.
+        let other = Step {
+            action: MembershipAction::None,
+            start_over: set(&[]),
+        };
+        let applied = apply_step(pair.leader(), &mut start_over, &other).await;
+        assert_eq!(applied.unwrap(), Applied::Done);
+        pair.planes[1].raft().shutdown().await.unwrap();
+    }
+
+    /// What the lease group is told in one tick, by a script of its answers, and
+    /// the nodes the tick gives back as unsure.
+    fn told(
+        keeper: &mut StartOver,
+        nodes: &[RaftNodeId],
+        answers: &[Told],
+    ) -> (Vec<(RaftNodeId, bool)>, BTreeSet<RaftNodeId>) {
+        let said = keeper.tellings(&set(nodes));
+        assert_eq!(
+            said.len(),
+            answers.len(),
+            "an answer for every telling: {said:?}"
+        );
+        let heard: Vec<_> = said.iter().copied().zip(answers.iter().copied()).collect();
+        let unsure = keeper.heard(&set(nodes), &heard);
+        (said, unsure)
+    }
+
+    /// A leave whose taking back got no answer may still stand. It is taken back
+    /// again at every tick until the lease group says that it took note, or that it
+    /// holds none, and the node is given back as unsure for as long.
+    #[test]
+    fn a_leave_whose_taking_back_got_no_answer_is_taken_back_again() {
+        let mut keeper = StartOver::default();
+        let given = told(&mut keeper, &[5, 6], &[Told::Noted, Told::Noted]);
+        assert_eq!(given, (vec![(5, true), (6, true)], set(&[])));
+        // Neither is named any more: 5's taking back gets no answer, 6's does.
+        let first = told(&mut keeper, &[], &[Told::Unknown, Told::Noted]);
+        assert_eq!(first, (vec![(5, false), (6, false)], set(&[5])));
+        // Only 5 is taken back again, and again, until it is known.
+        let again = told(&mut keeper, &[], &[Told::Unknown]);
+        assert_eq!(again, (vec![(5, false)], set(&[5])));
+        let noted = told(&mut keeper, &[], &[Told::Noted]);
+        assert_eq!(noted, (vec![(5, false)], set(&[])));
+        assert_eq!(told(&mut keeper, &[], &[]), (vec![], set(&[])));
+        // A lease group that holds no leave, and can hold none, is not asked again.
+        let _ = told(&mut keeper, &[7], &[Told::Noted]);
+        let none = told(&mut keeper, &[], &[Told::Nothing]);
+        assert_eq!(none, (vec![(7, false)], set(&[])));
+        assert_eq!(told(&mut keeper, &[], &[]), (vec![], set(&[])));
+    }
+
+    /// The leaves are taken back before any is given, so that what little time a
+    /// tick has goes to them first. A leave that was given with no answer may have
+    /// been heard: it is remembered, and taken back when its node is named no more.
+    #[test]
+    fn a_leave_given_with_no_answer_is_remembered() {
+        let mut keeper = StartOver::default();
+        let given = told(&mut keeper, &[5], &[Told::Unknown]);
+        assert_eq!(given, (vec![(5, true)], set(&[])));
+        let both = told(&mut keeper, &[6], &[Told::Noted, Told::Noted]);
+        assert_eq!(both, (vec![(5, false), (6, true)], set(&[])));
+        // A node that is named again while its taking back is not known is given
+        // the leave, and is unsure no longer.
+        let lost = told(&mut keeper, &[], &[Told::Unknown]);
+        assert_eq!(lost, (vec![(6, false)], set(&[6])));
+        let back = told(&mut keeper, &[6], &[Told::Noted]);
+        assert_eq!(back, (vec![(6, true)], set(&[])));
+    }
+
+    /// Which actions make a node a voter: a change of voters to a set with the node
+    /// in it, begun or being completed. Nothing else does. The hold that goes by this
+    /// has its own test.
+    #[test]
+    fn an_action_that_makes_an_unsure_node_a_voter_is_seen() {
+        let unsure = set(&[3]);
+        let to = |voters: &[RaftNodeId]| MembershipAction::Reconcile {
+            target_voters: set(voters),
+            add_as_learner: set(&[3]),
+        };
+        assert!(promotes(&to(&[1, 2, 3]), &unsure));
+        assert!(!promotes(&to(&[1, 2]), &unsure));
+        assert!(!promotes(&to(&[1, 2, 3]), &set(&[])));
+        assert!(promotes(&MembershipAction::Complete(set(&[1, 3])), &unsure));
+        assert!(!promotes(
+            &MembershipAction::Complete(set(&[1, 2])),
+            &unsure
+        ));
+        for other in [
+            MembershipAction::None,
+            MembershipAction::Initialize(set(&[3])),
+            MembershipAction::Drop(set(&[3])),
+        ] {
+            assert!(!promotes(&other, &unsure), "{other:?}");
         }
     }
 

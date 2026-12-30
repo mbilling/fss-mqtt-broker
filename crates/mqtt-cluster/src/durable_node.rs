@@ -28,8 +28,7 @@ use crate::durable_plane::DurablePlane;
 use crate::lease_assign::LeaseAssigner;
 use crate::lease_group::{config as lease_config, propose, LeaseRaft};
 use crate::lease_membership::{
-    apply_action, raft_view, step as membership_step, FailureDomain, MembershipReconciler,
-    StartOver,
+    apply_step, raft_view, step as membership_step, FailureDomain, MembershipReconciler, StartOver,
 };
 use crate::lease_raft::{GroupId, LeaseRequest, RaftNodeId, ReplicaChange, ReplicationRecord};
 use crate::lease_store::LeaseStore;
@@ -1714,9 +1713,9 @@ async fn run_driver(
             // though it has left the cluster (ADR 0094, the choices of task T9, 3).
             // A state that is not armed names nobody.
             let step = membership_step(&reconciler, &view, &desired, &effective, &lease_store);
-            // Such a node, back with its lease log lost, is fed from the start.
-            start_over.tick(&raft, &step.start_over).await;
-            if let Err(e) = apply_action(&raft, &step.action).await {
+            // Such a node, back with its lease log lost, is fed from the start. A
+            // node that may still hold that leave is not made a voter in this tick.
+            if let Err(e) = apply_step(&raft, &mut start_over, &step).await {
                 warn!(error = %e, "lease-group membership reconcile failed");
             }
             // A change of the group's voters that has not settled waits for a

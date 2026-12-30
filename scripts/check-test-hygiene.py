@@ -210,7 +210,13 @@ class Block:
 
     @property
     def is_loop(self) -> bool:
-        return bool(re.search(r"\b(loop|while|for)\b", self.header))
+        """A `loop`, a `while`, or a `for … in …` — not every `for`.
+
+        The bare word also stands in `impl Poll for Node {`, in `impl Settle for [Node; 3] {`
+        and in a `for<'a>` bound, and a block read as a loop there let a wait inside it pass as
+        a bounded poll. A loop's `for` has an `in` after it, before its brace.
+        """
+        return bool(re.search(r"\b(loop|while)\b|\bfor\b[^{]*\bin\b", self.header))
 
     @property
     def fn_name(self) -> str | None:
@@ -320,6 +326,13 @@ def parse(path: Path) -> RustFile:
 
     stack: list[Block] = []
     boundary = 0  # start of the text that will become the next block's header
+    # A `;` ends a statement only outside `(…)` and `[…]`. Inside them it is part of a type or
+    # an expression: `fn clients(keys: [&str; 3]) -> Vec<[Acked; 2]> {` is one header, and cut
+    # at its `;` the block had no function name at all, so a wait in it was filed under
+    # `<file>` and its marker vouched for nothing by name. The depth is counted per block: a
+    # closure body inside a call's parentheses starts again at nought.
+    depth = 0
+    outer: list[int] = []
     for i, ch in enumerate(code):
         if ch == "{":
             b = Block(
@@ -331,12 +344,19 @@ def parse(path: Path) -> RustFile:
             )
             f.blocks.append(b)
             stack.append(b)
+            outer.append(depth)
+            depth = 0
             boundary = i + 1
         elif ch == "}":
             if stack:
                 stack.pop().close = i
+                depth = outer.pop()
             boundary = i + 1
-        elif ch == ";":
+        elif ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif ch == ";" and depth == 0:
             boundary = i + 1
     return f
 
@@ -2942,6 +2962,71 @@ RUST_FIXTURES: list[tuple[str, str, bool, str]] = [
 ]
 
 
+# What the block scan has to see: (name, source, the function the wait at `sleep(` sits in, the
+# header of the innermost block around it, the loop headers in the file). A wait that is filed
+# under no function is checked by no rule that goes by function, and its marker is listed under
+# `<file>`, which vouches for nothing. A header that runs on past the end of a statement takes
+# the words of that statement for its own.
+#
+# One limit is known and has no fixture: a block inside a signature's brackets, as in
+# `fn w(k: [u8; { N }]) {`, still ends the header at its `}`, and that function has no name.
+# The depth that is put back when such a block closes changes no header, since the `}` has
+# moved the boundary already; it is kept so that the count is right for what follows.
+PARSE_FIXTURES: list[tuple[str, str, str, str, int]] = [
+    (
+        "an array type in a signature",
+        "#[cfg(test)]\nmod tests {\n    async fn clients(keys: [&str; 3]) -> Vec<[Acked; 2]> {\n"
+        "        sleep(TICK).await;\n    }\n}\n",
+        "clients",
+        "async fn clients(keys: [&str; 3]) -> Vec<[Acked; 2]>",
+        0,
+    ),
+    (
+        "a statement after an array expression",
+        "#[cfg(test)]\nmod tests {\n    fn once() {\n        let seen = [0u8; 4];\n"
+        "        let n = seen.len();\n        if n > 0 {\n            sleep(TICK);\n        }\n"
+        "    }\n}\n",
+        "once",
+        "if n > 0",
+        0,
+    ),
+    (
+        "a statement inside a closure in a call",
+        "#[cfg(test)]\nmod tests {\n    fn each() {\n        run(|x| {\n"
+        "            let n = x.len();\n            if n > 0 {\n                sleep(TICK);\n"
+        "            }\n        });\n    }\n}\n",
+        "each",
+        "if n > 0",
+        0,
+    ),
+    (
+        "an impl for an array type is no loop",
+        "#[cfg(test)]\nmod tests {\n    impl Settle for [Node; 3] {\n        fn settle(&self) {\n"
+        "            sleep(TICK);\n        }\n    }\n}\n",
+        "settle",
+        "fn settle(&self)",
+        0,
+    ),
+    (
+        "a bound with for<'a> is no loop",
+        "#[cfg(test)]\nmod tests {\n    fn bound<F>(f: F)\n    where\n"
+        "        F: for<'a> Fn(&'a [u8; 4]) -> bool,\n    {\n        sleep(TICK);\n    }\n}\n",
+        "bound",
+        "fn bound<F>(f: F) where F: for<'a> Fn(&'a [u8; 4]) -> bool,",
+        0,
+    ),
+    (
+        "the three loops are loops",
+        "#[cfg(test)]\nmod tests {\n    fn polls() {\n        for x in [a; 3] {\n"
+        "            step(x);\n        }\n        while let Some(y) = next() {\n            step(y);\n"
+        "        }\n        loop {\n            sleep(TICK);\n        }\n    }\n}\n",
+        "polls",
+        "loop",
+        3,
+    ),
+]
+
+
 def self_test() -> list[str]:
     """Run every fixture. Returns the failures, each naming the boundary it lost."""
     import tempfile
@@ -2978,6 +3063,22 @@ def self_test() -> list[str]:
                     f"{'flagged' if should else 'left alone'} — {why}"
                     + (f"\n      the gate said: {got[0]}" if got else "")
                 )
+        for name, src, fn, header, loops in PARSE_FIXTURES:
+            f = Path(td) / "fixture.rs"
+            f.write_text(src, encoding="utf-8")
+            rf = parse(f)
+            chain = rf.chain(rf.code.index("sleep("))
+            got = (
+                next((b.fn_name for b in reversed(chain) if b.fn_name), None),
+                " ".join(chain[-1].header.split()),
+                sum(1 for b in rf.blocks if b.is_loop),
+            )
+            if got != (fn, header, loops):
+                bad.append(
+                    f"parse: {name!r}: the wait is in `{got[0]}` under the header `{got[1]}` with "
+                    f"{got[2]} loop(s) in the file, and has to be in `{fn}` under `{header}` "
+                    f"with {loops}"
+                )
     return bad
 
 
@@ -3013,7 +3114,7 @@ def main() -> int:
         bad = self_test()
         for b in bad:
             print(f"  FAIL {b}", file=sys.stderr)
-        n = len(FIXTURES) + len(RUST_FIXTURES)
+        n = len(FIXTURES) + len(RUST_FIXTURES) + len(PARSE_FIXTURES)
         if bad:
             print(
                 f"\ncheck-test-hygiene --self-test: {len(bad)} of {n} fixture(s) failed — a rule "

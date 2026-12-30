@@ -162,7 +162,8 @@ pub(crate) struct Link {
 }
 
 /// Join `a` and `b` by a link at protocol version `proto` that carries their frames
-/// both ways, every switch open.
+/// both ways, every switch open. The link carries frames for as long as it is held.
+#[must_use = "a link that is let go of carries nothing"]
 pub(crate) fn join(a: (&NodeId, &DurablePlane), b: (&NodeId, &DurablePlane), proto: u32) -> Link {
     let (io_a, io_b) = tokio::io::duplex(256 * 1024);
     let (a_tx, a_rx) = mpsc::unbounded_channel();
@@ -251,9 +252,14 @@ impl Link {
         self.set_both(Plane::Copies, Switch::Open);
     }
 
-    /// A link that dropped: its tasks end, and each node fails the other on both
-    /// planes, as the hub does for a peer whose link is gone.
+    /// A link that dropped: its tasks end, and then each node fails the other on
+    /// both planes, as the hub does for a peer whose link is gone. In that order, so
+    /// that the link reads no further frame once a node has failed its peer. A frame
+    /// that a task has taken already is still handled: its answer finds no link.
     pub(crate) fn cut(self) {
+        for task in &self.tasks {
+            task.abort();
+        }
         let [a, b] = &self.ends;
         a.plane.fail(&b.name);
         b.plane.fail(&a.name);

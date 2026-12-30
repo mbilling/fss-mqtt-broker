@@ -1317,3 +1317,45 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   last live member taking the group in place of the first.
   The harness can stop a node for good. Its seven tests passed twenty times in
   a row.
+- **2026-12-30** — T9: the reviews of the pushed harness and of the leave's
+  taking back (3b59688, a5a759b, e1f0794).
+  *A leave whose taking back did not land was never taken back again.* The
+  driver forgot whom it had given a leave as soon as it had asked for it back,
+  whether the lease group had answered or not, and went on to make the node a
+  voter. `StartOver::tick` now says which nodes may still hold a leave: those
+  whose taking back got no answer within the tick's second. They are kept and
+  asked for again at every tick, and `promotes` holds back an action that
+  makes one of them a voter until the lease group has answered. An answer
+  that the lease group holds no such leave, because this node does not lead
+  or the node is no member, is an answer. The driver's three lines are one
+  function now, `apply_step`, which says a hold when it begins and when it
+  ends. Two tests of the keeper by a script of answers, one of `promotes`, and
+  two on real nodes: what the lease group does answer, each answer asserted,
+  and the step holding a promotion back when the taking back gets no answer.
+  Nineteen mutations, all caught. That the driver calls the two steps still
+  has no test of its own (harness case H4).
+  *The gate for timed waits filed a wait under no function.* A `;` inside
+  brackets cut a function's header in `scripts/check-test-hygiene.py`, so a
+  function with an array type in its signature had no name: forty in the tree,
+  and the harness's `clients` among them, whose marker was listed under
+  `<file>`. A `;` now ends a statement only outside `(…)` and `[…]`. With the
+  longer headers an `impl Trait for [T; N]` would have read as a loop, as every
+  `impl Trait for Type` already did: 377 blocks in the tree. A loop is now a
+  `loop`, a `while` or a `for … in`. No wait in the tree changes its class by
+  either change, no rule flags anything new, and one row of the tables
+  changed, the harness's. Six fixtures in the gate's self-test pin what the
+  scan sees; each part of the change taken out fails one, except the depth
+  that is put back when a block closes, which changes no header. One limit
+  stays and is written down: a braced block inside a signature's brackets.
+  *The harness.* The five-node test compares each group's holder and members
+  with the ring's, where it compared the size. A leader is a node that says so
+  and that a quorum has acknowledged within a lease's time. An append is asked
+  again only after a refusal that means "not yet". The table of the cut waits
+  until the lease leader is on the larger side before it cuts, asks for thirty
+  acknowledgements where the cut is checked, and checks after the heal that the
+  record from before the cut is still the first. Its floor is fifty-five of
+  sixty where the serving side's holder and write quorum stand on it. A cut
+  link ends its tasks before the nodes fail each other.
+  The round was read by three reviewers, each checked by a second, before it
+  was pushed: twelve findings, none above minor, all taken. They found no way
+  left for a node to be made a voter while a leave for it may stand.

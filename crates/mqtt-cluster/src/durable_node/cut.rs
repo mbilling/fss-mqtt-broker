@@ -11,7 +11,7 @@ use crate::cluster_log::ReplicaState;
 use crate::cluster_log::StoreBackend;
 use crate::lease::Epoch;
 use crate::lease_assign::Founding;
-use crate::lease_group::propose;
+use crate::lease_group::{propose, LEASE_WAIT};
 use crate::lease_membership::raft_view;
 use crate::lease_raft::GroupId;
 use crate::node_registry::raft_id;
@@ -230,7 +230,9 @@ impl Cluster {
         }
     }
 
-    /// Gossip, by hand: each node of `at` sees each node of `gone` dead.
+    /// Gossip, by hand: each node of `at` sees each node of `gone` dead. The address
+    /// a member is seen at is left empty here and in [`heal`](Self::heal): nothing in
+    /// the harness routes by it, the links are joined by hand.
     pub(super) fn bury(&self, at: &[usize], gone: &[usize]) {
         for at in at {
             let ring = self.nodes[*at].placement.write();
@@ -247,7 +249,9 @@ impl Cluster {
         found.unwrap_or_else(|| panic!("no node {name:?}"))
     }
 
-    /// The node that holds `group` by the lease state `at` has applied.
+    /// The node that holds `group` by the lease state `at` has applied. What a case
+    /// reads of one node is as old as that node's applied state: a case that needs
+    /// more waits for it.
     pub(super) fn holder(&self, at: usize, group: GroupId) -> Option<usize> {
         let lease = self.nodes[at].parts.lease_store.state().get(group)?;
         (self.nodes.iter()).position(|node| raft_id(&node.name) == lease.holder)
@@ -259,9 +263,18 @@ impl Cluster {
         lease.map(|lease| lease.epoch)
     }
 
-    /// The node among `side` that leads the lease group.
+    /// The node among `side` that leads the lease group: it says so, and a quorum
+    /// has acknowledged it within a lease's time. A node that was cut off goes on
+    /// saying that it leads, and is taken for the leader here for a lease's time
+    /// more and no longer. A group of one voter has no such acknowledgement: no
+    /// case asks this of one.
     pub(super) fn leader_among(&self, side: &[usize]) -> Option<&Node> {
-        let leads = |at: &&usize| raft_view(self.nodes[**at].parts.plane.raft()).is_leader;
+        use openraft::Instant;
+        let leads = |at: &&usize| {
+            let raft = self.nodes[**at].parts.plane.raft();
+            let acked = raft.metrics().borrow_watched().last_quorum_acked;
+            raft_view(raft).is_leader && acked.is_some_and(|at| at.elapsed() < LEASE_WAIT)
+        };
         side.iter().find(leads).map(|at| &self.nodes[*at])
     }
 
@@ -332,15 +345,25 @@ impl Cluster {
         done.map_err(|refused| format!("{refused:?}"))
     }
 
-    /// [`append`](Self::append), asked again until it is acknowledged: a node's
-    /// store takes no write until its lease state is current and its copies have
-    /// their fences, and a holder that has only just got a group reads it first.
+    /// [`append`](Self::append), asked again until it is acknowledged, as a client
+    /// asks again: a node's store takes no write until its lease state is current
+    /// and its copies have their fences, a holder that has only just got a group
+    /// reads it first, and an append that meets a change of its group's set is
+    /// refused once. Those refusals say "not the owner", "no quorum" or "too few
+    /// copies". Any other refusal fails the test where it comes. While the group's
+    /// set and lease stay as they are, a refused append leaves no record that the
+    /// next one would follow: the offset is used again. Across a change of either,
+    /// the holder may adopt the record it had refused, and the next try then
+    /// follows it: a case that asks again there cannot expect a fixed offset.
     pub(super) async fn append_when_ready(&self, at: usize, key: &str, record: &[u8]) -> u64 {
         let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
         loop {
             match self.append(at, key, record).await {
                 Ok(offset) => return offset,
                 Err(refused) => {
+                    let waits = ["NotOwner", "NoQuorum", "UnderReplicated"];
+                    let waits = waits.iter().any(|kind| refused.starts_with(kind));
+                    assert!(waits, "node {at} refused {key} for good: {refused}");
                     let late = tokio::time::Instant::now() >= deadline;
                     assert!(!late, "node {at} never acknowledged {key}: {refused}");
                 }
@@ -458,17 +481,20 @@ mod tests {
     /// The limit this record is about, on a lease state that is not armed: a group's
     /// holder is cut off with one of its two followers, and both sides acknowledge.
     /// The cut-off holder still has its write quorum. The larger side buries it,
-    /// gives the group to one of its own nodes, and that node acknowledges too,
-    /// though it could read only one of the three copies. One side's write is lost
-    /// when the cut heals. This test holds what is so until the state is armed; the
-    /// armed case, where the larger side has to wait, is the next one's.
+    /// gives the group to one of its own nodes, and that node acknowledges too, at
+    /// the same offset: two records at one offset, of which a heal can keep one.
+    /// The test shows the two acknowledgements and does not heal the cut. It holds
+    /// what is so until the state is armed; the armed cases, where the larger side
+    /// has to wait and every acknowledged record is served after the heal, follow.
     #[tokio::test(start_paused = true)]
     async fn an_unarmed_cluster_still_acknowledges_on_both_sides_of_a_cut() {
         let mut cluster = Cluster::start(5, 3).await;
         cluster.formed(5).await;
         let sets = cluster.owned().await;
         let (small, large) = ([3, 4], [0, 1, 2]);
-        // A group whose holder and first follower are on the small side.
+        // A group whose holder and first follower are on the small side. That there is
+        // one depends on the ring, which goes by the nodes' names; with other names
+        // the search below says so.
         let sides = |set: &Vec<NodeId>| -> Vec<usize> {
             set.iter().map(|name| cluster.index_of(name)).collect()
         };
@@ -527,6 +553,18 @@ mod tests {
         small_serves: bool,
     }
 
+    impl Row {
+        /// Whether the side that serves does so without a change of the set: the
+        /// holder stands on it, with enough of the members for a write.
+        fn serves_at_once(&self) -> bool {
+            let on_side = self
+                .small
+                .iter()
+                .filter(|small| **small == self.small_serves);
+            self.small[0] == self.small_serves && on_side.count() > self.small.len() / 2
+        }
+    }
+
     /// What a client was acknowledged: the offset and the record.
     type Acked = Vec<(u64, Vec<u8>)>;
 
@@ -552,10 +590,9 @@ mod tests {
         acked
     }
 
-    /// The present holder of `group` serves every record of `acked`, each at the
-    /// offset it was acknowledged at, and no offset was acknowledged twice. A side
-    /// that served through a cut of sixty ticks was acknowledged at least thirty
-    /// times.
+    /// The present holder of `group` serves the record from before the cut at the
+    /// first offset, and every record of `acked` at the offset it was acknowledged
+    /// at; and no offset was acknowledged twice.
     async fn served_by_the_holder(
         cluster: &Cluster,
         row: &str,
@@ -573,7 +610,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let served = served.unwrap_or_else(|refused| panic!("{row}: {refused}"));
-        assert!(acked.len() >= 30, "{row}: {} acknowledged", acked.len());
+        assert_eq!(served.first(), Some(&(1, b"before".to_vec())), "{row}");
         for entry in acked {
             assert!(served.contains(entry), "{row}: {entry:?} is not served");
         }
@@ -583,13 +620,17 @@ mod tests {
         assert_eq!(offsets.len(), acked.len(), "{row}: an offset twice");
     }
 
-    /// The table, row by row, on five armed nodes cut into two and three: while the
-    /// cut stands exactly the side the table names acknowledges, on every one of
-    /// sixty ticks of clients that ask every node. Where the table holds a group
-    /// for the larger side, its epoch does not move and the leader's board says
-    /// that an earlier set cannot be read. After the heal every group comes back to
-    /// the ring's wish, and its present holder serves every record that was
-    /// acknowledged, each at the offset it was acknowledged at.
+    /// The table, row by row, on five armed nodes cut into two and three. While the
+    /// cut stands, clients ask every node in sixty rounds a second apart, and only
+    /// the side the table names is acknowledged: the other side not once. The named
+    /// side is acknowledged in nearly every round where its holder and that
+    /// holder's write quorum stand on it, and in at least half of them where it has
+    /// to take the group over or find a second copy first. Where the table holds a
+    /// group for the larger side, its epoch does not move and the leader's board
+    /// says that an earlier set cannot be read. After the heal every group comes
+    /// back to the ring's wish, and its present holder serves the record from
+    /// before the cut and every record that was acknowledged, each at the offset it
+    /// was acknowledged at.
     async fn each_side_of_a_cut(factor: u8, rows: &[Row]) {
         let mut cluster = Cluster::start(5, factor).await;
         cluster.formed(5).await;
@@ -623,6 +664,12 @@ mod tests {
             .map(|(group, ..)| cluster.epoch(LARGE[0], *group))
             .collect();
 
+        // The table is written for a lease leader on the larger side. The founder is
+        // there and the small side stands in no election; it is checked all the same.
+        until("the lease leader is not on the larger side", 30, || {
+            cluster.leader_among(&LARGE).is_some() && cluster.leader_among(&SMALL).is_none()
+        })
+        .await;
         cluster.cut(&SMALL, &LARGE);
         cluster.bury(&SMALL, &LARGE);
         cluster.bury(&LARGE, &SMALL);
@@ -635,6 +682,16 @@ mod tests {
             assert_eq!(
                 served, wanted,
                 "{}: the small side, the large side",
+                row.set
+            );
+            // The side that serves does so through the cut, not once or twice: from
+            // the first rounds on where nothing has to move, and for at least half
+            // of them where the group is taken over or given a second copy first.
+            let often = acked[i][usize::from(!row.small_serves)].len();
+            let floor = if row.serves_at_once() { 55 } else { 30 };
+            assert!(
+                often >= floor,
+                "{}: {often} acknowledged in sixty rounds, {floor} asked",
                 row.set
             );
             if row.small_serves {
@@ -856,10 +913,10 @@ mod tests {
         assert_eq!(cluster.nodes.iter().filter(planning).count(), 1);
         let looked = |node: &super::Node| node.parts.planner.shown().looks > 0;
         assert!(cluster.nodes.iter().all(looked));
-        let state = leader.parts.lease_store.state();
-        for (group, set) in cluster.ring_sets() {
-            let agreed = state.view(group).agreed.expect("an agreed set");
-            assert_eq!(agreed.set.len(), set.len(), "group {group}");
+        // Every group is where the ring wishes it, on every node's applied state:
+        // the wished holder, and the wished members.
+        for at in cluster.running() {
+            assert_eq!(cluster.off_wish(at), [], "node {at}");
         }
         let last = cluster.last_log();
         // SETTLE(cut-settled-rests): the claim is a negative, that a settled

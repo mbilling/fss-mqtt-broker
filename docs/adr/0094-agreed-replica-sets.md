@@ -1493,8 +1493,15 @@ tick, the log of each non-voter that the lease state names to start over once. A
 non-voter counts in no decision of the group, so nothing decided leans on what it had
 acknowledged. The leader keeps what it was told about a member across a change of
 members, so the driver takes the leave back in the step that decides to make the node
-a voter, before the promotion, and from every node the step no longer names. A voter
-that loses its lease log is not covered, armed or not; that is as it was.
+a voter, before the promotion, and from every node the step no longer names. A taking
+back that gets no answer within the tick's second is asked for again at every tick.
+Until the lease group has answered, the step that makes that node a voter is held as a
+whole: nothing of it is applied, also not what it says about other nodes, and where it
+completes a change of voters, the group stays between two sets of voters and no lease
+moves meanwhile. A lease group that works answers at once, so this lasts as long as
+the group is too slow to do anything else either; the hold is logged when it begins
+and when it ends. A voter that loses its lease log is not covered, armed or not; that
+is as it was.
 
 **What leans on the task.** A node that a set names stays in the lease group, and in
 the roster that the catch-up sweep, a group's first stamp and the reap wait for, until
@@ -1506,12 +1513,13 @@ mode that moves. Both are to be settled before the gate opens: the task is start
 again when it ends, and the mode a broker starts in is decided with the gate (T10 and
 T11).
 
-**Not shown yet.** Five things here have no test that fails without them, and wait for
-the harness over the real lease group, T9's next steps: the second round after a seal;
-the lead that is lost, with its read dropped and the board at rest; one read at a time;
-the own-term condition on a real change of leader; and the driver's two calls, the one
-that keeps a named node and the one that lets its log start over. The delivery record
-names the harness case for each.
+**Not shown yet.** Four things here have no test that fails without them, and wait for
+the harness over the real lease group, T9's next steps: the lead that is lost, with its
+read dropped and the board at rest; one read at a time; the own-term condition on a
+real change of leader; and that the driver calls the step that keeps a named node and
+the one that applies it, with the leave and its taking back. Both steps are tested as
+functions on real nodes. The delivery record names the harness case for each. The
+second round after a seal was among these, and is shown by the case of a dead holder.
 
 ## Alternatives
 
