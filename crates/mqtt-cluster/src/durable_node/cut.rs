@@ -354,6 +354,23 @@ impl Cluster {
         }
     }
 
+    /// The links between node `at` and each of `others` are up and carry nothing,
+    /// on either plane and in either direction: a node that has stopped answering
+    /// and has not timed out. Nobody is told that it is gone.
+    pub(super) fn silence(&self, at: usize, others: &[usize]) {
+        for other in others {
+            self.links[&(at.min(*other), at.max(*other))].silence();
+        }
+    }
+
+    /// The links between node `at` and each of `others` carry everything again.
+    /// What was lost meanwhile stays lost.
+    pub(super) fn speak(&self, at: usize, others: &[usize]) {
+        for other in others {
+            self.links[&(at.min(*other), at.max(*other))].open();
+        }
+    }
+
     /// What node `from` sends in the lease group, requests and answers, arrives at
     /// none of `at` from now on: each of them keeps it, in order, until it is let
     /// go ([`let_go`](Self::let_go)). What they send to `from` arrives.
@@ -433,6 +450,17 @@ impl Cluster {
             let mut ring = ring.unwrap_or_else(PoisonError::into_inner);
             for gone in gone {
                 ring.observe(&self.nodes[*gone].name, MemberState::Dead, "", None);
+            }
+        }
+    }
+
+    /// Gossip, by hand: each node of `at` sees each node of `back` alive again.
+    pub(super) fn unbury(&self, at: &[usize], back: &[usize]) {
+        for at in at {
+            let ring = self.nodes[*at].placement.write();
+            let mut ring = ring.unwrap_or_else(PoisonError::into_inner);
+            for back in back {
+                ring.observe(&self.nodes[*back].name, MemberState::Alive, "", None);
             }
         }
     }
@@ -1696,6 +1724,80 @@ mod tests {
         let holder = cluster.holder(1, first).expect("a holder");
         let served = cluster.read_when_ready(holder, &key).await;
         assert_eq!(served, [(1, b"before".to_vec())]);
+        cluster.stop().await;
+    }
+
+    /// One read of the planner at a time: while one is under way no other begins,
+    /// however many come due meanwhile.
+    ///
+    /// The others see a holder dead that still runs, and the leader's planner
+    /// moves its groups. At the look that sees the change the planner is told to
+    /// stand off, so that no seal follows and the groups' records are asked for
+    /// every two ticks from then on. Then one node falls silent: its links are up
+    /// and carry nothing, and every read that asks one of its copies waits five
+    /// seconds for each answer that does not come. Over sixty ticks the planner
+    /// begins no more reads than one every five seconds, where one every two
+    /// ticks came due; and it does begin some. Then the node speaks again, the
+    /// holder is seen alive, the planner goes on, and the cluster comes to rest.
+    #[tokio::test(start_paused = true)]
+    async fn the_planner_reads_one_read_at_a_time() {
+        let cluster = Cluster::start(5, 3).await;
+        cluster.never_lead(&[1, 2, 3, 4]);
+        cluster.formed(5).await;
+        cluster.arm().await;
+        cluster.settle().await;
+        let before = cluster.ring_sets();
+        let held: Vec<GroupId> = (before.iter())
+            .filter(|(_, set)| cluster.index_of(&set[0]) == 4)
+            .map(|(group, _)| *group)
+            .collect();
+        // Groups the node holds that node 3 is a member of: their copies on node 3
+        // are what a read will wait for.
+        let with_silent = |group: &&GroupId| {
+            before[*group]
+                .iter()
+                .any(|name| cluster.index_of(name) == 3)
+        };
+        assert!(held.iter().filter(with_silent).count() > 5);
+        let (first, heir) = (held[0], cluster.index_of(&before[&held[0]][1]));
+        let others = [0, 1, 2, 3];
+        cluster.bury(&others, &[4]);
+        until(
+            "the leader never moved the groups of the node seen dead",
+            30,
+            || cluster.holder(0, first) == Some(heir),
+        )
+        .await;
+        cluster.set_mode(&[0], Mode::Off);
+        // SETTLE(cut-reads-begin): the carries end, and the planner's reads of
+        // their records are under way, before the node falls silent. Five ticks.
+        tokio::time::sleep(5 * PLAN_TICK).await;
+        let state = cluster.nodes[0].parts.lease_store.state();
+        let open = held.iter().filter(|group| state.chain_len(**group) > 0);
+        assert_eq!(
+            open.count(),
+            held.len(),
+            "a seal though the planner stands off"
+        );
+
+        cluster.silence(3, &[0, 1, 2, 4]);
+        let board = cluster.nodes[0].parts.planner.clone();
+        let began = board.shown().reads;
+        // SETTLE(cut-one-read): the claim is a count over a stretch of time. Sixty
+        // ticks pass, in which a read came due thirty times. A read that waits five
+        // seconds and more leaves room for twelve, and thirteen with one that was
+        // under way at the start.
+        tokio::time::sleep(60 * PLAN_TICK).await;
+        let reads = board.shown().reads - began;
+        assert!(
+            (2..=14).contains(&reads),
+            "{reads} reads begun in sixty ticks"
+        );
+
+        cluster.speak(3, &[0, 1, 2, 4]);
+        cluster.unbury(&others, &[4]);
+        cluster.set_mode(&[0], Mode::Moving);
+        cluster.at_rest().await;
         cluster.stop().await;
     }
 

@@ -1489,3 +1489,20 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   major ones: the hold check at the end of the first case passed at the first
   look that fitted, and nothing in the second case showed that the old
   leader's planner had asked for anything.
+- **2026-12-30** — T9: one read of the planner at a time (of case H7). Test
+  code only. `the_planner_reads_one_read_at_a_time`: the others see a holder
+  dead that still runs, the leader's planner moves its groups and is told to
+  stand off at the look that sees the change, so that the groups stay unsealed
+  and their records are asked for every two ticks. One member falls silent:
+  its links are up and carry nothing, and a read that asks its copies waits
+  five seconds.
+  Shown: over sixty ticks, in which a read came due thirty times, twelve
+  begin; the case asks for two to fourteen. With a read allowed to begin while
+  one is under way the case fails. Then the node speaks again, the planner
+  goes on, and the cluster comes to rest.
+  With this every line of the planner's task that ADR 0094 listed as not shown
+  has a case of the harness that fails without it; the paragraph is now named
+  "Shown on the real lease group". One thing stays unseen and is said there:
+  that a read under way is dropped when the lead is lost.
+  The harness can make a node silent, and let the others see a node alive
+  again. Its twelve tests passed twenty times in a row.
