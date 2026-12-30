@@ -6,7 +6,8 @@
 //! what it may propose. Here is what the leader looks at: which nodes it may use at
 //! all, who may newly enter a set, the names a request has to carry, and what is
 //! known of a copy. The rule that makes the one next request of these is in
-//! [`rule`]. Nothing calls it yet.
+//! [`rule`], what is read for it in [`reads`], and the task that reads, plans and
+//! proposes in [`run`]. No broker starts that task yet.
 //!
 //! The planner never decides safety. A set change it gets wrong is stopped by the
 //! store, which fences and reads the earlier sets before it serves (D4). What these
@@ -25,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod arm;
 pub mod reads;
 pub mod rule;
+pub mod run;
 #[cfg(test)]
 mod world;
 

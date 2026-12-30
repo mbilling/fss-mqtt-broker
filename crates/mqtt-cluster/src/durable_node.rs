@@ -251,18 +251,58 @@ struct NodeParts {
     /// The node's own copies.
     #[cfg(test)]
     replicas: Arc<Mutex<ReplicaState>>,
+    /// What the planner's task shows of itself.
+    #[cfg(test)]
+    planner: Arc<crate::planner::run::Board>,
 }
 
 /// The task that carries the groups this node holds (ADR 0094 D4), where its copies
 /// are guarded; no task otherwise, and the store then says of no group that a carry
 /// is pending.
-fn carry_task(guard_copies: bool, log: &Arc<NodeLog>) -> Option<CarryTask> {
+fn carry_task(guard_copies: bool, log: &Arc<NodeLog>) -> Option<OwnedTask> {
     let log = log.clone();
-    guard_copies.then(|| -> CarryTask { Box::pin(run_carry(log)) })
+    guard_copies.then(|| -> OwnedTask { Box::pin(run_carry(log)) })
+}
+
+/// The task that plans the set changes of an armed lease state where this node
+/// leads the lease group (ADR 0094 D3), where its copies are guarded; no task
+/// otherwise. On a state that is not armed the task does nothing, and nothing arms
+/// one yet.
+fn planner_task(
+    guard_copies: bool,
+    parts: crate::planner::run::Parts<Arc<PeerReplicaTransport>>,
+) -> Option<OwnedTask> {
+    guard_copies.then(|| -> OwnedTask { Box::pin(crate::planner::run::run_planner(parts)) })
 }
 
 /// A task the driver owns for as long as it runs.
-type CarryTask = futures_util::future::BoxFuture<'static, ()>;
+type OwnedTask = futures_util::future::BoxFuture<'static, ()>;
+
+/// The tasks the driver owns, each with its name: they stop when the driver does,
+/// and one that ends while the driver runs is said by its name.
+#[derive(Default)]
+struct Owned {
+    tasks: tokio::task::JoinSet<()>,
+    known: Vec<(tokio::task::Id, &'static str)>,
+}
+
+impl Owned {
+    fn own(&mut self, name: &'static str, task: OwnedTask) {
+        let id = self.tasks.spawn(task).id();
+        self.known.push((id, name));
+    }
+
+    /// A task that has ended, by its name, with the fault where it did not return:
+    /// each runs without end, so one that ended has mostly panicked.
+    fn ended(&mut self) -> Option<(&'static str, Option<tokio::task::JoinError>)> {
+        let (id, how) = match self.tasks.try_join_next_with_id()? {
+            Ok((id, ())) => (id, None),
+            Err(fault) => (fault.id(), Some(fault)),
+        };
+        let name = self.known.iter().find(|(of, _)| *of == id);
+        Some((name.map_or("a task", |(_, name)| *name), how))
+    }
+}
 
 // One straight assembly of a node's parts in the order they depend on each other,
 // long by the number of parts and not by branching, like the driver it starts.
@@ -393,8 +433,30 @@ async fn build_node(
     });
     let armed = armed_probe(&lease_store);
     let carry = carry_task(guard_copies, &group_log);
+    let board = Arc::new(crate::planner::run::Board::default());
+    let planner = planner_task(
+        guard_copies,
+        crate::planner::run::Parts {
+            raft: raft.clone(),
+            leases: lease_store.clone(),
+            placement: placement.clone(),
+            transport: transport.clone(),
+            own: replicas.clone(),
+            local: node_id.clone(),
+            founding: founding.is_some(),
+            // No broker knows of a node that is leaving yet: the operations task
+            // of ADR 0094 (T10) brings that.
+            leaving: Arc::new(BTreeSet::new),
+            board: board.clone(),
+        },
+    );
     #[cfg(test)]
-    let under = (group_log.clone(), lease_store.clone(), replicas.clone());
+    let under = (
+        group_log.clone(),
+        lease_store.clone(),
+        replicas.clone(),
+        board,
+    );
     let driver = tokio::spawn(run_driver(
         raft,
         network,
@@ -421,6 +483,7 @@ async fn build_node(
             armed,
         ),
         carry,
+        planner,
     ));
 
     NodeParts {
@@ -434,6 +497,8 @@ async fn build_node(
         lease_store: under.1,
         #[cfg(test)]
         replicas: under.2,
+        #[cfg(test)]
+        planner: under.3,
     }
 }
 
@@ -1394,16 +1459,22 @@ async fn run_driver(
     ownership_domain_all: Arc<std::sync::atomic::AtomicBool>,
     catch_up: CatchUp,
     mut change: ChangeDriver,
-    carry: Option<CarryTask>,
+    carry: Option<OwnedTask>,
+    planner: Option<OwnedTask>,
 ) {
     // The carry of this node's groups (ADR 0094 D4) runs beside this loop and not in
     // it: a carry that waits for a member holds no lease, no placement push and no
     // sweep. It is kept in a set this function owns, so that it stops when the
     // driver is stopped; a handle that is let go of would leave it running, with the
     // store's files open.
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = Owned::default();
     if let Some(carry) = carry {
-        tasks.spawn(carry);
+        tasks.own("the carry of this node's groups", carry);
+    }
+    // The planner of an armed lease state (ADR 0094 D3), owned in the same way: it
+    // waits for the lease group and for reads of other nodes' copies.
+    if let Some(planner) = planner {
+        tasks.own("the planner of set changes", planner);
     }
     // A one-tick debounce: only act once the desired set is stable across a tick, so
     // a flapping member does not churn the voter set.
@@ -1683,10 +1754,11 @@ async fn run_driver(
             .await;
         let guarded = change.admission.custody().is_some();
         index_check.tick(guarded, &catch_up.replicas);
-        if let Some(ended) = tasks.try_join_next() {
-            // It runs for as long as the driver does. Ended, it has taken its word
-            // back, and the sweep heals as it does without a carry.
-            tracing::error!(?ended, "the task that carries this node's groups ended");
+        if let Some((task, how)) = tasks.ended() {
+            // Each runs for as long as the driver does. The carry, ended, has taken
+            // its word back, and the sweep heals as it does without one; without
+            // the planner an armed state's sets stay as they are.
+            tracing::error!(task, ?how, "a task the lease driver owns has ended");
         }
     }
 }
@@ -3096,6 +3168,9 @@ mod tests {
     /// proposed again.
     async fn armed_solo(node: &NodeId, dir: Option<&std::path::Path>) -> super::NodeParts {
         let parts = solo(node, dir, true).await;
+        // The tests that seal by hand would race the planner: it is off until a
+        // test says otherwise.
+        parts.planner.set_mode(crate::planner::rule::Mode::Off);
         let client = ClientId("c".into());
         let msg = Message::new(
             "t".to_string(),
@@ -3210,6 +3285,141 @@ mod tests {
         assert_eq!(parts.group_log.carry_group(group).await, Carry::Nothing);
         assert!(!parts.group_log.carry_pending(group));
         stop(&parts).await;
+    }
+
+    /// The planner's task runs only where the copies are guarded: elsewhere the
+    /// driver starts none, and nobody but the node itself holds the board the task
+    /// would show itself on. On a guarded node whose lease state is not armed the
+    /// task runs, as the count of its looks shows, and does nothing: it plans
+    /// nothing, reads nothing and proposes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_planner_runs_only_on_guarded_copies_and_plans_only_an_armed_state() {
+        let client = ClientId("c".into());
+        let msg = Message::new(
+            "t".to_string(),
+            bytes::Bytes::from_static(b"durable"),
+            QoS::AtLeastOnce,
+            false,
+        );
+        let plain = solo(&NodeId("plain-planner".into()), None, false).await;
+        wait_writable(&plain.store, &client, &msg).await;
+        assert_eq!(Arc::strong_count(&plain.planner), 1);
+        stop(&plain).await;
+
+        let guarded = solo(&NodeId("guarded-planner".into()), None, true).await;
+        wait_writable(&guarded.store, &client, &msg).await;
+        assert_eq!(Arc::strong_count(&guarded.planner), 2);
+        wait_until("the planner's task never looked three times", 20, || {
+            guarded.planner.shown().looks >= 3
+        })
+        .await;
+        assert!(!guarded.lease_store.is_armed());
+        let shown = guarded.planner.shown();
+        let nothing = crate::planner::run::Shown {
+            looks: shown.looks,
+            ..Default::default()
+        };
+        assert_eq!(shown, nothing);
+        stop(&guarded).await;
+    }
+
+    /// An armed single node, with nothing done by hand after the arming. Each
+    /// group has the set from before the arming on its chain. The carry leaves its
+    /// records, the planner reads them and seals: every chain ends empty. Then the
+    /// node is at rest: every group is where the ring wishes it, nothing is held,
+    /// and the lease log gets no entry more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_armed_single_node_seals_every_group_by_itself_and_then_rests() {
+        use openraft::async_runtime::WatchReceiver;
+        let node = NodeId("planned-solo".into());
+        let parts = armed_solo(&node, None).await;
+        assert!(!parts.lease_store.state().chains_empty());
+        parts.planner.set_mode(crate::planner::rule::Mode::Moving);
+        wait_until("the planner never sealed every group", 60, || {
+            parts.lease_store.state().chains_empty()
+        })
+        .await;
+        // The count of requests rises when a request's answer is back at the task, a
+        // moment after the state shows what it did: the count is taken once it has
+        // stood for one of the task's ticks with nothing held.
+        let mut stood = (0, Instant::now());
+        wait_until(
+            "the planner of a settled node never came to rest",
+            30,
+            || {
+                let shown = parts.planner.shown();
+                if shown.proposed != stood.0 {
+                    stood = (shown.proposed, Instant::now());
+                }
+                let rests = stood.1.elapsed() >= crate::planner::run::PLAN_TICK;
+                shown.proposed >= 1 && shown.holds.is_empty() && rests
+            },
+        )
+        .await;
+        let shown = parts.planner.shown();
+        assert!(shown.plans && shown.reads >= 1, "{shown:?}");
+        let last = || parts.plane.raft().metrics().borrow_watched().last_log_index;
+        let (before, proposed) = (last(), shown.proposed);
+        // SETTLE(planner-rests-settled): the claim is a negative, that a settled
+        // node's planner proposes nothing. Five of its ticks pass.
+        tokio::time::sleep(crate::planner::run::PLAN_TICK * 5).await;
+        assert_eq!(last(), before, "the lease log grew on a settled node");
+        assert_eq!(parts.planner.shown().proposed, proposed);
+        assert_eq!(parts.planner.shown().holds, BTreeMap::new());
+        stop(&parts).await;
+    }
+
+    /// Stopping the driver stops the planner: the task is the driver's, and goes
+    /// with it, and with the task goes its hold on the node's store and its board.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stopping_the_driver_stops_the_planner() {
+        let node = NodeId("planner-stop".into());
+        let parts = armed_solo(&node, None).await;
+        parts.planner.set_mode(crate::planner::rule::Mode::Moving);
+        wait_until("the planner never planned", 15, || {
+            parts.planner.shown().plans
+        })
+        .await;
+        assert_eq!(Arc::strong_count(&parts.planner), 2);
+        stop(&parts).await;
+        let board = parts.planner.clone();
+        let _ = (&mut { parts.driver }).await;
+        wait_until("the planner outlived its driver", 15, || {
+            Arc::strong_count(&board) == 2
+        })
+        .await;
+        // The board does not go on showing a node that plans.
+        assert!(!board.shown().plans);
+    }
+
+    /// A task of the driver's that ends is said by its name, with the fault where
+    /// it did not return: the tasks run without end, so one that ended has panicked.
+    #[tokio::test]
+    async fn a_task_of_the_drivers_that_ends_is_said_by_its_name() {
+        let mut owned = super::Owned::default();
+        owned.own("the one that runs", Box::pin(std::future::pending()));
+        owned.own("the one that falls", Box::pin(async { panic!("down") }));
+        owned.own("the one that returns", Box::pin(async {}));
+        let mut ended = BTreeMap::new();
+        let both = async {
+            while ended.len() < 2 {
+                if let Some((name, how)) = owned.ended() {
+                    ended.insert(name, how.is_some_and(|fault| fault.is_panic()));
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let bound = Duration::from_secs(10);
+        assert!(
+            tokio::time::timeout(bound, both).await.is_ok(),
+            "no task ended"
+        );
+        let wanted = [
+            ("the one that falls", true),
+            ("the one that returns", false),
+        ];
+        assert_eq!(ended, BTreeMap::from(wanted));
+        assert!(owned.ended().is_none());
     }
 
     /// Stopping the driver stops the carry: the task is the driver's, and goes with

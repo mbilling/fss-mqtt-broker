@@ -290,7 +290,7 @@ fn quiet(round: &Round<'_>, nodes: impl IntoIterator<Item = RaftNodeId>, ticks: 
 /// For how many ticks the nodes a change leans on have to have stood still when the
 /// change cannot wait: one, so that a node that went and is back the next tick
 /// moves nothing, and from [`CHAIN_WARN`] unsealed sets on one more for each.
-fn patience(chain: usize) -> u32 {
+pub(crate) fn patience(chain: usize) -> u32 {
     let over = chain.saturating_sub(CHAIN_WARN - 1);
     1 + u32::try_from(over).unwrap_or(u32::MAX - 1)
 }
@@ -807,8 +807,12 @@ pub fn plan(round: &Round<'_>) -> Plan {
     let mut open = 0;
     for group in 0..round.groups {
         let view = state.view(group);
+        // A leased group of an armed state has a set that begins with its holder: the
+        // lease state holds itself to that, and the rules below count on it. A group
+        // without one is taken for a group without a lease; the lease state refuses
+        // the first set it is given, and that is said.
         let seen = match (view.lease, view.agreed.clone()) {
-            (Some(lease), Some(agreed)) => Some(Seen {
+            (Some(lease), Some(agreed)) if !agreed.set.is_empty() => Some(Seen {
                 group,
                 view,
                 lease,

@@ -1352,7 +1352,8 @@ maintainer took the recommended one in all eight.
 `planner::rule::plan` is a pure function. From the lease state, the nodes the leader may
 use, what is known of the copies, the records of carries and a few counts of ticks, it
 gives the one request to propose next and the groups it leaves as they are, each with a
-reason. Nothing in a broker calls it yet. What follows is the rule as it stands in code,
+reason. The planner's task calls it (the next section); no broker starts that task yet.
+What follows is the rule as it stands in code,
 where it says more than D3 and the choices above. It was reviewed by three readers after
 it was built, and what they found is in it.
 
@@ -1402,7 +1403,10 @@ as well. From eight on a change that cannot wait still waits, one tick more for 
 further set, for the nodes it leans on to stand still.
 
 **The way to the wish** takes two changes at most, and the holder after a change is
-always a member before it: a node enters as a follower. Where the wished holder is a
+always a member before it: a node enters as a follower. That holds for every change
+the planner makes by its own wish. The one change that hands a group to a node from
+outside its set is the forced one at a long chain, above, where no follower that
+follows the lease log is left to take it. Where the wished holder is a
 member it holds after the first change. Where it is not, the present holder stays for
 one change with the wished holder among the newcomers; a holder that is not wished and
 has only wished followers hands over to the first of them, and the newcomer takes its
@@ -1421,10 +1425,81 @@ count is the store's own and not the group's age. D3 does not speak of this case
 
 **Not here.** The write floor is no input yet, so "two members and the write floor" is
 two members; the operations task (T10) brings the floor with the leaving nodes. A
-member of whose store nothing is known is taken to serve; nothing by the planner's own
-wish moves until every member's store is known. And the rule is told what it sees: the
-reads that bring the facts, the counts of ticks and the task that proposes are the
-next steps of T9.
+member of whose store nothing is known is taken to serve, in the count of members that
+can take a write as in the read rule (the choices above, 1): the store has the last
+word on both. Nothing by the planner's own wish moves until every member's store is
+known. And the rule is told what it sees: the reads that bring the facts, the counts
+of ticks and the task that proposes are the next section.
+
+### The planner's task, as built
+
+`planner::run::run_planner` is the task. The lease driver owns it, beside the carry's,
+and starts it only where a node's copies are guarded, which no broker's are until D7's
+gate is built. On a state that is not armed it looks and does nothing. What follows says
+more than D3 and the choices above. Three readers reviewed the task, its reads, the
+arming requests and the kept nodes after they were built; 24 points held up and all were
+taken.
+
+**Who plans.** A node plans where it leads the lease group, has applied an entry of its
+own term, and was acknowledged by a quorum within a lease's time. The second keeps a
+leader that was only just elected from planning on a state behind its log. Once it holds
+it holds for the term: an entry that is committed and not applied yet does not make the
+leader forget what it has learned. The third keeps a leader that was cut off from
+filling its log with requests that cannot commit. A sole voter is its own quorum.
+Everything the task has learned belongs to one term of one lead: the facts, the counts,
+the read under way, and one that came back and was not taken yet. A lead that was lost
+and won again starts with nothing.
+
+**A tick.** The task looks once a second. The first round of a tick sees the links,
+takes the read that came back, begins the one that is due, and counts for how long
+things have stood: each node as it is, each store known to be without its fences, each
+group at one lease, set and chain. A new leader counts every node as just come. Then it
+plans, and proposes the request with a wait of ten seconds. After a seal that committed
+it plans once more in the same tick, so that a set change does not wait a tick for the
+seal before it. That second round counts no tick, a group the seal changed stands from
+then, and it plans only where the same nodes live as at the first round. In each round,
+who lives and the order in which nodes are taken come from one look at the ring.
+
+**What is read, and when.** The groups with unsealed sets every two ticks, since a seal
+waits for their record. Every leased group at the start of a lead, once a minute, when
+a link has come, and when a store that was without its fences has got them. One read is
+under way at a time. A linked node is asked whether its store has its fences until it
+has said yes. A node that no set names is asked again with every read of all groups,
+since no group's read reaches it. A node that gave no answer is asked again after ten
+ticks, so that one silent node does not make every read last as long as its timeout.
+
+**What is forgotten.** A store can only be lost across a restart, and a restart drops
+the link. The links are looked at every tick, each with the count its registration got
+from the transport, so a link that was replaced without ever being seen down counts as
+gone and come. What was known of that node is forgotten, and what a read that was under
+way brings of it is not taken. When a store gets its fences, what its copies said
+without them is forgotten as well: they stand from now, and are asked again at once.
+This narrows choice 6. A lost store goes unseen for up to a minute only where the node's
+link never changed.
+
+**What is said.** A request as it is proposed, with its groups and its reason. A hold
+when it still stands at a tick after the one it began at, and its end. A chain at eight
+unsealed sets. A refusal by the lease state when it begins. A node that is left out,
+once. The board shows whether the node plans, what it holds and why, and what the last
+set change that committed moved, and it takes the mode: moving, standing still, off. It
+rests when the task ends, however it ends.
+
+**A named node that lost its lease log.** Choice 3 keeps a node that a set names in the
+lease group while it is away. Before, such a node left the group and came back as a new
+member, and was fed from the first entry. Now it comes back as the member the leader
+holds an acknowledgement of, and the library refuses a log that is shorter than what was
+acknowledged unless it was told to allow it. So the leader's driver allows, at every
+tick, the log of each non-voter that the lease state names to start over once. A
+non-voter counts in no decision of the group, so nothing decided leans on what it had
+acknowledged. A voter that loses its lease log is not covered, armed or not; that is as
+it was.
+
+**Not shown yet.** Five things here have no test that fails without them, and wait for
+the harness over the real lease group, T9's next steps: the second round after a seal;
+the lead that is lost, with its read dropped and the board at rest; one read at a time;
+the own-term condition on a real change of leader; and the driver's two calls, the one
+that keeps a named node and the one that lets its log start over. The delivery record
+names the harness case for each.
 
 ## Alternatives
 

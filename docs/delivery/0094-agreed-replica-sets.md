@@ -1168,3 +1168,40 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   schedule and the read; two members with one id in an arming. Mutations: 30,
   all caught. Not shown: the driver's own two calls have no test that fails
   without them. That is the harness's case H4.
+- **2026-12-30** — T9: the planner's task, owned by the lease driver (step 12 of
+  the design). No broker's behaviour changes: the task runs only where a node's
+  copies are guarded, which no broker's are yet, and it does nothing on a lease
+  state that is not armed, which nothing arms.
+  `planner::run::run_planner` looks once a second. Where the node leads an armed
+  state it sees the links, takes the read that came back and begins the one that
+  is due, counts for how long things have stood, plans one round and proposes
+  what was planned, with a wait of ten seconds. After a seal that committed it
+  plans once more in the same tick. The driver builds the task beside the
+  carry's and owns both in one set; a task that ends is said by its name. ADR
+  0094, "The planner's task, as built", has the rules.
+  The review of steps 9 to 12 found these in the task, and all are taken. A read
+  that had come back before the lead was lost was handed to the next lead: the
+  read now belongs to the lead, and a lead is one term. A leader with a commit
+  that was not applied yet forgot everything it had learned: the condition is an
+  applied entry of its own term, which stays true for the term. The second round
+  of a tick planned with the counts from before the seal and with the first
+  round's living nodes against the ring's present order: a group the seal
+  changed now stands from the seal, each round looks at the ring once, and no
+  second round is planned where the living nodes differ. A hold was said at once
+  where a tick had two rounds, a refusal at every tick, and a set change as made
+  before it had committed: holds go by ticks, a refusal is said when it begins,
+  and the board shows a move after its commit. The board went on showing a
+  planner that had ended: it rests however the task ends.
+  Tests: eleven pure ones (who plans, the three counts and the second look, what
+  is said and when, what a read brings of a node forgotten meanwhile, the records
+  of a group); four on a real single node (no task without guarded copies, and
+  one that looks and does nothing on a state that is not armed; an armed node
+  seals all 256 groups by itself and then rests; the task stops with its driver
+  and the board rests; a task that ends is named). Mutations: 30, all caught.
+  The wide suites pass with the task wired in.
+  Not shown yet, each with the harness case that is to show it: the second round
+  after a seal (H2, a takeover, its carry, its seal and the next change); a lead
+  that is lost, with its read dropped and the board at rest, and the own-term
+  condition on a real change of leader (H6); one read at a time and the wait for
+  a request (H7, an absent member); the nodes that are left out, said from the
+  loop (H4).

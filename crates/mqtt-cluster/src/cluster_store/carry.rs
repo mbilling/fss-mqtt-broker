@@ -117,8 +117,8 @@ pub struct Carried {
 /// A copy's facts are reported for a group whose chain is empty too: from them the
 /// lease leader sees which copy does not vouch for the group's epoch.
 ///
-/// Nothing is proposed here ([`seals_for`] says what the reports allow), and nothing
-/// in the broker calls this yet.
+/// Nothing is proposed here ([`seals_for`] says what the reports allow). The
+/// planner's reads call it (`planner::reads`), from a task no broker starts yet.
 pub async fn read_carried<T: ReplicaTransport>(
     transport: &T,
     own: &Mutex<ReplicaState>,

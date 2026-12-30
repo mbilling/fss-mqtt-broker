@@ -91,7 +91,9 @@ pub enum LeaseRequest {
     },
     // ── Agreed replica sets (ADR 0094 D1; see the `agreed` module). Appended
     // variants: a release without that record cannot decode them, and a store whose
-    // log holds one does not open there. Nothing proposes them yet.
+    // log holds one does not open there. The planner's task proposes `Place` and
+    // `Seal` (`planner::run`), on an armed state only, and no broker starts that
+    // task or arms a state yet.
     /// Arm the state: give every leased group its agreed set. Applied only to a
     /// state that is not armed, has no factor change open, and whose epoch counter is
     /// `at`; `sets` has to name every leased group, in group order, holder first.

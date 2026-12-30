@@ -48,6 +48,7 @@ beside it is only of the tests that call it by name.
 | `crates/mqtt-cluster/src/cluster_log.rs` | `overlap_starts_the_fan_out_before_the_local_write_is_durable` | `serial-fan-out` | 100ms | in the test itself |
 | `crates/mqtt-cluster/src/cluster_store/tests/retire.rs` | `a_replica_set_that_changes_during_a_first_write_does_not_repeat_a_token` | `first-write-at-the-turn` | 100ms | in the test itself |
 | `crates/mqtt-cluster/src/cluster_store/tests/retire.rs` | `a_replica_set_that_changes_while_a_clear_goes_does_not_keep_the_clear` | `reap-at-the-turn` | 100ms | in the test itself |
+| `crates/mqtt-cluster/src/durable_node.rs` | `an_armed_single_node_seals_every_group_by_itself_and_then_rests` | `planner-rests-settled` | PLAN_TICK | in the test itself |
 | `crates/mqtt-cluster/src/durable_node.rs` | `a_founded_factor_is_adopted_and_outlives_a_different_setting` | `founded-factor-holds` | 100ms | in the test itself |
 | `crates/mqtt-cluster/src/durable_plane.rs` | `a_restarted_node_that_hears_no_leader_stays_barred` | `no-leader-no-lift` | 500ms | in the test itself |
 | `crates/mqttd/src/admission.rs` | `the_penalty_decays_back_to_admission` | `admission-penalty-decay` | 120ms | in the test itself |

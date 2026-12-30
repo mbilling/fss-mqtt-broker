@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1069 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1084 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -781,6 +781,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_stamp_decided_before_a_purge_is_not_laid_after_it`
 - `durable_node::tests::a_stamp_for_the_set_from_before_is_not_shrunk_when_gossip_buries_a_member`
 - `durable_node::tests::a_stamp_is_cleared_on_leaving_the_set_and_never_revived_by_reentry`
+- `durable_node::tests::a_task_of_the_drivers_that_ends_is_said_by_its_name`
 - `durable_node::tests::a_view_that_is_not_whole_holds_full_catch_ups_and_nothing_else`
 - `durable_node::tests::admit_desired_admits_local_and_reachable_members_only`
 - `durable_node::tests::admit_desired_drops_a_member_evicted_from_placement`
@@ -788,6 +789,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::an_armed_driver_starts_no_round_and_drops_its_collection`
 - `durable_node::tests::an_armed_first_stamp_waits_for_a_dead_member_of_the_set_from_before`
 - `durable_node::tests::an_armed_single_node_carries_and_leaves_its_record`
+- `durable_node::tests::an_armed_single_node_seals_every_group_by_itself_and_then_rests`
 - `durable_node::tests::an_armed_sweep_asks_the_lease_holder`
 - `durable_node::tests::an_armed_sweep_earns_the_stamp_for_the_set_the_chain_names`
 - `durable_node::tests::an_armed_sweep_repeats_until_clean_or_out_of_budget`
@@ -796,6 +798,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::linked_members_that_do_not_answer_are_what_the_sweep_waits_for`
 - `durable_node::tests::single_node_durable_store_bootstraps_and_serves`
 - `durable_node::tests::stopping_the_driver_stops_the_carry`
+- `durable_node::tests::stopping_the_driver_stops_the_planner`
 - `durable_node::tests::ten_changes_in_ten_ticks_give_one_sweep`
 - `durable_node::tests::the_driver_pushes_each_groups_lease_epoch_with_its_owner`
 - `durable_node::tests::the_driver_pushes_the_sets_the_lease_state_names`
@@ -805,6 +808,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::the_drivers_pass_asks_for_the_copies_its_lease_state_no_longer_wants`
 - `durable_node::tests::the_drivers_probe_reads_the_lease_store`
 - `durable_node::tests::the_drivers_tick_sweeps_on_a_change_of_the_agreed_sets_and_while_a_carry_is_pending`
+- `durable_node::tests::the_planner_runs_only_on_guarded_copies_and_plans_only_an_armed_state`
 - `durable_node::tests::the_pushed_epoch_moves_with_the_holder_and_not_with_its_set`
 - `durable_node::tests::the_roster_is_the_lease_groups_members_armed_or_not`
 - `durable_node::tests::the_sweep_and_the_pass_settle_on_an_empty_group_that_names_the_node_anew`
@@ -1169,6 +1173,17 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `planner::rule::tests::without_a_spare_a_dead_follower_changes_nothing`
 - `planner::rule::tests::without_a_spare_a_leaver_is_dropped_only_down_to_two_and_the_write_floor`
 - `planner::rule::tests::without_a_spare_the_dead_member_stays_last_in_the_set`
+- `planner::run::tests::a_change_is_kept_for_longer_than_the_rule_ever_waits`
+- `planner::run::tests::a_group_is_counted_for_as_long_as_it_stands`
+- `planner::run::tests::a_hold_is_said_once_it_has_stood_and_once_when_it_ends`
+- `planner::run::tests::a_new_leader_counts_every_node_as_just_come`
+- `planner::run::tests::a_node_plans_where_it_leads_a_current_state_and_is_heard`
+- `planner::run::tests::a_node_that_is_left_out_is_said_once`
+- `planner::run::tests::a_request_a_refusal_and_a_long_chain_are_said`
+- `planner::run::tests::a_sole_voter_leads_without_an_acknowledgement`
+- `planner::run::tests::a_store_without_fences_is_counted_for_as_long_as_that_is_known`
+- `planner::run::tests::the_records_of_a_group_are_those_of_its_last_read`
+- `planner::run::tests::what_a_read_brings_of_a_node_forgotten_meanwhile_is_not_taken`
 - `planner::tests::a_change_with_a_member_the_state_names_differently_is_left_out`
 - `planner::tests::a_leaving_node_is_not_nameable`
 - `planner::tests::a_member_without_facts_is_unknown_and_not_without_a_copy`

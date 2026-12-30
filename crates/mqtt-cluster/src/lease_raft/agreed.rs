@@ -5,7 +5,9 @@
 //!
 //! It is there only while the cluster is **armed**. Unarmed, the lease state is what it
 //! was, byte for byte, and of the four requests here only a fitting [`Arm`] does
-//! anything. Nothing in the broker proposes any of them yet.
+//! anything. Of the four, the planner's task proposes `Place` and `Seal`
+//! (`planner::run`), and nothing proposes the arming or the disarming; no broker
+//! starts that task yet.
 //!
 //! The rules, each of which a later part of the record leans on:
 //!
