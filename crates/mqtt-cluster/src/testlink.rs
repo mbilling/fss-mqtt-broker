@@ -12,6 +12,11 @@
 //! append in place, and every other frame gets a task. A reader that waited for each
 //! frame to be handled before it read on would hold a catch-up whose
 //! acknowledgements come over the same link.
+//!
+//! One thing of the broker's link is not here. The broker sends consensus frames
+//! and acknowledgements on a control lane that its pump drains before the bulk
+//! lane; this link has one lane each way. So nothing here shows an acknowledgement
+//! overtaking bulk data, or what a backlog of bulk data holds back.
 
 use crate::durable_plane::DurablePlane;
 use crate::peer::{self, PeerMessage};
@@ -24,13 +29,20 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// Read one frame from `rh`, or `None` when the stream has ended.
+///
+/// # Panics
+///
+/// Where the bytes are no frame: the test that sent them fails there, and not
+/// later with a request that was never answered.
 pub(crate) async fn read_frame(
     rh: &mut (impl AsyncRead + Unpin),
     buf: &mut BytesMut,
 ) -> Option<PeerMessage> {
     loop {
-        if let Ok(Some(msg)) = peer::decode(buf) {
-            return Some(msg);
+        match peer::decode(buf) {
+            Ok(Some(msg)) => return Some(msg),
+            Ok(None) => {}
+            Err(fault) => panic!("a frame on a test link does not decode: {fault:?}"),
         }
         if rh.read_buf(buf).await.ok()? == 0 {
             return None;
@@ -124,7 +136,8 @@ impl End {
     }
 
     /// Set the switch of `plane`. Opened, it hands on what it kept, in order, before
-    /// anything that arrives later. Set to lose, it loses what it kept.
+    /// anything that arrives later: the gate stays locked while it does, and a frame
+    /// that arrives meanwhile waits for the lock. Set to lose, it loses what it kept.
     fn set(&self, plane: Plane, to: Switch) {
         let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         *gate.switch(plane) = to;
@@ -241,12 +254,20 @@ impl Link {
     /// A link that dropped: its tasks end, and each node fails the other on both
     /// planes, as the hub does for a peer whose link is gone.
     pub(crate) fn cut(self) {
-        for task in &self.tasks {
-            task.abort();
-        }
         let [a, b] = &self.ends;
         a.plane.fail(&b.name);
         b.plane.fail(&a.name);
+    }
+}
+
+/// A link that is let go of carries nothing more: its tasks end with it, and hold
+/// the two nodes no longer. The nodes stay registered with each other unless the
+/// link was [`cut`](Link::cut).
+impl Drop for Link {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 

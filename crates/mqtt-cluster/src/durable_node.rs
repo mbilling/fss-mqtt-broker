@@ -28,8 +28,8 @@ use crate::durable_plane::DurablePlane;
 use crate::lease_assign::LeaseAssigner;
 use crate::lease_group::{config as lease_config, propose, LeaseRaft};
 use crate::lease_membership::{
-    allow_start_over, apply_action, raft_view, step as membership_step, FailureDomain,
-    MembershipReconciler,
+    apply_action, raft_view, step as membership_step, FailureDomain, MembershipReconciler,
+    StartOver,
 };
 use crate::lease_raft::{GroupId, LeaseRequest, RaftNodeId, ReplicaChange, ReplicationRecord};
 use crate::lease_store::LeaseStore;
@@ -1476,6 +1476,9 @@ async fn run_driver(
     if let Some(planner) = planner {
         tasks.own("the planner of set changes", planner);
     }
+    // Whose lease log this driver has let start over (ADR 0094, a named node that
+    // lost its lease log).
+    let mut start_over = StartOver::default();
     // A one-tick debounce: only act once the desired set is stable across a tick, so
     // a flapping member does not churn the voter set.
     let mut prev_desired: BTreeSet<RaftNodeId> = BTreeSet::new();
@@ -1712,7 +1715,7 @@ async fn run_driver(
             // A state that is not armed names nobody.
             let step = membership_step(&reconciler, &view, &desired, &effective, &lease_store);
             // Such a node, back with its lease log lost, is fed from the start.
-            allow_start_over(&raft, &step.start_over).await;
+            start_over.tick(&raft, &step.start_over).await;
             if let Err(e) = apply_action(&raft, &step.action).await {
                 warn!(error = %e, "lease-group membership reconcile failed");
             }

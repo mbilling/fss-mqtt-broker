@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1091 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1092 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -918,6 +918,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_membership::tests::a_member_that_does_not_answer_does_not_hold_the_reconcile`
 - `lease_membership::tests::a_named_node_that_lost_its_lease_log_is_fed_again_by_the_same_leader`
 - `lease_membership::tests::a_node_follows_the_log_once_it_has_acknowledged_some_of_it`
+- `lease_membership::tests::a_node_made_a_voter_again_keeps_no_leave_to_start_over`
 - `lease_membership::tests::a_non_founder_never_bootstraps`
 - `lease_membership::tests::a_steady_bounded_group_is_a_noop`
 - `lease_membership::tests::a_voter_that_is_behind_keeps_its_seat`

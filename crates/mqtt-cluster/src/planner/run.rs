@@ -565,8 +565,10 @@ where
         let forgotten = lead.schedule.observe(&linked, &mut lead.facts);
         lead.stale.extend(forgotten);
         while let Some(done) = lead.reading.try_join_next() {
-            if let Ok((tick, found)) = done {
-                lead.take(tick, found);
+            match done {
+                Ok((tick, found)) => lead.take(tick, found),
+                // The next read that is due asks again.
+                Err(fault) => warn!(%fault, "planner: a read ended without what it found"),
             }
         }
         if lead.reading.is_empty() {

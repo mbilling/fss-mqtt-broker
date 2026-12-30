@@ -1491,8 +1491,20 @@ holds an acknowledgement of, and the library refuses a log that is shorter than 
 acknowledged unless it was told to allow it. So the leader's driver allows, at every
 tick, the log of each non-voter that the lease state names to start over once. A
 non-voter counts in no decision of the group, so nothing decided leans on what it had
-acknowledged. A voter that loses its lease log is not covered, armed or not; that is as
-it was.
+acknowledged. The leader keeps what it was told about a member across a change of
+members, so the driver takes the leave back in the step that decides to make the node
+a voter, before the promotion, and from every node the step no longer names. A voter
+that loses its lease log is not covered, armed or not; that is as it was.
+
+**What leans on the task.** A node that a set names stays in the lease group, and in
+the roster that the catch-up sweep, a group's first stamp and the reap wait for, until
+a seal takes away its last mention. Only the planner's task proposes that seal, and
+the change that moves a group off a dead node. Where the task is off, stands still or
+has ended, a dead node that is named stays, and those waits do not end. A task that
+ends is said by its name and is not started again, and a broker's task starts in the
+mode that moves. Both are to be settled before the gate opens: the task is started
+again when it ends, and the mode a broker starts in is decided with the gate (T10 and
+T11).
 
 **Not shown yet.** Five things here have no test that fails without them, and wait for
 the harness over the real lease group, T9's next steps: the second round after a seal;

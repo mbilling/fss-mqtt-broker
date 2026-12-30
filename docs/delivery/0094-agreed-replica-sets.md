@@ -1250,3 +1250,25 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   acknowledges too, both at the same offset. The armed case is next.
   Taken out one at a time, the task's reading, its taking of what a read
   brought and its proposing each make the five-node test fail.
+- **2026-12-30** — T9: the review of the pushed steps 9 to 14 (5208b8e, 6b6c6f4).
+  *A leave to start over could outlive the non-voter it was given to.* The
+  leader keeps what it was told about a member across a change of members, so
+  a node that had the leave and was made a voter kept it, and a voter's lost
+  log would have been overlooked once. `lease_membership::StartOver` is the
+  driver's memory of whom it gave a leave: at every tick it takes back each one
+  the step no longer names, and the step names no node that it promotes. A
+  second test on two real nodes: the node is made a voter, loses its lease log,
+  and is fed nothing. Eight mutations of the step and the leave, all caught.
+  *A read that ended without a result was dropped in silence.* It is said.
+  *The test link.* Its module says what of the broker's link it does not have,
+  the control lane. A frame that does not decode fails the test where it is
+  read. A link that is let go of ends its tasks.
+  Carried to T10 and T11, and written into ADR 0094 ("What leans on the task"):
+  the planner's task is not started again when it ends, and a broker's task
+  starts in the mode that moves; while the task is off or gone, a dead node that
+  a set names stays in the roster, and the catch-up sweep's wait for it does
+  not end. Still open from earlier reviews, with no change here: a lease given
+  on an acknowledgement that has gone stale, a pure promotion that does not
+  wait, a voter that is kept though a better one stands, a dead holder's group
+  moved while armed by the assigner's rule, an unknown copy taken to serve, and
+  no test of a leader elected while the group stands between two voter sets.
