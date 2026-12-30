@@ -1517,17 +1517,22 @@ mode that moves. Both are to be settled before the gate opens: the task is start
 again when it ends, and the mode a broker starts in is decided with the gate (T10 and
 T11).
 
-**Not shown yet.** Three things here have no test that fails without them, and wait for
-the harness over the real lease group, T9's next steps: the lead that is lost, with its
-read dropped and the board at rest; one read at a time; and the own-term condition on a
-real change of leader. The delivery record names the harness case for each. Three were
-among these and are shown since. The second round after a seal, by the case of a dead
-holder. That the driver asks the step with the lease state and applies what it says, so
-that a node a set names stays in the lease group, by the case of a carry across a cut.
-And that a running driver gives a named non-voter the leave for its lease log to start
-over, by the case of a node that loses its disk and comes back: without the leave, in
-a build with debug assertions, the leader's lease group stops there. What a build
-without them does at that point was not tried.
+**Not shown yet.** One thing here has no test that fails without it, and waits for the
+harness over the real lease group, T9's next steps: one read at a time. The delivery
+record names the harness case for it. Five were among these and are shown since. The
+second round after a seal, by the case of a dead holder. That the driver asks the step
+with the lease state and applies what it says, so that a node a set names stays in the
+lease group, by the case of a carry across a cut. That a running driver gives a named
+non-voter the leave for its lease log to start over, by the case of a node that loses
+its disk and comes back: without the leave, in a build with debug assertions, the
+leader's lease group stops there. What a build without them does at that point was not
+tried. The own-term condition on a real change of leader, by the case of a leader that
+dies between a set change and its seal: the node that leads next has a slow lease store,
+leads with a quorum answering it for seconds before an entry of its own term is applied,
+and plans nothing in them. And the lead that is lost, by the case of a leader cut off
+with a set change on its way: its board comes to rest, and what it had on its way
+changes nothing when it arrives. That a read under way is dropped with the lead is not
+looked at there: the case sees the board, and no read.
 
 ## Alternatives
 

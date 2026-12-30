@@ -1449,3 +1449,43 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   Two readers, each checked by a second one, went over the change before it
   was pushed: seven findings, none above minor, all taken. The wide suites
   passed on it.
+- **2026-12-30** — T9: case H6, a change of lease leader, in two cases. Test
+  code only.
+  `a_leader_that_dies_between_a_set_change_and_its_seal`. Five armed nodes at
+  factor 3, and of the others than the leader only one that stands in an
+  election. A holder is stopped; at the look that sees the leader's set change
+  for its groups the leader is stopped too, before any seal. The node that
+  leads next has a slow lease store: it leads, with a quorum that answers it,
+  for seconds before the first entry of its own term is applied.
+  Shown: in those seconds its planner looks at every tick and plans at none.
+  With the own-term condition taken out, in the reading of the lease group or
+  in the rule, the case fails. Then the new leader plans, seals only at first:
+  a group that the first set change moved to nodes that all still run is
+  sealed as that change left it, at the same epoch over the same set. What the
+  dead holder had acknowledged in a group the dead leader was no member of is
+  served. Two nodes of five are gone then. When the lease log has come to
+  rest, every group that is held is held as unread and named both dead nodes,
+  one as its holder, and no chain is open but a held group's.
+  `a_leader_that_lost_the_lead_rests_and_its_late_request_changes_nothing`.
+  What the leader sends in the lease group is kept at the others. A holder is
+  stopped, and the leader's planner asks for a set change: a request in its
+  lease log that no other log has. Another node is elected, and the old leader
+  follows it in its term.
+  Shown: the old leader's board comes to rest, and none of its requests was
+  answered as committed since the cut; with the rest of the board at a lost
+  lead taken out the case fails. The new leader moves the groups. With its
+  planner standing off, the kept frames are let go, the old leader's set
+  change among them: no group's lease, set or chain changes on the three other
+  nodes, and the new leader leads on in its term. The lease group's refusal of
+  an earlier term and the epoch each change names both stand behind that; the
+  case sees the outcome and not which of the two. The cluster comes to rest,
+  and the old leader has applied the same state and holds as many requests in
+  its log, its own gone.
+  ADR 0094's list of what is not shown is down to one, one read at a time.
+  The harness can slow a node's lease store, and keep what one node sends in
+  the lease group at the others. Its eleven tests passed twenty times in a
+  row. Two readers, each checked by a second one, went over both cases before
+  the push: nine findings, two of them major, one refuted, eight taken. The
+  major ones: the hold check at the end of the first case passed at the first
+  look that fitted, and nothing in the second case showed that the old
+  leader's planner had asked for anything.
