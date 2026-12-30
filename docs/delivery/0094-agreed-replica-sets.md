@@ -1894,3 +1894,12 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   counts its second from the first look, after the subscriber has
   subscribed, and the bound has a name. The ragged lines of the ADR's
   paragraph are reflowed.
+- **2026-12-30** — Answers to the review of e883290, on H9. Test code only.
+  Each key of the leaving-node cases has a client of its own now. They ran
+  one after another in one loop, so a key whose append waited through its
+  group's handover counted against the two others, and the bound of a tick
+  between two acknowledgements of one key measured the slowest of three. The
+  bound has a name and says that no rule promises it. The epochs are looked
+  at once more when the drain has ended, so that "exactly one new epoch" does
+  not lean on the seal coming a tick before the end. The last check names
+  the group that fails it. `leave` says that a node built later is not told.
