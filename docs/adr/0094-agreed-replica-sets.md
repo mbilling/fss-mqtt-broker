@@ -1516,10 +1516,13 @@ T11).
 **Not shown yet.** Four things here have no test that fails without them, and wait for
 the harness over the real lease group, T9's next steps: the lead that is lost, with its
 read dropped and the board at rest; one read at a time; the own-term condition on a
-real change of leader; and that the driver calls the step that keeps a named node and
-the one that applies it, with the leave and its taking back. Both steps are tested as
-functions on real nodes. The delivery record names the harness case for each. The
-second round after a seal was among these, and is shown by the case of a dead holder.
+real change of leader; and that the driver, through the step it applies, gives a named
+non-voter its leave and takes it back, which is tested as a function on real nodes and
+not yet in a running driver. The delivery record names the harness case for each. Two
+were among these and are shown since: the second round after a seal, by the case of a
+dead holder; and that the driver asks the step with the lease state and applies what it
+says, so that a node a set names stays in the lease group, by the case of a carry
+across a cut.
 
 ## Alternatives
 

@@ -1374,3 +1374,25 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   direction, with a read's result not taken, with the last live member in
   place of the first, and with a dead holder's group made to wait its turn
   among sixteen. The harness's seven tests passed twenty times in a row.
+- **2026-12-30** — T9: a carry, its seal and an emptied copy across a cut (case H3
+  of the design). Test code only.
+  `a_carry_its_seal_and_an_emptied_copy_across_a_cut`, five armed nodes at
+  factor 3. A group's holder is cut off alone, with three keys of three records
+  each. The larger side gives the group to the first of its other members.
+  With the planner standing off, so that the earlier set stays unsealed, a
+  record is appended to one key, another is truncated and the third removed.
+  The planner then seals and gives the cut-off node's other places away.
+  Shown: while the cut stands the cut-off node's rows are as they were and its
+  own state calls it the holder. On the larger side it stays in the lease group
+  for as long as a set or an unsealed earlier set names it, looked at every
+  fifty milliseconds, and is dropped once none does. After the heal it applies
+  what it missed, its rows of the group are emptied before the group is its
+  own again, and the group comes back to it as the ring wishes. It then serves
+  the appended record at its offset, the truncated key as truncated, and
+  nothing of the removed key, of which it had held three records through the
+  cut.
+  This is the first test of the driver's own lines about a named node: with the
+  driver asking the step without the lease state, with the step dropping a
+  named node, or with the driver not applying the step, the case fails; and so
+  it does with the pass taken out that empties the copies a node should not
+  hold. The harness's eight tests passed twenty times in a row.

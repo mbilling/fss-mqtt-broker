@@ -18,7 +18,7 @@ use crate::node_registry::raft_id;
 use crate::peer::PROTO_AGREED_SETS;
 use crate::placement::{Placement, WriteFloor, NUM_GROUPS};
 use crate::planner::arm::arm_request;
-use crate::planner::rule::Why;
+use crate::planner::rule::{Mode, Why};
 use crate::swim::MemberState;
 use crate::testlink::{join, Link};
 use crate::NodeId;
@@ -46,9 +46,16 @@ pub(super) struct Cluster {
 
 /// A key of `group`.
 pub(super) fn key_in(group: GroupId) -> String {
-    let keys = (0..1_000_000).map(|i| format!("q/k{i}"));
-    let mut of_group = keys.filter(|key| crate::placement::group_of_key(key) == group);
-    of_group.next().expect("a key of the group")
+    keys_in(group, 1).remove(0)
+}
+
+/// `n` keys of `group`.
+pub(super) fn keys_in(group: GroupId, n: usize) -> Vec<String> {
+    let keys = (0..10_000_000).map(|i| format!("q/k{i}"));
+    let of_group = keys.filter(|key| crate::placement::group_of_key(key) == group);
+    let found: Vec<String> = of_group.take(n).collect();
+    assert_eq!(found.len(), n, "keys of group {group}");
+    found
 }
 
 /// What a [`Watch`] saw of the lease leader's planner while a case ran.
@@ -402,6 +409,68 @@ impl Cluster {
         done.map_err(|refused| format!("{refused:?}"))
     }
 
+    /// [`read`](Self::read), asked again until the node serves the key: a holder
+    /// that has only just got a group reads it first.
+    pub(super) async fn read_when_ready(&self, at: usize, key: &str) -> Vec<(u64, Vec<u8>)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
+        loop {
+            match self.read(at, key).await {
+                Ok(served) => return served,
+                Err(refused) => {
+                    let late = tokio::time::Instant::now() >= deadline;
+                    assert!(!late, "node {at} never served {key}: {refused}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Wait until node `gone` is dropped from the lease group, as the leader among
+    /// `side` has it, and hold the leader to this at every look: for as long as a
+    /// set or an unsealed earlier set names the node, it is a member.
+    pub(super) async fn dropped_once_unnamed(&self, side: &[usize], gone: usize) {
+        let id = raft_id(&self.nodes[gone].name);
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(10);
+        loop {
+            let late = tokio::time::Instant::now() >= deadline;
+            assert!(!late, "node {gone} was never dropped from the lease group");
+            if let Some(leader) = self.leader_among(side) {
+                let state = leader.parts.lease_store.state();
+                let named = state.names().any(|(named, _)| named == id);
+                let member = raft_view(leader.parts.plane.raft()).nodes.contains(&id);
+                assert!(
+                    member || !named,
+                    "node {gone} was dropped while a set names it"
+                );
+                if !member && !named {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Drop the records of `key` up to and with the offset `up_to`, on node `at`.
+    pub(super) async fn truncate(&self, at: usize, key: &str, up_to: u64) -> Result<(), String> {
+        let log = &self.nodes[at].parts.group_log;
+        let done = log.truncate(&key.to_owned(), up_to).await;
+        done.map_err(|refused| format!("{refused:?}"))
+    }
+
+    /// Remove `key` altogether, on node `at`.
+    pub(super) async fn remove(&self, at: usize, key: &str) -> Result<(), String> {
+        let log = &self.nodes[at].parts.group_log;
+        let done = log.remove(&key.to_owned()).await;
+        done.map_err(|refused| format!("{refused:?}"))
+    }
+
+    /// Say what the planner of each node of `at` may do, from its next round on.
+    pub(super) fn set_mode(&self, at: &[usize], mode: Mode) {
+        for at in at {
+            self.nodes[*at].parts.planner.set_mode(mode);
+        }
+    }
+
     /// [`append`](Self::append), asked again until it is acknowledged, as a client
     /// asks again: a node's store takes no write until its lease state is current
     /// and its copies have their fences, a holder that has only just got a group
@@ -512,11 +581,11 @@ impl Cluster {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_in, until, Cluster};
+    use super::{key_in, keys_in, until, Cluster};
     use crate::lease_raft::GroupId;
     use crate::node_registry::raft_id;
     use crate::placement::NUM_GROUPS;
-    use crate::planner::rule::{Hold, OPEN_CHAINS_MAX};
+    use crate::planner::rule::{Hold, Mode, OPEN_CHAINS_MAX};
     use crate::planner::run::PLAN_TICK;
     use crate::NodeId;
     use std::time::Duration;
@@ -657,15 +726,7 @@ mod tests {
         acked: &Acked,
     ) {
         let holder = cluster.holder(LARGE[0], group).expect("a holder");
-        let mut served = Err(String::new());
-        for _ in 0..600 {
-            served = cluster.read(holder, key).await;
-            if served.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let served = served.unwrap_or_else(|refused| panic!("{row}: {refused}"));
+        let served = cluster.read_when_ready(holder, key).await;
         assert_eq!(served.first(), Some(&(1, b"before".to_vec())), "{row}");
         for entry in acked {
             assert!(served.contains(entry), "{row}: {entry:?} is not served");
@@ -930,6 +991,108 @@ mod tests {
         for (_, key, heir) in &keys {
             assert_eq!(cluster.held(*heir, key), 3);
         }
+        cluster.stop().await;
+    }
+
+    /// A carry, its seal and an emptied copy, across a cut. A group's holder is cut
+    /// off alone. The larger side gives the group to the first of its other
+    /// members; while the earlier set is still unsealed there, a record is appended
+    /// to one key, another key is truncated and a third is removed. Then the planner
+    /// seals. All that time the cut-off node's rows stay as they were and its own
+    /// state still calls it the holder; and on the larger side it stays in the lease
+    /// group for as long as a set or an unsealed earlier set names it, and is
+    /// dropped once none does. After the heal it applies what it missed, its rows of
+    /// the group are emptied before it is given the group again, and the group
+    /// comes back to it as the ring wishes. Its present holder then serves the
+    /// appended record, the truncated key as it was truncated, and nothing of the
+    /// removed key: what the cut-off node still held of it did not come back.
+    #[tokio::test(start_paused = true)]
+    async fn a_carry_its_seal_and_an_emptied_copy_across_a_cut() {
+        let mut cluster = Cluster::start(5, 3).await;
+        cluster.formed(5).await;
+        cluster.never_lead(&[4]);
+        cluster.arm().await;
+        cluster.settle().await;
+        let others = [0, 1, 2, 3];
+        let sets = cluster.ring_sets();
+        let held = |(_, set): &(&GroupId, &Vec<NodeId>)| cluster.index_of(&set[0]) == 4;
+        let (group, set) = sets.iter().find(held).expect("a group the node holds");
+        let (group, heir) = (*group, cluster.index_of(&set[1]));
+        let members: Vec<usize> = set.iter().map(|name| cluster.index_of(name)).collect();
+        let keys = keys_in(group, 3);
+        for key in &keys {
+            for (n, record) in [b"1", b"2", b"3"].into_iter().enumerate() {
+                let offset = cluster.append_when_ready(4, key, record).await;
+                assert_eq!(usize::try_from(offset), Ok(n + 1), "{key}");
+            }
+            until("a member never took the three records", 60, || {
+                members.iter().all(|at| cluster.held(*at, key) == 3)
+            })
+            .await;
+        }
+        until("the lease leader is the node that is cut off", 30, || {
+            cluster.leader_among(&others).is_some()
+        })
+        .await;
+
+        cluster.cut(&[4], &others);
+        cluster.bury(&[4], &others);
+        cluster.bury(&others, &[4]);
+        until("the larger side never took the group over", 30, || {
+            cluster.holder(0, group) == Some(heir)
+        })
+        .await;
+        // The planner stands off, so that the earlier set stays unsealed while the
+        // new holder is written to.
+        cluster.set_mode(&others, Mode::Off);
+        assert_eq!(cluster.append_when_ready(heir, &keys[0], b"4").await, 4);
+        cluster
+            .truncate(heir, &keys[1], 2)
+            .await
+            .expect("a truncation");
+        cluster.remove(heir, &keys[2]).await.expect("a removal");
+        let chain = cluster.nodes[0].parts.lease_store.state().chain_len(group);
+        assert!(chain > 0, "the earlier set was sealed before the writes");
+        // The cut-off node: its rows are as they were, and it calls itself the holder.
+        for key in &keys {
+            assert_eq!(cluster.held(4, key), 3, "{key}");
+        }
+        assert_eq!(cluster.holder(4, group), Some(4));
+
+        // The planner goes on: it seals, and gives the dead node's other places to
+        // others. For as long as a set or an unsealed earlier set names the dead
+        // node it stays in the lease group, and when none does it is dropped.
+        cluster.set_mode(&others, Mode::Moving);
+        cluster.dropped_once_unnamed(&others, 4).await;
+        assert_eq!(
+            cluster.nodes[0].parts.lease_store.state().chain_len(group),
+            0
+        );
+        for key in &keys {
+            assert_eq!(cluster.held(4, key), 3, "{key}");
+        }
+
+        // The heal. The node's rows of the group are emptied before the group is
+        // its own again, and then the group comes back to it.
+        cluster.heal(&[4], &others);
+        until(
+            "the node's rows of a group it left were never emptied",
+            120,
+            || keys.iter().all(|key| cluster.held(4, key) == 0),
+        )
+        .await;
+        cluster.at_rest().await;
+        let holder = cluster.holder(0, group).expect("a holder");
+        assert_eq!(holder, 4, "the ring wishes the group back");
+        let record = |offset: u64, record: &[u8]| (offset, record.to_vec());
+        let first = cluster.read_when_ready(holder, &keys[0]).await;
+        let wanted = [b"1", b"2", b"3", b"4"].map(|text| text.to_vec());
+        assert_eq!(first, (1..).zip(wanted).collect::<Vec<_>>());
+        assert_eq!(
+            cluster.read_when_ready(holder, &keys[1]).await,
+            [record(3, b"3")]
+        );
+        assert_eq!(cluster.read_when_ready(holder, &keys[2]).await, []);
         cluster.stop().await;
     }
 
