@@ -1496,12 +1496,16 @@ members, so the driver takes the leave back in the step that decides to make the
 a voter, before the promotion, and from every node the step no longer names. A taking
 back that gets no answer within the tick's second is asked for again at every tick.
 Until the lease group has answered, the step that makes that node a voter is held as a
-whole: nothing of it is applied, also not what it says about other nodes, and where it
-completes a change of voters, the group stays between two sets of voters and no lease
-moves meanwhile. A lease group that works answers at once, so this lasts as long as
-the group is too slow to do anything else either; the hold is logged when it begins
-and when it ends. A voter that loses its lease log is not covered, armed or not; that
-is as it was.
+whole: nothing of it is applied, also not what it says about other nodes. A lease group
+that works answers at once, so this lasts as long as the group is too slow to do
+anything else either; the hold is logged when it begins, as a warning at every tenth
+tick that it lasts, since the removal of a dead voter waits with it, and when a step is
+no longer held. A node that votes already is made a voter by no step, so a leave that
+may stand for such a node by the driver's books holds nothing back: it is asked for
+again all the same. That covers the completing of a change of voters, which is never
+held: the nodes it is on its way to vote since its first entry, and that entry went
+through the same gate. A voter that loses its lease log is not covered, armed or
+not; that is as it was.
 
 **What leans on the task.** A node that a set names stays in the lease group, and in
 the roster that the catch-up sweep, a group's first stamp and the reap wait for, until
@@ -1521,8 +1525,9 @@ among these and are shown since. The second round after a seal, by the case of a
 holder. That the driver asks the step with the lease state and applies what it says, so
 that a node a set names stays in the lease group, by the case of a carry across a cut.
 And that a running driver gives a named non-voter the leave for its lease log to start
-over, by the case of a node that loses its disk and comes back: without the leave the
-leader's lease group stops there.
+over, by the case of a node that loses its disk and comes back: without the leave, in
+a build with debug assertions, the leader's lease group stops there. What a build
+without them does at that point was not tried.
 
 ## Alternatives
 

@@ -147,6 +147,8 @@ pub struct Shown {
     /// How many of them were made in a tick's second round: planned on the state a
     /// seal of the same tick had left.
     pub after_seal: u64,
+    /// The most groups that one set change has moved off a dead holder.
+    pub most_for_dead_holder: usize,
 }
 
 impl Board {
@@ -183,6 +185,9 @@ impl Board {
         self.with(|shown| {
             shown.proposed += 1;
             shown.after_seal += u64::from(!first);
+            let dead = |(_, why): &&(GroupId, Why)| *why == Why::HolderDead;
+            let for_dead = moves.iter().filter(dead).count();
+            shown.most_for_dead_holder = shown.most_for_dead_holder.max(for_dead);
             if !moves.is_empty() {
                 shown.moves = moves.to_vec();
             }
@@ -625,7 +630,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{led_and_current, Lead, Leading, Talk, Watch, WATCH_TICKS};
+    use super::{led_and_current, Board, Lead, Leading, Talk, Watch, WATCH_TICKS};
     use crate::cluster_log::CopyFacts;
     use crate::cluster_store::{CopyReport, Report};
     use crate::lease_raft::{LeaseMap, LeaseRequest, RaftNodeId, Refusal, SetChange};
@@ -1012,5 +1017,29 @@ mod tests {
         assert_eq!(lead.facts.copy(1, raft_id(&node("b"))), None);
         assert_eq!(lead.facts.filled(raft_id(&node("b"))), None);
         assert_eq!(lead.reports[&1].len(), 1);
+    }
+
+    /// What the board counts of the requests that committed: each of them, those
+    /// of a round after a seal, and the most groups that one of them moved off a
+    /// dead holder. A move for another reason does not count there, a smaller
+    /// change later does not lower it, and a request that moved nothing leaves the
+    /// last moves as they were.
+    #[test]
+    fn the_board_counts_what_committed() {
+        let board = Board::default();
+        let dead = [(1, Why::HolderDead), (2, Why::HolderDead)];
+        let mixed = [
+            (3, Why::Rebalance),
+            (4, Why::HolderDead),
+            (5, Why::Widen),
+            (6, Why::MemberDead),
+        ];
+        board.committed(true, &dead);
+        board.committed(false, &mixed);
+        board.committed(false, &[]);
+        let shown = board.shown();
+        assert_eq!((shown.proposed, shown.after_seal), (3, 2));
+        assert_eq!(shown.most_for_dead_holder, 2);
+        assert_eq!(shown.moves, mixed);
     }
 }

@@ -173,8 +173,8 @@ pub enum Told {
 #[derive(Debug, Default)]
 pub struct StartOver {
     given: BTreeSet<RaftNodeId>,
-    /// Whether the last step was held back, so that a hold is said once.
-    holding: bool,
+    /// For how many steps in a row the step's action has been held back.
+    held_for: u32,
 }
 
 impl StartOver {
@@ -277,7 +277,10 @@ pub enum Applied {
 /// then, also not the part that concerns other nodes, and it is decided anew at the
 /// next tick, when the leave is asked for again. That lasts for as long as the lease
 /// group does not answer within [`START_OVER_WAIT`], which a group that works does.
-/// The hold is said once when it begins, and once when it ends.
+/// The hold is said when it begins, as a warning every [`HOLD_WARN_EVERY`] steps
+/// that it lasts, since a lease group too slow to answer for that long holds back
+/// the removal of a dead voter as well, and once when a step is no longer held,
+/// whatever that step then does.
 ///
 /// # Errors
 /// What [`apply_action`] gives for the step's action.
@@ -287,33 +290,63 @@ pub async fn apply_step(
     step: &Step,
 ) -> Result<Applied, MembershipError> {
     let unsure = start_over.tick(raft, &step.start_over).await;
-    let held = promotes(&step.action, &unsure);
-    if held != start_over.holding {
-        start_over.holding = held;
+    if !promotes(&step.action, &unsure, &raft_view(raft).voters) {
+        let waited = std::mem::take(&mut start_over.held_for);
+        if waited > 0 {
+            tracing::info!(
+                waited,
+                ?unsure,
+                action = ?step.action,
+                "lease group: no change of voters is held back any more"
+            );
+        }
+        return apply_action(raft, &step.action)
+            .await
+            .map(|()| Applied::Done);
+    }
+    start_over.held_for += 1;
+    let waited = start_over.held_for;
+    if waited == 1 {
         tracing::info!(
             ?unsure,
-            held,
             "lease group: a change of voters waits while a leave for a member's log to \
              start over may stand; it goes on when the leave is taken back"
         );
+    } else if waited.is_multiple_of(HOLD_WARN_EVERY) {
+        tracing::warn!(
+            ?unsure,
+            waited,
+            "lease group: a change of voters still waits for the lease group to answer \
+             that a leave is taken back; no voter is added or removed meanwhile"
+        );
     }
-    if held {
-        return Ok(Applied::Held(unsure));
-    }
-    apply_action(raft, &step.action)
-        .await
-        .map(|()| Applied::Done)
+    Ok(Applied::Held(unsure))
 }
 
-/// Whether `action` makes one of `nodes` a voter, or completes a change that does.
+/// Every how many steps a hold that lasts is said again, as a warning.
+pub const HOLD_WARN_EVERY: u32 = 10;
+
+/// Whether `action` makes one of `nodes` a voter that is not among `voters`, the
+/// group's voters now: a change of voters to a set with such a node in it. A node
+/// that votes already is made a voter by nothing, and the leave that may stand for
+/// it by this driver's books is asked for again all the same. A change that is
+/// being completed makes no voter either: the nodes it is on its way to vote since
+/// its first entry, which went through this gate.
 #[must_use]
-pub fn promotes(action: &MembershipAction, nodes: &BTreeSet<RaftNodeId>) -> bool {
+pub fn promotes(
+    action: &MembershipAction,
+    nodes: &BTreeSet<RaftNodeId>,
+    voters: &BTreeSet<RaftNodeId>,
+) -> bool {
     match action {
-        MembershipAction::Reconcile { target_voters, .. } => !target_voters.is_disjoint(nodes),
-        MembershipAction::Complete(voters) => !voters.is_disjoint(nodes),
-        MembershipAction::None | MembershipAction::Initialize(_) | MembershipAction::Drop(_) => {
-            false
+        MembershipAction::Reconcile { target_voters, .. } => {
+            let made = |node: &&RaftNodeId| nodes.contains(node) && !voters.contains(node);
+            target_voters.iter().any(|node| made(&node))
         }
+        MembershipAction::None
+        | MembershipAction::Initialize(_)
+        | MembershipAction::Drop(_)
+        | MembershipAction::Complete(_) => false,
     }
 }
 
@@ -1945,9 +1978,10 @@ mod tests {
             },
             start_over: set(&[]),
         };
-        for _ in 0..2 {
+        for held_for in 1..=2 {
             let held = apply_step(pair.leader(), &mut start_over, &promoting).await;
             assert_eq!(held.unwrap(), Applied::Held(set(&ids[1..])));
+            assert_eq!(start_over.held_for, held_for);
         }
         // What makes no unsure node a voter is not held.
         let other = Step {
@@ -1956,6 +1990,53 @@ mod tests {
         };
         let applied = apply_step(pair.leader(), &mut start_over, &other).await;
         assert_eq!(applied.unwrap(), Applied::Done);
+        assert_eq!(start_over.held_for, 0, "the hold is over");
+        pair.planes[1].raft().shutdown().await.unwrap();
+    }
+
+    /// A node that votes already holds no change back, though by the driver's books
+    /// a leave may stand for it: the step reads the group's voters, and no step
+    /// makes such a node a voter. Here the lease group's task has ended, so the
+    /// taking back gets no answer and the node is unsure; the step is not held all
+    /// the same, and its action, to voters the group has already, asks nothing of
+    /// the lease group that is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_votes_already_holds_no_change_back() {
+        let names = ["sw1", "sw2"];
+        let pair = Pair::start(names).await;
+        let ids = pair.ids;
+        pair.arm(names).await;
+        let mut start_over = StartOver::default();
+        let both = Step {
+            action: MembershipAction::Reconcile {
+                target_voters: set(&ids),
+                add_as_learner: set(&[]),
+            },
+            start_over: set(&[]),
+        };
+        let bound = Duration::from_secs(15);
+        let change = apply_step(pair.leader(), &mut start_over, &both);
+        let change = tokio::time::timeout(bound, change).await;
+        assert_eq!(change.expect("the promotion ended").unwrap(), Applied::Done);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let settled = || {
+            let view = raft_view(pair.leader());
+            view.voters == set(&ids) && !view.changing
+        };
+        while !settled() {
+            assert!(std::time::Instant::now() < deadline, "it was not promoted");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // The books say that the second node was given a leave, and nobody answers.
+        start_over.given = set(&ids[1..]);
+        pair.leader().shutdown().await.unwrap();
+        let unsure = ticked(&mut start_over, pair.leader(), &set(&[])).await;
+        assert_eq!(unsure, (vec![Told::Unknown], set(&ids[1..])));
+        let again = apply_step(pair.leader(), &mut start_over, &both).await;
+        assert_eq!(again.unwrap(), Applied::Done);
+        assert_eq!(start_over.held_for, 0);
+        assert_eq!(start_over.given, set(&ids[1..]), "it is asked for again");
         pair.planes[1].raft().shutdown().await.unwrap();
     }
 
@@ -2020,29 +2101,29 @@ mod tests {
     }
 
     /// Which actions make a node a voter: a change of voters to a set with the node
-    /// in it, begun or being completed. Nothing else does. The hold that goes by this
+    /// in it, where the node does not vote yet. Nothing else does, also not the
+    /// completing of a change, whose nodes vote already. The hold that goes by this
     /// has its own test.
     #[test]
     fn an_action_that_makes_an_unsure_node_a_voter_is_seen() {
-        let unsure = set(&[3]);
-        let to = |voters: &[RaftNodeId]| MembershipAction::Reconcile {
-            target_voters: set(voters),
+        let (unsure, voters) = (set(&[3]), set(&[1, 2]));
+        let to = |target: &[RaftNodeId]| MembershipAction::Reconcile {
+            target_voters: set(target),
             add_as_learner: set(&[3]),
         };
-        assert!(promotes(&to(&[1, 2, 3]), &unsure));
-        assert!(!promotes(&to(&[1, 2]), &unsure));
-        assert!(!promotes(&to(&[1, 2, 3]), &set(&[])));
-        assert!(promotes(&MembershipAction::Complete(set(&[1, 3])), &unsure));
-        assert!(!promotes(
-            &MembershipAction::Complete(set(&[1, 2])),
-            &unsure
-        ));
+        assert!(promotes(&to(&[1, 2, 3]), &unsure, &voters));
+        assert!(!promotes(&to(&[1, 2]), &unsure, &voters));
+        assert!(!promotes(&to(&[1, 2, 3]), &set(&[]), &voters));
+        // A node that votes already is made a voter by nothing.
+        let voting = set(&[1, 2, 3]);
+        assert!(!promotes(&to(&[1, 2, 3]), &unsure, &voting));
         for other in [
             MembershipAction::None,
             MembershipAction::Initialize(set(&[3])),
             MembershipAction::Drop(set(&[3])),
+            MembershipAction::Complete(set(&[1, 3])),
         ] {
-            assert!(!promotes(&other, &unsure), "{other:?}");
+            assert!(!promotes(&other, &unsure, &voters), "{other:?}");
         }
     }
 

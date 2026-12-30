@@ -1417,3 +1417,35 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   loses its lease log is still not covered, as ADR 0094 says.
   The harness can build a node anew in a stopped node's place. Its nine tests
   passed twenty times in a row.
+- **2026-12-30** — T9: the reviews of the last four pushes, and a correction.
+  **Correction.** The entry above says of the node that lost its disk that
+  "its groups get new epochs". The case did not check that, and when it
+  ended the new epoch had not come: it comes with the planner's next read of
+  the copies, some seconds after the lease log has reached the node. The case
+  now waits for it, and checks that the group keeps its holder, gets one new
+  epoch and no second one in seventy ticks; with the rule for a lost copy
+  taken out it fails. It also checks what its text said and did not check:
+  the same term at the end, so no election stood in; a leader that has let go
+  of no entry and a node without a snapshot, so the log itself was fed; and
+  a store that has its fences.
+  **The driver's step.** A hold that lasts is said again as a warning at
+  every tenth step, since the removal of a dead voter waits with it. An action
+  is held only for a node that does not vote yet: one that votes already is
+  made a voter by nothing, so a leave that may stand for it by the driver's
+  books holds nothing back, and the completing of a change of voters is never
+  held. The line at the end of a hold says that nothing is held any more, and
+  not that the change went on. A test shows that the step reads the group's
+  voters.
+  **The board** counts the most groups that one set change moved off a dead
+  holder, so the dead-holder case reads the planner's own number and no
+  sample of its last move list.
+  **The harness.** A case says which nodes never lead before the group
+  forms, so that none of them leads already. The watch leaves a stopped node
+  out and ends when it is dropped. The bound on open chains at factor 3 is
+  the larger of the dead holder's groups and thirty-two: a dead follower's
+  place is a repair, and the text said sixteen. The carry case looks at the
+  chain on the leader before and after its writes, and checks that the group
+  is not the cut-off node's again at the moment its rows are seen emptied.
+  Two readers, each checked by a second one, went over the change before it
+  was pushed: seven findings, none above minor, all taken. The wide suites
+  passed on it.

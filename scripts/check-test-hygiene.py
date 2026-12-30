@@ -3000,6 +3000,15 @@ PARSE_FIXTURES: list[tuple[str, str, str, str, int]] = [
         0,
     ),
     (
+        "a bracket in a literal is no bracket",
+        "#[cfg(test)]\nmod tests {\n    fn lit() {\n        let open = '(';\n"
+        "        let text = \"[ and (\";\n        let n = text.len();\n        if n > 0 {\n"
+        "            sleep(TICK);\n        }\n    }\n}\n",
+        "lit",
+        "if n > 0",
+        0,
+    ),
+    (
         "an impl for an array type is no loop",
         "#[cfg(test)]\nmod tests {\n    impl Settle for [Node; 3] {\n        fn settle(&self) {\n"
         "            sleep(TICK);\n        }\n    }\n}\n",
