@@ -1396,3 +1396,24 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   named node, or with the driver not applying the step, the case fails; and so
   it does with the pass taken out that empties the copies a node should not
   hold. The harness's eight tests passed twenty times in a row.
+- **2026-12-30** — T9: a named node that lost its disk comes back (the second
+  half of case H4, with H5's lost store). Test code only.
+  `a_named_node_that_lost_its_disk_is_fed_again_and_filled`, three armed nodes
+  at factor 3, so that every set names every node and there is no spare. One
+  node is cut off and buried. It is made a non-voter and stays in the lease
+  group, over ten ticks. Then it loses everything, lease log and copies, and a
+  new node starts under its name.
+  Shown: the same leader feeds it the lease log from the first entry, with no
+  election in between. Its store gets its fences, its groups get new epochs,
+  its copies are filled again, and the cluster comes to rest at the ring's
+  wish with it. What was acknowledged before it left and while it was away is
+  served, and is on its copy again.
+  This is the test of the leave in a running driver, the last of the driver's
+  lines that had none: with the step not telling the lease group, with the
+  leave given as one taken back, with no named node given one, or with the
+  driver asking the step without the lease state, the case fails; in a build
+  with debug assertions the leader's lease group stops at the returning node.
+  The design had kept the lease store in case H5 for that reason. A voter that
+  loses its lease log is still not covered, as ADR 0094 says.
+  The harness can build a node anew in a stopped node's place. Its nine tests
+  passed twenty times in a row.

@@ -36,6 +36,39 @@ pub(super) struct Node {
     pub(super) placement: Arc<RwLock<Placement>>,
 }
 
+impl Node {
+    /// Build the node that stands at `at`, with new stores in memory and a ring that
+    /// knows only itself. The node that `founds` begins the lease group.
+    async fn build(at: usize, factor: u8, founds: bool) -> Node {
+        let name = NodeId(format!("cut-{at}"));
+        let ring = Placement::new(name.clone(), usize::from(factor))
+            .with_write_floor(WriteFloor::Majority { declared: 1 });
+        let placement = Arc::new(RwLock::new(ring));
+        let capable = Arc::new(AtomicBool::new(true));
+        let parts = build_node(
+            name.clone(),
+            placement.clone(),
+            founds,
+            5,
+            &BTreeMap::new(),
+            None,
+            None,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Some(4),
+            StoreBackend::Redb,
+            Some(Founding::new(factor, capable)),
+            true,
+        )
+        .await;
+        Node {
+            name,
+            parts,
+            placement,
+        }
+    }
+}
+
 /// Nodes over one lease group, every pair joined by a link.
 pub(super) struct Cluster {
     pub(super) nodes: Vec<Node>,
@@ -95,34 +128,9 @@ impl Cluster {
     /// `n` nodes at replication factor `factor`, of which the first founds the
     /// lease group. Every node guards its copies and sees every other alive.
     pub(super) async fn start(n: usize, factor: u8) -> Cluster {
-        let capable = Arc::new(AtomicBool::new(true));
         let mut nodes = Vec::new();
         for i in 0..n {
-            let name = NodeId(format!("cut-{i}"));
-            let ring = Placement::new(name.clone(), usize::from(factor))
-                .with_write_floor(WriteFloor::Majority { declared: 1 });
-            let placement = Arc::new(RwLock::new(ring));
-            let parts = build_node(
-                name.clone(),
-                placement.clone(),
-                i == 0,
-                5,
-                &BTreeMap::new(),
-                None,
-                None,
-                false,
-                Arc::new(AtomicBool::new(false)),
-                Some(4),
-                StoreBackend::Redb,
-                Some(Founding::new(factor, capable.clone())),
-                true,
-            )
-            .await;
-            nodes.push(Node {
-                name,
-                parts,
-                placement,
-            });
+            nodes.push(Node::build(i, factor, i == 0).await);
         }
         let mut links = BTreeMap::new();
         for i in 0..n {
@@ -183,6 +191,25 @@ impl Cluster {
             }
         });
         Watch { seen, task }
+    }
+
+    /// Node `at` loses everything it had on disk and starts again under its name:
+    /// its links drop, its driver and its lease group member end, and a new node is
+    /// built in its place, with an empty lease store and empty copies. The new node
+    /// sees the others alive. Its links are joined by [`heal`](Self::heal).
+    pub(super) async fn rebuild(&mut self, at: usize, factor: u8) {
+        let others: Vec<usize> = (self.running().into_iter())
+            .filter(|other| *other != at)
+            .collect();
+        self.cut(&[at], &others);
+        self.nodes[at].parts.driver.abort();
+        let _ = self.nodes[at].parts.plane.raft().shutdown().await;
+        self.nodes[at] = Node::build(at, factor, false).await;
+        let ring = self.nodes[at].placement.write();
+        let mut ring = ring.unwrap_or_else(PoisonError::into_inner);
+        for other in others {
+            ring.observe(&self.nodes[other].name, MemberState::Alive, "", None);
+        }
     }
 
     /// Node `at` stops for good: its links drop, its driver and its lease group
@@ -582,6 +609,7 @@ impl Cluster {
 #[cfg(test)]
 mod tests {
     use super::{key_in, keys_in, until, Cluster};
+    use crate::lease_membership::raft_view;
     use crate::lease_raft::GroupId;
     use crate::node_registry::raft_id;
     use crate::placement::NUM_GROUPS;
@@ -1093,6 +1121,86 @@ mod tests {
             [record(3, b"3")]
         );
         assert_eq!(cluster.read_when_ready(holder, &keys[2]).await, []);
+        cluster.stop().await;
+    }
+
+    /// A node that every set names is cut off, with no spare to take its places:
+    /// three nodes at factor 3. It stays in the lease group as a non-voter. Then it
+    /// loses everything it had on disk, lease log and copies, and comes back under
+    /// its name. The same leader feeds it the lease log from the first entry: its
+    /// driver had given the lease group leave for that node's log to start over,
+    /// which without the leave the lease group takes for a fault. The node gets its
+    /// fences, its groups get a new epoch each, its copies are filled again, and the
+    /// cluster comes to rest at the ring's wish with it. What was acknowledged
+    /// before it left and while it was away is on its copy again.
+    #[tokio::test(start_paused = true)]
+    async fn a_named_node_that_lost_its_disk_is_fed_again_and_filled() {
+        let mut cluster = Cluster::start(3, 3).await;
+        cluster.formed(3).await;
+        cluster.never_lead(&[2]);
+        cluster.arm().await;
+        cluster.settle().await;
+        let others = [0, 1];
+        let sets = cluster.ring_sets();
+        let follows = |(_, set): &(&GroupId, &Vec<NodeId>)| cluster.index_of(&set[0]) == 0;
+        let (group, _) = sets
+            .iter()
+            .find(follows)
+            .expect("a group the first node holds");
+        let key = key_in(*group);
+        assert_eq!(cluster.append_when_ready(0, &key, b"before").await, 1);
+        until("a member never took the first record", 60, || {
+            (0..3).all(|at| cluster.held(at, &key) == 1)
+        })
+        .await;
+        until("the lease leader is the node that is cut off", 30, || {
+            cluster.leader_among(&others).is_some()
+        })
+        .await;
+        let leader = cluster
+            .leader_among(&others)
+            .expect("a leader")
+            .name
+            .clone();
+
+        cluster.cut(&[2], &others);
+        cluster.bury(&[2], &others);
+        cluster.bury(&others, &[2]);
+        // It is no voter any more, and it is still a member: every set names it.
+        let away = raft_id(&cluster.nodes[2].name);
+        let kept = |cluster: &Cluster| {
+            let view = raft_view(cluster.node(&leader).parts.plane.raft());
+            view.nodes.contains(&away) && !view.voters.contains(&away)
+        };
+        until("the node was not made a non-voter", 60, || kept(&cluster)).await;
+        assert_eq!(cluster.append_when_ready(0, &key, b"while away").await, 2);
+        // SETTLE(cut-kept-while-named): the claim is a negative, that a node every
+        // set names is not dropped. Ten of the driver's ticks pass.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(kept(&cluster), "a named node was dropped");
+
+        cluster.rebuild(2, 3).await;
+        cluster.never_lead(&[2]);
+        assert!(!cluster.nodes[2].parts.lease_store.is_armed());
+        cluster.heal(&[2], &others);
+        until(
+            "the node that lost its lease log was not fed again",
+            120,
+            || cluster.nodes[2].parts.lease_store.is_armed(),
+        )
+        .await;
+        cluster.at_rest().await;
+        // The same node led throughout: no election stood in for the leave.
+        let leads = cluster.leader_among(&others).expect("a leader");
+        assert_eq!(leads.name, leader);
+        let holder = cluster.holder(0, *group).expect("a holder");
+        let served = cluster.read_when_ready(holder, &key).await;
+        let wanted = [(1, b"before".to_vec()), (2, b"while away".to_vec())];
+        assert_eq!(served, wanted);
+        until("the node's copy was never filled again", 60, || {
+            cluster.held(2, &key) == 2
+        })
+        .await;
         cluster.stop().await;
     }
 

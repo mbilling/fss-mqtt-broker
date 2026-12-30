@@ -1513,16 +1513,16 @@ mode that moves. Both are to be settled before the gate opens: the task is start
 again when it ends, and the mode a broker starts in is decided with the gate (T10 and
 T11).
 
-**Not shown yet.** Four things here have no test that fails without them, and wait for
+**Not shown yet.** Three things here have no test that fails without them, and wait for
 the harness over the real lease group, T9's next steps: the lead that is lost, with its
-read dropped and the board at rest; one read at a time; the own-term condition on a
-real change of leader; and that the driver, through the step it applies, gives a named
-non-voter its leave and takes it back, which is tested as a function on real nodes and
-not yet in a running driver. The delivery record names the harness case for each. Two
-were among these and are shown since: the second round after a seal, by the case of a
-dead holder; and that the driver asks the step with the lease state and applies what it
-says, so that a node a set names stays in the lease group, by the case of a carry
-across a cut.
+read dropped and the board at rest; one read at a time; and the own-term condition on a
+real change of leader. The delivery record names the harness case for each. Three were
+among these and are shown since. The second round after a seal, by the case of a dead
+holder. That the driver asks the step with the lease state and applies what it says, so
+that a node a set names stays in the lease group, by the case of a carry across a cut.
+And that a running driver gives a named non-voter the leave for its lease log to start
+over, by the case of a node that loses its disk and comes back: without the leave the
+leader's lease group stops there.
 
 ## Alternatives
 
