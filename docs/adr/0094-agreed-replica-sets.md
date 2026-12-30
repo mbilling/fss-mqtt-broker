@@ -23,8 +23,11 @@
 > runs in the broker:** the fixes of D8, the rules of D5, the lease state of D1, and
 > the store's and the copies' side of D2 and D4, which is the write rule, the
 > takeover, what vouches for a copy, the writer's gate, the carry with its record and
-> the emptying of copies. Each says so under "As built". The leader's side (D3), what
-> an operator sees and asks for (D6), and the gate that arms (D7) are not built. Every
+> the emptying of copies. Each says so under "As built". The leader's side (D3) is
+> built too, the planner's rule and its task, and runs only where copies are guarded,
+> which no broker does; a harness of real nodes over the lease group shows it, with
+> three of its cases still to write (task T9). What an operator sees and asks for (D6)
+> and the gate that arms (D7) are not built. Every
 > other statement about the design below is an argument from reading the code, not a
 > measurement. Four decisions were the maintainer's. The first was taken on
 > 2026-12-27 and the other three on 2026-12-28: see "The decisions".
@@ -205,7 +208,8 @@ it: D4 enforces the read rule whatever the leader proposed.
   empty and every member of its set is alive.
 - With no lease leader there is no set change.
 
-The building of task T8 showed what else the leader has to keep to (task T9, not built):
+The building of task T8 showed what else the leader has to keep to (task T9; built since,
+see "The planner's rule, as built"):
 
 - A live member whose copy does not vouch for the group's epoch, because its store was
   lost or it was named before its barrier lifted, gets a new epoch: by a change of
@@ -1124,8 +1128,8 @@ closes with the group's first seal.
   rest.
 - It is the largest change to the durable plane since ADR 0080, in its most delicate
   code: the lease state machine, the store's routing and recovery, the re-commit and the
-  merge, and the leader's assigner. It needs a multi-node test harness over the real
-  lease group, which the crate does not have.
+  merge, and the leader's assigner. It needed a multi-node test harness over the real
+  lease group, which the crate did not have; task T9 built one.
 
 ## What it does not fix
 

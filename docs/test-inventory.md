@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1121 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1126 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -329,6 +329,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `cluster_log::replica_log::tests::a_failed_compaction_append_is_retried_not_a_permanent_pin`
 - `cluster_log::replica_log::tests::a_fill_cut_at_any_record_never_leaves_a_filled_store_without_its_starts`
 - `cluster_log::replica_log::tests::a_foreign_format_or_shard_count_fails_closed`
+- `cluster_log::replica_log::tests::a_head_longer_than_a_segment_is_not_restated_for_every_batch`
 - `cluster_log::replica_log::tests::a_log_whose_consumers_keep_up_stays_bounded`
 - `cluster_log::replica_log::tests::a_redb_store_is_imported_once_and_retired`
 - `cluster_log::replica_log::tests::a_slow_consumer_is_compacted_forward_not_left_to_pin_the_log`
@@ -790,6 +791,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::a_holder_with_hollow_keys_waits_while_its_carry_is_pending_and_does_not_stand_down`
 - `durable_node::tests::a_key_only_a_node_nothing_names_lists_holds_no_stamp_back`
 - `durable_node::tests::a_link_coming_up_rearms_a_sweep_that_left_groups_waiting`
+- `durable_node::tests::a_member_that_does_not_answer_is_asked_about_no_key_after_the_first_ones`
 - `durable_node::tests::a_member_that_does_not_say_what_it_holds_above_the_mark_holds_the_stamp`
 - `durable_node::tests::a_member_that_holds_nothing_above_does_not_answer_for_one_that_did_not_say`
 - `durable_node::tests::a_member_that_misses_an_answer_now_and_then_does_not_keep_the_sweep_going`
@@ -836,6 +838,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::tests::the_pushed_epoch_moves_with_the_holder_and_not_with_its_set`
 - `durable_node::tests::the_roster_is_the_lease_groups_members_armed_or_not`
 - `durable_node::tests::the_sweep_and_the_pass_settle_on_an_empty_group_that_names_the_node_anew`
+- `durable_node::tests::the_sweep_asks_a_member_about_many_keys_at_a_time`
 - `durable_node::tests::the_sweep_is_armed_by_every_change_to_what_its_verdicts_rest_on`
 - `durable_node::tests::waiting_for_the_carry_leaves_the_one_warning_for_a_wait_there_is`
 - `durable_node::tests::without_agreed_sets_no_carry_is_asked_about`
@@ -1281,6 +1284,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `segment_log::tests::a_first_segment_cut_short_while_zeroing_is_filled_out`
 - `segment_log::tests::a_gap_between_segments_is_corruption`
 - `segment_log::tests::a_log_rolls_segments_and_replays_across_them_with_heads`
+- `segment_log::tests::a_segment_has_its_room_behind_a_head_of_any_length`
+- `segment_log::tests::a_spare_serves_a_head_that_changed_a_little`
 - `segment_log::tests::a_torn_tail_is_discarded_and_the_log_resumes_there`
 - `segment_log::tests::an_empty_segment_from_a_crashed_roll_is_removed`
 - `segment_log::tests::batches_replay_in_order_across_a_reopen`

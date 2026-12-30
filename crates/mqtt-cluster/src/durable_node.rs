@@ -780,6 +780,12 @@ struct CatchUp {
     source: Arc<dyn crate::durable_plane::CatchUpSource>,
 }
 
+/// How many keys of a group the catch-up sweep asks the members about at a time
+/// ([`CatchUp::hollow_keys`]). Each question is a round trip, and the sweep runs on
+/// the driver's loop. The answer to one carries an entry at the most where the link
+/// reads in pages, and the key's whole log on a link from before that.
+const ASK_AT_ONCE: usize = 64;
+
 impl CatchUp {
     /// One round of key discovery: each registered peer's keys, attributed per
     /// peer (a group is only stamped once every OTHER member of its replica set has
@@ -836,11 +842,17 @@ impl CatchUp {
     /// A member lists the keys it holds entries of, not how far they go, so each one
     /// that listed such a key is asked for one entry above the mark. Entries at or
     /// below the mark are what a member has not dropped yet, and hold nothing back.
+    /// Up to [`ASK_AT_ONCE`] keys of the group are asked about at a time: this runs
+    /// on the driver's loop, and one question after another held that loop for a
+    /// round trip a key.
     /// A member that does not answer leaves the key's verdict out: the group is not
     /// stamped, and nothing is asked of the owner for the key either, since one slow
     /// answer would then have every such key re-committed. The member is not asked
     /// again in this sweep (`unanswered`): its answer is out for every key, and each
-    /// wait is as long as the first.
+    /// wait is as long as the first. The questions that are with it at that time wait
+    /// together, so a member that answers nothing costs one wait. One that answers
+    /// some questions and not others can cost almost two: a question sent to it just
+    /// before it was taken for silent waits its own time out.
     ///
     /// With `heard_of`, only those nodes' lists count ([`GroupView::heard_of`]): a
     /// key that this copy holds no entry of and none of them listed is not the
@@ -855,6 +867,7 @@ impl CatchUp {
         heard_of: Option<&BTreeSet<NodeId>>,
         unanswered: &mut BTreeSet<NodeId>,
     ) -> Hollow {
+        use futures_util::StreamExt as _;
         // The members whose list counts and that listed `key`.
         let listed = |key: &str| -> Vec<&NodeId> {
             (responses.iter())
@@ -879,29 +892,53 @@ impl CatchUp {
             }
             (hollow, marked)
         };
-        let (mut below_a_member, mut unsure) = (0, false);
-        for (key, mark) in marked {
-            // Whether a member holds an entry above the mark; `None` while one that
-            // listed the key has not said and none has said yes.
-            let mut above = Some(false);
-            for peer in listed(&key) {
-                let answer = if unanswered.contains(peer) {
-                    None
-                } else {
-                    self.transport.holds_above(peer, &key, mark).await
-                };
-                match answer {
-                    Some(true) => {
-                        above = Some(true);
-                        break;
-                    }
-                    Some(false) => {}
-                    None => {
-                        unanswered.insert(peer.clone());
-                        above = None;
+        let silent = Mutex::new(std::mem::take(unanswered));
+        let is_silent = |peer: &NodeId| {
+            let silent = silent.lock();
+            let silent = silent.unwrap_or_else(std::sync::PoisonError::into_inner);
+            silent.contains(peer)
+        };
+        // Whether a member holds an entry of `key` above `mark`; `None` while one
+        // that listed the key has not said and none has said yes.
+        let ask = |key: String, mark: u64| {
+            let peers: Vec<NodeId> = listed(&key).into_iter().cloned().collect();
+            let (silent, is_silent) = (&silent, &is_silent);
+            async move {
+                let mut above = Some(false);
+                for peer in &peers {
+                    let answer = if is_silent(peer) {
+                        None
+                    } else {
+                        self.transport.holds_above(peer, &key, mark).await
+                    };
+                    match answer {
+                        Some(true) => {
+                            above = Some(true);
+                            break;
+                        }
+                        Some(false) => {}
+                        None => {
+                            let silent = silent.lock();
+                            let mut silent =
+                                silent.unwrap_or_else(std::sync::PoisonError::into_inner);
+                            silent.insert(peer.clone());
+                            above = None;
+                        }
                     }
                 }
+                (key, above)
             }
+        };
+        let asked = marked.into_iter().map(|(key, mark)| ask(key, mark));
+        let answers: Vec<(String, Option<bool>)> = futures_util::stream::iter(asked)
+            .buffered(ASK_AT_ONCE)
+            .collect()
+            .await;
+        *unanswered = silent
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut below_a_member, mut unsure) = (0, false);
+        for (key, above) in answers {
             match above {
                 Some(true) => {
                     below_a_member += 1;
@@ -2267,7 +2304,12 @@ async fn sweep_tick(
     // *registered* (live-link) peers only. A linked member that never answers
     // makes each sweep take that long, and what else is on this loop, a lease
     // move included, is late by as much: at the usual spacing for the first
-    // [`CATCH_UP_SWEEP_BUDGET`] sweeps, then about once a minute.
+    // [`CATCH_UP_SWEEP_BUDGET`] sweeps, then about once a minute. Members that
+    // answer are asked what they hold above a mark of this copy, for up to
+    // [`ASK_AT_ONCE`] keys of a group at a time: a round trip at the least for each
+    // group that has such a key, and as many more as the group has such keys by
+    // sixty-fours, with no limit by the clock. The questions are counted and not
+    // weighed: answers of very large entries can outrun the wait for them.
     let swept = catch_up.sweep(placement).await;
     // A copy that will not heal by asking again ends the sweep quietly, as it
     // always has. A wait is not that: these copies vouch for nothing until it
@@ -5708,8 +5750,8 @@ mod tests {
     /// leaves the key's verdict out: the copy is not stamped on a guess, and the owner
     /// is not asked to re-commit on one either. The sweep waits for the member, as it
     /// waits for one that does not answer key discovery, and says which. The member is
-    /// asked about one key and no more in that sweep, since its answer is out for
-    /// every key and each wait is as long as the first.
+    /// asked about the keys that are asked about together and no more in that sweep,
+    /// since its answer is out for every key and each wait is as long as the first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_member_that_does_not_say_what_it_holds_above_the_mark_holds_the_stamp() {
         let t = MarkOnly::start(3, 0, 3, false);
@@ -5723,7 +5765,8 @@ mod tests {
         let mate = [NodeId("mate".into())].into_iter().collect();
         assert_eq!(swept.waits_for, Some(super::ViewHold::Silent(mate)));
         assert_eq!(t.stamped(), [false; 2]);
-        assert_eq!(t.asked("read").iter().sum::<usize>(), 1);
+        // Both keys are asked about together, and neither again.
+        assert_eq!(t.asked("read"), [1, 1]);
         t.settled().await;
         assert_eq!(t.asked("catch up"), [0, 0]);
     }
@@ -5771,6 +5814,139 @@ mod tests {
         t.settled().await;
         assert_eq!(t.asked("catch up"), [1, 0]);
         assert_eq!(t.stamped(), [false; 2]);
+    }
+
+    /// One sweep of a node that holds a mark and no entry for each of a hundred
+    /// queues of one group, while its mate holds entries of each, none above the
+    /// mark. With `answers`, the mate answers no question until as many are with it
+    /// as the sweep asks at a time, then those, and every later one at once, and is
+    /// waited for thirty seconds if it were not to. Without, it answers none, and is
+    /// waited for half a second. Gives what the sweep came
+    /// to, how many questions the mate was sent, and whether the group is stamped.
+    async fn a_hundred_marked_keys(answers: bool) -> (super::Swept, usize, bool) {
+        use crate::cluster_log::{ReplOp, ReplicaState};
+        use crate::peer::PeerMessage;
+        use crate::repl_net::PeerReplicaTransport;
+        use crate::swim::MemberState;
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+
+        let (back, mate) = (NodeId("back".into()), NodeId("mate".into()));
+        let mut p = Placement::new(back.clone(), 2);
+        p.observe(&mate, MemberState::Alive, "mate:7000", None);
+        p.set_durable_roster([&back, &mate].into_iter().cloned().collect(), 0);
+        let placement = Arc::new(RwLock::new(p));
+        let group = crate::placement::group_of_key("q/drained-0");
+        let keys: Vec<String> = (0..1_000_000)
+            .map(|i| format!("q/drained-{i}"))
+            .filter(|key| crate::placement::group_of_key(key) == group)
+            .take(100)
+            .collect();
+        assert_eq!(keys.len(), 100, "a hundred keys of one group");
+        let mate_state = Arc::new(Mutex::new(ReplicaState::new()));
+        let replicas = Arc::new(Mutex::new(ReplicaState::new()));
+        for key in &keys {
+            // The mate holds 1..3 and has dropped nothing; this copy's mark is 3.
+            for offset in 1..=3 {
+                let append = ReplOp::Append {
+                    key: key.clone(),
+                    offset,
+                    seq: offset,
+                    record: b"message".to_vec(),
+                };
+                assert!(mate_state.lock().unwrap().apply(3, &append));
+            }
+            let truncate = ReplOp::Truncate {
+                key: key.clone(),
+                up_to: 3,
+            };
+            assert!(replicas.lock().unwrap().apply(3, &truncate));
+        }
+
+        // A mate that answers is not waited out: a short wait would only fail the
+        // sweep on a loaded machine.
+        let timeout = std::time::Duration::from_millis(if answers { 30_000 } else { 500 });
+        let transport = Arc::new(PeerReplicaTransport::with_timeout(timeout));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (served_tx, served_rx) = mpsc::unbounded_channel();
+        transport.register(mate, tx);
+        serve_replica(
+            transport.clone(),
+            mate_state.clone(),
+            served_rx,
+            placement.clone(),
+        );
+        let asked = Arc::new(Mutex::new(0_usize));
+        let (links, questions) = (transport.clone(), asked.clone());
+        tokio::spawn(async move {
+            let (mut held, mut answering) = (Vec::new(), false);
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    PeerMessage::ReplicaKeys { req_id } => {
+                        links.complete_keys(req_id, mate_state.lock().unwrap().keys());
+                    }
+                    read @ PeerMessage::ReplicaRead { .. } if !answering => {
+                        *questions.lock().unwrap() += 1;
+                        held.push(read);
+                        if answers && held.len() == super::ASK_AT_ONCE {
+                            answering = true;
+                            for read in held.drain(..) {
+                                let _ = served_tx.send(read);
+                            }
+                        }
+                    }
+                    msg => {
+                        if matches!(msg, PeerMessage::ReplicaRead { .. }) {
+                            *questions.lock().unwrap() += 1;
+                        }
+                        let _ = served_tx.send(msg);
+                    }
+                }
+            }
+        });
+        let sweep = super::CatchUp {
+            node: back,
+            transport,
+            replicas: replicas.clone(),
+            source: Arc::new(NoSource),
+        };
+        let swept = sweep.sweep(&placement).await;
+        let copy = replicas.lock().unwrap();
+        let stamped = copy.caught_up_set(group).is_some_and(|set| !set.is_empty());
+        let asked = *asked.lock().unwrap();
+        (swept, asked, stamped)
+    }
+
+    /// The sweep asks a member about many keys at a time. The mate answers no
+    /// question until as many are with it as the sweep asks at a time. Asked one
+    /// after another, the first question would wait out its time, the mate would
+    /// count as a member that does not answer, and the group would not be stamped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sweep_asks_a_member_about_many_keys_at_a_time() {
+        let (swept, asked, stamped) = a_hundred_marked_keys(true).await;
+        assert_eq!((swept.pending, swept.held), (0, 0), "{swept:?}");
+        assert_eq!(asked, 100, "once a key");
+        assert!(stamped, "the group was not stamped");
+    }
+
+    /// A member that does not say what it holds above a mark is asked about the
+    /// keys that are with it at that time, and about no key after them: its answer
+    /// is out for every key, and the questions asked together wait together. So a
+    /// member that answers nothing costs a sweep one wait, however many keys there
+    /// are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_that_does_not_answer_is_asked_about_no_key_after_the_first_ones() {
+        let began = std::time::Instant::now();
+        let (swept, asked, stamped) = a_hundred_marked_keys(false).await;
+        assert_eq!((swept.pending, swept.held), (1, 1), "{swept:?}");
+        let mate = [NodeId("mate".into())].into_iter().collect();
+        assert_eq!(swept.waits_for, Some(super::ViewHold::Silent(mate)));
+        assert_eq!(asked, super::ASK_AT_ONCE, "the keys asked about together");
+        assert!(!stamped, "stamped on a guess");
+        // One wait of half a second for the questions asked together, and none
+        // after: a wait for each key would be fifty seconds.
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
     fn basis(members: &[u64], replicas: u8, named: &[&str], unnamed: usize) -> super::SweepBasis {

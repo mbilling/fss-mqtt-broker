@@ -19,7 +19,11 @@
 //! ext4) as 3 device writes per batch against 2, and 2–4× the flush tail.
 //! Segments start at [`FIRST_SEGMENT_BYTES`] and double on each roll up to the
 //! configured size: a small log costs a small file, and a node under a tight
-//! per-file limit comes up before its first segment is anywhere near it. The
+//! per-file limit comes up before its first segment is anywhere near it. A
+//! segment that begins with head records is larger by about their length, so
+//! that a segment's room lies behind them: exactly so where it is made at the
+//! roll, and between half and twice that room where the one prepared ahead, for
+//! the head of the roll before, is taken. The
 //! next segment is zeroed on a background thread once the active one is half
 //! full, so a roll is a rename, not a 64 MiB write on the ack path. A segment
 //! is a run of records:
@@ -65,10 +69,11 @@ pub const HEADER_BYTES: usize = 17;
 /// never make replay allocate or seek absurdly.
 pub const MAX_PAYLOAD: usize = 64 << 20;
 
-/// The default segment size (ADR 0078 §1): the size segments grow to.
+/// The default segment size (ADR 0078 §1): the room segments grow to. A segment
+/// that begins with head records is longer by about their length.
 pub const DEFAULT_SEGMENT_BYTES: u64 = 64 << 20;
 
-/// The size of a log's first segment; each roll doubles it, up to the
+/// The size of a log's first segment; each roll doubles the room, up to the
 /// configured segment size.
 pub const FIRST_SEGMENT_BYTES: u64 = 1 << 20;
 
@@ -217,6 +222,10 @@ pub struct SegmentLog {
     active: File,
     /// The active segment's size: a batch that would pass it rolls.
     active_bytes: u64,
+    /// How many bytes of head records the active segment began with
+    /// ([`roll`](Self::roll)): its size beyond the room it was given, and what the
+    /// next segment is prepared with beside its own room.
+    head_bytes: u64,
     next_lsn: Lsn,
     buf: Vec<u8>,
     /// The next segment, being zeroed on a background thread.
@@ -342,6 +351,7 @@ impl SegmentLog {
                 segments,
                 active,
                 active_bytes,
+                head_bytes: 0,
                 next_lsn,
                 buf: Vec::new(),
                 spare: None,
@@ -362,8 +372,8 @@ impl SegmentLog {
         &self.segments
     }
 
-    /// The size segments grow to (the first is smaller; see
-    /// [`FIRST_SEGMENT_BYTES`]).
+    /// The room segments grow to (the first is smaller; see
+    /// [`FIRST_SEGMENT_BYTES`]). A file is longer than this by its head.
     #[must_use]
     pub fn segment_bytes(&self) -> u64 {
         self.segment_bytes
@@ -391,18 +401,20 @@ impl SegmentLog {
         used > 0 && used + bytes > self.active_bytes
     }
 
-    /// The size the next segment is created at: double the active one, up to
-    /// the configured size.
+    /// The room the next segment is created with, behind whatever head it begins
+    /// with: double the active one's, up to the configured size.
     fn next_bytes(&self) -> u64 {
-        self.active_bytes
+        (self.active_bytes.saturating_sub(self.head_bytes))
             .saturating_mul(2)
             .min(self.segment_bytes)
             .max(FIRST_SEGMENT_BYTES.min(self.segment_bytes))
     }
 
-    /// The next segment: the spare if one of the right size was prepared,
-    /// else one zeroed here (which also surfaces a failed preparation's error).
-    fn next_segment(&mut self, first: Lsn, bytes: u64) -> Result<File, LogError> {
+    /// The next segment, for `head` bytes of head records and `room` bytes behind
+    /// them, with the size it has: the spare if one was prepared that fits
+    /// ([`spare_fits`]), else one zeroed here at exactly that size (which also
+    /// surfaces a failed preparation's error).
+    fn next_segment(&mut self, first: Lsn, room: u64, head: u64) -> Result<(File, u64), LogError> {
         let spare = self.spare.take().map(std::thread::JoinHandle::join);
         let spare_path = self.dir.join(SPARE_NAME);
         if let Some(Ok(Err(e))) = &spare {
@@ -410,16 +422,17 @@ impl SegmentLog {
             tracing::warn!(error = %e, "preparing the next segment in the background failed");
         }
         if let Some(Ok(Ok(spare))) = spare {
-            if spare.bytes == bytes {
+            if spare_fits(spare.bytes, room, head) {
                 let path = self.dir.join(segment_name(first));
                 std::fs::rename(&spare_path, &path)
                     .map_err(io(format!("naming {}", path.display())))?;
                 sync_dir(&self.dir)?;
-                return Ok(spare.file);
+                return Ok((spare.file, spare.bytes));
             }
         }
         let _ = std::fs::remove_file(&spare_path);
-        create_segment(&self.dir, first, bytes)
+        let bytes = room.saturating_add(head);
+        Ok((create_segment(&self.dir, first, bytes)?, bytes))
     }
 
     /// Start zeroing the segment after the active one, if it is not already
@@ -429,7 +442,9 @@ impl SegmentLog {
             return;
         }
         let path = self.dir.join(SPARE_NAME);
-        let bytes = self.next_bytes();
+        // With room for a head as long as the last one: heads change slowly, and a
+        // roll takes a spare that is somewhat off ([`spare_fits`]).
+        let bytes = self.next_bytes().saturating_add(self.head_bytes);
         // No thread (resource exhaustion) just means the roll zeroes inline.
         self.spare = std::thread::Builder::new()
             .name("segment-zero".into())
@@ -453,13 +468,21 @@ impl SegmentLog {
     /// A caller that must re-state metadata at every segment head (ADR 0078
     /// T3) passes it here. Returns the new segment's first LSN.
     ///
+    /// The segment is larger by the head's length, or by that of the head before
+    /// where a prepared one is taken ([`spare_fits`]): the room behind the head is
+    /// what a segment's size stands for. A head that filled the segment would leave
+    /// every later batch to start another, each with the whole head written again.
+    ///
     /// # Errors
     /// As [`append`](Self::append).
     pub fn roll(&mut self, head: &[(u8, &[u8])]) -> Result<Lsn, LogError> {
         let first = self.next_lsn;
-        let bytes = self.next_bytes();
-        self.active = self.next_segment(first, bytes)?;
+        let head_bytes = Self::encoded_len(head);
+        let room = self.next_bytes();
+        let (active, bytes) = self.next_segment(first, room, head_bytes)?;
+        self.active = active;
         self.active_bytes = bytes;
+        self.head_bytes = head_bytes;
         self.segments.push(SegmentInfo {
             first,
             bytes: 0,
@@ -596,6 +619,18 @@ fn reopen_active(seg: &SegmentInfo, torn: u64, first_bytes: u64) -> Result<(File
         durable_sync(&f, true).map_err(io("flushing a recovered segment"))?;
     }
     Ok((f, full))
+}
+
+/// Whether a spare of `spare` bytes serves a segment that begins with `head` bytes
+/// of head records and is to have `room` bytes behind them. It was prepared for
+/// the head of the roll before, so it is seldom exact. It serves while at least
+/// half the room is left behind the head, and while it is not more than the room
+/// again too large: a head that shrank by more than that is not worth a segment
+/// several times the size.
+fn spare_fits(spare: u64, room: u64, head: u64) -> bool {
+    let least = head.saturating_add(room / 2);
+    let most = head.saturating_add(room.saturating_mul(2));
+    (least..=most).contains(&spare)
 }
 
 fn create_segment(dir: &Path, first: Lsn, segment_bytes: u64) -> Result<File, LogError> {
@@ -830,6 +865,70 @@ mod tests {
         let (_, _, seen) = open(dir.path(), 256);
         assert_eq!(seen.len(), 5);
         assert_eq!(seen[4].2, b"next");
+    }
+
+    /// A head as long as three segments still has a segment's room behind it. Sized
+    /// to its room alone, such a segment was full once its head was written: every
+    /// later batch started another one and wrote the whole head again.
+    #[test]
+    fn a_segment_has_its_room_behind_a_head_of_any_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 4096;
+        let (mut log, _, _) = open(dir.path(), cap);
+        log.append(&[(1, b"before")]).unwrap();
+        let head = payload(3, 3 * 4096);
+        let head_at = log.roll(&[(2, &head)]).unwrap();
+        let small = payload(5, 100);
+        let each = SegmentLog::encoded_len(&[(1, &small)]);
+        for _ in 0..cap / each {
+            assert!(!log.would_roll(each), "no room behind the head");
+            log.append(&[(1, &small)]).unwrap();
+        }
+        assert_eq!(log.segments().len(), 2, "a batch began another segment");
+        assert_eq!(log.segments()[1].first, head_at);
+        assert!(log.would_roll(each), "more than the room it was given");
+        let whole = cap + SegmentLog::encoded_len(&[(2, &head)]);
+        assert_eq!(len(&log.segments()[1].path), whole);
+        // The next segment is prepared for a head as long: a roll takes it as it is,
+        // though its head is a little longer.
+        let longer = payload(3, 3 * 4096 + 64);
+        log.roll(&[(2, &longer)]).unwrap();
+        assert_eq!(
+            len(&log.segments()[2].path),
+            whole,
+            "the spare was not taken"
+        );
+        assert!(!log.would_roll(each));
+        drop(log);
+        let (_, _, seen) = open(dir.path(), cap);
+        let heads = seen.iter().filter(|record| record.1 == 2).count();
+        assert_eq!(heads, 2, "a head is missing after a reopen");
+    }
+
+    /// Which prepared segment a roll takes: one that leaves at least half the room
+    /// behind the head, and is not more than the room again too large.
+    #[test]
+    fn a_spare_serves_a_head_that_changed_a_little() {
+        let room = 64 << 20;
+        assert!(spare_fits(room, room, 0), "no head: the size it always had");
+        assert!(spare_fits(room + 1000, room, 1000), "the same head");
+        assert!(spare_fits(room + 1000, room, 1000 + room / 2));
+        assert!(
+            !spare_fits(room + 1000, room, 1001 + room / 2),
+            "less than half the room"
+        );
+        assert!(
+            spare_fits(4 * room, room, 2 * room),
+            "a head that shrank by the room"
+        );
+        assert!(
+            !spare_fits(4 * room + 1, room, 2 * room),
+            "a head that shrank by more"
+        );
+        assert!(
+            !spare_fits(room / 2 - 1, room, 0),
+            "a spare of an earlier, smaller size"
+        );
     }
 
     /// Cut the last batch mid-write, as a crash would: the log resumes at the

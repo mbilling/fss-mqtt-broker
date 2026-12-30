@@ -114,6 +114,10 @@ are low-volume or out of scope for the clustered durable path.
   A roll is then a rename. Segments start at 1 MiB and double on each roll up
   to the configured size (64 MiB): a small log costs a small file, and a node
   under a tight per-file limit (the `RLIMIT_FSIZE` crash test, 8 MiB) comes up.
+  Since 1.4.0 that size is the room behind a segment's head: the file is as
+  much longer as the head records it begins with, so that a store whose head
+  is as long as a segment still has a segment's room for writes
+  ([ADR 0094](0094-agreed-replica-sets.md), delivery record, 2026-12-30).
   Recycling dead segments would skip the zero writes, but their stale tails are
   non-zero, and the no-ghosts rule (§3) would have to zero them at every open.
   Kernels from 6.17 offer `FALLOC_FL_WRITE_ZEROES`, written extents without

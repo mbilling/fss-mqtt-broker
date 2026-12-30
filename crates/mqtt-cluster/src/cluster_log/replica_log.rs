@@ -1611,6 +1611,49 @@ mod tests {
         assert!(first > 1, "the first segment was dropped");
     }
 
+    /// A head longer than a segment is written once for a segment's room of batches,
+    /// not once for every batch. A store with a low-water for each of very many keys
+    /// has such a head. With the segment sized to its room alone the head filled it,
+    /// and every later batch rolled again and restated every low-water.
+    #[test]
+    fn a_head_longer_than_a_segment_is_not_restated_for_every_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = 16 << 10;
+        let state = std::sync::Mutex::new(
+            ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg).unwrap(),
+        );
+        let apply = |ops: &[(Epoch, ReplOp)]| {
+            let taken = ReplicaState::apply_batch_sharded(&state, 0, ops);
+            assert!(taken.iter().all(|ok| *ok));
+        };
+        // A low-water for each of a thousand keys: some forty KiB of head.
+        for i in 0..1000 {
+            let key = format!("q/drained-{i:04}");
+            apply(&[(9, ap(&key, 1, 1, b"m")), (9, tr(&key, 1))]);
+        }
+        // Where the active segment begins: another value is another roll.
+        let active = || {
+            let r = state.lock().unwrap();
+            let super::super::Shard::Log(l) = &r.dbs[0] else {
+                panic!("a log store")
+            };
+            let l = l.lock().unwrap();
+            l.log.segments().last().map(|segment| segment.first)
+        };
+        // Two hundred small batches, some ten KiB in all: less than a segment's room.
+        let mut begun = std::collections::BTreeSet::new();
+        for offset in 1..=200 {
+            apply(&[(9, ap("q/live", offset, offset, b"a record"))]);
+            begun.insert(active());
+        }
+        assert!(begun.len() <= 2, "{} segments begun", begun.len());
+        drop(state);
+        let reopened = ReplicaState::open_store_with(dir.path(), 1, StoreBackend::Log, seg)
+            .expect("the store opens again");
+        assert_eq!(reopened.entries("q/live").len(), 200);
+        assert_eq!(reopened.watermark("q/drained-0999"), 1);
+    }
+
     /// Metadata written once, early — a fence, a caught-up stamp, a low-water —
     /// lives on in every segment head, so dropping the segment it was written
     /// in loses nothing.

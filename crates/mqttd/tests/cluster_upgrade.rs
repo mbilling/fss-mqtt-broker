@@ -294,6 +294,12 @@ async fn serves(proc: &mut proc_common::Proc, topics: &[String], value: &str) {
 /// not know those keys and starts such a topic at offset 1. Wherever a topic's owner is in
 /// a mixed cluster, a value retained after the clear reaches every node, and each release
 /// opens and serves what the other has written.
+///
+/// Not in it: a floor that this tree wrote and 1.3.0 then reads. A floor is written only
+/// when a clear is let go of for good, which needs every node on this tree and more
+/// clears than a node keeps, or clears from the last minute before the last 1.3.0 node
+/// was rolled. No phase here does that. That 1.3.0 leaves such keys alone rests on
+/// reading its code: it lists and serves only keys under `m/`, `q/` and `r/`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "builds a second binary (minutes); run explicitly or in the nightly tier (0044-P4)"]
 async fn cleared_topics_can_be_retained_again_at_every_stage_of_a_roll() {
