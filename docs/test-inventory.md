@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1148 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1149 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -1295,6 +1295,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `segment_log::tests::a_first_segment_that_cannot_be_made_is_not_named`
 - `segment_log::tests::a_gap_between_segments_is_corruption`
 - `segment_log::tests::a_head_that_fails_leaves_the_log_in_the_segment_it_had`
+- `segment_log::tests::a_log_on_a_full_disk_stays_at_small_segments_until_room_is_given_back`
 - `segment_log::tests::a_log_rolls_segments_and_replays_across_them_with_heads`
 - `segment_log::tests::a_log_told_its_head_prepares_the_next_segment_for_it`
 - `segment_log::tests::a_roll_clears_what_a_refused_batch_left_in_the_segment_it_leaves`

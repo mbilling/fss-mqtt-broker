@@ -198,6 +198,23 @@ fn parse_segment_name(name: &str) -> Option<Lsn> {
         .ok()
 }
 
+/// A new log's first segment: made under the name an open removes, and named
+/// when it is whole.
+fn first_segment(dir: &Path, first: Lsn, bytes: u64) -> Result<(File, SegmentInfo), LogError> {
+    let path = dir.join(segment_name(first));
+    let made = make_spare(&dir.join(SPARE_NAME), bytes, false)?;
+    #[cfg(test)]
+    fault::hit(fault::Step::Name).map_err(io(format!("naming {}", path.display())))?;
+    std::fs::rename(dir.join(SPARE_NAME), &path)
+        .map_err(io(format!("naming {}", path.display())))?;
+    let info = SegmentInfo {
+        first,
+        bytes: 0,
+        path,
+    };
+    Ok((made.file, info))
+}
+
 /// The first LSN of every segment file in `dir`, in order.
 fn segment_firsts(dir: &Path) -> Result<Vec<Lsn>, LogError> {
     let mut firsts: Vec<Lsn> = Vec::new();
@@ -291,6 +308,11 @@ pub struct SegmentLog {
     /// Set when a change of the directory could not be flushed: the log takes no
     /// more writes until it is opened again, and this says why.
     closed: Option<String>,
+    /// Set when the disk had no room for a whole segment. Segments are then made
+    /// at the first size, ahead and at the roll, until a drop gives room back:
+    /// asked for a whole one again at every roll, the zeroing would fill the disk
+    /// for a moment each time, for every store on it.
+    cramped: bool,
 }
 
 /// A zeroed, flushed segment waiting under [`SPARE_NAME`] for a roll.
@@ -393,19 +415,9 @@ impl SegmentLog {
         let (active, active_bytes) = if let Some(seg) = segments.last() {
             reopen_active(seg, recovery.torn_bytes, first_bytes)?
         } else {
-            // Made under the name an open removes, and named when it is whole.
-            let path = dir.join(segment_name(next_lsn));
-            let made = make_spare(&dir.join(SPARE_NAME), first_bytes, false)?;
-            #[cfg(test)]
-            fault::hit(fault::Step::Name).map_err(io(format!("naming {}", path.display())))?;
-            std::fs::rename(dir.join(SPARE_NAME), &path)
-                .map_err(io(format!("naming {}", path.display())))?;
-            segments.push(SegmentInfo {
-                first: next_lsn,
-                bytes: 0,
-                path,
-            });
-            (made.file, first_bytes)
+            let (active, first) = first_segment(&dir, next_lsn, first_bytes)?;
+            segments.push(first);
+            (active, first_bytes)
         };
         // What was replayed is flushed before anything is built on it, and so is
         // every name: a record can have been read back from memory alone (a
@@ -432,6 +444,7 @@ impl SegmentLog {
                 spare: None,
                 dirty_to: 0,
                 closed: None,
+                cramped: false,
             },
             recovery,
         ))
@@ -489,12 +502,17 @@ impl SegmentLog {
     }
 
     /// The room the next segment is created with, behind whatever head it begins
-    /// with: double the active one's, up to the configured size.
+    /// with: double the active one's, up to the configured size. The first size
+    /// while the disk is known to have no room for more.
     fn next_bytes(&self) -> u64 {
+        let least = FIRST_SEGMENT_BYTES.min(self.segment_bytes);
+        if self.cramped {
+            return least;
+        }
         (self.active_bytes.saturating_sub(self.head_bytes))
             .saturating_mul(2)
             .min(self.segment_bytes)
-            .max(FIRST_SEGMENT_BYTES.min(self.segment_bytes))
+            .max(least)
     }
 
     /// The active segment's file, for an error's text.
@@ -607,8 +625,10 @@ impl SegmentLog {
     /// `head` bytes. On a disk without that much room, one with a first segment's
     /// room: the log then goes on in small segments, takes the removals that give
     /// room back, and drops what is dead, where it would else refuse every batch
-    /// that needs a segment, and zero the disk full again for each of them.
-    fn make_segment(&self, room: u64, head: u64) -> Result<Spare, LogError> {
+    /// that needs a segment. The log remembers it ([`cramped`](Self::cramped)) and
+    /// asks for no larger segment until a drop has given room back: the attempt
+    /// that fails fills the disk for a moment, and is not made at every roll.
+    fn make_segment(&mut self, room: u64, head: u64) -> Result<Spare, LogError> {
         let path = self.dir.join(SPARE_NAME);
         let least = FIRST_SEGMENT_BYTES.min(self.segment_bytes);
         match make_spare(&path, room.saturating_add(head), false) {
@@ -617,8 +637,9 @@ impl SegmentLog {
             {
                 tracing::warn!(
                     dir = %self.dir.display(),
-                    "no room for a whole segment of the replica log; a small one is made"
+                    "no room for a whole segment of the replica log; small ones are made until segments are dropped"
                 );
+                self.cramped = true;
                 make_spare(&path, least.saturating_add(head), false)
             }
             made => made,
@@ -864,7 +885,15 @@ impl SegmentLog {
         }
         self.segments.drain(..gone);
         if gone > 0 {
-            self.flush_dir()?;
+            // Room was given back: the next segment may be a whole one again.
+            self.cramped = false;
+            if let Err(closed) = self.flush_dir() {
+                if let Some(first) = &stopped {
+                    // The earlier failure, which the caller is not given.
+                    tracing::warn!(error = %first, "a segment of the replica log could not be removed");
+                }
+                return Err(closed);
+            }
         }
         stopped.map_or(Ok(gone), Err)
     }
@@ -1946,6 +1975,52 @@ mod tests {
         assert_eq!(log.append_here(&[(DATA, &p)]).unwrap(), last + 2);
         drop(log);
         assert_eq!(reopened(dir.path(), 4 * mib).len() as u64, last + 2);
+    }
+
+    /// A disk without room for a whole segment is not asked for one again at every
+    /// roll. The log stays at the first size until a drop has given room back, and
+    /// then grows again. Asked every time, the zeroing would fill the disk for a
+    /// moment at every roll, for every store on it.
+    #[test]
+    fn a_log_on_a_full_disk_stays_at_small_segments_until_room_is_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let _faults = fault::scope();
+        let mib = FIRST_SEGMENT_BYTES;
+        let (mut log, _, _) = open(dir.path(), 8 * mib);
+        fault::clear();
+        fault::no_spare();
+        let p = payload(1, 64 << 10);
+        let head: [(u8, &[u8]); 1] = [(HEAD, b"head")];
+        let fill = |log: &mut SegmentLog| {
+            log.append_here(&[(DATA, &p)]).unwrap();
+            while !log.would_roll(SegmentLog::encoded_len(&[(DATA, &p)])) {
+                log.append(&[(DATA, &p)]).unwrap();
+            }
+        };
+        fill(&mut log);
+        // No room for two mebibytes behind the head: one is made.
+        fault::at(Step::Zero, 1);
+        log.roll(&head).unwrap();
+        // Two more rolls: as small, with nothing larger tried.
+        for _ in 0..2 {
+            fill(&mut log);
+            log.roll(&head).unwrap();
+        }
+        let small = mib + SegmentLog::encoded_len(&head);
+        let sizes: Vec<u64> = log.segments().iter().map(|s| len(&s.path)).collect();
+        assert_eq!(sizes, [mib, small, small, small]);
+        assert_eq!(
+            fault::fired(),
+            [Step::Zero],
+            "a larger segment was tried again"
+        );
+        // A drop gives room back, and the log grows again.
+        let cut = log.segments()[1].first;
+        assert_eq!(log.drop_before(cut).unwrap(), 1);
+        fill(&mut log);
+        log.roll(&head).unwrap();
+        let last = log.segments().last().map(|s| len(&s.path));
+        assert_eq!(last, Some(2 * mib + SegmentLog::encoded_len(&head)));
     }
 
     /// A new log whose first segment cannot be made, flushed or named has no

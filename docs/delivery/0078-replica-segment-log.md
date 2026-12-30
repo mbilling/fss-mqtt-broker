@@ -95,3 +95,12 @@ frontmatter above · this file is the plan, progress log, and changelog.
   across shards, the stamp that is not tried again, the first start's shard window.
   Not done either: the compaction's trigger still counts heads as dead bytes
   (delivery record of ADR 0094, 2026-12-30).
+- 2026-12-30 — From the review of pull request 1293: on a disk without room for
+  a whole segment the log asked for one again at the next roll, ahead and at the
+  roll, and each attempt filled the disk for a moment before the small segment
+  was made. The log now remembers that the disk had no room and makes small
+  segments until it has dropped one. The first segment's making moved into a
+  function of its own. Not taken: an assertion that a segment before the last
+  has a zero tail, since a directory an older build left can have one and opens;
+  a count or a health flag for a store that is closed, which is with the gauges
+  of ADR 0094's task T10.
