@@ -47,11 +47,22 @@ pub fn arm_request(
     sets: &BTreeMap<GroupId, Vec<NodeId>>,
     fed: &BTreeSet<RaftNodeId>,
 ) -> Result<LeaseRequest, ArmFault> {
+    arm_request_by(state, sets, fed, raft_id)
+}
+
+/// [`arm_request`] with the id of a node given by `id_of`: two names with one id
+/// cannot be written down for a test otherwise.
+fn arm_request_by(
+    state: &LeaseMap,
+    sets: &BTreeMap<GroupId, Vec<NodeId>>,
+    fed: &BTreeSet<RaftNodeId>,
+    id_of: impl Fn(&NodeId) -> RaftNodeId,
+) -> Result<LeaseRequest, ArmFault> {
     let mut names: BTreeMap<RaftNodeId, &NodeId> = BTreeMap::new();
     let mut armed = Vec::new();
     for (group, lease) in state.leases() {
         let set = sets.get(&group).ok_or(ArmFault::NoSet(group))?;
-        let ids: Vec<RaftNodeId> = set.iter().map(raft_id).collect();
+        let ids: Vec<RaftNodeId> = set.iter().map(&id_of).collect();
         if ids.first() != Some(&lease.holder) {
             return Err(ArmFault::Holder(group));
         }
@@ -121,7 +132,7 @@ pub fn disarm_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{arm_request, disarm_request, ArmFault, DisarmFault};
+    use super::{arm_request, arm_request_by, disarm_request, ArmFault, DisarmFault};
     use crate::lease_raft::{GroupId, LeaseMap, LeaseRequest, RaftNodeId, Refusal};
     use crate::node_registry::raft_id;
     use crate::NodeId;
@@ -166,6 +177,26 @@ mod tests {
 
     fn fed(names: &[&str]) -> BTreeSet<RaftNodeId> {
         ids(names).into_iter().collect()
+    }
+
+    /// The lease state knows a node by its id, and two members that come out as
+    /// one id cannot both be named: no request is made.
+    #[test]
+    fn two_members_with_one_id_are_not_armed() {
+        // `d` comes out as the id of `c`.
+        let id_of = |node: &NodeId| match node.0.as_str() {
+            "d" => id("c"),
+            _ => raft_id(node),
+        };
+        let twins = sets(&[&["a", "c"], &["b", "d"]]);
+        let request = arm_request_by(&table(), &twins, &fed(&["a", "b", "c"]), id_of);
+        assert!(
+            matches!(request, Err(ArmFault::Twin(twin)) if twin == id("c")),
+            "{request:?}"
+        );
+        // One of the two alone is armed.
+        let one = sets(&[&["a", "c"], &["b", "c"]]);
+        assert!(arm_request_by(&table(), &one, &fed(&["a", "b", "c"]), id_of).is_ok());
     }
 
     /// The request names every leased group in order, its holder first, with the

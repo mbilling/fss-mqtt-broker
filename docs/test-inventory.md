@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1058 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1069 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -909,6 +909,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `lease_membership::tests::a_live_voter_is_never_demoted_just_because_a_node_joins`
 - `lease_membership::tests::a_live_voter_stays_even_if_its_domain_is_over_represented`
 - `lease_membership::tests::a_member_that_does_not_answer_does_not_hold_the_reconcile`
+- `lease_membership::tests::a_named_node_that_lost_its_lease_log_is_fed_again_by_the_same_leader`
 - `lease_membership::tests::a_node_follows_the_log_once_it_has_acknowledged_some_of_it`
 - `lease_membership::tests::a_non_founder_never_bootstraps`
 - `lease_membership::tests::a_steady_bounded_group_is_a_noop`
@@ -1076,14 +1077,22 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `planner::arm::tests::an_arming_over_a_node_outside_the_lease_group_is_not_built`
 - `planner::arm::tests::an_arming_the_state_refuses_is_not_built`
 - `planner::arm::tests::an_arming_whose_set_begins_with_another_node_is_not_built`
-- `planner::reads::tests::a_gained_link_brings_a_read_of_every_group`
+- `planner::arm::tests::two_members_with_one_id_are_not_armed`
 - `planner::reads::tests::a_group_that_moved_is_read_for_its_record`
 - `planner::reads::tests::a_groups_read_brings_what_each_members_copy_is`
+- `planner::reads::tests::a_link_registered_anew_is_a_node_that_may_have_started_again`
+- `planner::reads::tests::a_link_that_comes_brings_a_read_of_every_group`
+- `planner::reads::tests::a_link_that_went_and_came_while_a_read_was_out_is_not_missed`
 - `planner::reads::tests::a_lost_link_makes_a_node_unknown_as_a_spare`
 - `planner::reads::tests::a_new_leader_begins_with_no_facts_and_reads_them_all`
+- `planner::reads::tests::a_node_no_set_names_is_asked_with_every_read_of_all_groups`
+- `planner::reads::tests::a_node_that_gave_no_answer_is_asked_again_only_after_a_while`
 - `planner::reads::tests::a_silent_member_leaves_the_known_facts_as_they_were`
 - `planner::reads::tests::a_spare_is_asked_whether_its_store_is_filled`
+- `planner::reads::tests::a_store_that_got_its_fences_brings_a_read_of_every_group`
+- `planner::reads::tests::a_store_without_fences_is_asked_again_until_it_has_them`
 - `planner::reads::tests::chained_groups_are_read_every_other_tick_and_all_groups_once_a_minute`
+- `planner::reads::tests::the_groups_with_unsealed_sets_are_read_whatever_ticks_were_passed_over`
 - `planner::rule::tests::a_chain_no_holder_could_read_is_said_after_it_has_stood`
 - `planner::rule::tests::a_chain_that_has_stood_long_does_not_use_up_the_cap`
 - `planner::rule::tests::a_change_that_needs_a_name_too_many_is_left_out_and_said`
@@ -1169,6 +1178,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `planner::tests::a_node_outside_the_lease_group_is_not_nameable`
 - `planner::tests::a_node_the_state_names_differently_is_left_out`
 - `planner::tests::a_node_whose_id_another_node_has_is_left_out_with_its_twin`
+- `planner::tests::a_store_that_got_its_fences_forgets_what_its_copies_said_without_them`
 - `planner::tests::a_twin_the_state_names_is_left_out_with_the_other`
 - `planner::tests::before_the_first_seal_only_the_set_from_before_the_arming_is_nameable`
 - `planner::tests::the_names_are_those_of_the_changes_and_no_other`
@@ -1189,6 +1199,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `repl_net::tests::a_link_below_17_cannot_be_asked_for_the_facts`
 - `repl_net::tests::a_link_below_17_is_never_sent_a_group_listing`
 - `repl_net::tests::a_link_below_17_is_never_sent_a_vouched_read`
+- `repl_net::tests::a_link_registered_anew_has_another_count`
 - `repl_net::tests::a_listing_whose_link_came_back_below_17_stops`
 - `repl_net::tests::a_log_larger_than_a_frame_is_read_in_pages`
 - `repl_net::tests::a_page_without_a_key_is_followed_by_the_next`

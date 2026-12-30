@@ -468,14 +468,16 @@ impl World {
         for group in 0..self.groups {
             let members = self.members(group);
             for node in heard.iter().filter(|node| members.contains(node)) {
-                if self.filled.contains(node) {
-                    let facts = CopyFacts {
-                        filled: true,
-                        start: self.start[&(group, *node)],
-                        stamp: self.stamp.get(&(group, *node)).cloned().unwrap_or_default(),
-                    };
-                    self.leader.facts.learn(group, *node, facts);
-                }
+                // A store without its fences answers too, as the real read has it:
+                // a copy that takes nothing, from no epoch.
+                let filled = self.filled.contains(node);
+                let start = self.start.get(&(group, *node)).copied();
+                let facts = CopyFacts {
+                    filled,
+                    start: start.filter(|_| filled).unwrap_or(0),
+                    stamp: self.stamp.get(&(group, *node)).cloned().unwrap_or_default(),
+                };
+                self.leader.facts.learn(group, *node, facts);
             }
         }
         // For how long each store has been known to be without its fences.

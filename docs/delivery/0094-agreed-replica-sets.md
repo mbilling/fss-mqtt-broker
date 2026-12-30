@@ -1131,3 +1131,40 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   forgotten. `read` runs one read (`read_carried`, and the new `read_filled`
   for a node that no set names), and `Facts::take` takes the answers: one that
   came replaces what was known, one that did not leaves it. Eight tests.
+- **2026-12-30** — T9: what the review of steps 9 to 11 found. Three readers,
+  each checked by a second, read the arming requests, the kept nodes and the
+  reads before any of it was pushed. The points below held up and are taken.
+  The driver's step changes nothing on a lease state that is not armed, and
+  nothing in a broker calls the rest yet.
+  *A named node that lost its lease log was never fed again.* `keep_named`
+  keeps a departed node in the lease group, so it comes back as the member the
+  leader holds an acknowledgement of, and the library refuses a log shorter than
+  what was acknowledged unless it was told to allow it. Before, the node left
+  and came back as a new member. The driver's decision is now one function,
+  `lease_membership::step`: what the reconciler decides, the named nodes kept,
+  and the non-voters the lease state names. For each of those the leader allows
+  the log to start over once (`allow_start_over`), at every tick. A voter that
+  loses its lease log is as before.
+  *The reads missed changes of a link.* The links were compared only when a read
+  was due, so a link that went and came during a read was not seen, and one the
+  hub replaced without failing the node never was. The transport counts each
+  registration of a link (`ReplicaTransport::link`), and `Schedule::observe`
+  compares the counts at every tick. A node whose link went, came or was
+  replaced is forgotten, and where the link stands every group is read. A node
+  no set names is asked for its store with every read of all groups; a spare
+  once known to have its fences was never asked again.
+  *A store that got its fences was taken for unfilled for up to a minute.* What
+  its copies had said stood until the next read of every group.
+  `Facts::learn_filled` forgets it when the store turns, and the schedule reads
+  every group at once. The seeded world hears unfenced copies as the real read
+  gives them.
+  *One silent node made every read last as long as its timeout.* A node that
+  gave no answer about its store is asked again after ten ticks. The reads are
+  counted from the last read and not on even ticks.
+  Tests: the step on two real nodes, on an unarmed and an armed state, after
+  which the second node comes back with an empty lease store and is fed by the
+  same leader (without the permission the leader's lease group stops, in a build
+  with debug assertions); the link's count on the real transport; fifteen of the
+  schedule and the read; two members with one id in an arming. Mutations: 30,
+  all caught. Not shown: the driver's own two calls have no test that fails
+  without them. That is the harness's case H4.

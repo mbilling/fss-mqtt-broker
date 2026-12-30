@@ -28,7 +28,8 @@ use crate::durable_plane::DurablePlane;
 use crate::lease_assign::LeaseAssigner;
 use crate::lease_group::{config as lease_config, propose, LeaseRaft};
 use crate::lease_membership::{
-    apply_action, keep_named, raft_view, FailureDomain, MembershipReconciler,
+    allow_start_over, apply_action, raft_view, step as membership_step, FailureDomain,
+    MembershipReconciler,
 };
 use crate::lease_raft::{GroupId, LeaseRequest, RaftNodeId, ReplicaChange, ReplicationRecord};
 use crate::lease_store::LeaseStore;
@@ -1590,7 +1591,10 @@ async fn run_driver(
         // drops a member a few ticks after gossip buries it (`admit_desired` leaves
         // it out of the desired set, and `MembershipReconciler` drops what is not
         // desired). The catch-up sweep relies on that drop to end its wait for a
-        // member that is gone (#1218).
+        // member that is gone (#1218). Under agreed sets a member that a set or an
+        // unsealed earlier set still names is not dropped (ADR 0094, `keep_named`):
+        // it stays in the roster for as long as it is named, and what waits for
+        // the roster waits for it.
         let roster = name_roster(&view.nodes, &id_map);
         placement
             .write()
@@ -1635,12 +1639,10 @@ async fn run_driver(
             // Under agreed sets a node that a set still names stays in the group
             // though it has left the cluster (ADR 0094, the choices of task T9, 3).
             // A state that is not armed names nobody.
-            let named: BTreeSet<RaftNodeId> = lease_store.node_names().into_keys().collect();
-            let action = keep_named(
-                reconciler.decide_with_domains(&view, &desired, &effective),
-                &named,
-            );
-            if let Err(e) = apply_action(&raft, &action).await {
+            let step = membership_step(&reconciler, &view, &desired, &effective, &lease_store);
+            // Such a node, back with its lease log lost, is fed from the start.
+            allow_start_over(&raft, &step.start_over).await;
+            if let Err(e) = apply_action(&raft, &step.action).await {
                 warn!(error = %e, "lease-group membership reconcile failed");
             }
             // A change of the group's voters that has not settled waits for a

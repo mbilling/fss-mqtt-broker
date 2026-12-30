@@ -50,13 +50,21 @@ impl Facts {
     /// What `node`'s copy of `group` said it is. With it, whether the node's store
     /// is filled.
     pub fn learn(&mut self, group: GroupId, node: RaftNodeId, facts: CopyFacts) {
-        self.filled.insert(node, facts.filled);
+        self.learn_filled(node, facts.filled);
         self.copies.insert((group, node), facts);
     }
 
     /// Whether `node`'s store has its fences, learned without a copy's facts.
+    ///
+    /// A store that has them now stands from the epochs its groups have now. What
+    /// its copies said while it had none says nothing of them any more, and is
+    /// forgotten: until they are asked again nothing is known of them, which is
+    /// not the same as a copy that takes nothing.
     pub fn learn_filled(&mut self, node: RaftNodeId, filled: bool) {
         self.filled.insert(node, filled);
+        if filled {
+            (self.copies).retain(|(_, of), facts| *of != node || facts.filled);
+        }
     }
 
     /// Forget everything about `node`: it left, or its link dropped and what it
@@ -404,6 +412,42 @@ mod tests {
         assert_eq!(rejected, [node("twin-1"), node("twin-2")]);
     }
 
+    /// A store that got its fences: what its copies said while it had none is
+    /// forgotten, for every group, and its copies are ones nobody has heard of
+    /// until they are asked again. What a copy said with the fences stays.
+    #[test]
+    fn a_store_that_got_its_fences_forgets_what_its_copies_said_without_them() {
+        let mut seen = Seen::of(armed(), &["a", "b"]);
+        let without = CopyFacts {
+            filled: false,
+            ..copy(0)
+        };
+        seen.facts.learn(GROUP, id("a"), without.clone());
+        seen.facts.learn(GROUP + 1, id("a"), without.clone());
+        seen.facts.learn(GROUP, id("b"), without.clone());
+        assert_eq!(
+            standing(&seen.look(), GROUP, id("a"), 9),
+            Standing::Unfilled
+        );
+        seen.facts.learn_filled(id("a"), true);
+        assert_eq!(seen.facts.copy(GROUP, id("a")), None);
+        assert_eq!(seen.facts.copy(GROUP + 1, id("a")), None);
+        assert_eq!(standing(&seen.look(), GROUP, id("a"), 9), Standing::Unknown);
+        // Another store's copies are as they were said.
+        assert_eq!(seen.facts.copy(GROUP, id("b")), Some(&without));
+        // What a copy said with the fences stays when the store is heard to have
+        // them once more.
+        seen.facts.learn(GROUP, id("a"), copy(5));
+        seen.facts.learn_filled(id("a"), true);
+        assert_eq!(seen.facts.copy(GROUP, id("a")), Some(&copy(5)));
+        // The same by a copy's own answer for one group: the other is forgotten.
+        seen.facts.learn_filled(id("a"), false);
+        seen.facts.learn(GROUP + 1, id("a"), without);
+        seen.facts.learn(GROUP, id("a"), copy(6));
+        assert_eq!(seen.facts.copy(GROUP + 1, id("a")), None);
+        assert_eq!(seen.facts.copy(GROUP, id("a")), Some(&copy(6)));
+    }
+
     /// A node whose id the state holds under another name is left out: the state
     /// would go on sending what is meant for it to that other name.
     #[test]
@@ -541,13 +585,10 @@ mod tests {
             standing(&seen.look(), GROUP, id("b"), 5),
             Standing::Unfilled
         );
-        // The store is heard to have its fences since: what its copy said is from
-        // before that, and stands until the copy is read again.
+        // The store is heard to have its fences since: what its copy said was said
+        // without them, and the copy is unknown until it is read again.
         seen.facts.learn_filled(id("b"), true);
-        assert_eq!(
-            standing(&seen.look(), GROUP, id("b"), 5),
-            Standing::Unfilled
-        );
+        assert_eq!(standing(&seen.look(), GROUP, id("b"), 5), Standing::Unknown);
     }
 
     /// A request carries the names of the members of its changes and no other: the

@@ -2546,6 +2546,15 @@ pub trait ReplicaTransport: Send + Sync {
         true
     }
 
+    /// The link to `replica`, if one is registered: a count that is another one
+    /// for every registration. A reader that keeps what a node said can tell by it
+    /// that the link it heard the node over was replaced, also where it never saw
+    /// the link gone: the node may have started again in between. A transport that
+    /// keeps no count gives 0 for a link that is there.
+    fn link(&self, replica: &NodeId) -> Option<u64> {
+        self.linked(replica).then_some(0)
+    }
+
     /// Read `replica`'s copy of `key` with what the copy is ([`VouchedRead`]): for a
     /// reader that judges copies by their facts (ADR 0094 D4). `None` if the replica
     /// is unreachable, or cannot be asked: the frames are of a protocol version the
@@ -2600,6 +2609,10 @@ impl<T: ReplicaTransport + ?Sized> ReplicaTransport for std::sync::Arc<T> {
 
     fn linked(&self, replica: &NodeId) -> bool {
         (**self).linked(replica)
+    }
+
+    fn link(&self, replica: &NodeId) -> Option<u64> {
+        (**self).link(replica)
     }
 
     async fn read_vouched(&self, replica: &NodeId, key: &str) -> Option<VouchedRead> {

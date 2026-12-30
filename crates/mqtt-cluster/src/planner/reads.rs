@@ -6,22 +6,26 @@
 //! is ([`read_carried`]), and of a node that is no member of anything yet, whether
 //! its store has its fences. The groups with unsealed sets are read every other
 //! tick, since a seal waits for their record; every group once a minute, at the
-//! start of a leadership, and when a link is gained, since a store can only be lost
-//! across a link's drop.
+//! start of a leadership, when a link has come, since a store can only be lost
+//! across a link's drop, and when a store has got its fences.
 
 use super::Facts;
 use crate::cluster_log::{ReplicaState, ReplicaTransport};
 use crate::cluster_store::{read_carried, read_filled, CopyReport, Report};
+use crate::lease_raft::RaftNodeId;
 use crate::lease_raft::{GroupId, LeaseMap};
 use crate::node_registry::raft_id;
 use crate::NodeId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 /// Every how many ticks the groups with unsealed sets are read.
 pub const RECORDS_EVERY: u32 = 2;
 /// Every how many ticks every leased group is read.
 pub const FACTS_EVERY: u32 = 60;
+/// Every how many ticks a node that gave no answer about its store is asked again:
+/// a read waits for every answer, and a node that gives none costs it seconds.
+pub const SILENT_EVERY: u32 = 10;
 
 /// What one read asks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,7 +45,9 @@ pub struct Found {
     pub reports: Vec<Report>,
     /// What each member's copy of them is; no facts where a member gave no answer.
     pub copies: Vec<CopyReport>,
-    /// Whether each probed node's store has its fences, for those that answered.
+    /// The nodes that were asked for their store.
+    pub probed: Vec<NodeId>,
+    /// Whether each of those nodes' stores has its fences, for those that answered.
     pub filled: Vec<(NodeId, bool)>,
 }
 
@@ -50,58 +56,120 @@ pub struct Found {
 pub struct Schedule {
     /// The tick every group was last asked for.
     all_at: Option<u32>,
-    /// The nodes that were linked when the schedule was last asked.
-    linked: BTreeSet<NodeId>,
+    /// The tick the groups with unsealed sets were last asked for.
+    records_at: Option<u32>,
+    /// The links as they were last seen: each linked node with the count its
+    /// link's registration got.
+    linked: BTreeMap<NodeId, u64>,
+    /// Whether every group is owed a read: a link came, or a store got its fences.
+    owed: bool,
+    /// The linked nodes whose store was last known to be without its fences.
+    unfenced: BTreeSet<RaftNodeId>,
+    /// When a node that gave no answer about its store was last asked.
+    silent: BTreeMap<NodeId, u32>,
 }
 
 impl Schedule {
-    /// What to read at `tick`, the planner's count of its own ticks, or `None` for
-    /// nothing. `linked` is the nodes this node has a link to, itself among them.
+    /// See the links as they stand: this node itself and every node it has a link
+    /// to, each with the count its link's registration got
+    /// ([`ReplicaTransport::link`]). Called at every tick, whether a read is under
+    /// way or not.
     ///
-    /// A node whose link has gone since the last call is forgotten in `facts`: its
-    /// store may have been lost across the drop, and what it said holds no longer.
-    /// Whoever calls this does so only when the read before has come back; a link
-    /// that came and went in between is seen as it stands now.
+    /// A node whose link is gone, has come, or was registered anew since the last
+    /// look is forgotten in `facts`: a store can only be lost across a restart, a
+    /// restart drops the link, and what the node said before holds no longer. Where
+    /// its link stands now, every group is read with the next read. The nodes that
+    /// were forgotten are given back: a read that was under way may bring answers
+    /// of theirs from before, and whoever takes that read leaves those out.
+    pub fn observe(
+        &mut self,
+        linked: &BTreeMap<NodeId, u64>,
+        facts: &mut Facts,
+    ) -> BTreeSet<NodeId> {
+        let all = self.linked.keys().chain(linked.keys());
+        let forgotten: BTreeSet<NodeId> = all
+            .filter(|node| self.linked.get(*node) != linked.get(*node))
+            .cloned()
+            .collect();
+        for node in &forgotten {
+            facts.forget(raft_id(node));
+            self.silent.remove(node);
+            self.owed |= linked.contains_key(node);
+        }
+        self.linked.clone_from(linked);
+        forgotten
+    }
+
+    /// What to read at `tick`, the planner's count of its own ticks, or `None` for
+    /// nothing. Whoever calls this does so only when the read before has come back.
+    ///
+    /// The groups with unsealed sets every [`RECORDS_EVERY`] ticks. Every leased
+    /// group at the first call, every [`FACTS_EVERY`] ticks, when a link has come
+    /// ([`observe`](Self::observe)), and when a store that was without its fences
+    /// has got them: its copies stand from now, and what they are has to be asked.
+    /// A linked node is asked for its store until it has said that the store has
+    /// its fences, and with every read of all groups where no set names it, since
+    /// no group's read reaches it then. One that gave no answer is asked again
+    /// after [`SILENT_EVERY`] ticks, or with the next read of all groups.
     pub fn due(
         &mut self,
         tick: u32,
         state: &LeaseMap,
         groups: GroupId,
-        linked: &BTreeSet<NodeId>,
-        facts: &mut Facts,
+        facts: &Facts,
     ) -> Option<Ask> {
-        for gone in self.linked.difference(linked) {
-            facts.forget(raft_id(gone));
+        let fenced = |node: &RaftNodeId| facts.filled(*node) == Some(true);
+        self.owed |= self.unfenced.iter().any(fenced);
+        self.unfenced = (self.linked.keys().map(raft_id))
+            .filter(|node| facts.filled(*node) == Some(false))
+            .collect();
+        let since =
+            |at: Option<u32>, every: u32| at.is_none_or(|at| tick.saturating_sub(at) >= every);
+        let all = self.owed || since(self.all_at, FACTS_EVERY);
+        if !all && !since(self.records_at, RECORDS_EVERY) {
+            return None;
         }
-        let gained = linked.difference(&self.linked).next().is_some();
-        self.linked.clone_from(linked);
-        let all = gained
-            || self
-                .all_at
-                .is_none_or(|at| tick.saturating_sub(at) >= FACTS_EVERY);
-        let records = tick.is_multiple_of(RECORDS_EVERY);
         let leased = |group: &GroupId| state.get(*group).is_some();
         let chained = |group: &GroupId| state.chain_len(*group) > 0;
         let asked: Vec<GroupId> = if all {
-            self.all_at = Some(tick);
             (0..groups).filter(leased).collect()
-        } else if records {
+        } else {
             (0..groups).filter(chained).collect()
-        } else {
-            Vec::new()
         };
-        // A node is asked for its fences until it has said that it has them: a
-        // spare is no member of any group, and no group's read reaches it.
-        let unknown = |node: &&NodeId| facts.filled(raft_id(node)) != Some(true);
-        let probe: Vec<NodeId> = if all || records {
-            linked.iter().filter(unknown).cloned().collect()
-        } else {
-            Vec::new()
+        let named: BTreeSet<RaftNodeId> = state.names().map(|(node, _)| node).collect();
+        let wanted = |node: &&NodeId| {
+            let id = raft_id(node);
+            let unknown = !fenced(&id);
+            let waited =
+                (self.silent.get(*node)).is_none_or(|at| tick.saturating_sub(*at) >= SILENT_EVERY);
+            if all {
+                unknown || !named.contains(&id)
+            } else {
+                unknown && waited
+            }
         };
+        let probe: Vec<NodeId> = self.linked.keys().filter(wanted).cloned().collect();
+        if all {
+            self.all_at = Some(tick);
+            self.owed = false;
+        }
+        self.records_at = Some(tick);
         (!asked.is_empty() || !probe.is_empty()).then_some(Ask {
             groups: asked,
             probe,
         })
+    }
+
+    /// Take note of which nodes answered a read begun at `tick` about their store,
+    /// and which did not.
+    pub fn answered(&mut self, tick: u32, found: &Found) {
+        for node in &found.probed {
+            if found.filled.iter().any(|(answered, _)| answered == node) {
+                self.silent.remove(node);
+            } else {
+                self.silent.insert(node.clone(), tick);
+            }
+        }
     }
 }
 
@@ -125,6 +193,7 @@ pub async fn read<T: ReplicaTransport>(
         groups: ask.groups.clone(),
         reports: carried.reports,
         copies: carried.copies,
+        probed: ask.probe.clone(),
         filled: probes.into_iter().flatten().collect(),
     }
 }
@@ -147,7 +216,7 @@ impl Facts {
 
 #[cfg(test)]
 mod tests {
-    use super::{read, Ask, Found, Schedule, FACTS_EVERY, RECORDS_EVERY};
+    use super::{read, Ask, Found, Schedule, FACTS_EVERY, RECORDS_EVERY, SILENT_EVERY};
     use crate::cluster_log::{
         CopyFacts, ReplOp, ReplicaRead, ReplicaState, ReplicaTransport, VouchedRead,
     };
@@ -169,8 +238,9 @@ mod tests {
         raft_id(&node(name))
     }
 
-    fn nodes(names: &[&str]) -> BTreeSet<NodeId> {
-        names.iter().map(|name| node(name)).collect()
+    /// Links to `names`, each registered once.
+    fn links(names: &[&str]) -> BTreeMap<NodeId, u64> {
+        names.iter().map(|name| (node(name), 1)).collect()
     }
 
     /// Four groups, armed: `a` holds each over [a, b]. Groups 1 and 3 are sealed,
@@ -200,25 +270,30 @@ mod tests {
         state
     }
 
-    /// Facts in which every one of `names` is known to have its fences.
-    fn filled(names: &[&str]) -> Facts {
+    /// A schedule that has seen `names` linked and has read every group once, at
+    /// tick 1, with every one of them known to have its fences.
+    fn begun(names: &[&str]) -> (Schedule, Facts) {
         let mut facts = Facts::default();
+        let mut schedule = Schedule::default();
+        schedule.observe(&links(names), &mut facts);
+        let first = schedule.due(1, &state(), 4, &facts).expect("a first read");
+        assert_eq!(first.groups, [0, 1, 2, 3]);
         for name in names {
             facts.learn_filled(id(name), true);
         }
-        facts
+        (schedule, facts)
     }
 
     /// The groups with unsealed sets are read every other tick, and every group at
     /// the first tick and once a minute after it.
     #[test]
     fn chained_groups_are_read_every_other_tick_and_all_groups_once_a_minute() {
-        let (state, linked) = (state(), nodes(&["a", "b"]));
-        let mut facts = filled(&["a", "b"]);
-        let mut schedule = Schedule::default();
-        let mut asked = BTreeMap::new();
-        for tick in 1..=2 * FACTS_EVERY + 1 {
-            if let Some(ask) = schedule.due(tick, &state, 4, &linked, &mut facts) {
+        let state = state();
+        let (mut schedule, mut facts) = begun(&["a", "b"]);
+        let mut asked = BTreeMap::from([(1, vec![0, 1, 2, 3])]);
+        for tick in 2..=2 * FACTS_EVERY + 1 {
+            schedule.observe(&links(&["a", "b"]), &mut facts);
+            if let Some(ask) = schedule.due(tick, &state, 4, &facts) {
                 assert_eq!(ask.probe, [], "tick {tick}");
                 asked.insert(tick, ask.groups);
             }
@@ -229,18 +304,33 @@ mod tests {
             .collect();
         assert_eq!(all, [1, 1 + FACTS_EVERY, 1 + 2 * FACTS_EVERY]);
         for tick in 2..=FACTS_EVERY {
-            let wanted = tick.is_multiple_of(RECORDS_EVERY).then(|| vec![0, 2]);
+            let wanted = (tick % RECORDS_EVERY == 1).then(|| vec![0, 2]);
             assert_eq!(asked.get(&tick), wanted.as_ref(), "tick {tick}");
         }
+    }
+
+    /// The count is of the ticks since the last read, whatever ticks were passed
+    /// over while a read was under way: a read that comes back at an odd tick is
+    /// followed by the next one all the same.
+    #[test]
+    fn the_groups_with_unsealed_sets_are_read_whatever_ticks_were_passed_over() {
+        let state = state();
+        let (mut schedule, facts) = begun(&["a", "b"]);
+        for tick in [4, 9, 12, 13 + RECORDS_EVERY] {
+            let ask = schedule.due(tick, &state, 4, &facts);
+            assert_eq!(ask.expect("a read").groups, [0, 2], "tick {tick}");
+        }
+        assert_eq!(schedule.due(14 + RECORDS_EVERY, &state, 4, &facts), None);
     }
 
     /// A leader that has just begun knows nothing: its first read is of every
     /// group, and of every linked node's store.
     #[test]
     fn a_new_leader_begins_with_no_facts_and_reads_them_all() {
-        let (state, linked) = (state(), nodes(&["a", "b", "c"]));
         let mut facts = Facts::default();
-        let ask = Schedule::default().due(7, &state, 4, &linked, &mut facts);
+        let mut schedule = Schedule::default();
+        schedule.observe(&links(&["a", "b", "c"]), &mut facts);
+        let ask = schedule.due(7, &state(), 4, &facts);
         let wanted = Ask {
             groups: vec![0, 1, 2, 3],
             probe: vec![node("a"), node("b"), node("c")],
@@ -248,38 +338,173 @@ mod tests {
         assert_eq!(ask, Some(wanted));
     }
 
-    /// A link that is gained brings a read of every group at once: the node behind
-    /// it may have been away with a store that was lost.
+    /// A link that comes brings a read of every group at once: the node behind it
+    /// may have been away with a store that was lost. What was known of the node is
+    /// forgotten, and it is asked for its store.
     #[test]
-    fn a_gained_link_brings_a_read_of_every_group() {
+    fn a_link_that_comes_brings_a_read_of_every_group() {
         let state = state();
-        let mut facts = filled(&["a", "b", "c"]);
-        let mut schedule = Schedule::default();
-        let first = schedule.due(1, &state, 4, &nodes(&["a", "b"]), &mut facts);
-        assert_eq!(first.expect("a first read").groups, [0, 1, 2, 3]);
-        assert_eq!(
-            schedule.due(3, &state, 4, &nodes(&["a", "b"]), &mut facts),
-            None
-        );
-        let gained = schedule.due(5, &state, 4, &nodes(&["a", "b", "c"]), &mut facts);
-        assert_eq!(gained.expect("a read").groups, [0, 1, 2, 3]);
+        let (mut schedule, mut facts) = begun(&["a", "b"]);
+        facts.learn_filled(id("c"), true);
+        let forgotten = schedule.observe(&links(&["a", "b", "c"]), &mut facts);
+        assert_eq!(forgotten, BTreeSet::from([node("c")]));
+        assert_eq!(facts.filled(id("c")), None);
+        let ask = schedule.due(2, &state, 4, &facts).expect("a read");
+        assert_eq!((ask.groups, ask.probe), (vec![0, 1, 2, 3], vec![node("c")]));
+        // Once, not at every tick after it.
+        schedule.observe(&links(&["a", "b", "c"]), &mut facts);
+        assert_eq!(schedule.due(3, &state, 4, &facts), None);
     }
 
     /// A node whose link is lost is forgotten: its store's fences are not known
-    /// any more, so it is no spare until it has been asked again, and it is asked
-    /// when its link is back.
+    /// any more, so it is no spare until it has been asked again.
     #[test]
     fn a_lost_link_makes_a_node_unknown_as_a_spare() {
-        let state = state();
-        let mut facts = filled(&["a", "b", "c"]);
-        let mut schedule = Schedule::default();
-        schedule.due(1, &state, 4, &nodes(&["a", "b", "c"]), &mut facts);
+        let (mut schedule, mut facts) = begun(&["a", "b", "c"]);
         assert_eq!(facts.filled(id("c")), Some(true));
-        schedule.due(2, &state, 4, &nodes(&["a", "b"]), &mut facts);
+        let forgotten = schedule.observe(&links(&["a", "b"]), &mut facts);
+        assert_eq!(forgotten, BTreeSet::from([node("c")]));
         assert_eq!(facts.filled(id("c")), None);
         assert_eq!(facts.filled(id("b")), Some(true));
-        let back = schedule.due(3, &state, 4, &nodes(&["a", "b", "c"]), &mut facts);
-        assert_eq!(back.expect("a read").probe, [node("c")]);
+        // A lost link alone brings no read of every group.
+        assert_eq!(schedule.due(2, &state(), 4, &facts), None);
+    }
+
+    /// A link that was registered anew under the same name is one whose node may
+    /// have started again in between, though no look ever found the link gone: the
+    /// hub puts a new link in the old one's place. The node is forgotten, and
+    /// every group is read.
+    #[test]
+    fn a_link_registered_anew_is_a_node_that_may_have_started_again() {
+        let state = state();
+        let (mut schedule, mut facts) = begun(&["a", "b", "c"]);
+        let mut anew = links(&["a", "b", "c"]);
+        anew.insert(node("c"), 2);
+        let forgotten = schedule.observe(&anew, &mut facts);
+        assert_eq!(forgotten, BTreeSet::from([node("c")]));
+        assert_eq!(facts.filled(id("c")), None);
+        assert_eq!(
+            schedule.due(2, &state, 4, &facts).expect("a read").groups,
+            [0, 1, 2, 3]
+        );
+    }
+
+    /// The links are looked at every tick, also while a read is under way and the
+    /// schedule is not asked: a link that went and came back in that time is not
+    /// missed.
+    #[test]
+    fn a_link_that_went_and_came_while_a_read_was_out_is_not_missed() {
+        let state = state();
+        let (mut schedule, mut facts) = begun(&["a", "b", "c"]);
+        schedule.observe(&links(&["a", "b"]), &mut facts);
+        schedule.observe(&links(&["a", "b", "c"]), &mut facts);
+        assert_eq!(facts.filled(id("c")), None);
+        let ask = schedule.due(5, &state, 4, &facts).expect("a read");
+        assert_eq!((ask.groups, ask.probe), (vec![0, 1, 2, 3], vec![node("c")]));
+    }
+
+    /// A store that was without its fences and has got them: its copies stand from
+    /// now, and what they are is asked at once, with a read of every group.
+    #[test]
+    fn a_store_that_got_its_fences_brings_a_read_of_every_group() {
+        let state = state();
+        let (mut schedule, mut facts) = begun(&["a", "b"]);
+        facts.learn_filled(id("b"), false);
+        let asks = schedule.due(3, &state, 4, &facts).expect("a read");
+        assert_eq!((asks.groups, asks.probe), (vec![0, 2], vec![node("b")]));
+        facts.learn_filled(id("b"), true);
+        let ask = schedule.due(4, &state, 4, &facts).expect("a read");
+        assert_eq!((ask.groups, ask.probe), (vec![0, 1, 2, 3], vec![]));
+        assert_eq!(schedule.due(5, &state, 4, &facts), None);
+    }
+
+    /// A node is asked for its store until it has said that the store has its
+    /// fences: one that said it has none is asked again, since they come by
+    /// themselves a moment later, and one that has them is asked no more.
+    #[test]
+    fn a_store_without_fences_is_asked_again_until_it_has_them() {
+        let state = state();
+        let (mut schedule, mut facts) = begun(&["a", "b", "c"]);
+        facts.learn_filled(id("c"), false);
+        for tick in [3, 5, 7] {
+            let again = schedule.due(tick, &state, 4, &facts);
+            assert_eq!(again.expect("a read").probe, [node("c")], "tick {tick}");
+        }
+    }
+
+    /// A node that no set names is reached by no group's read. Whatever is known
+    /// of its store, it is asked again with every read of all groups, so that a
+    /// store lost behind a link nobody saw drop is found within the minute.
+    #[test]
+    fn a_node_no_set_names_is_asked_with_every_read_of_all_groups() {
+        let state = state();
+        let (mut schedule, facts) = begun(&["a", "b", "c"]);
+        assert_eq!(
+            schedule.due(3, &state, 4, &facts).expect("a read").probe,
+            []
+        );
+        let all = schedule
+            .due(1 + FACTS_EVERY, &state, 4, &facts)
+            .expect("a read");
+        assert_eq!((all.groups, all.probe), (vec![0, 1, 2, 3], vec![node("c")]));
+    }
+
+    /// A node that gave no answer about its store is not asked at every read: a
+    /// read waits for every answer, and one that does not come costs it seconds.
+    /// It is asked again after ten ticks, and at once when it has answered.
+    #[test]
+    fn a_node_that_gave_no_answer_is_asked_again_only_after_a_while() {
+        let state = state();
+        let (mut schedule, mut facts) = begun(&["a", "b", "c"]);
+        facts.forget(id("c"));
+        let ask = schedule.due(3, &state, 4, &facts).expect("a read");
+        assert_eq!(ask.probe, [node("c")]);
+        let silent = Found {
+            probed: ask.probe,
+            ..Found::default()
+        };
+        schedule.answered(3, &silent);
+        for tick in [5, 7, 9, 11] {
+            assert_eq!(
+                schedule.due(tick, &state, 4, &facts).expect("a read").probe,
+                [],
+                "tick {tick}"
+            );
+        }
+        let again = schedule
+            .due(3 + SILENT_EVERY, &state, 4, &facts)
+            .expect("a read");
+        assert_eq!(again.probe, [node("c")]);
+        let answered = Found {
+            probed: vec![node("c")],
+            filled: vec![(node("c"), false)],
+            ..Found::default()
+        };
+        schedule.answered(3 + SILENT_EVERY, &answered);
+        facts.learn_filled(id("c"), false);
+        let next = schedule
+            .due(5 + SILENT_EVERY, &state, 4, &facts)
+            .expect("a read");
+        assert_eq!(next.probe, [node("c")]);
+    }
+
+    /// The schedule is the lease state's: a group that gets unsealed sets is read
+    /// with the next read of the groups that have them.
+    #[test]
+    fn a_group_that_moved_is_read_for_its_record() {
+        let mut state = state();
+        let (mut schedule, facts) = begun(&["a", "b"]);
+        let change = SetChange {
+            group: 1 as GroupId,
+            expect: state.get(1).expect("a lease").epoch,
+            set: vec![id("b"), id("a")],
+        };
+        state.apply(&LeaseRequest::Place {
+            names: vec![(id("a"), "a".to_owned()), (id("b"), "b".to_owned())],
+            changes: vec![change],
+        });
+        let ask = schedule.due(3, &state, 4, &facts);
+        assert_eq!(ask.expect("a read").groups, [0, 1, 2]);
     }
 
     /// A transport whose nodes answer a read with what the test says of their
@@ -323,6 +548,7 @@ mod tests {
             probe: vec![node("c"), node("d"), node("e")],
         };
         let found = read(&transport, &own, &node("a"), &state(), &ask).await;
+        assert_eq!(found.probed, ask.probe);
         assert_eq!(found.filled, [(node("c"), true), (node("d"), false)]);
         let mut facts = Facts::default();
         facts.take(&found);
@@ -388,27 +614,5 @@ mod tests {
         };
         facts.take(&answered);
         assert_eq!(facts.copy(2, id("b")).map(|copy| copy.start), Some(4));
-    }
-
-    /// The schedule is the lease state's: a group that gets unsealed sets is read
-    /// from the next even tick on.
-    #[test]
-    fn a_group_that_moved_is_read_for_its_record() {
-        let mut state = state();
-        let linked = nodes(&["a", "b"]);
-        let mut facts = filled(&["a", "b"]);
-        let mut schedule = Schedule::default();
-        schedule.due(1, &state, 4, &linked, &mut facts);
-        let change = SetChange {
-            group: 1 as GroupId,
-            expect: state.get(1).expect("a lease").epoch,
-            set: vec![id("b"), id("a")],
-        };
-        state.apply(&LeaseRequest::Place {
-            names: vec![(id("a"), "a".to_owned()), (id("b"), "b".to_owned())],
-            changes: vec![change],
-        });
-        let ask = schedule.due(2, &state, 4, &linked, &mut facts);
-        assert_eq!(ask.expect("a read").groups, [0, 1, 2]);
     }
 }

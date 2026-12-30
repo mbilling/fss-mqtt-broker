@@ -1829,7 +1829,9 @@ impl<S: LeaseSource, T: ReplicaTransport + Clone + 'static> ReplicatedLog for Gr
             return Ok(false);
         }
         // Everyone the lease group counts: a crashed member leaves it only a while after
-        // gossip has buried it (ADR 0037 §4).
+        // gossip has buried it (ADR 0037 §4). Under agreed sets one that a set or an
+        // unsealed earlier set still names stays for as long as it is named (ADR
+        // 0094, `keep_named`), and this waits for it.
         let members = {
             let placement = self
                 .placement

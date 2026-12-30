@@ -73,6 +73,14 @@ pub struct PeerReplicaTransport {
     listing_page_bytes: AtomicU32,
 }
 
+impl Inner {
+    /// Give the link to `node` that is about to be registered its count.
+    fn count(&mut self, node: &NodeId) {
+        self.registered += 1;
+        self.links.insert(node.clone(), self.registered);
+    }
+}
+
 impl Default for PeerReplicaTransport {
     fn default() -> Self {
         Self::new()
@@ -82,6 +90,11 @@ impl Default for PeerReplicaTransport {
 #[derive(Debug, Default)]
 struct Inner {
     followers: HashMap<NodeId, mpsc::UnboundedSender<PeerMessage>>,
+    /// The count each link got at its registration ([`ReplicaTransport::link`]),
+    /// kept past the link's end: a link is there while `followers` has it. And the
+    /// last count given.
+    links: HashMap<NodeId, u64>,
+    registered: u64,
     /// The peer-bus proto each link negotiated, where the caller said (#758): a
     /// link at [`crate::peer::PROTO_REPLICA_READ_PAGED`] or above reads in pages.
     protos: HashMap<NodeId, u32>,
@@ -214,6 +227,7 @@ impl PeerReplicaTransport {
     pub fn register(&self, node: NodeId, tx: mpsc::UnboundedSender<PeerMessage>) {
         let mut inner = self.lock();
         inner.protos.remove(&node);
+        inner.count(&node);
         inner.followers.insert(node, tx);
     }
 
@@ -227,6 +241,7 @@ impl PeerReplicaTransport {
     ) {
         let mut inner = self.lock();
         inner.protos.insert(node.clone(), proto);
+        inner.count(&node);
         inner.followers.insert(node, tx);
     }
 
@@ -626,6 +641,12 @@ impl PeerReplicaTransport {
 impl ReplicaTransport for PeerReplicaTransport {
     fn linked(&self, replica: &NodeId) -> bool {
         self.lock().followers.contains_key(replica)
+    }
+
+    fn link(&self, replica: &NodeId) -> Option<u64> {
+        let inner = self.lock();
+        (inner.followers.contains_key(replica))
+            .then(|| inner.links.get(replica).copied().unwrap_or(0))
     }
 
     /// No for a replica whose link is up below the version that carries the read
@@ -1550,6 +1571,37 @@ mod tests {
         assert!(!transport.reads_facts(&b), "a link without a version");
         transport.fail_node(&b);
         assert!(transport.reads_facts(&b), "the link is gone");
+    }
+
+    /// Every registration of a link gets a count of its own, so that whoever keeps
+    /// what a node said can tell that the link it heard the node over was put
+    /// aside for a new one, also where it never saw the link gone: the hub
+    /// registers a new link over the old without failing the node first. A node
+    /// without a link has no count, and another node's registration leaves a
+    /// link's count as it is.
+    #[test]
+    fn a_link_registered_anew_has_another_count() {
+        let transport = PeerReplicaTransport::with_timeout(Duration::from_secs(1));
+        let (b, c) = (n("b"), n("c"));
+        assert_eq!(transport.link(&b), None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        transport.register(b.clone(), tx);
+        let first = transport.link(&b).expect("a link");
+        let (tx, _rx_c) = mpsc::unbounded_channel();
+        transport.register_with_proto(c.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        assert_eq!(transport.link(&b), Some(first));
+        assert!(transport.link(&c).is_some_and(|count| count != first));
+        let (tx, _rx_anew) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        let second = transport.link(&b).expect("a link");
+        assert_ne!(second, first);
+        transport.fail_node(&b);
+        assert_eq!(transport.link(&b), None);
+        assert!(!transport.linked(&b));
+        let (tx, _rx_back) = mpsc::unbounded_channel();
+        transport.register(b.clone(), tx);
+        let third = transport.link(&b).expect("a link");
+        assert!(third != first && third != second);
     }
 
     /// The link's version is looked at for every page, with the sender it is sent

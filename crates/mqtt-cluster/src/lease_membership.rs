@@ -30,6 +30,7 @@
 
 use crate::lease_group::{leased, LeaseRaft};
 use crate::lease_raft::{LeaseConfig, RaftNodeId};
+use crate::lease_store::LeaseStore;
 use openraft::async_runtime::WatchReceiver;
 use openraft::{BasicNode, ChangeMembers, ServerState};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +83,83 @@ pub fn keep_named(action: MembershipAction, named: &BTreeSet<RaftNodeId>) -> Mem
         MembershipAction::None
     } else {
         MembershipAction::Drop(departed)
+    }
+}
+
+/// What the driver does about the lease group's members in one tick ([`step`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// The action to apply.
+    pub action: MembershipAction,
+    /// The members whose lease log may start over ([`allow_start_over`]).
+    pub start_over: BTreeSet<RaftNodeId>,
+}
+
+/// One tick's decision about the lease group's members: what the reconciler decides
+/// for `view`, `desired` and `domains`, with the nodes that the lease state `leases`
+/// names kept ([`keep_named`]).
+///
+/// With it, the members whose log may start over: on the leader, every non-voter
+/// that the lease state names. Such a node stays a member while it is away. When it
+/// comes back under its name with its lease log lost, it is the same member to the
+/// leader, which holds an acknowledgement of it from before, and the library takes
+/// a log that is shorter than what was acknowledged for a fault unless it was told
+/// to allow it. Before a named node stayed, it left the group and came back as a
+/// new member, and was fed from the first entry. A non-voter counts in no decision
+/// of the group, so nothing that was decided leans on what it had acknowledged. A
+/// voter is another matter and is not among these.
+#[must_use]
+pub fn step(
+    reconciler: &MembershipReconciler,
+    view: &RaftView,
+    desired: &BTreeSet<RaftNodeId>,
+    domains: &BTreeMap<RaftNodeId, FailureDomain>,
+    leases: &LeaseStore,
+) -> Step {
+    let named: BTreeSet<RaftNodeId> = leases.node_names().into_keys().collect();
+    let decided = reconciler.decide_with_domains(view, desired, domains);
+    let learners = view.nodes.difference(&view.voters);
+    let start_over = if view.is_leader {
+        learners
+            .filter(|node| named.contains(node))
+            .copied()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    Step {
+        action: keep_named(decided, &named),
+        start_over,
+    }
+}
+
+/// How long the driver waits for the lease group to take note of the members whose
+/// log may start over.
+pub const START_OVER_WAIT: Duration = Duration::from_secs(1);
+
+/// Let the lease log of each of `nodes` start over, once: when the node next answers
+/// with a log shorter than what this leader holds as acknowledged, the leader feeds
+/// it from where the node is, and the permission is used up. The driver gives it
+/// again at every tick, and a new leader holds none until its driver has. A node
+/// that is no leader's member, or a call on a node that does not lead, changes
+/// nothing.
+pub async fn allow_start_over(raft: &LeaseRaft, nodes: &BTreeSet<RaftNodeId>) {
+    let trigger = raft.trigger();
+    let all = async {
+        for node in nodes {
+            match trigger.allow_next_revert(node, true).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(node, %error, "lease group: a log may not start over");
+                }
+                Err(error) => {
+                    tracing::debug!(node, %error, "lease group: a log may not start over");
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(START_OVER_WAIT, all).await.is_err() {
+        tracing::debug!(?nodes, "lease group: no answer on whose log may start over");
     }
 }
 
@@ -585,8 +663,8 @@ pub async fn apply_action(
 
 #[cfg(test)]
 mod tests {
+    use super::{allow_start_over, keep_named, step, Step, COMPLETE_WAIT};
     use super::{apply_action, raft_view, MembershipAction, MembershipReconciler, RaftView};
-    use super::{keep_named, COMPLETE_WAIT};
     use crate::cluster_log::ReplicaState;
     use crate::durable_plane::DurablePlane;
     use crate::lease_group::{config, LeaseRaft};
@@ -1451,6 +1529,99 @@ mod tests {
             all,
             recon,
             _silent: kept,
+        }
+    }
+
+    /// A node the lease state names stays a member while it is away, so when it
+    /// comes back with its lease log lost it is the member the leader has an
+    /// acknowledgement of. The driver's step says, on an armed state, that this
+    /// node's log may start over, and the same leader then feeds it from the first
+    /// entry. On a state that is not armed the step drops the node as before and
+    /// lets no log start over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_named_node_that_lost_its_lease_log_is_fed_again_by_the_same_leader() {
+        let (p1, s1) = node("so1").await;
+        let (p2, s2) = node("so2").await;
+        let ids = [raft_id(&n("so1")), raft_id(&n("so2"))];
+        let recon = MembershipReconciler::new(ids[0], true, 5);
+        let first = tick(&recon, &p1, &set(&ids[..1]), Duration::from_secs(15)).await;
+        assert!(matches!(first, MembershipAction::Initialize(_)));
+        let wait = p1.raft().wait(Some(Duration::from_secs(15)));
+        wait.state(ServerState::Leader, "it leads").await.unwrap();
+        link(&p1, "so1", &p2, "so2");
+        let add = || p1.raft().add_learner(ids[1], BasicNode::default(), false);
+        crate::lease_group::leased(add).await.unwrap();
+
+        // The second node has left the cluster: only the first is wished for.
+        let step_now = || {
+            let view = raft_view(p1.raft());
+            step(&recon, &view, &set(&ids[..1]), &BTreeMap::new(), &s1)
+        };
+        let unarmed = Step {
+            action: MembershipAction::Drop(set(&ids[1..])),
+            start_over: set(&[]),
+        };
+        assert_eq!(step_now(), unarmed);
+
+        let propose = |request| crate::lease_group::propose(p1.raft(), request);
+        propose(LeaseRequest::SetReplicas { r: 2 }).await.unwrap();
+        let assign = LeaseRequest::Assign {
+            group: 0,
+            node: ids[0],
+        };
+        propose(assign).await.unwrap();
+        let arm = LeaseRequest::Arm {
+            at: s1.state().high_epoch(),
+            names: vec![(ids[0], "so1".to_owned()), (ids[1], "so2".to_owned())],
+            sets: vec![(0, ids.to_vec())],
+        };
+        propose(arm).await.unwrap();
+        assert!(s1.is_armed());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !s2.is_armed() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the learner was not fed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let armed = Step {
+            action: MembershipAction::None,
+            start_over: set(&ids[1..]),
+        };
+        assert_eq!(step_now(), armed);
+        // A node that does not lead lets no log start over.
+        let follows = RaftView {
+            is_leader: false,
+            ..raft_view(p1.raft())
+        };
+        let follower = step(&recon, &follows, &set(&ids[..1]), &BTreeMap::new(), &s1);
+        assert_eq!(follower.start_over, set(&[]));
+
+        // The second node loses its lease log and starts again under its name.
+        p2.raft().shutdown().await.unwrap();
+        let (p3, s3) = node("so2").await;
+        allow_start_over(p1.raft(), &armed.start_over).await;
+        link(&p1, "so1", &p3, "so2");
+        // One entry more, from after the node was back: the seal of the one group.
+        assert!(!s1.state().chains_empty());
+        let epoch = s1.state().get(0).expect("a lease").epoch;
+        let seal = LeaseRequest::Seal {
+            seals: vec![(0, epoch)],
+        };
+        propose(seal).await.unwrap();
+        let fed = || s3.is_armed() && s3.state().chains_empty();
+        while !fed() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the node that lost its log was not fed again: {:?}",
+                raft_view(p1.raft())
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(raft_view(p1.raft()).is_leader);
+        for plane in [p1, p3] {
+            plane.raft().shutdown().await.unwrap();
         }
     }
 
