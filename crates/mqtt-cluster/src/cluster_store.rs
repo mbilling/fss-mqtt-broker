@@ -32,7 +32,7 @@ mod takeover;
 pub use agreed::{first_unread, Said};
 #[cfg(test)]
 pub(crate) use carry::{carried_key, encode_carried};
-pub use carry::{read_carried, seals_for, Carried, Carry, CopyReport, Report};
+pub use carry::{read_carried, read_filled, seals_for, Carried, Carry, CopyReport, Report};
 pub use carry_task::run_carry;
 pub use grant::{chain_after, grant_from_view, AgreedGrant, ChainSet, LeaseGrant};
 

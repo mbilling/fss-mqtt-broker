@@ -185,6 +185,29 @@ pub async fn read_carried<T: ReplicaTransport>(
     carried
 }
 
+/// Whether `node`'s store has its fences, asked with a read of a key that every
+/// store can be asked for, whatever groups it holds: what a copy is comes with any
+/// read of it. `None` where the node gave no answer, or its link does not carry
+/// what a copy is. This node's own store is asked directly.
+///
+/// For a node that no agreed set names yet: no group's read reaches it, and the
+/// lease leader may not name a node whose store is not known to have its fences.
+pub async fn read_filled<T: ReplicaTransport>(
+    transport: &T,
+    own: &Mutex<ReplicaState>,
+    local: &NodeId,
+    node: &NodeId,
+) -> Option<bool> {
+    if node == local {
+        return Some(lock_or_recover(own).filled());
+    }
+    if !transport.reads_facts(node) {
+        return None;
+    }
+    let vouched = transport.read_vouched(node, carried_key(0)).await?;
+    Some(vouched.facts.filled)
+}
+
 /// How many copies [`read_carried`] asks at a time.
 const READS_AT_ONCE: usize = 64;
 

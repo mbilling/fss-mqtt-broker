@@ -1122,3 +1122,12 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   as before. The removal comes after the seal that takes away the node's last
   mention. One line in the driver. Four tests of the function; the line itself
   waits for the harness.
+- **2026-12-30** — T9: the planner's reads (step 11 of the design). Nothing in a
+  broker calls them yet.
+  `planner::reads::Schedule` says, tick by tick, what to read: the groups with
+  unsealed sets every other tick, every leased group at the start of a
+  leadership, once a minute and when a link is gained, and a linked node's
+  store until it has said that it has its fences. A node whose link has gone is
+  forgotten. `read` runs one read (`read_carried`, and the new `read_filled`
+  for a node that no set names), and `Facts::take` takes the answers: one that
+  came replaces what was known, one that did not leaves it. Eight tests.

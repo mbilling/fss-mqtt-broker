@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1050 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1058 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -1076,6 +1076,14 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `planner::arm::tests::an_arming_over_a_node_outside_the_lease_group_is_not_built`
 - `planner::arm::tests::an_arming_the_state_refuses_is_not_built`
 - `planner::arm::tests::an_arming_whose_set_begins_with_another_node_is_not_built`
+- `planner::reads::tests::a_gained_link_brings_a_read_of_every_group`
+- `planner::reads::tests::a_group_that_moved_is_read_for_its_record`
+- `planner::reads::tests::a_groups_read_brings_what_each_members_copy_is`
+- `planner::reads::tests::a_lost_link_makes_a_node_unknown_as_a_spare`
+- `planner::reads::tests::a_new_leader_begins_with_no_facts_and_reads_them_all`
+- `planner::reads::tests::a_silent_member_leaves_the_known_facts_as_they_were`
+- `planner::reads::tests::a_spare_is_asked_whether_its_store_is_filled`
+- `planner::reads::tests::chained_groups_are_read_every_other_tick_and_all_groups_once_a_minute`
 - `planner::rule::tests::a_chain_no_holder_could_read_is_said_after_it_has_stood`
 - `planner::rule::tests::a_chain_that_has_stood_long_does_not_use_up_the_cap`
 - `planner::rule::tests::a_change_that_needs_a_name_too_many_is_left_out_and_said`
