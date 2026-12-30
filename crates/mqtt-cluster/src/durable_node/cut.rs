@@ -1999,6 +1999,8 @@ mod tests {
     /// Wait until the placement of each of `nodes` has `group` at the epoch and the
     /// set that the first node's lease state has for it at that look, and fail when
     /// that takes more than `ticks` from `since`, the moment the lease state changed.
+    /// A group without a lease follows nothing: a placement that has none either is
+    /// no answer.
     async fn placement_follows(
         cluster: &Cluster,
         nodes: &[usize],
@@ -2010,7 +2012,7 @@ mod tests {
             let leased = cluster
                 .epoch(0, group)
                 .map(|epoch| (epoch, cluster.set_of(0, group)));
-            nodes.iter().all(|at| cluster.pushed(*at, group) == leased)
+            leased.is_some() && nodes.iter().all(|at| cluster.pushed(*at, group) == leased)
         };
         while !follows() {
             let waits = since.elapsed() <= ticks * PLAN_TICK;

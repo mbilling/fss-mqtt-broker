@@ -436,11 +436,17 @@ def retained_check(run: Run) -> list[str]:
     store that is a commit: a few milliseconds later, more on a busy machine, and nothing
     waits for it, since a Will has no publisher to answer. A subscriber that comes in
     between gets neither. So a fresh subscriber is tried again until one gets the Will,
-    for two seconds.
+    for two seconds. One that gets another retained message, a Will an earlier round left
+    behind, is no answer yet either: the new Will takes its place when it is stored.
+
+    A Will that was not there at the first look is a warning with the time it took, so
+    that a store that got slow shows up before the two seconds are used up.
     """
     topic = f"{ROOT}/{run.scenario.name}/will"
-    deadline = time.monotonic() + 2.0
+    began = time.monotonic()
+    deadline = began + 2.0
     attempt = 0
+    other = False  # a retained message was there, and it was not this Will
     while True:
         attempt += 1
         name = f"wills-retained-{run.scenario.name}-{os.getpid()}-{attempt}"
@@ -451,17 +457,25 @@ def retained_check(run: Run) -> list[str]:
             m = c.poll(0.3)
             if m is not None and m.retain:
                 try:
-                    if json.loads(m.payload).get("token") != run.token:
-                        return ["the retained message is not this Will"]
-                except ValueError:
-                    return ["the retained message is not this Will"]
-                c.publish(topic, b"", qos=1, retain=True)  # clear it for the next round
-                return []
+                    mine = json.loads(m.payload).get("token") == run.token
+                except (ValueError, AttributeError):
+                    mine = False
+                if mine:
+                    c.publish(topic, b"", qos=1, retain=True)  # clear it for the next round
+                    if attempt > 1:
+                        took = time.monotonic() - began
+                        run.warnings.append(
+                            f"the retained Will was there only at look {attempt}, "
+                            f"{took:.2f} s after the first")
+                    return []
+                other = True
         except (MqttError, OSError) as e:
             return [f"the retained check failed: {e}"]
         finally:
             c.disconnect()
         if time.monotonic() >= deadline:
+            if other:
+                return ["the retained message is not this Will"]
             return ["a fresh subscriber did not get the Will as a retained message"]
         time.sleep(0.05)
 

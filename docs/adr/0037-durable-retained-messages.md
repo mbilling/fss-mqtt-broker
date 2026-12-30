@@ -581,6 +581,17 @@ loop.
 - **Order supplied by the publisher,** as a later opt-in. An MQTT 5 user property carrying
   the source's own sequence or timestamp, used when present, would order a single writer's
   topics by the source's own order. It needs the edge to set it.
+- **A subscriber between the live copy and the stored one.** With the durable store on, a
+  retained publish reaches the subscribers that are there at once, and is its topic's
+  retained message only when it is committed. A client that subscribes in between gets
+  neither copy. On an idle node that is about 2.5 ms (measured 2026-12-30 with a client
+  that subscribes right after the live copy: 300 misses of 300; the same in 1.3.0). It is
+  longer on a busy node or a slow store. A publisher that waits for its acknowledgement
+  can at least tell when the value is stored. A Will has no publisher: nothing waits for
+  it and nothing tells. Closing it means holding the live copy until the commit, or
+  giving a new subscriber the value that is on its way. Not decided. The Will scenarios
+  of `demo/rules-live/feeds/wills.py` look again until the Will is stored, and warn when
+  the first look missed it.
 
 ### Delivery
 

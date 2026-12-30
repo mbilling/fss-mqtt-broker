@@ -1671,3 +1671,18 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   push: nine findings, three of them major, all taken. The major ones are the
   harness's wish above, twice, and a setup that held only by timing: the node
   that does not vote held groups that the ring did not wish under it.
+- **2026-12-30** — Answers to the reviews of c310adc and d916dab. Test code
+  and text only.
+  The Will scenarios' look for the retained Will no longer fails at once on
+  another retained message: a Will that an earlier, failed round left behind
+  is replaced when the new one is stored, so the look goes on until then and
+  names the stale one only at the end of its two seconds. A Will that was not
+  there at the first look is now a warning with the time it took, so that a
+  store that got slow shows before the two seconds are used up. Driven with a
+  stub client through each path, and the whole script against a broker in
+  both session modes.
+  The window itself is written into ADR 0037 under "Left open": a client that
+  subscribes between the live copy of a retained publish and its commit gets
+  neither. Not decided.
+  `placement_follows` in the harness took a group without a lease, and a
+  placement without one, as following. It now needs a lease.
