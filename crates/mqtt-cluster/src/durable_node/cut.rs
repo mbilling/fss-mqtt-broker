@@ -445,6 +445,17 @@ impl Cluster {
         }
     }
 
+    /// Node `at` is leaving the cluster: the planner of every node that runs is
+    /// told so, as the operations task will tell a broker's. The node goes on as
+    /// it was, and every node sees it alive.
+    pub(super) fn leave(&self, at: usize) {
+        for told in self.running() {
+            let leaving = self.nodes[told].parts.leaving.write();
+            let mut leaving = leaving.unwrap_or_else(PoisonError::into_inner);
+            leaving.insert(self.nodes[at].name.clone());
+        }
+    }
+
     /// What node `from` sends in the lease group arrives at none of `at` from now
     /// on, and is gone: a member the lease log does not reach, on a link that is
     /// up. What they send to `from` arrives. [`let_go`](Self::let_go) ends it.
@@ -845,6 +856,7 @@ mod tests {
     use crate::NodeId;
     use openraft::async_runtime::WatchReceiver;
     use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     /// A lease group of real nodes forms under a paused clock, with three nodes and
@@ -2813,6 +2825,263 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_holder_that_stops_before_the_new_epoch_leaves_them_unserved_at_factor_2() {
         a_holder_that_stops_before_the_new_epoch(2).await;
+    }
+
+    /// What a client and a watch saw while a node's drain ran ([`drained`]).
+    struct Drained {
+        /// Whether the drain ended.
+        ended: bool,
+        /// What the client was acknowledged, key by key: each record with its offset,
+        /// the one from before the drain first.
+        acked: Vec<Vec<(u64, Vec<u8>)>>,
+        /// The longest time between two acknowledgements of one key.
+        gap: Duration,
+        /// How many new epochs each watched group got.
+        changes: Vec<usize>,
+    }
+
+    /// Node `leaver` is told to leave and runs its drain, for `ticks` at the most.
+    /// Meanwhile a client appends a record of its own to each of `keys`, ten times
+    /// a tick, at whichever node the first node's lease state has as the holder of
+    /// the key's group, and the epochs of `groups` are watched. Each key holds one
+    /// record already. Fail if a key's acknowledged offsets do not rise, or if the
+    /// drain ends while a set or an unsealed earlier set names the node, by the
+    /// first node's lease state or by the node's own.
+    ///
+    /// A try that is refused is left: across a change of holder the next holder
+    /// may take a refused record up, so the offsets rise and need not be next to
+    /// each other.
+    async fn drained(
+        cluster: &Cluster,
+        leaver: usize,
+        (groups, keys): (&[GroupId], &[String]),
+        ticks: u32,
+    ) -> Drained {
+        let mut seen: Vec<Vec<Option<Epoch>>> = (epochs_of(cluster, groups).into_iter())
+            .map(|epoch| vec![epoch])
+            .collect();
+        let name = cluster.nodes[leaver].name.clone();
+        let names = |at: usize| {
+            let state = cluster.nodes[at].parts.lease_store.state();
+            let named = state.names().any(|(_, named)| *named == name.0);
+            named
+        };
+        cluster.leave(leaver);
+        let drain = cluster.nodes[leaver]
+            .parts
+            .plane
+            .decommission_drain(name.clone());
+        let status = drain.status();
+        let task = tokio::spawn(async move { drain.run().await });
+        let began = tokio::time::Instant::now();
+        let mut acked = vec![vec![(1, b"before".to_vec())]; keys.len()];
+        let (mut last, mut gap, mut tries) = (vec![began; keys.len()], Duration::ZERO, 0_u32);
+        let ended = loop {
+            let ended = status.complete.load(Ordering::Acquire);
+            if ended {
+                assert!(
+                    !names(0) && !names(leaver),
+                    "the drain ended while it is named"
+                );
+            }
+            if ended || began.elapsed() >= ticks * PLAN_TICK {
+                break ended;
+            }
+            for (seen, now) in seen.iter_mut().zip(epochs_of(cluster, groups)) {
+                if seen.last() != Some(&now) {
+                    seen.push(now);
+                }
+            }
+            for (i, key) in keys.iter().enumerate() {
+                let group = crate::placement::group_of_key(key);
+                let holder = cluster.holder(0, group).expect("a holder");
+                let record = format!("try {tries}").into_bytes();
+                tries += 1;
+                if let Ok(offset) = cluster.append(holder, key, &record).await {
+                    let top = acked[i].last().map(|(offset, _)| *offset);
+                    assert!(Some(offset) > top, "{key}: {offset} after {top:?}");
+                    acked[i].push((offset, record));
+                    gap = gap.max(last[i].elapsed());
+                    last[i] = tokio::time::Instant::now();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        task.abort();
+        let quiet = last.iter().map(tokio::time::Instant::elapsed).max();
+        Drained {
+            ended,
+            acked,
+            gap: gap.max(quiet.unwrap_or_default()),
+            changes: seen.iter().map(|epochs| epochs.len() - 1).collect(),
+        }
+    }
+
+    /// Fail unless the present holder of each key's group serves every record the
+    /// client was acknowledged, at its offset, and nothing else but tries of the
+    /// client's that were refused.
+    async fn served_as_acknowledged(
+        cluster: &Cluster,
+        keys: &[String],
+        acked: &[Vec<(u64, Vec<u8>)>],
+    ) {
+        for (key, acked) in keys.iter().zip(acked) {
+            let group = crate::placement::group_of_key(key);
+            let holder = cluster.holder(0, group).expect("a holder");
+            let served = cluster.read_when_ready(holder, key).await;
+            let missing = acked.iter().find(|pair| !served.contains(pair));
+            assert_eq!(missing, None, "{key}: acknowledged and not served");
+            let others = served.iter().filter(|pair| !acked.contains(pair));
+            let other = others
+                .clone()
+                .find(|(_, record)| !record.starts_with(b"try "));
+            assert_eq!(other, None, "{key}: served and never written");
+        }
+    }
+
+    /// `n` armed nodes at `factor` at rest at the planner's wish, with the first
+    /// leading. With them the groups the last node holds, and three keys with one
+    /// record each: of the first and of the last of those groups, which the planner
+    /// moves first and last, and of a group the last node follows in.
+    async fn before_a_leave(n: usize, factor: u8) -> (Cluster, Vec<GroupId>, Vec<String>) {
+        let cluster = Cluster::start(n, factor).await;
+        let rest: Vec<usize> = (1..n).collect();
+        cluster.never_lead(&rest);
+        cluster.formed(n.min(5)).await;
+        cluster.arm().await;
+        cluster.at_rest().await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        let sets = sets_by_index(&cluster);
+        let its = sets.iter().filter(|(_, set)| set[0] == n - 1);
+        let held: Vec<GroupId> = its.map(|(group, _)| *group).collect();
+        assert!(held.len() > 20, "{} groups", held.len());
+        let follows = sets.iter().find(|(_, set)| set[1..].contains(&(n - 1)));
+        let (follows, _) = follows.expect("a group it follows in");
+        let written = [held[0], held[held.len() - 1], *follows];
+        let keys: Vec<String> = written.iter().map(|group| key_in(*group)).collect();
+        for (key, group) in keys.iter().zip(written) {
+            let holder = sets[&group][0];
+            assert_eq!(cluster.append_when_ready(holder, key, b"before").await, 1);
+        }
+        (cluster, held, keys)
+    }
+
+    /// A leaving node's sets move off it and its drain ends.
+    ///
+    /// `n` armed nodes at factor 3, every group at the planner's wish. The last
+    /// node is told to leave: every node's planner is told so, and the node runs
+    /// its drain. A client appends to three keys, ten times a tick: of the first
+    /// and of the last group the node holds, and of one it follows in.
+    ///
+    /// The drain ends, and when it does no set and no unsealed earlier set names
+    /// the node, by the leader's lease state and by its own. Each group the node
+    /// held got exactly one new epoch: the holder hands over and leaves the set in
+    /// one change. For none of the three keys are two acknowledgements more than a
+    /// tick apart, a key's offsets rise, and the present holder of each serves
+    /// every record that was acknowledged, at its offset. Every set has `width`
+    /// members: the factor where enough nodes are left, and two where the cluster
+    /// had three, since no node is there to take the third place. The planner
+    /// holds no group, and the lease log gets no entry more over ten ticks. Then
+    /// the node stops for good: the cluster is at rest at the planner's wish, and
+    /// no group has another epoch than before the node stopped, so its going moved
+    /// nothing.
+    async fn a_leaving_node_drains(n: usize, width: usize) {
+        let (mut cluster, held, keys) = before_a_leave(n, 3).await;
+        let leaver = n - 1;
+        let seen = drained(&cluster, leaver, (&held, &keys), 600).await;
+        assert!(seen.ended, "the drain did not end");
+        assert!(
+            seen.changes.iter().all(|new| *new == 1),
+            "{:?}",
+            seen.changes
+        );
+        assert!(
+            seen.gap <= PLAN_TICK,
+            "{:?} without an acknowledgement",
+            seen.gap
+        );
+        served_as_acknowledged(&cluster, &keys, &seen.acked).await;
+        let widths = (0..NUM_GROUPS).map(|group| cluster.set_of(0, group).len());
+        assert!(
+            widths.clone().all(|members| members == width),
+            "{:?}",
+            widths.max()
+        );
+        let shown = cluster.nodes[0].parts.planner.shown();
+        assert!(shown.holds.is_empty(), "{:?}", shown.holds);
+        let log = cluster.last_log();
+        // SETTLE(cut-leaver-drained-rests): the claim is a negative, that nothing is
+        // asked of the lease group once the node is out of every set. Ten ticks pass.
+        tokio::time::sleep(10 * PLAN_TICK).await;
+        assert_eq!(cluster.last_log(), log, "the lease log grew");
+        let all: Vec<GroupId> = (0..NUM_GROUPS).collect();
+        let stood = epochs_of(&cluster, &all);
+        cluster.kill(leaver).await;
+        cluster.at_rest().await;
+        assert!(
+            epochs_of(&cluster, &all) == stood,
+            "a group moved when the node stopped"
+        );
+        let sets = (0..NUM_GROUPS).map(|group| cluster.set_of(0, group));
+        assert!(sets
+            .clone()
+            .all(|set| set.len() == width && !set.contains(&leaver)));
+        cluster.stop().await;
+    }
+
+    /// A leaving node's sets move off it and its drain ends, with five nodes.
+    #[tokio::test(start_paused = true)]
+    async fn a_leaving_nodes_sets_move_off_it_and_its_drain_ends() {
+        a_leaving_node_drains(5, 3).await;
+    }
+
+    /// The same with three nodes, where the sets end at two members.
+    #[tokio::test(start_paused = true)]
+    async fn a_leaving_nodes_sets_end_at_two_members_where_no_node_is_left() {
+        a_leaving_node_drains(3, 2).await;
+    }
+
+    /// A node that cannot leave: two nodes at factor 2.
+    ///
+    /// A set is not brought below two members, so the leaving node stays in every
+    /// one. Over a hundred and twenty ticks its drain does not end and counts all
+    /// groups as naming it. The groups it held are handed over, in one change
+    /// each, and it stays their follower. The leader's board holds every group as
+    /// one that has no spare. The three groups the client writes to serve all the
+    /// while: of none are two acknowledgements more than a tick apart, and what
+    /// was acknowledged is served. At the end every group acknowledges an append.
+    #[tokio::test(start_paused = true)]
+    async fn a_leaving_node_of_two_stays_and_its_drain_does_not_end() {
+        let (cluster, held, keys) = before_a_leave(2, 2).await;
+        let seen = drained(&cluster, 1, (&held, &keys), 120).await;
+        assert!(!seen.ended, "the drain ended");
+        assert!(
+            seen.changes.iter().all(|new| *new == 1),
+            "{:?}",
+            seen.changes
+        );
+        assert!(
+            seen.gap <= PLAN_TICK,
+            "{:?} without an acknowledgement",
+            seen.gap
+        );
+        served_as_acknowledged(&cluster, &keys, &seen.acked).await;
+        let groups = usize::try_from(NUM_GROUPS).expect("a count of groups");
+        let name = cluster.nodes[1].name.clone();
+        let drain = cluster.nodes[1].parts.plane.decommission_drain(name);
+        assert_eq!(drain.round().await, groups, "the groups that name it");
+        let shown = cluster.nodes[0].parts.planner.shown();
+        let spare = shown.holds.values().filter(|hold| **hold == Hold::NoSpare);
+        assert_eq!(spare.count(), groups, "{:?}", shown.holds);
+        for group in 0..NUM_GROUPS {
+            assert_eq!(cluster.set_of(0, group), [0, 1], "group {group}");
+            let wrote = cluster.append(0, &key_in(group), b"at the end").await;
+            assert!(wrote.is_ok(), "group {group} does not serve: {wrote:?}");
+        }
+        cluster.stop().await;
     }
 
     /// The leader, node 0, takes a snapshot of the lease state it has applied and

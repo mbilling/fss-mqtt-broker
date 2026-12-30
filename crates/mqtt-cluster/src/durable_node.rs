@@ -253,6 +253,9 @@ struct NodeParts {
     /// What the planner's task shows of itself.
     #[cfg(test)]
     planner: Arc<crate::planner::run::Board>,
+    /// The nodes this node's planner takes for leaving. A test writes them.
+    #[cfg(test)]
+    leaving: Arc<RwLock<BTreeSet<NodeId>>>,
 }
 
 /// The task that carries the groups this node holds (ADR 0094 D4), where its copies
@@ -433,6 +436,21 @@ async fn build_node(
     let armed = armed_probe(&lease_store);
     let carry = carry_task(guard_copies, &group_log);
     let board = Arc::new(crate::planner::run::Board::default());
+    // No broker knows of a node that is leaving yet: the operations task of ADR
+    // 0094 (T10) brings that. A test names them itself.
+    #[cfg(not(test))]
+    let leaving: crate::planner::run::Leaving = Arc::new(BTreeSet::new);
+    #[cfg(test)]
+    let leaving_set: Arc<RwLock<BTreeSet<NodeId>>> = Arc::default();
+    #[cfg(test)]
+    let leaving: crate::planner::run::Leaving = {
+        let set = leaving_set.clone();
+        Arc::new(move || {
+            let set = set.read();
+            set.unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+    };
     let planner = planner_task(
         guard_copies,
         crate::planner::run::Parts {
@@ -443,9 +461,7 @@ async fn build_node(
             own: replicas.clone(),
             local: node_id.clone(),
             founding: founding.is_some(),
-            // No broker knows of a node that is leaving yet: the operations task
-            // of ADR 0094 (T10) brings that.
-            leaving: Arc::new(BTreeSet::new),
+            leaving,
             board: board.clone(),
         },
     );
@@ -498,6 +514,8 @@ async fn build_node(
         replicas: under.2,
         #[cfg(test)]
         planner: under.3,
+        #[cfg(test)]
+        leaving: leaving_set,
     }
 }
 

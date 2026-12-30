@@ -1816,3 +1816,54 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   processors or the disk kept busy or the Will scenarios beside them, and so
   did sixty runs of the two new tests alone with the disk kept busy. The
   loop keeps the output of a run that fails from now on.
+- **2026-12-30** — T9: case H9, a node that leaves. Test code, and a way for a
+  test to name leaving nodes to a node's planner.
+  **The one change outside the tests.** A node's planner takes the nodes that
+  are leaving from a function. In a broker that function gives nobody, as
+  before: the same line, under `cfg(not(test))`. In a test build it reads a
+  set the test writes (`NodeParts::leaving`). No broker's code path changed.
+  The signal itself is T10's.
+  `a_leaving_nodes_sets_move_off_it_and_its_drain_ends` (five nodes at factor
+  3) and `a_leaving_nodes_sets_end_at_two_members_where_no_node_is_left`
+  (three). Every group is at the planner's wish. The last node is told to
+  leave: every node's planner is told, and the node runs its drain. A client
+  appends to three keys, ten times a tick: of the first and of the last group
+  the node holds, which the planner moves first and last, and of one it
+  follows in.
+  Shown: the drain ends, and when it does no set and no unsealed earlier set
+  names the node, by the leader's lease state and by its own. Each group it
+  held got exactly one new epoch. For none of the three keys are two
+  acknowledgements more than a tick apart, a key's offsets rise, and the
+  present holder of each serves every record that was acknowledged, at its
+  offset. Every set has three members with five nodes, and two with three,
+  where no node is there for the third place. The planner holds no group and
+  the lease log gets no entry over ten ticks. The node then stops for good,
+  the cluster is at rest at the planner's wish, and no group has another
+  epoch than before the node stopped: its going moved nothing.
+  `a_leaving_node_of_two_stays_and_its_drain_does_not_end` (two nodes at
+  factor 2). A set is not brought below two members. Over a hundred and
+  twenty ticks the drain does not end and counts all groups; the groups the
+  node held are handed over in one change each and it stays their follower;
+  the board holds every group as one that has no spare; the three groups the
+  client writes to serve all the while; and at the end every group
+  acknowledges an append.
+  Four rules taken out, each caught: a leaving node is wished like any other;
+  a set may go down to one member; the drain does not look whether a set
+  names the node; a leaver that cannot leave is not said.
+  Not shown: the signal that a node is leaving, which no broker has yet; that
+  the node's copies are emptied after it left the sets (the cut case shows an
+  emptied copy); a node that leaves while another is dead. The bound of a
+  tick between two acknowledgements rests on at most one refusal that is
+  asked again after half a second, and not on a rule that promises it.
+  Two readers, each checked by a second one, went over the case before the
+  push: seven findings, one of them major and refuted by its checker, the
+  rest taken. The refuted one said the client's count could be wrong across a
+  change of holder, when the next holder takes up a record the old one had
+  refused. Its checker found no way for that here. The count no longer leans
+  on it all the same: each try has a record of its own, a key's offsets have
+  to rise, and what is served has to hold every acknowledged record and
+  nothing but refused tries beside them. The client wrote to one group and
+  the text said every group served; it writes to three now, and the two-node
+  case asks every group once at the end. The start is asserted to be at the
+  planner's wish, on which "one change" leans. And that the node's going
+  moves nothing is now checked, by the epochs before and after.
