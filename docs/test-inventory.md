@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1092 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1094 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -748,6 +748,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::cut::tests::a_lease_group_forms_under_a_paused_clock`
 - `durable_node::cut::tests::an_unarmed_cluster_still_acknowledges_on_both_sides_of_a_cut`
 - `durable_node::cut::tests::five_armed_nodes_settle_and_append_nothing_more`
+- `durable_node::cut::tests::two_sides_of_a_cut_never_both_acknowledge_at_factor_2`
+- `durable_node::cut::tests::two_sides_of_a_cut_never_both_acknowledge_at_factor_3`
 - `durable_node::tests::a_catch_up_stamp_waits_for_a_view_of_every_committed_member`
 - `durable_node::tests::a_catch_up_stamp_waits_for_every_member_not_only_the_set`
 - `durable_node::tests::a_change_in_a_group_that_does_not_name_this_node_arms_nothing`

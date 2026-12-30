@@ -9,6 +9,7 @@
 use super::{build_node, NodeParts};
 use crate::cluster_log::ReplicaState;
 use crate::cluster_log::StoreBackend;
+use crate::lease::Epoch;
 use crate::lease_assign::Founding;
 use crate::lease_group::propose;
 use crate::lease_membership::raft_view;
@@ -22,7 +23,7 @@ use crate::testlink::{join, Link};
 use crate::NodeId;
 use mqtt_storage::repl::ReplicatedLog;
 use openraft::async_runtime::WatchReceiver;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -184,6 +185,29 @@ impl Cluster {
         }
     }
 
+    /// The cut between the nodes of `a` and those of `b` heals: new links join them,
+    /// and each side sees the other alive.
+    pub(super) fn heal(&mut self, a: &[usize], b: &[usize]) {
+        for (i, j) in a.iter().flat_map(|i| b.iter().map(move |j| (*i, *j))) {
+            let (low, high) = (&self.nodes[i.min(j)], &self.nodes[i.max(j)]);
+            let link = join(
+                (&low.name, &low.parts.plane),
+                (&high.name, &high.parts.plane),
+                PROTO_AGREED_SETS,
+            );
+            self.links.insert((i.min(j), i.max(j)), link);
+        }
+        for (at, back) in [(a, b), (b, a)] {
+            for at in at {
+                let ring = self.nodes[*at].placement.write();
+                let mut ring = ring.unwrap_or_else(PoisonError::into_inner);
+                for back in back {
+                    ring.observe(&self.nodes[*back].name, MemberState::Alive, "", None);
+                }
+            }
+        }
+    }
+
     /// Gossip, by hand: each node of `at` sees each node of `gone` dead.
     pub(super) fn bury(&self, at: &[usize], gone: &[usize]) {
         for at in at {
@@ -205,6 +229,72 @@ impl Cluster {
     pub(super) fn holder(&self, at: usize, group: GroupId) -> Option<usize> {
         let lease = self.nodes[at].parts.lease_store.state().get(group)?;
         (self.nodes.iter()).position(|node| raft_id(&node.name) == lease.holder)
+    }
+
+    /// The epoch of `group` by the lease state `at` has applied.
+    pub(super) fn epoch(&self, at: usize, group: GroupId) -> Option<Epoch> {
+        let lease = self.nodes[at].parts.lease_store.state().get(group);
+        lease.map(|lease| lease.epoch)
+    }
+
+    /// The node among `side` that leads the lease group.
+    pub(super) fn leader_among(&self, side: &[usize]) -> Option<&Node> {
+        let leads = |at: &&usize| raft_view(self.nodes[**at].parts.plane.raft()).is_leader;
+        side.iter().find(leads).map(|at| &self.nodes[*at])
+    }
+
+    /// The nodes of `side` stand in no election of the lease group: a case that
+    /// needs the leader on the other side keeps it there.
+    pub(super) fn never_lead(&self, side: &[usize]) {
+        for at in side {
+            let raft = self.nodes[*at].parts.plane.raft();
+            raft.runtime_config().elect(false);
+        }
+    }
+
+    /// The log of `key` as node `at` serves it.
+    pub(super) async fn read(&self, at: usize, key: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
+        let log = &self.nodes[at].parts.group_log;
+        let read = log.read(&key.to_owned(), 0, 100_000).await;
+        let entries = read.map_err(|refused| format!("{refused:?}"))?;
+        Ok((entries.into_iter())
+            .map(|entry| (entry.offset, entry.record))
+            .collect())
+    }
+
+    /// The groups that are not at the set the ring wishes for them, by the lease
+    /// state node `at` has applied: the wished holder, and the wished members in any
+    /// order, which is as far as the planner's rule compares.
+    pub(super) fn off_wish(&self, at: usize) -> Vec<GroupId> {
+        let state = self.nodes[at].parts.lease_store.state();
+        let wished = self.ring_sets();
+        let differs = |(group, set): (&GroupId, &Vec<NodeId>)| {
+            let ids: Vec<_> = set.iter().map(raft_id).collect();
+            let agreed = state.view(*group).agreed;
+            !agreed.is_some_and(|agreed| {
+                let members = |set: &[_]| set.iter().copied().collect::<BTreeSet<_>>();
+                agreed.set.first() == ids.first() && members(&agreed.set) == members(&ids)
+            })
+        };
+        let off = wished.iter().filter(|(group, set)| differs((group, set)));
+        off.map(|(group, _)| *group).collect()
+    }
+
+    /// Wait until every group is at the set the ring wishes for it, with every
+    /// chain sealed, on every node, and the lease log has stood for five seconds.
+    pub(super) async fn at_rest(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(10);
+        while !(0..self.nodes.len()).all(|at| self.off_wish(at).is_empty()) {
+            if tokio::time::Instant::now() >= deadline {
+                let leader = self
+                    .leader()
+                    .map(|node| (&node.name, node.parts.planner.shown()));
+                let off: Vec<_> = (0..self.nodes.len()).map(|at| self.off_wish(at)).collect();
+                panic!("the sets never came back to the ring's wish: {off:?}; {leader:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.settle().await;
     }
 
     /// Append `record` to `key` on node `at`, as the hub would.
@@ -316,8 +406,10 @@ impl Cluster {
 mod tests {
     use super::{key_in, until, Cluster};
     use crate::lease_raft::GroupId;
+    use crate::planner::rule::Hold;
     use crate::planner::run::PLAN_TICK;
     use crate::NodeId;
+    use std::time::Duration;
 
     /// A lease group of real nodes forms under a paused clock, with three nodes and
     /// with five: the founder takes the others in, they become voters, and every
@@ -386,6 +478,216 @@ mod tests {
             "the side that took over"
         );
         cluster.stop().await;
+    }
+
+    /// The two sides of the cut, as places among the nodes. The founder is on the
+    /// large side, and the nodes of the small side stand in no election.
+    const SMALL: [usize; 2] = [3, 4];
+    const LARGE: [usize; 3] = [0, 1, 2];
+
+    /// One row of the record's table "What each side of a cut can do".
+    struct Row {
+        /// The set in the table's letters, holder first.
+        set: &'static str,
+        /// Where each member stands, holder first: `true` on the small side.
+        small: &'static [bool],
+        /// Whether the small side acknowledges while the cut stands; if not, the
+        /// large side does.
+        small_serves: bool,
+    }
+
+    /// What a client was acknowledged: the offset and the record.
+    type Acked = Vec<(u64, Vec<u8>)>;
+
+    /// Clients ask every node to append to every one of `keys`, once a tick for
+    /// `ticks` ticks, so that a side that must refuse is seen to refuse for the whole
+    /// time. What each side was acknowledged, key by key: the small side's, then the
+    /// large side's.
+    async fn clients(cluster: &Cluster, keys: &[&str], ticks: u32) -> Vec<[Acked; 2]> {
+        let mut acked: Vec<[Acked; 2]> = keys.iter().map(|_| [Vec::new(), Vec::new()]).collect();
+        for tick in 0..ticks {
+            for (row, key) in keys.iter().enumerate() {
+                for at in 0..cluster.nodes.len() {
+                    let record = format!("{at} at {tick}").into_bytes();
+                    if let Ok(offset) = cluster.append(at, key, &record).await {
+                        acked[row][usize::from(LARGE.contains(&at))].push((offset, record));
+                    }
+                }
+            }
+            // SETTLE(cut-clients): the clients ask once a tick, for as many ticks as
+            // the case says, whatever they are answered.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        acked
+    }
+
+    /// The present holder of `group` serves every record of `acked`, each at the
+    /// offset it was acknowledged at, and no offset was acknowledged twice. A side
+    /// that served through a cut of sixty ticks was acknowledged at least thirty
+    /// times.
+    async fn served_by_the_holder(
+        cluster: &Cluster,
+        row: &str,
+        group: GroupId,
+        key: &str,
+        acked: &Acked,
+    ) {
+        let holder = cluster.holder(LARGE[0], group).expect("a holder");
+        let mut served = Err(String::new());
+        for _ in 0..600 {
+            served = cluster.read(holder, key).await;
+            if served.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let served = served.unwrap_or_else(|refused| panic!("{row}: {refused}"));
+        assert!(acked.len() >= 30, "{row}: {} acknowledged", acked.len());
+        for entry in acked {
+            assert!(served.contains(entry), "{row}: {entry:?} is not served");
+        }
+        let mut offsets: Vec<u64> = acked.iter().map(|(offset, _)| *offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        assert_eq!(offsets.len(), acked.len(), "{row}: an offset twice");
+    }
+
+    /// The table, row by row, on five armed nodes cut into two and three: while the
+    /// cut stands exactly the side the table names acknowledges, on every one of
+    /// sixty ticks of clients that ask every node. Where the table holds a group
+    /// for the larger side, its epoch does not move and the leader's board says
+    /// that an earlier set cannot be read. After the heal every group comes back to
+    /// the ring's wish, and its present holder serves every record that was
+    /// acknowledged, each at the offset it was acknowledged at.
+    async fn each_side_of_a_cut(factor: u8, rows: &[Row]) {
+        let mut cluster = Cluster::start(5, factor).await;
+        cluster.formed(5).await;
+        cluster.never_lead(&SMALL);
+        cluster.arm().await;
+        cluster.settle().await;
+        let sets = cluster.ring_sets();
+        let mut cases = Vec::new();
+        for row in rows {
+            let fits = |(_, set): &(&GroupId, &Vec<NodeId>)| {
+                let at = set.iter().map(|name| cluster.index_of(name));
+                at.map(|at| SMALL.contains(&at))
+                    .eq(row.small.iter().copied())
+            };
+            let found = sets.iter().find(fits);
+            let (group, set) = found.unwrap_or_else(|| panic!("no group stands as {}", row.set));
+            let members: Vec<usize> = set.iter().map(|name| cluster.index_of(name)).collect();
+            cases.push((*group, key_in(*group), members));
+        }
+        for (_, key, members) in &cases {
+            assert_eq!(
+                cluster.append_when_ready(members[0], key, b"before").await,
+                1
+            );
+            until("a member never took the first record", 60, || {
+                members.iter().all(|at| cluster.held(*at, key) == 1)
+            })
+            .await;
+        }
+        let epochs: Vec<_> = (cases.iter())
+            .map(|(group, ..)| cluster.epoch(LARGE[0], *group))
+            .collect();
+
+        cluster.cut(&SMALL, &LARGE);
+        cluster.bury(&SMALL, &LARGE);
+        cluster.bury(&LARGE, &SMALL);
+        let keys: Vec<&str> = cases.iter().map(|(_, key, _)| key.as_str()).collect();
+        let acked = clients(&cluster, &keys, 60).await;
+        for (i, row) in rows.iter().enumerate() {
+            let (group, ..) = cases[i];
+            let served = [!acked[i][0].is_empty(), !acked[i][1].is_empty()];
+            let wanted = [row.small_serves, !row.small_serves];
+            assert_eq!(
+                served, wanted,
+                "{}: the small side, the large side",
+                row.set
+            );
+            if row.small_serves {
+                // The larger side holds the group: it cannot read the set before.
+                assert_eq!(cluster.epoch(LARGE[0], group), epochs[i], "{}", row.set);
+                let leader = cluster.leader_among(&LARGE).expect("a leader");
+                let hold = leader.parts.planner.shown().holds.get(&group).copied();
+                assert!(
+                    matches!(hold, Some(Hold::Unread(_))),
+                    "{}: {hold:?}",
+                    row.set
+                );
+            }
+        }
+
+        cluster.heal(&SMALL, &LARGE);
+        cluster.at_rest().await;
+        for (i, row) in rows.iter().enumerate() {
+            let (group, key, _) = &cases[i];
+            let side = usize::from(!row.small_serves);
+            served_by_the_holder(&cluster, row.set, *group, key, &acked[i][side]).await;
+        }
+        cluster.stop().await;
+    }
+
+    /// The table's rows at factor 3.
+    #[tokio::test(start_paused = true)]
+    async fn two_sides_of_a_cut_never_both_acknowledge_at_factor_3() {
+        let rows = [
+            Row {
+                set: "X A C",
+                small: &[true, true, false],
+                small_serves: true,
+            },
+            Row {
+                set: "X C D",
+                small: &[true, false, false],
+                small_serves: false,
+            },
+            Row {
+                set: "C X A",
+                small: &[false, true, true],
+                small_serves: false,
+            },
+            Row {
+                set: "C D X",
+                small: &[false, false, true],
+                small_serves: false,
+            },
+            Row {
+                set: "C D E",
+                small: &[false, false, false],
+                small_serves: false,
+            },
+        ];
+        each_side_of_a_cut(3, &rows).await;
+    }
+
+    /// The table's rows at factor 2.
+    #[tokio::test(start_paused = true)]
+    async fn two_sides_of_a_cut_never_both_acknowledge_at_factor_2() {
+        let rows = [
+            Row {
+                set: "X A",
+                small: &[true, true],
+                small_serves: true,
+            },
+            Row {
+                set: "X C",
+                small: &[true, false],
+                small_serves: false,
+            },
+            Row {
+                set: "C X",
+                small: &[false, true],
+                small_serves: false,
+            },
+            Row {
+                set: "C D",
+                small: &[false, false],
+                small_serves: false,
+            },
+        ];
+        each_side_of_a_cut(2, &rows).await;
     }
 
     /// Five nodes at factor 3, armed, with nothing done by hand after the arming:

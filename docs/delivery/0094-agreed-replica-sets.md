@@ -1272,3 +1272,27 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   wait, a voter that is kept though a better one stands, a dead holder's group
   moved while armed by the assigner's rule, an unknown copy taken to serve, and
   no test of a leader elected while the group stands between two voter sets.
+- **2026-12-30** — T9: the table of the cut, on five real nodes (case H1 of the
+  design). Test code only.
+  `two_sides_of_a_cut_never_both_acknowledge_at_factor_3` and `_at_factor_2`
+  take ADR 0094's table "What each side of a cut can do" row by row. Five armed
+  nodes are cut into two and three, with the lease leader on the larger side,
+  and each side buries the other. For every row a group is taken whose set
+  stands across the cut as the row says; the groups are where the ring put
+  them, so the planner has no wish to move them. Clients ask every node to
+  append to every row's key once a tick for sixty ticks.
+  Shown, for every row at both factors: exactly the side the table names
+  acknowledges, and the other side is acknowledged nothing in sixty ticks.
+  Where the table holds a group for the larger side (`X A C`, `X A`), its epoch
+  does not move and the leader's board says that an earlier set cannot be
+  read. After the heal every group comes back to the set the ring wishes for,
+  with every chain sealed, and its present holder serves every record that was
+  acknowledged, at the offset it was acknowledged at; no offset was
+  acknowledged twice.
+  It fails where it should: with one other copy taken as enough to read an
+  agreed set, both sides acknowledge at factor 3; with the planner's test of
+  what can be read taken out, the held group's epoch moves. The five tests of
+  the harness passed twenty times in a row, about five seconds a run.
+  With this the limit of issue 1030 is shown closed on real nodes for a lease
+  state that is armed, and shown open for one that is not (the test before).
+  No broker arms a state yet.
