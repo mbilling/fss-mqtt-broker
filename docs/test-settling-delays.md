@@ -52,6 +52,7 @@ beside it is only of the tests that call it by name.
 | `crates/mqtt-cluster/src/durable_node.rs` | `a_founded_factor_is_adopted_and_outlives_a_different_setting` | `founded-factor-holds` | 100ms | in the test itself |
 | `crates/mqtt-cluster/src/durable_node/cut.rs` | `clients` | `cut-clients` | 1s | helper, 3 call site(s) |
 | `crates/mqtt-cluster/src/durable_node/cut.rs` | `a_dead_holder` | `cut-dead-holder-rests` | PLAN_TICK | helper, 2 call site(s) |
+| `crates/mqtt-cluster/src/durable_node/cut.rs` | `an_absent_member` | `cut-absent-met` | PLAN_TICK | helper, 2 call site(s) |
 | `crates/mqtt-cluster/src/durable_plane.rs` | `a_restarted_node_that_hears_no_leader_stays_barred` | `no-leader-no-lift` | 500ms | in the test itself |
 | `crates/mqtt-cluster/src/lease_membership.rs` | `a_node_made_a_voter_again_keeps_no_leave_to_start_over` | `start-over-withdrawn` | 1s | in the test itself |
 | `crates/mqtt-cluster/src/testlink.rs` | `the_lease_group_can_be_cut_while_the_copies_are_not` | `testlink-leases-lost` | 1s | in the test itself |

@@ -1535,3 +1535,42 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   between two looks is said. ADR 0094 lists the one thing still not shown in
   a paragraph of its own.
   The wide suites passed on it.
+- **2026-12-30** — T9: the rest of case H7, three cases. Test code only.
+  `without_a_quorum_of_the_lease_group_no_set_changes`. Three of five nodes
+  are stopped, none of them the leader. While its lease still lasts the
+  leader's planner asks for one set change, which goes into its log and
+  commits nowhere. Once the lease's time has passed and the planner has given
+  up on that request, its board is at rest.
+  Shown: at every one of sixty ticks from then the node still says that it
+  leads, no quorum answers it, the board is at rest, and the planner has
+  looked; the lease log is as long at the end, no request was taken as
+  committed, and no group's lease, set, tenure or chain changed on the two
+  nodes that are left. With the quorum condition taken out of the planner's
+  lead the case fails.
+  `a_set_change_that_names_a_node_that_is_cut_off_stops_nothing_else` and
+  `..._that_is_silent_...`. Four armed nodes; a fifth joins and is absent
+  from its first moment, cut off or silent, and seen alive. After ten ticks in
+  which every driver has met it, the case gives a group a set with the absent
+  node third.
+  Shown: the holder and its other member apply the change and acknowledge an
+  append under it; their placement has the new set within two ticks where the
+  node is cut off, within eight where it is silent; the planner seals the
+  change and the set stays. Then a holder that is there is stopped: the
+  planner moves its groups, and the placement of the three nodes left follows
+  within the same time. With the bound on the leader's wait for a member it
+  has just added taken out, the silent case fails: the leader's driver stops.
+  **Found, and carried to T10.** The design named the risk that the driver's
+  loop stops on a node it cannot reach. It does not stop any more. It is held
+  up: a silent member costs every node's driver the catch-up sweep's wait of
+  five seconds a round, inside the loop, and the leader two seconds more once.
+  The push of the lease state's sets to placement waits with the loop, and the
+  store does not lean on it. This is as it was before agreed sets. ADR 0094
+  says it under "What a silent member costs"; the sweep's wait belongs outside
+  the loop.
+  The harness can let a node join, give a group a set by a request of its own,
+  and read what a driver pushed to placement. Its fifteen tests passed twenty
+  times in a row. Two readers, each checked by a second one, went over the
+  three cases before the push: ten findings, one of them major, all taken. The
+  major one: the append could be acknowledged under the old set, before the
+  holder had applied the change.
+  Case H7 of the design is whole with this and the case of one read at a time.

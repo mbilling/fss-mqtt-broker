@@ -13,7 +13,7 @@ use crate::lease::Epoch;
 use crate::lease_assign::Founding;
 use crate::lease_group::{propose, LeaseRaft, LEASE_WAIT};
 use crate::lease_membership::raft_view;
-use crate::lease_raft::{GroupId, LeaseConfig};
+use crate::lease_raft::{GroupId, LeaseConfig, LeaseRequest, SetChange};
 use crate::lease_store::LeaseStore;
 use crate::node_registry::raft_id;
 use crate::peer::PROTO_AGREED_SETS;
@@ -352,6 +352,58 @@ impl Cluster {
                 }
             }
         }
+    }
+
+    /// A node joins that was not there at the start: built with new stores, linked
+    /// to every node that runs, seen alive by each of them and seeing them. Gives
+    /// where it stands among the nodes. Nothing has run on its links when this
+    /// returns: a case that cuts or silences it at once has a node that was
+    /// absent from its first moment.
+    pub(super) async fn join(&mut self, factor: u8) -> usize {
+        let at = self.nodes.len();
+        let others = self.running();
+        self.nodes.push(Node::build(at, factor, false).await);
+        self.heal(&[at], &others);
+        at
+    }
+
+    /// Ask the lease group, through the node that leads it, to give `group` the
+    /// set `set`, holder first, in place of the one it has at this moment: the
+    /// case's own set change, where the planner would make none.
+    pub(super) async fn place(&self, group: GroupId, set: &[usize]) {
+        let leader = self.leader().expect("a leader");
+        let expect = leader.parts.lease_store.state().get(group);
+        let names = set.iter().map(|at| &self.nodes[*at].name);
+        let request = LeaseRequest::Place {
+            names: names.map(|name| (raft_id(name), name.0.clone())).collect(),
+            changes: vec![SetChange {
+                group,
+                expect: expect.map_or(0, |lease| lease.epoch),
+                set: set
+                    .iter()
+                    .map(|at| raft_id(&self.nodes[*at].name))
+                    .collect(),
+            }],
+        };
+        let asked = propose(leader.parts.plane.raft(), request).await;
+        asked.expect("the lease group took the request");
+        // A request commits also when the lease state refuses the change in it.
+        let (at, took) = (
+            self.index_of(&leader.name),
+            self.set_of(self.index_of(&leader.name), group),
+        );
+        assert_eq!(took, set, "the lease state did not take the set change");
+        assert!(self.epoch(at, group) > expect.map(|lease| lease.epoch));
+    }
+
+    /// The set of `group` as node `at`'s placement holds it, holder first, with
+    /// the epoch: what its driver last pushed there from the lease state.
+    pub(super) fn pushed(&self, at: usize, group: GroupId) -> Option<(Epoch, Vec<usize>)> {
+        let ring = self.nodes[at].placement.read();
+        let ring = ring.unwrap_or_else(PoisonError::into_inner);
+        let agreed = ring.agreed(group)?;
+        let set = agreed.set.iter().map(|name| self.index_of(name)).collect();
+        Some((agreed.epoch, set))
     }
 
     /// The links between node `at` and each of `others` are up and carry nothing,
@@ -1818,6 +1870,231 @@ mod tests {
         cluster.set_mode(&[0], Mode::Moving);
         cluster.at_rest().await;
         cluster.stop().await;
+    }
+
+    /// Every group's lease, set, tenure and chain, by the lease state node `at` has
+    /// applied.
+    fn leases_of(cluster: &Cluster, at: usize) -> Vec<crate::lease_raft::LeaseView> {
+        let state = cluster.nodes[at].parts.lease_store.state();
+        (0..NUM_GROUPS).map(|group| state.view(group)).collect()
+    }
+
+    /// Without a quorum of the lease group nothing is planned and no set changes.
+    ///
+    /// Three of five nodes are stopped, none of them the leader. The leader goes
+    /// on saying that it leads, and sees three holders dead. While its lease
+    /// still lasts its planner asks for one set change, which goes into its log
+    /// and commits nowhere. No quorum answers it: once the lease's time has passed
+    /// since the last answer, and the planner has given up on the request it had
+    /// out, ten seconds, its board is at rest. From then, at every one of sixty
+    /// ticks, the node still says that it leads, no quorum answers it, the board
+    /// is at rest and the planner has looked. At the end the lease log is as long
+    /// as when the board came to rest, no request of the planner's was taken as
+    /// committed, and no group's lease, set, tenure or chain is other than before
+    /// the nodes were stopped, on either of the two that are left.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_quorum_of_the_lease_group_no_set_changes() {
+        let mut cluster = Cluster::start(5, 3).await;
+        cluster.never_lead(&[1, 2, 3, 4]);
+        cluster.formed(5).await;
+        cluster.arm().await;
+        cluster.settle().await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        let board = cluster.nodes[0].parts.planner.clone();
+        until("the leader does not plan", 30, || board.shown().plans).await;
+        cluster.log_stands().await;
+        let (asked_before, proposed) = (cluster.set_requests(0), board.shown().proposed);
+        let stood = [0, 1].map(|at| leases_of(&cluster, at));
+
+        // No time passes between the three: nothing commits with two of them gone
+        // and the third still there.
+        for at in [2, 3, 4] {
+            cluster.kill(at).await;
+        }
+        until(
+            "a leader that no quorum answers went on planning",
+            30,
+            || !board.shown().plans,
+        )
+        .await;
+        // One request about sets, asked while the lease still lasted. The driver
+        // may have written a change of voters beside it, which commits as little.
+        assert_eq!(cluster.set_requests(0), asked_before + 1);
+        let (log, looks) = (cluster.last_log(), board.shown().looks);
+        let leads_unheard = |cluster: &Cluster| {
+            let leads = raft_view(cluster.nodes[0].parts.plane.raft()).is_leader;
+            leads && cluster.leader_among(&[0]).is_none()
+        };
+        for tick in 0..60 {
+            assert!(
+                leads_unheard(&cluster),
+                "tick {tick}: it does not lead unheard"
+            );
+            assert!(!board.shown().plans, "tick {tick}: it plans with no quorum");
+            // SETTLE(cut-no-quorum): the claim is a negative, that nothing is planned
+            // for as long as no quorum answers. It is looked at once a tick.
+            tokio::time::sleep(PLAN_TICK).await;
+        }
+        let shown = board.shown();
+        assert!(
+            shown.looks - looks >= 55,
+            "the planner looked {} times",
+            shown.looks - looks
+        );
+        assert_eq!(shown.proposed, proposed, "a request was taken as committed");
+        assert_eq!(cluster.last_log(), log, "the lease log grew with no quorum");
+        let stand = [0, 1].map(|at| leases_of(&cluster, at));
+        assert!(stand == stood, "a group changed with no quorum");
+        cluster.stop().await;
+    }
+
+    /// Wait until the placement of each of `nodes` has `group` at `wanted`, the
+    /// epoch and the set its driver pushed, within `ticks`; and then until the
+    /// leader's planner has sealed the change, by the first node's lease state.
+    async fn pushed_and_sealed(
+        cluster: &Cluster,
+        nodes: &[usize],
+        group: GroupId,
+        wanted: &(Epoch, Vec<usize>),
+        ticks: u64,
+    ) {
+        let follows = |at: &usize| cluster.pushed(*at, group).as_ref() == Some(wanted);
+        until(
+            "the placement never followed the lease state",
+            ticks,
+            || nodes.iter().all(follows),
+        )
+        .await;
+        until("the set change was never sealed", 60, || {
+            cluster.nodes[0].parts.lease_store.state().chain_len(group) == 0
+        })
+        .await;
+    }
+
+    /// A set change that names a member that is not there stops nothing else.
+    ///
+    /// Four armed nodes at factor 3. A fifth joins and is absent from its first
+    /// moment: `loud`, its links are cut, or else they are up and carry nothing.
+    /// The others see it alive. The case gives a group a set with the absent node
+    /// in the third place. The holder and its one other member acknowledge an
+    /// append. The placement of both has the new set within two ticks where the
+    /// node is cut off and within eight where it is silent, so no driver was
+    /// stopped at the node it cannot reach, and the planner seals the change. Then
+    /// a holder that is there is stopped: the planner moves its groups, and the
+    /// placement of the nodes that are left has the new set of one of them within
+    /// the same time of the lease state.
+    ///
+    /// The eight ticks are what a silent member costs a driver's loop today: the
+    /// catch-up sweep waits five seconds for its answer inside the loop, on every
+    /// node, and the leader two more for a member it has just added. The planner
+    /// has a task of its own, and neither of those waits holds its rounds; its
+    /// reads wait five seconds for the silent node themselves, and its seals with
+    /// them. The case gives the drivers ten ticks with the absent node before its
+    /// set change, so that both looks at the placement come after they have met
+    /// it.
+    async fn an_absent_member(loud: bool) {
+        let mut cluster = Cluster::start(4, 3).await;
+        cluster.never_lead(&[1, 2, 3]);
+        cluster.formed(4).await;
+        cluster.arm().await;
+        cluster.settle().await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        let before = cluster.ring_sets();
+        let sets: BTreeMap<GroupId, Vec<usize>> = (before.iter())
+            .map(|(group, set)| {
+                (
+                    *group,
+                    set.iter().map(|name| cluster.index_of(name)).collect(),
+                )
+            })
+            .collect();
+        // A group with node 3 in the third place, and a group node 3 holds.
+        let third = |(_, set): &(&GroupId, &Vec<usize>)| set[2] == 3;
+        let (group, set) = sets.iter().find(third).expect("a group with node 3 third");
+        let (group, holder, second) = (*group, set[0], set[1]);
+        let holds = |(_, set): &(&GroupId, &Vec<usize>)| set[0] == 3;
+        let (moved, heir) = sets
+            .iter()
+            .find(holds)
+            .map(|(group, set)| (*group, set[1]))
+            .expect("a group node 3 holds");
+
+        let absent = cluster.join(3).await;
+        let others = [0, 1, 2, 3];
+        if loud {
+            cluster.cut(&[absent], &others);
+        } else {
+            cluster.silence(absent, &others);
+        }
+        cluster.never_lead(&[absent]);
+        // SETTLE(cut-absent-met): every driver has met the absent node before the
+        // set change comes: the leader has tried to add it, and a sweep has asked
+        // it. Ten ticks pass.
+        tokio::time::sleep(10 * PLAN_TICK).await;
+
+        // A driver pushes the lease state's sets to its placement once in a round
+        // of its loop, a second long with nothing to wait for. A node whose links
+        // are cut fails every request at once. A silent one costs each driver's
+        // round the catch-up sweep's wait for an answer, five seconds, when the
+        // sweep asks it, and the leader's the two seconds it gives a member it has
+        // just added to answer.
+        let within = if loud { 2 } else { 8 };
+        let wanted = vec![holder, second, absent];
+        cluster.place(group, &wanted).await;
+        let epoch = cluster.epoch(0, group).expect("a lease");
+        // The append is one under the new set: both members have applied it.
+        until("a member never applied the set change", 30, || {
+            [holder, second]
+                .iter()
+                .all(|at| cluster.epoch(*at, group) == Some(epoch))
+        })
+        .await;
+        let key = key_in(group);
+        assert_eq!(
+            cluster
+                .append_when_ready(holder, &key, b"with one away")
+                .await,
+            1
+        );
+        until("a member never took the record", 30, || {
+            cluster.held(holder, &key) == 1 && cluster.held(second, &key) == 1
+        })
+        .await;
+        let pushed = (epoch, wanted.clone());
+        pushed_and_sealed(&cluster, &[holder, second], group, &pushed, within).await;
+        assert_eq!(cluster.set_of(0, group), wanted, "the set did not stay");
+
+        cluster.kill(3).await;
+        until(
+            "the planner never moved a group of the node that stopped",
+            30,
+            || cluster.holder(0, moved) == Some(heir),
+        )
+        .await;
+        let now = (
+            cluster.epoch(0, moved).expect("a lease"),
+            cluster.set_of(0, moved),
+        );
+        pushed_and_sealed(&cluster, &[0, 1, 2], moved, &now, within).await;
+        cluster.stop().await;
+    }
+
+    /// A set change that names a node whose links are cut stops nothing else.
+    #[tokio::test(start_paused = true)]
+    async fn a_set_change_that_names_a_node_that_is_cut_off_stops_nothing_else() {
+        an_absent_member(true).await;
+    }
+
+    /// A set change that names a node that is silent stops nothing else.
+    #[tokio::test(start_paused = true)]
+    async fn a_set_change_that_names_a_node_that_is_silent_stops_nothing_else() {
+        an_absent_member(false).await;
     }
 
     /// A dead holder's groups are taken over, sealed and left alone, at factor 3.

@@ -1528,6 +1528,18 @@ mode that moves. Both are to be settled before the gate opens: the task is start
 again when it ends, and the mode a broker starts in is decided with the gate (T10 and
 T11).
 
+**What a silent member costs.** A member that gossip sees alive and that answers nothing
+holds up every node's driver: the catch-up sweep waits five seconds for its answer inside
+the driver's loop, in each round that asks it, and the leader's driver waits two seconds
+more, once, for a member it has just added. What the loop does once a round waits with
+it, the push of the lease state's sets to placement among it: eight seconds at the most
+where it is one otherwise. The store asks the lease state itself and does not lean on
+that push. The planner has its own task and its rounds go on; its reads wait five seconds
+for the silent node too, and the seals with them. A node whose link is gone costs none of
+this, every request to it fails at once. None of it is new with agreed sets: the sweep
+has waited in the loop since it was built. It is measured now, by a case of the harness,
+and is to be settled with the gauges (T10): the sweep's wait belongs outside the loop.
+
 **Shown on the real lease group.** Six things here had no test that failed without them
 when the task was built, and have one since, each a case of the harness of real nodes.
 The second round after a seal, by the case of a dead holder. That the driver asks the
