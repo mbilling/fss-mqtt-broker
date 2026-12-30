@@ -760,9 +760,17 @@ async fn publishers_stay_connected_through_a_drain_longer_than_the_keep_alive() 
 
 /// Ack and end-to-end latency through a proxy adding a known delay each way: both
 /// grow by the round trip the proxy adds, and a direct run shows the baseline.
+///
+/// The floor is exact and holds in every run: the proxy cannot deliver early. The
+/// ceiling is a claim about the measurement, that it adds noise and never a second
+/// round trip, and a runner that stalls for a moment breaks it with no fault in the
+/// measurement: in CI a run once showed a median of 367 ms through the 50 ms round
+/// trip. Noise comes and goes, and a second round trip would be there every time. So
+/// the pair of runs is taken up to three times, and the ceiling has to hold in one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn measured_latency_reflects_an_injected_delay() {
     const DELAY_MS: u64 = 25;
+    const PAIRS: usize = 3;
     let dir = common::TempDir::new();
     let broker = spawn_broker(dir.path()).await;
     let proxy = proxy(broker.client, Duration::from_millis(DELAY_MS), None).await;
@@ -772,45 +780,58 @@ async fn measured_latency_reflects_an_injected_delay() {
         c.consumers = 1;
         c
     };
-    let direct = mqtt_load::run(shaped(broker.client))
-        .await
-        .expect("direct run");
-    assert_closed(&direct, &broker);
-    let delayed = mqtt_load::run(shaped(proxy)).await.expect("delayed run");
-    assert_closed(&delayed, &broker);
     let round_trip_us = 2 * DELAY_MS * 1000;
-    let (base_ack, base_e2e) = (
-        direct.totals.ack_latency.p50_us,
-        direct.totals.e2e_latency.p50_us,
-    );
-    let (ack, e2e) = (
-        delayed.totals.ack_latency.p50_us,
-        delayed.totals.e2e_latency.p50_us,
-    );
-    eprintln!(
-        "p50 ack/e2e: direct {base_ack}/{base_e2e} us, through the {DELAY_MS} ms proxy {ack}/{e2e} us"
-    );
-    // PUBLISH crosses the proxy once to the broker, its PUBACK (or the delivery, to a
-    // consumer also behind the proxy) once back: one added round trip for both. The
-    // floor is exact (the proxy cannot deliver early). The ceiling is the direct run's
-    // own p99 plus the round trip plus 30 ms for the runner's scheduling jitter: the
-    // measurement may add noise, never a second round trip.
-    let ceiling = |base_p99: u64| base_p99 + round_trip_us + 30_000;
-    for (name, base_p99, got) in [
-        ("ack", direct.totals.ack_latency.p99_us, ack),
-        ("e2e", direct.totals.e2e_latency.p99_us, e2e),
-    ] {
-        assert!(
-            got >= round_trip_us,
-            "{name} p50 {got} us is below the injected {round_trip_us} us round trip"
+    let mut noisy = Vec::new();
+    for pair in 1..=PAIRS {
+        let direct = mqtt_load::run(shaped(broker.client))
+            .await
+            .expect("direct run");
+        assert_closed(&direct, &broker);
+        let delayed = mqtt_load::run(shaped(proxy)).await.expect("delayed run");
+        assert_closed(&delayed, &broker);
+        let (base_ack, base_e2e) = (
+            direct.totals.ack_latency.p50_us,
+            direct.totals.e2e_latency.p50_us,
         );
-        assert!(
-            got <= ceiling(base_p99),
-            "{name} p50 {got} us exceeds the direct p99 {base_p99} us + {round_trip_us} us + 30 ms"
+        let (ack, e2e) = (
+            delayed.totals.ack_latency.p50_us,
+            delayed.totals.e2e_latency.p50_us,
         );
+        eprintln!(
+            "pair {pair}, p50 ack/e2e: direct {base_ack}/{base_e2e} us, through the {DELAY_MS} ms \
+             proxy {ack}/{e2e} us"
+        );
+        // PUBLISH crosses the proxy once to the broker, its PUBACK (or the delivery,
+        // to a consumer also behind the proxy) once back: one added round trip for
+        // both. The ceiling is the direct run's own p99 plus the round trip plus 30 ms
+        // for the runner's scheduling jitter.
+        let ceiling = |base_p99: u64| base_p99 + round_trip_us + 30_000;
+        let mut over = Vec::new();
+        for (name, base_p99, got) in [
+            ("ack", direct.totals.ack_latency.p99_us, ack),
+            ("e2e", direct.totals.e2e_latency.p99_us, e2e),
+        ] {
+            assert!(
+                got >= round_trip_us,
+                "{name} p50 {got} us is below the injected {round_trip_us} us round trip"
+            );
+            if got > ceiling(base_p99) {
+                over.push(format!(
+                    "{name} p50 {got} us exceeds the direct p99 {base_p99} us + \
+                     {round_trip_us} us + 30 ms"
+                ));
+            }
+        }
+        if base_ack >= round_trip_us || base_e2e >= round_trip_us {
+            over.push(format!("direct baseline {base_ack}/{base_e2e} us"));
+        }
+        if over.is_empty() {
+            return;
+        }
+        noisy.push(format!("pair {pair}: {}", over.join("; ")));
     }
-    assert!(
-        base_ack < round_trip_us && base_e2e < round_trip_us,
-        "direct baseline {base_ack}/{base_e2e} us"
+    panic!(
+        "the measured latency was off in each of {PAIRS} pairs of runs, which a runner \
+         that stalled for a moment does not explain: {noisy:#?}"
     );
 }
