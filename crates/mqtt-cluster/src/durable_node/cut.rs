@@ -1783,9 +1783,8 @@ mod tests {
         // Its log is the new leader's: the last entry each has applied is the
         // same one, and it holds as many requests. Its own is gone.
         let applied = |cluster: &Cluster, at: usize| {
-            let metrics = cluster.nodes[at].parts.plane.raft().metrics();
-            let last = metrics.borrow_watched().last_applied;
-            last
+            let raft = cluster.nodes[at].parts.plane.raft();
+            raft.metrics().borrow_watched().last_applied
         };
         until("the old leader's log is not the new leader's", 60, || {
             let same = applied(&cluster, 0) == applied(&cluster, 1);

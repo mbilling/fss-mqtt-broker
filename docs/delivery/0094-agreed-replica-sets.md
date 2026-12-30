@@ -1585,3 +1585,8 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   that was seen dead is back at it, so the others did see it alive again. ADR
   0094 names a third limit of the leave: the second of the tellings, in which
   no election ends.
+- **2026-12-30** — A correction to the message of 2cd2788. It says that the
+  closure in the case of the lost lead cannot be one expression in this
+  edition. That was written without trying it, and it is wrong: it compiles
+  and passes the lints. The closure is one expression now, as the review
+  asked.
