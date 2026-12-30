@@ -1359,3 +1359,18 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   The round was read by three reviewers, each checked by a second, before it
   was pushed: twelve findings, none above minor, all taken. They found no way
   left for a node to be made a voter while a leave for it may stand.
+- **2026-12-30** — T9: the review of the dead-holder case (e68ea63).
+  The case said less exactly what it saw than its words did, and now says it.
+  The planner's board counts the requests it made in a tick's second round, the
+  one planned on the state a seal of that tick had left: more than none at
+  factor 3, none at factor 2, where nothing waits for a seal. Before, the case
+  took any two requests in two samples of one tick for that. A watch beside the
+  case looks at the planner every ten milliseconds, so that what it sees does
+  not depend on what the case is waiting for: one set change moved every group
+  the dead node held, and the groups open at one time stayed within the
+  rule's bound. The case waits until a node other than the one that stops
+  leads the lease group.
+  It fails with the second round taken out, with the count wrong in either
+  direction, with a read's result not taken, with the last live member in
+  place of the first, and with a dead holder's group made to wait its turn
+  among sixteen. The harness's seven tests passed twenty times in a row.

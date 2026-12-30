@@ -144,6 +144,9 @@ pub struct Shown {
     pub reads: u64,
     /// How many requests committed.
     pub proposed: u64,
+    /// How many of them were made in a tick's second round: planned on the state a
+    /// seal of the same tick had left.
+    pub after_seal: u64,
 }
 
 impl Board {
@@ -174,10 +177,12 @@ impl Board {
         });
     }
 
-    /// A request of the planner's has committed; `moves` is what it moved.
-    fn committed(&self, moves: &[(GroupId, Why)]) {
+    /// A request of the planner's has committed, in a tick's `first` round or in
+    /// the one after a seal; `moves` is what it moved.
+    fn committed(&self, first: bool, moves: &[(GroupId, Why)]) {
         self.with(|shown| {
             shown.proposed += 1;
+            shown.after_seal += u64::from(!first);
             if !moves.is_empty() {
                 shown.moves = moves.to_vec();
             }
@@ -512,7 +517,7 @@ where
             };
             let seals = matches!(request, LeaseRequest::Seal { .. });
             match tokio::time::timeout(PROPOSE_WAIT, propose(&parts.raft, request)).await {
-                Ok(Ok(_)) => parts.board.committed(&planned.moves),
+                Ok(Ok(_)) => parts.board.committed(first, &planned.moves),
                 Ok(Err(error)) => {
                     warn!(%error, "planner: the lease group did not take a request");
                     break;
