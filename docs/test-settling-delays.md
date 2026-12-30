@@ -54,6 +54,7 @@ beside it is only of the tests that call it by name.
 | `crates/mqtt-cluster/src/durable_node/cut.rs` | `a_dead_holder` | `cut-dead-holder-rests` | PLAN_TICK | helper, 2 call site(s) |
 | `crates/mqtt-cluster/src/durable_node/cut.rs` | `an_absent_member` | `cut-absent-met` | PLAN_TICK | helper, 2 call site(s) |
 | `crates/mqtt-cluster/src/durable_node/cut.rs` | `a_member_that_lost_its_stores` | `cut-lost-stores-no-more` | PLAN_TICK | helper, 2 call site(s) |
+| `crates/mqtt-cluster/src/durable_node/cut.rs` | `a_holder_that_stops_before_the_new_epoch` | `cut-holder-stops-unread` | PLAN_TICK | helper, 2 call site(s) |
 | `crates/mqtt-cluster/src/durable_plane.rs` | `a_restarted_node_that_hears_no_leader_stays_barred` | `no-leader-no-lift` | 500ms | in the test itself |
 | `crates/mqtt-cluster/src/lease_membership.rs` | `fed_after_losing_its_log` | `start-over-withdrawn` | 1s | helper, 2 call site(s) |
 | `crates/mqtt-cluster/src/testlink.rs` | `the_lease_group_can_be_cut_while_the_copies_are_not` | `testlink-leases-lost` | 1s | in the test itself |

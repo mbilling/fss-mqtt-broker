@@ -310,10 +310,13 @@ impl Cluster {
     }
 
     /// Wait until every group is held by the first node of its ring set, on every
-    /// node's applied state, and give the ring's sets.
+    /// node's applied state, and give the ring's sets. A ring set begins with
+    /// whoever holds the group as the first node has it, so this says that every
+    /// node has applied the same leases. It does not say that a group is where the
+    /// ring wishes it: [`wished_sets`](Self::wished_sets) is for that.
     pub(super) async fn owned(&self) -> BTreeMap<GroupId, Vec<NodeId>> {
         let sets = self.ring_sets();
-        until("the leases never came to the ring's owners", 120, || {
+        until("the nodes never came to the same leases", 120, || {
             self.nodes.iter().all(|node| {
                 let state = node.parts.lease_store.state();
                 let held = |(group, set): (&GroupId, &Vec<NodeId>)| {
@@ -627,8 +630,9 @@ impl Cluster {
         off.map(|(group, _)| *group).collect()
     }
 
-    /// Wait until every group is at the set the ring wishes for it, with every
-    /// chain sealed, on every node, and the lease log has stood for five seconds.
+    /// Wait until every group is at the set the planner wishes for it
+    /// ([`wished_sets`](Self::wished_sets)), with every chain sealed, on every
+    /// node, and the lease log has stood for five seconds.
     pub(super) async fn at_rest(&self) {
         let deadline = tokio::time::Instant::now() + Duration::from_mins(10);
         while !self
@@ -643,7 +647,7 @@ impl Cluster {
                 let off: Vec<_> = (self.running().iter())
                     .map(|at| self.off_wish(*at))
                     .collect();
-                panic!("the sets never came back to the ring's wish: {off:?}; {leader:?}");
+                panic!("the sets never came to the planner's wish: {off:?}; {leader:?}");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1149,9 +1153,10 @@ mod tests {
     }
 
     /// For how many ticks a dead holder's groups may be without their next holder,
-    /// by the lease state, from the moment the others saw it dead. The planner
-    /// moves them at its second tick after that: a node has to have been gone for
-    /// one tick before a change leans on it.
+    /// by the lease state, from the moment the others saw it dead. A tick is the
+    /// planner's, a second ([`PLAN_TICK`]). The planner moves them at its second
+    /// tick after that: a node has to have been gone for one tick before a change
+    /// leans on it.
     const TAKEOVER_TICKS: u32 = 3;
 
     /// Wait until each group of `held` is held by the node beside it, by the first
@@ -2497,12 +2502,11 @@ mod tests {
         );
     }
 
-    /// The ring's sets as they stand, holder first, by where each node stands among
-    /// the cluster's nodes.
+    /// Each group's set as the first node's lease state has it, holder first, by
+    /// where each node stands among the cluster's nodes.
     fn sets_by_index(cluster: &Cluster) -> BTreeMap<GroupId, Vec<usize>> {
-        let at = |name: &NodeId| cluster.index_of(name);
-        let indexed = |(group, set): (GroupId, Vec<NodeId>)| (group, set.iter().map(at).collect());
-        cluster.ring_sets().into_iter().map(indexed).collect()
+        let agreed = |group| (group, cluster.set_of(0, group));
+        (0..NUM_GROUPS).map(agreed).collect()
     }
 
     /// A member that lost its stores and is back at once, with nobody having seen
@@ -2521,10 +2525,9 @@ mod tests {
     /// seventy ticks. Never are more groups open than the node held, or
     /// thirty-two. The cluster comes to rest at the planner's wish: the groups the
     /// node held were handed over and are its own again. The node holds again a
-    /// record that was acknowledged before. Then
-    /// the holder of that record's group is stopped: the group is taken over and
-    /// the record is served, for which the copy that was lost has to vouch, at
-    /// factor 2 as the only one that is left.
+    /// record that was acknowledged before. Then the holder of that record's group
+    /// is stopped: the group is taken over and the record is served, for which the
+    /// copy that was lost has to vouch, at factor 2 as the only one that is left.
     async fn a_member_that_lost_its_stores(factor: u8) {
         let mut cluster = Cluster::start(6, factor).await;
         cluster.never_lead(&[1, 2, 3, 4, 5]);
@@ -2634,6 +2637,184 @@ mod tests {
         a_member_that_lost_its_stores(2).await;
     }
 
+    /// The groups node `holder` holds, by `sets`: those that name node `lost`, and
+    /// those that do not, each with its next member.
+    fn with_and_without(
+        sets: &BTreeMap<GroupId, Vec<usize>>,
+        holder: usize,
+        lost: usize,
+    ) -> (Vec<GroupId>, Vec<(GroupId, usize)>) {
+        let its = sets.iter().filter(|(_, set)| set[0] == holder);
+        let (with, without): (Vec<_>, Vec<_>) = its.partition(|(_, set)| set.contains(&lost));
+        let with = with.into_iter().map(|(group, _)| *group).collect();
+        let next = |(group, set): (&GroupId, &Vec<usize>)| (*group, set[1]);
+        (with, without.into_iter().map(next).collect())
+    }
+
+    /// Fail unless each of `groups` was handed to its next member by `sets`, the
+    /// sets from before, and is not served there. Each has a newer epoch than it
+    /// `stood` at, under that member. The leader's board holds it as one whose
+    /// earlier epoch no holder could read. Its holder refuses an append for want
+    /// of a quorum: it has the lease, and its takeover cannot read the epoch
+    /// before. Every other node of its set that runs refuses as one that does not
+    /// hold it.
+    async fn handed_on_and_unread(
+        cluster: &Cluster,
+        groups: &[GroupId],
+        sets: &BTreeMap<GroupId, Vec<usize>>,
+        stood: &[Option<Epoch>],
+    ) {
+        let shown = cluster.nodes[0].parts.planner.shown();
+        let running = cluster.running();
+        for (group, stood) in groups.iter().zip(stood) {
+            let (next, epoch) = (sets[group][1], cluster.epoch(0, *group));
+            assert_eq!(cluster.holder(0, *group), Some(next), "group {group}");
+            assert!(epoch > *stood, "group {group}: {epoch:?}, was {stood:?}");
+            let hold = shown.holds.get(group);
+            let unread = stood.map(Hold::Unread);
+            assert_eq!(hold, unread.as_ref(), "group {group}");
+            let set = cluster.set_of(0, *group);
+            for at in set.iter().filter(|at| running.contains(at)) {
+                let refused = cluster.append(*at, &key_in(*group), b"unread").await;
+                let refused = refused.expect_err("an append to a group that is not read");
+                let wanted = if *at == next { "NoQuorum" } else { "NotOwner" };
+                assert!(
+                    refused.starts_with(wanted),
+                    "node {at}, group {group}: {refused}"
+                );
+            }
+        }
+    }
+
+    /// A holder that stops while another member's copy is lost, before the groups
+    /// that name that member have a new epoch.
+    ///
+    /// Six armed nodes at `factor`, of which five vote. The node that does not vote
+    /// loses its stores and is back at once, as in the case above. When the leader
+    /// has heard that the node's lease log is gone, while the node's store is
+    /// still without its fences and no group that names it has a new epoch, a
+    /// holder is stopped: one that is not the leader and has groups the lost node
+    /// follows in.
+    ///
+    /// The stopped holder's groups that do not name the lost node are under their
+    /// next member within three ticks, and one of them acknowledges an append.
+    /// Those that name it are handed on as well, and are not served. Seventy ticks
+    /// after the lost node's store has its fences each of them has a new epoch
+    /// under its next member, which is the lost node itself where it stood second,
+    /// and at factor 2 always. The leader's board holds each as one whose earlier
+    /// epoch no holder could read. Its new holder refuses an append for want of a
+    /// quorum, and every other node of its set that runs as one that does not hold
+    /// it. A record the stopped holder had acknowledged is on its disk, the copy
+    /// that was lost holds nothing of it, and no node that runs serves the key.
+    ///
+    /// So the lease state can name a node holder whose copy is empty: the planner
+    /// hands a dead holder's group to its next member when nothing is known of
+    /// that member's copy, and nothing is known for a tick after a store got its
+    /// fences. It is the store that keeps such a holder from serving: its takeover
+    /// reads the epoch before from copies that vouch for it, and a copy that
+    /// stands from a later epoch does not. At factor 3 the follower that holds
+    /// the record does not serve it either, holder or not: the read needs both
+    /// other members, since an append that only the old holder and the lost copy
+    /// took would be gone and nothing would say so.
+    ///
+    /// The holder is stopped only after the leader has heard of the lost log.
+    /// Until then the leader holds the node's acknowledgement from before, takes
+    /// it for a member that has caught up, and would make it a voter in the
+    /// stopped voter's place with its leave to start over taken back: the limit
+    /// the ADR names, which the first draft of this case met.
+    async fn a_holder_that_stops_before_the_new_epoch(factor: u8) {
+        let mut cluster = Cluster::start(6, factor).await;
+        cluster.never_lead(&[1, 2, 3, 4, 5]);
+        cluster.formed(5).await;
+        cluster.arm().await;
+        cluster.settle().await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        let lost = non_voter(&cluster);
+        let sets = sets_by_index(&cluster);
+        let follows = |(_, set): &(&GroupId, &Vec<usize>)| set[0] != 0 && set[1..].contains(&lost);
+        let (_, set) = sets.iter().find(follows).expect("a group it follows in");
+        let holder = set[0];
+        let (with, without) = with_and_without(&sets, holder, lost);
+        assert!(
+            with.len() > 5 && without.len() > 5,
+            "{} and {}",
+            with.len(),
+            without.len()
+        );
+        let (group, key) = (with[0], key_in(with[0]));
+        assert_eq!(cluster.append_when_ready(holder, &key, b"before").await, 1);
+        until("a member never took the record", 60, || {
+            sets[&group].iter().all(|at| cluster.held(*at, &key) == 1)
+        })
+        .await;
+        let stood = epochs_of(&cluster, &with);
+
+        let others: Vec<usize> = (0..6).filter(|at| *at != lost).collect();
+        cluster.rebuild(lost, factor).await;
+        cluster.never_lead(&[lost]);
+        cluster.heal(&[lost], &others);
+        // Its lease store is slow, so that its store is without its fences for
+        // some ticks after the leader has heard that its lease log is gone.
+        cluster.slow_lease_store(lost, Duration::from_secs(2));
+        let id = raft_id(&cluster.nodes[lost].name);
+        until(
+            "the leader never heard that the node's lease log is gone",
+            60,
+            || {
+                !raft_view(cluster.nodes[0].parts.plane.raft())
+                    .fed
+                    .contains(&id)
+            },
+        )
+        .await;
+        let fenced = |cluster: &Cluster| {
+            let plane = &cluster.nodes[lost].parts.plane;
+            plane.with_copies(ReplicaState::filled)
+        };
+        assert!(!fenced(&cluster), "its store has its fences already");
+        assert!(epochs_of(&cluster, &with) == stood, "a new epoch already");
+        cluster.kill(holder).await;
+        taken_over(&cluster, &without, tokio::time::Instant::now()).await;
+        let (served, heir) = without[0];
+        assert_eq!(
+            cluster
+                .append_when_ready(heir, &key_in(served), b"after")
+                .await,
+            1
+        );
+        cluster.slow_lease_store(lost, Duration::ZERO);
+        until("its store never got its fences", 120, || fenced(&cluster)).await;
+        // SETTLE(cut-holder-stops-unread): the claim is a negative, that the groups
+        // are not served. More ticks pass than lie between two reads of the copies,
+        // and than the planner waits for a store or a carry.
+        tokio::time::sleep(70 * PLAN_TICK).await;
+        handed_on_and_unread(&cluster, &with, &sets, &stood).await;
+        assert_eq!(cluster.held(holder, &key), 1, "the stopped holder's disk");
+        for at in cluster.running() {
+            let read = cluster.read(at, &key).await;
+            assert!(read.is_err(), "node {at} serves the key: {read:?}");
+            let has = usize::from(sets[&group].contains(&at) && at != lost);
+            assert_eq!(cluster.held(at, &key), has, "node {at}");
+        }
+        cluster.stop().await;
+    }
+
+    /// A holder that stops before the new epoch leaves its groups unserved, at
+    /// factor 3.
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_that_stops_before_the_new_epoch_leaves_them_unserved_at_factor_3() {
+        a_holder_that_stops_before_the_new_epoch(3).await;
+    }
+
+    /// The same at factor 2, where the lost copy is the only other member.
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_that_stops_before_the_new_epoch_leaves_them_unserved_at_factor_2() {
+        a_holder_that_stops_before_the_new_epoch(2).await;
+    }
+
     /// The leader, node 0, takes a snapshot of the lease state it has applied and
     /// lets go of its log up to there: a node that has less can be given the
     /// snapshot and no entry. Gives the index the snapshot ends at.
@@ -2662,23 +2843,24 @@ mod tests {
 
     /// Watch node `late` from the moment the lease group reaches it again until a
     /// set names it. Fail if a look sees a set name it while its store has not got
-    /// its fences. And fail if the planner did not look twice while the node
-    /// followed the lease log, by the leader's replication, with its store still
-    /// without them: a case in which the two come together, or closer than the
-    /// planner's rounds, could not tell which of them the planner waits for.
+    /// its fences. And fail if the planner did not look twice, over looks of this
+    /// watch in a row, while the node followed the lease log, by the leader's
+    /// replication, with its store still without them: a case in which the two
+    /// come together, or closer than the planner's rounds, could not tell which of
+    /// them the planner waits for.
     async fn named_once_filled(cluster: &Cluster, late: usize) {
         let id = raft_id(&cluster.nodes[late].name);
         let looks = || cluster.nodes[0].parts.planner.shown().looks;
-        let mut fed_first: Option<(u64, u64)> = None;
+        // The looks in a row at which the node was fed and its store not filled:
+        // the planner's count at the first of them, and the most it rose by.
+        let (mut since, mut rounds) = (None, 0);
         let deadline = tokio::time::Instant::now() + Duration::from_mins(5);
         loop {
             let plane = &cluster.nodes[late].parts.plane;
             let filled = plane.with_copies(ReplicaState::filled);
             let view = raft_view(cluster.nodes[0].parts.plane.raft());
-            if view.fed.contains(&id) && !filled {
-                let since = fed_first.map_or(looks(), |(since, _)| since);
-                fed_first = Some((since, looks()));
-            }
+            since = (view.fed.contains(&id) && !filled).then(|| since.unwrap_or_else(looks));
+            rounds = since.map_or(rounds, |since| rounds.max(looks() - since));
             if named(cluster, late) {
                 assert!(filled, "named before its store had its fences");
                 break;
@@ -2690,7 +2872,6 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let rounds = fed_first.map_or(0, |(since, last)| last - since);
         assert!(
             rounds >= 2,
             "{rounds} rounds with the node fed and not filled"

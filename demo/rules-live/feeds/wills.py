@@ -439,8 +439,10 @@ def retained_check(run: Run) -> list[str]:
     for two seconds. One that gets another retained message, a Will an earlier round left
     behind, is no answer yet either: the new Will takes its place when it is stored.
 
-    A Will that was not there at the first look is a warning with the time it took, so
-    that a store that got slow shows up before the two seconds are used up.
+    A Will that was not there at the first look is a warning with the time it took. A
+    run with --quiet prints no warning of a scenario that passes, so one that took more
+    than a second fails the scenario: a store that got slow shows up before the two
+    seconds are used up, also where only failures are printed.
     """
     topic = f"{ROOT}/{run.scenario.name}/will"
     began = time.monotonic()
@@ -461,12 +463,14 @@ def retained_check(run: Run) -> list[str]:
                 except (ValueError, AttributeError):
                     mine = False
                 if mine:
+                    took = time.monotonic() - began  # before the clearing publish is answered
                     c.publish(topic, b"", qos=1, retain=True)  # clear it for the next round
+                    late = (f"the retained Will was there only at look {attempt}, "
+                            f"{took:.2f} s after the check began")
+                    if attempt > 1 and took > 1.0:
+                        return [late]
                     if attempt > 1:
-                        took = time.monotonic() - began
-                        run.warnings.append(
-                            f"the retained Will was there only at look {attempt}, "
-                            f"{took:.2f} s after the first")
+                        run.warnings.append(late)
                     return []
                 other = True
         except (MqttError, OSError) as e:

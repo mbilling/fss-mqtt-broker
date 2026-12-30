@@ -1731,3 +1731,88 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   comments said more than the case shows, one of them a reason I had given
   for losing the frames without reading the library, which sends an unreached
   member a few entries at a time and not its whole log.
+- **2026-12-30** — Answers to the reviews of d510f79 and 43f9709, and the case
+  the first of them asked for. Test code and text only.
+  `a_holder_that_stops_before_the_new_epoch_leaves_them_unserved_at_factor_3`
+  and `..._at_factor_2`. H5 had shown that a group can be taken over after the
+  lost copy's new epoch, and had said that it did not show the other half.
+  This does. The node that does not vote loses its stores; while its store is
+  without its fences and no group that names it has a new epoch, a holder is
+  stopped. The holder's groups that do not name the lost node are taken over
+  within three ticks. Those that name it are handed on too, and are not
+  served: seventy ticks after the lost node's store has its fences each has a
+  new epoch under its next member, the board holds it as one whose earlier
+  epoch no holder could read, its new holder refuses an append for want of a
+  quorum and every other node of its set as one that does not hold it. The
+  record is on the stopped holder's disk and not in the lost copy, and no
+  node that runs serves the key. At factor 3 the follower that has the record
+  does not serve it either.
+  **What it showed of the planner.** The next member is the lost node itself
+  where it stood second, and at factor 2 always: the lease state then names a
+  node holder whose copy is empty. The planner hands a dead holder's group to
+  its next member when nothing is known of that member's copy, and for a tick
+  after a store got its fences nothing is: what was known of its copies is
+  dropped, and the read that brings it again has only begun. It is the store
+  that keeps such a holder from serving, by the read rule of its takeover.
+  Nothing acknowledged is served wrongly or lost by it. It costs an epoch and
+  an unsealed set per group, and when the stopped holder is back the group is
+  read from it and carried, where it would otherwise have served at once.
+  Whether the planner should wait that tick is for T10, with the board's
+  view of such groups.
+  Two rules taken out, each caught: a copy vouches whatever epoch it stands
+  from (both factors); one other member is enough to read an entry (factor 3).
+  Not shown: that the groups are served again when the stopped holder is
+  back with its disk. The harness stops a node for good.
+  **A limit of the ADR, met by the first draft and stated too narrowly.** The
+  draft stopped the holder, a voter, right after the lost node was back
+  behind a slow lease store. The leader still held the node's acknowledgement
+  from before, took it for caught up, and made it a voter in the dead voter's
+  place with its leave to start over taken back. When the node answered with
+  its empty log, the library's assertion stopped the leader's lease task. The
+  ADR had this as a limit, "in the half second before it is made a voter".
+  That was too short, and my first correction of it was wrong in another way:
+  I wrote that the time holds the node's absence while gossip shows it alive.
+  A member that does not vote fills a place only while the leader has a link
+  to it. So the time is that of a link the leader still has to a node that is
+  gone, and, once the node is linked again, the time to its first answer,
+  which a slow disk under its vote lengthens. The ADR now says so, with what
+  frees a place, and with what follows in a debug and in a release build, the
+  second read from the library's source and not run. The case stops the
+  holder only when the leader has heard of the loss. A way to narrow the
+  limit is written down for T10 and T11: remove a dead voter in one change
+  and fill its place in a later one. It does not close it.
+  From the reviews. The cases' sets are taken from the lease state and no
+  longer from the ring (`sets_by_index`). `owned` says what it waits for: that
+  every node has applied the same leases, not that a group is where the ring
+  wishes it; that is what the arming needs, a set with the present holder
+  first. `at_rest` and its failure text name the planner's wish. Not changed:
+  every harness node may hold a group. The flag matters only where a member
+  does not vote, which is so in the cases with six nodes; no case runs an
+  armed cluster with the flag off and such a member. Whether such a cluster
+  may arm is T11's check, and a case for it belongs there if it may.
+  **A correction to 43f9709.** Its message said that a Will stored late
+  "shows before the two seconds are used up". The smoke run is quiet and
+  prints no warning of a scenario that passes, so in CI it did not show. A
+  Will that takes more than a second to be stored now fails its scenario,
+  with the time it took, measured to the look that found it; below that it
+  stays a warning, seen where the run is not quiet. In four rounds with every
+  line printed the Will was there at the first look each time.
+  Two readers, each checked by a second one, went over this before the push:
+  seven findings, one of them major, all taken. The major one is the link
+  above. The others: the case now asserts the state it reaches and that the
+  refusal is the store's; it reads the key on every node; the Will's time is
+  taken before its clearing publish; and three statements of the ADR's limit
+  said more than holds.
+  From the review of 3b33998, on H8. The guard on the time between following
+  the log and the fences counts the planner's rounds over looks in a row. The
+  bound on a takeover names its tick, a second. Not changed: nothing in the
+  case sees that the leader's driver is still in its wait when the holder is
+  stopped. The harness has no view of that. It is the rule taken out, the wait
+  without an end, that shows the case meets the wait.
+  **One run that failed, not explained.** Of twenty runs of the harness's
+  tests in a row, the first failed once, while the Will scenarios ran beside
+  it. Its output was not kept, so which test it was is not known.
+  Seventy-seven runs after it passed, fifty-eight of them with the
+  processors or the disk kept busy or the Will scenarios beside them, and so
+  did sixty runs of the two new tests alone with the disk kept busy. The
+  loop keeps the output of a run that fails from now on.

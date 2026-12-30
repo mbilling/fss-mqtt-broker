@@ -1514,9 +1514,29 @@ holds none. A node that is unsure and votes was made a voter under another leade
 the driver's books are behind. Holding the removal would keep a dead voter in the
 quorum for as long as the group does not answer, and take no leave away. Three limits
 remain. A voter that loses its lease log is not covered, armed or not; that is as it
-was. A non-voter that loses its lease log in the half second before it is made a
-voter, before the leader has heard of the loss, is made one with the leave taken back,
-and is then such a voter. And the step reads the voters once, before it tells the
+was. A non-voter that loses its lease log and is made a voter before the leader has
+heard of the loss is made one with the leave taken back, and is then such a voter. The
+leader takes a member for caught up by the acknowledgement it holds, and until the
+node's first answer after the loss that is the one from before. A member that does not
+vote fills a place only while the leader has a link to it, whatever gossip says. So the
+time for it is that of a link the leader still has to a node that is gone, and, once
+the node is linked again, the time to its first answer: a heartbeat's half second, or
+longer where its disk is slow under its vote. A place among the voters has to be free
+in that time: a voter died or left, or the cap was raised. The harness met it with a
+lease store that took two seconds for a write: the node answered with its empty log as
+a voter, and the library's assertion stopped the leader's lease task, in a debug build.
+In a release build the assertion is not there: by its source the library keeps the old
+acknowledgement, and this leader would then not feed the node until it has let go of
+its own log past that entry and sends a snapshot, or until another node leads.
+Meanwhile the node would count as one that follows the log. That was read and not run.
+Nothing the group decided leans on what such a node acknowledged as a non-voter, as
+above. A way to narrow it is known and not built: remove a dead voter in one change and
+fill its place in a later one, so that a member fills a place only when it has
+acknowledged an entry written after the place came free. A loss between that
+acknowledgement and the step that fills the place is left; closing it needs an
+acknowledgement asked for after the leave is taken back and before the promotion (T10
+and T11). And the step
+reads the voters once, before it tells the
 group, which takes a second at the most: a node made a voter under another leader
 within that second, with this node leading again by its end, would still be given a
 leave. For that this node has to lose the lead and win it again inside the second, two
