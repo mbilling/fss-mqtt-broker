@@ -1686,3 +1686,48 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   neither. Not decided.
   `placement_follows` in the harness took a group without a lease, and a
   placement without one, as following. It now needs a lease.
+- **2026-12-30** — T9: case H8. Test code only.
+  `a_far_behind_node_catches_up_while_groups_move`. Five armed nodes at
+  factor 3. A sixth joins, and nothing the leader sends it in the lease group
+  arrives. The leader takes it in as a member that does not vote, and at that
+  moment a holder is stopped.
+  Shown: every group the stopped node held is under its next member within
+  three ticks, and the case of a dead holder with no such node is now held to
+  the same bound, where it had thirty seconds. The placement of each of the
+  four nodes the log reaches has a group the leader took over within three
+  ticks more: the leader's driver is held at the new member for two seconds at
+  the most. The next members serve what was acknowledged and acknowledge more.
+  While the node is behind it has no lease state, no set names it, and it does
+  not vote. The leader then takes a snapshot and lets go of its log up to
+  there, and a set change and its seal follow. When the lease group reaches
+  the node again it installs the leader's snapshot and gets the rest as
+  entries, through a lease store the case slows. At no look does a set name
+  the node while its store is without its fences, and the planner looked at
+  least twice while the node followed the log with its store still without
+  them. In the end the node votes, the cluster is at rest at the planner's
+  wish, the node's lease state is the leader's, it is in more than twenty sets
+  and holds more than twenty groups, and it serves a record that was
+  acknowledged while it was behind, in a group it holds now.
+  Four rules taken out, each caught: a node is named whatever its store says;
+  the wait for an added member has no end; a snapshot is built of an empty
+  state; an installed snapshot is not taken as the state. With the endless
+  wait the case fails at the leader's placement, after the planner had moved
+  every group in its three ticks: the planner's task was not held by the
+  driver's wait, which is what the choice of a task of its own was for.
+  Not shown. That the node does not follow the log is a second reason why no
+  set names it while it is behind: taken out alone, nothing in this case
+  fails, since its store has no fences either. That it does not vote is held
+  twice too, by the decision and by the change, and neither was taken out
+  here. The snapshot is taken by hand: that 5,000 entries bring one is the
+  library's rule.
+  Two departures from the design. The leader's frames are lost and not kept,
+  so that nothing old arrives when the link opens. And the snapshot is asked
+  for, where the design had the log grow to one.
+  Two readers, each checked by a second one, went over the case before the
+  push: seven findings, all minor, all taken. The heirs' keys are now read
+  and not only appended to; the group of the record written while the node
+  was behind can no longer be one of theirs; the guard on the time between
+  following the log and the fences counts the planner's rounds; three
+  comments said more than the case shows, one of them a reason I had given
+  for losing the frames without reading the library, which sends an unreached
+  member a few entries at a time and not its whole log.

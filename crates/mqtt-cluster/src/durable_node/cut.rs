@@ -442,6 +442,16 @@ impl Cluster {
         }
     }
 
+    /// What node `from` sends in the lease group arrives at none of `at` from now
+    /// on, and is gone: a member the lease log does not reach, on a link that is
+    /// up. What they send to `from` arrives. [`let_go`](Self::let_go) ends it.
+    pub(super) fn lose_leases(&self, from: usize, at: &[usize]) {
+        for to in at {
+            let link = &self.links[&(from.min(*to), from.max(*to))];
+            link.set(&self.nodes[*to].name, Plane::Leases, Switch::Lost);
+        }
+    }
+
     /// The nodes of `at` handle what they kept of node `from`, in order, and what
     /// it sends from now on. Gives how many frames were kept.
     pub(super) fn let_go(&self, from: usize, at: &[usize]) -> usize {
@@ -456,8 +466,9 @@ impl Cluster {
 
     /// How many requests about agreed sets the lease log of node `at` holds: the
     /// arming, every set change and every seal, committed or not. The whole log, as
-    /// long as nothing of it was let go behind a snapshot: no case writes enough
-    /// entries for one.
+    /// long as nothing of it was let go behind a snapshot. No case writes enough
+    /// entries for one, and the one case that takes a snapshot by hand and lets the
+    /// log go, of a node that is far behind, does not ask this.
     pub(super) fn set_requests(&self, at: usize) -> usize {
         let store = &self.nodes[at].parts.lease_store;
         store.older_release_blockers().entries
@@ -1137,8 +1148,26 @@ mod tests {
         each_side_of_a_cut(2, &rows).await;
     }
 
-    /// A holder's node stops for good, on five armed nodes at `factor`. Within a few
-    /// ticks every group it held is held by the first of its other members, and
+    /// For how many ticks a dead holder's groups may be without their next holder,
+    /// by the lease state, from the moment the others saw it dead. The planner
+    /// moves them at its second tick after that: a node has to have been gone for
+    /// one tick before a change leans on it.
+    const TAKEOVER_TICKS: u32 = 3;
+
+    /// Wait until each group of `held` is held by the node beside it, by the first
+    /// node's lease state, and fail when that takes more than [`TAKEOVER_TICKS`]
+    /// from `since`, the moment their holder stopped.
+    async fn taken_over(cluster: &Cluster, held: &[(GroupId, usize)], since: tokio::time::Instant) {
+        let moved = || (held.iter()).all(|(group, heir)| cluster.holder(0, *group) == Some(*heir));
+        while !moved() {
+            let waits = since.elapsed() <= TAKEOVER_TICKS * PLAN_TICK;
+            assert!(waits, "a dead holder's group was not taken over");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A holder's node stops for good, on five armed nodes at `factor`. Within
+    /// three ticks every group it held is held by the first of its other members, and
     /// that node serves what the dead holder had acknowledged. The test proposes
     /// nothing: the leader's planner moves each group, the new holders carry, the
     /// planner reads their records and seals. The dead holder's groups are moved by
@@ -1185,10 +1214,7 @@ mod tests {
         let watch = cluster.watch();
         cluster.kill(4).await;
         // The first live member has each group, and serves what was acknowledged.
-        until("a dead holder's group was not taken over", 30, || {
-            (held.iter()).all(|(group, heir)| cluster.holder(0, *group) == Some(*heir))
-        })
-        .await;
+        taken_over(&cluster, &held, tokio::time::Instant::now()).await;
         for (_, key, heir) in &keys {
             assert_eq!(cluster.append_when_ready(*heir, key, b"after").await, 3);
             let served = cluster.read(*heir, key).await.expect("a read");
@@ -2606,6 +2632,254 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_member_that_lost_its_stores_gets_its_groups_a_new_epoch_at_factor_2() {
         a_member_that_lost_its_stores(2).await;
+    }
+
+    /// The leader, node 0, takes a snapshot of the lease state it has applied and
+    /// lets go of its log up to there: a node that has less can be given the
+    /// snapshot and no entry. Gives the index the snapshot ends at.
+    async fn snapshot_and_let_the_log_go(cluster: &Cluster) -> u64 {
+        let raft = cluster.nodes[0].parts.plane.raft();
+        let at =
+            |pick: fn(&openraft::RaftMetrics<crate::lease_raft::LeaseConfig>) -> Option<u64>| {
+                pick(&raft.metrics().borrow_watched())
+            };
+        let applied = at(|metrics| metrics.last_applied.as_ref().map(|id| id.index));
+        let applied = applied.expect("an applied entry");
+        raft.trigger().snapshot().await.expect("a lease group");
+        until("the leader never took its snapshot", 60, || {
+            at(|metrics| metrics.snapshot.as_ref().map(|id| id.index)) >= Some(applied)
+        })
+        .await;
+        let ends = at(|metrics| metrics.snapshot.as_ref().map(|id| id.index));
+        let ends = ends.expect("a snapshot");
+        raft.trigger().purge_log(ends).await.expect("a lease group");
+        until("the leader never let go of its log", 60, || {
+            at(|metrics| metrics.purged.as_ref().map(|id| id.index)) == Some(ends)
+        })
+        .await;
+        ends
+    }
+
+    /// Watch node `late` from the moment the lease group reaches it again until a
+    /// set names it. Fail if a look sees a set name it while its store has not got
+    /// its fences. And fail if the planner did not look twice while the node
+    /// followed the lease log, by the leader's replication, with its store still
+    /// without them: a case in which the two come together, or closer than the
+    /// planner's rounds, could not tell which of them the planner waits for.
+    async fn named_once_filled(cluster: &Cluster, late: usize) {
+        let id = raft_id(&cluster.nodes[late].name);
+        let looks = || cluster.nodes[0].parts.planner.shown().looks;
+        let mut fed_first: Option<(u64, u64)> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(5);
+        loop {
+            let plane = &cluster.nodes[late].parts.plane;
+            let filled = plane.with_copies(ReplicaState::filled);
+            let view = raft_view(cluster.nodes[0].parts.plane.raft());
+            if view.fed.contains(&id) && !filled {
+                let since = fed_first.map_or(looks(), |(since, _)| since);
+                fed_first = Some((since, looks()));
+            }
+            if named(cluster, late) {
+                assert!(filled, "named before its store had its fences");
+                break;
+            }
+            let waits = tokio::time::Instant::now() < deadline;
+            assert!(
+                waits,
+                "the node was never named: its store filled, {filled}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let rounds = fed_first.map_or(0, |(since, last)| last - since);
+        assert!(
+            rounds >= 2,
+            "{rounds} rounds with the node fed and not filled"
+        );
+    }
+
+    /// Where node `at` stands in the lease group as the leader, node 0, has it: a
+    /// member, and a voter.
+    fn member_and_voter(cluster: &Cluster, at: usize) -> (bool, bool) {
+        let id = raft_id(&cluster.nodes[at].name);
+        let view = raft_view(cluster.nodes[0].parts.plane.raft());
+        (view.nodes.contains(&id), view.voters.contains(&id))
+    }
+
+    /// In how many groups' sets node `at` is, and how many groups it holds, by the
+    /// leader's lease state.
+    fn in_sets_and_holder(cluster: &Cluster, at: usize) -> (usize, usize) {
+        let state = cluster.nodes[0].parts.lease_store.state();
+        let id = raft_id(&cluster.nodes[at].name);
+        let names = |group: &GroupId| {
+            let agreed = state.view(*group).agreed;
+            agreed.is_some_and(|agreed| agreed.set.contains(&id))
+        };
+        let holds = |group: &GroupId| cluster.holder(0, *group) == Some(at);
+        (
+            (0..NUM_GROUPS).filter(names).count(),
+            (0..NUM_GROUPS).filter(holds).count(),
+        )
+    }
+
+    /// Whether a set or an unsealed earlier set names node `at`, by the leader's
+    /// lease state.
+    fn named(cluster: &Cluster, at: usize) -> bool {
+        let id = raft_id(&cluster.nodes[at].name);
+        let state = cluster.nodes[0].parts.lease_store.state();
+        let named = state.names().any(|(named, _)| named == id);
+        named
+    }
+
+    /// A node that is far behind on the lease log catches up while groups move.
+    ///
+    /// Five armed nodes at factor 3. A sixth joins, and nothing the leader sends it
+    /// in the lease group arrives. The others see it alive. The leader takes it
+    /// into the group as a member that does not vote, and at that moment, while
+    /// the leader's driver waits for the new member, a holder is stopped. Every
+    /// group it held is under its next member within three ticks, the bound the
+    /// case of a dead holder with no such node is held to. The placement of each
+    /// of the four nodes the lease log reaches has a group the leader took over
+    /// within three ticks more, the leader's own too: its driver is held at the
+    /// new member for two seconds at the most. The next members serve what was
+    /// acknowledged and acknowledge more. While the node is behind it has no lease
+    /// state, no set names it, and it is a member that does not vote.
+    ///
+    /// The leader then takes a snapshot of its lease state and lets go of its log
+    /// up to there: what the node lacks up to that entry can be sent as a snapshot
+    /// and no longer as entries. A set change and its seal follow, which the node
+    /// gets as entries. The lease group reaches the node again, through a lease
+    /// store the case slows, so that the node has the snapshot and follows the
+    /// log before it has applied those entries and its store has its fences; the
+    /// case fails unless the planner looked twice in that time. At no look does a
+    /// set name the node while its store is without its fences. The snapshot it has
+    /// is the leader's. In the end it votes, the cluster is at rest at the
+    /// planner's wish, the node's lease state is the leader's, it is in more than
+    /// twenty sets and holds more than twenty groups, and it serves a record that
+    /// was acknowledged while it was behind, in a group it holds now, and
+    /// acknowledges another.
+    ///
+    /// The snapshot is taken by hand: a broker's leader takes one every 5,000
+    /// entries, and the lease log of this case has a few dozen. What the leader
+    /// sends is lost and not kept, so that nothing old arrives when the link
+    /// opens: the node gets what the leader sends after it let its log go.
+    #[tokio::test(start_paused = true)]
+    async fn a_far_behind_node_catches_up_while_groups_move() {
+        let mut cluster = Cluster::start(5, 3).await;
+        cluster.never_lead(&[1, 2, 3, 4]);
+        cluster.formed(5).await;
+        cluster.arm().await;
+        cluster.settle().await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        let sets = sets_by_index(&cluster);
+        let held: Vec<(GroupId, usize)> = (sets.iter())
+            .filter(|(_, set)| set[0] == 4)
+            .map(|(group, set)| (*group, set[1]))
+            .collect();
+        assert!(held.len() > 20, "{} groups", held.len());
+        // A record the holder that is to stop has acknowledged, in a group whose
+        // next member is the lease leader and in one whose next member is not.
+        let pick = |leads: bool| {
+            let found = held.iter().find(|(_, heir)| (*heir == 0) == leads);
+            let (group, heir) = found.expect("a group");
+            (key_in(*group), *heir)
+        };
+        let keys = [pick(true), pick(false)];
+        for (key, _) in &keys {
+            assert_eq!(cluster.append_when_ready(4, key, b"before").await, 1);
+        }
+
+        let late = cluster.join(3).await;
+        cluster.lose_leases(0, &[late]);
+        cluster.never_lead(&[late]);
+        until(
+            "the leader never took the node into the lease group",
+            30,
+            || member_and_voter(&cluster, late) == (true, false),
+        )
+        .await;
+        // The leader's driver has just added the member and waits for it. A holder
+        // stops now.
+        let watch = cluster.watch();
+        cluster.kill(4).await;
+        taken_over(&cluster, &held, tokio::time::Instant::now()).await;
+        let flipped = tokio::time::Instant::now();
+        let all = [0, 1, 2, 3];
+        let mine = held.iter().find(|(_, heir)| *heir == 0).expect("a group").0;
+        // The leader's driver is held at the new member for two seconds at the
+        // most: its placement has the group it took over within three ticks too.
+        placement_follows(&cluster, &all, mine, flipped, 3).await;
+        for (key, heir) in &keys {
+            assert_eq!(cluster.append_when_ready(*heir, key, b"after").await, 2);
+            let served = cluster.read(*heir, key).await.expect("a read");
+            assert_eq!(served, [(1, b"before".to_vec()), (2, b"after".to_vec())]);
+        }
+        // A record in a group the node is to hold once it is there, and that the
+        // stopped node did not hold: its key is no key written above.
+        let wished = cluster.wished_sets();
+        let its = |(group, set): &(&GroupId, &Vec<NodeId>)| {
+            set[0] == cluster.nodes[late].name && !held.iter().any(|(held, _)| held == *group)
+        };
+        let (group, _) = wished.iter().find(its).expect("a group wished under it");
+        let (group, key) = (*group, key_in(*group));
+        let holder = cluster.holder(0, group).expect("a holder");
+        let wrote = cluster.append_when_ready(holder, &key, b"while behind");
+        assert_eq!(wrote.await, 1);
+        cluster.settle().await;
+        let behind = &cluster.nodes[late].parts.lease_store;
+        assert!(!behind.is_armed() && behind.state().leases().count() == 0);
+        assert_eq!(member_and_voter(&cluster, late), (true, false));
+        assert!(
+            !named(&cluster, late),
+            "a set names the node that is behind"
+        );
+
+        let ends = snapshot_and_let_the_log_go(&cluster).await;
+        // A set change after the snapshot, and its seal: entries the node gets as
+        // entries. The followers of a group are turned round.
+        let whole = |(at, set): &(&GroupId, &Vec<usize>)| **at != group && !set.contains(&4);
+        let (turned, set) = sets.iter().find(whole).expect("a group without node 4");
+        cluster.place(*turned, &[set[0], set[2], set[1]]).await;
+        sealed(&cluster, *turned).await;
+        cluster.settle().await;
+        assert!(
+            cluster.last_log() > ends,
+            "nothing was written after the snapshot"
+        );
+        // Its lease store is slow while it catches up: it has the snapshot and
+        // follows the log some ticks before it has applied the entries after the
+        // snapshot, and its store is without its fences until then.
+        cluster.slow_lease_store(late, Duration::from_secs(2));
+        assert_eq!(cluster.let_go(0, &[late]), 0, "nothing was kept");
+        named_once_filled(&cluster, late).await;
+        cluster.slow_lease_store(late, Duration::ZERO);
+        let metrics = cluster.nodes[late].parts.plane.raft().metrics();
+        let installed = metrics
+            .borrow_watched()
+            .snapshot
+            .as_ref()
+            .map(|id| id.index);
+        assert_eq!(installed, Some(ends), "the snapshot it installed");
+
+        until("the node never became a voter", 120, || {
+            member_and_voter(&cluster, late) == (true, true)
+        })
+        .await;
+        cluster.at_rest().await;
+        let same = leases_of(&cluster, late) == leases_of(&cluster, 0);
+        assert!(same, "its lease state is not the leader's");
+        let seen = watch.end();
+        assert_eq!(seen.for_dead_holder, held.len(), "{seen:?}");
+        assert!(seen.open <= held.len().max(OPEN_REPAIRS_MAX), "{seen:?}");
+        let (names, holds) = in_sets_and_holder(&cluster, late);
+        assert!(names > 20 && holds > 20, "in {names} sets, holds {holds}");
+        assert_eq!(cluster.holder(0, group), Some(late));
+        let served = cluster.read_when_ready(late, &key).await;
+        assert_eq!(served, [(1, b"while behind".to_vec())]);
+        assert_eq!(cluster.append_when_ready(late, &key, b"caught up").await, 2);
+        cluster.stop().await;
     }
 
     /// A dead holder's groups are taken over, sealed and left alone, at factor 3.
