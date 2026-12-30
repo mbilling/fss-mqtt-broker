@@ -2661,6 +2661,18 @@ mod tests {
         UpTo(u64),
     }
 
+    impl Book {
+        /// Whether this book holds less of the node than `before` did. A book
+        /// that is not there holds neither less nor more.
+        fn less_than(self, before: Book) -> bool {
+            match (self, before) {
+                (Book::Nothing, Book::UpTo(_)) => true,
+                (Book::UpTo(now), Book::UpTo(then)) => now < then,
+                _ => false,
+            }
+        }
+    }
+
     /// What the leader, node 0, holds of node `at` in its replication.
     fn acknowledged(cluster: &Cluster, at: usize) -> Book {
         let id = raft_id(&cluster.nodes[at].name);
@@ -2798,17 +2810,19 @@ mod tests {
         // Its lease store is slow, so that its store is without its fences for
         // some ticks after the leader has heard that its lease log is gone. The
         // leader has heard of it when its book of the node, which it still keeps,
-        // holds another thing than before. With the node's leave standing the
-        // library takes the acknowledgement back to nothing. A book that is not
-        // there says nothing of the node, and is waited out.
+        // holds less than before. With the node's leave standing the library
+        // takes the acknowledgement back to nothing. A book that is not there
+        // says nothing of the node, and is waited out: it is not there while
+        // node 0 does not lead, and a wait that never ends can mean that.
         cluster.slow_lease_store(lost, Duration::from_secs(2));
         let mut heard = had;
         until(
-            "the leader never heard that the node's lease log is gone",
+            "the leader's book of the node never held less: it never heard that the \
+             node's lease log is gone, or node 0 keeps no book because it does not lead",
             60,
             || {
                 heard = acknowledged(&cluster, lost);
-                heard != had && heard != Book::Missing
+                heard.less_than(had)
             },
         )
         .await;
@@ -2939,13 +2953,15 @@ mod tests {
             .plane
             .decommission_drain(name.clone());
         let status = drain.status();
+        // Before the drain is begun, on whatever runtime: an epoch it moved before
+        // the first look would not be counted.
+        let mut seen: Vec<Vec<Option<Epoch>>> = (epochs_of(cluster, groups).into_iter())
+            .map(|epoch| vec![epoch])
+            .collect();
         let task = tokio::spawn(async move { drain.run().await });
         let stop = std::cell::Cell::new(false);
         let watch = async {
             let began = tokio::time::Instant::now();
-            let mut seen: Vec<Vec<Option<Epoch>>> = (epochs_of(cluster, groups).into_iter())
-                .map(|epoch| vec![epoch])
-                .collect();
             let ended = loop {
                 let ended = status.complete.load(Ordering::Acquire);
                 for (seen, now) in seen.iter_mut().zip(epochs_of(cluster, groups)) {
@@ -3019,6 +3035,9 @@ mod tests {
         let sets = sets_by_index(&cluster);
         let its = sets.iter().filter(|(_, set)| set[0] == n - 1);
         let held: Vec<GroupId> = its.map(|(group, _)| *group).collect();
+        // By the ring over the harness's node names, which are fixed: the same
+        // count in every run. A guard that the case is about many groups, should
+        // the names or the ring ever change.
         assert!(held.len() > 20, "{} groups", held.len());
         let follows = sets.iter().find(|(_, set)| set[1..].contains(&(n - 1)));
         let (follows, _) = follows.expect("a group it follows in");

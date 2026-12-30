@@ -2002,3 +2002,12 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   open there: the compaction's trigger counts heads as dead bytes. Still open here:
   the sweep's questions are counted and not weighed, and its time on the driver's
   loop has no end by the clock.
+- **2026-12-30** — Four points of the reviews of the harness that were still open,
+  test code only. The epochs of a leaving node's groups are sampled before its
+  drain is begun, not after: on the harness's one thread that came to the same,
+  and on another runtime it would not. The wait for the leader to hear that a
+  node's lease log is gone now waits for a book that holds less than before, as
+  the record said, where the code took any change. Its failure text says that a
+  book which is not there means node 0 does not lead. And the guard that a
+  leaving node holds more than twenty groups says why the count is the same in
+  every run: the ring over the harness's fixed node names.
