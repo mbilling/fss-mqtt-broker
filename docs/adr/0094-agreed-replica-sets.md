@@ -1525,23 +1525,29 @@ longer where its disk is slow under its vote. A place among the voters has to be
 in that time: a voter died or left, or the cap was raised. The harness met it with a
 lease store that took two seconds for a write: the node answered with its empty log as
 a voter, and the library's assertion stopped the leader's lease task, in a debug build.
-In a release build the assertion is not there: by its source the library keeps the old
-acknowledgement, and this leader would then not feed the node until it has let go of
-its own log past that entry and sends a snapshot, or until another node leads.
-Meanwhile the node would count as one that follows the log. That was read and not run.
+Without the assertion, which a release build does not have, the leader asks the node
+again at once and the node refuses again, without an end. That was run, with the
+library's debug assertions off: for twenty-eight minutes the process used a whole
+processor and the harness's clock stood still. Three looks into it found a frame being
+handed to a node, the leader's replication stream to the node building its next request,
+and a task woken by the leader's changing metrics. In the harness a link answers at once
+and nothing else gets to run. In a broker the two nodes would go on at the pace of the
+round trip. By the library's source the leader keeps the old acknowledgement all that
+time, so the node counts as one that follows the log and is not fed, until the leader
+has let go of its own log past that entry and sends a snapshot, or until another node
+leads. That part was read and not run.
 Nothing the group decided leans on what such a node acknowledged as a non-voter, as
 above. A way to narrow it is known and not built: remove a dead voter in one change and
 fill its place in a later one, so that a member fills a place only when it has
 acknowledged an entry written after the place came free. A loss between that
 acknowledgement and the step that fills the place is left; closing it needs an
 acknowledgement asked for after the leave is taken back and before the promotion (T10
-and T11). And the step
-reads the voters once, before it tells the
-group, which takes a second at the most: a node made a voter under another leader
-within that second, with this node leading again by its end, would still be given a
-leave. For that this node has to lose the lead and win it again inside the second, two
-elections, and one alone takes a second and a half at the least, counted from the last
-word a follower had of its leader. The code holds the two constants against each other
+and T11). And the step reads the voters once, before it tells the group, which takes a
+second at the most: a node made a voter under another leader within that second, with
+this node leading again by its end, would still be given a leave. For that this node has
+to lose the lead and win it again inside the second, two elections, and one alone takes
+a second and a half at the least, counted from the last word a follower had of its
+leader. The code holds the two constants against each other
 when it is built. So this is said for completeness.
 
 **What leans on the task.** A node that a set names stays in the lease group, and in

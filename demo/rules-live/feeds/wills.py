@@ -428,6 +428,11 @@ def compare_props(want: dict, got: dict) -> list[str]:
     return out
 
 
+# How long after the first look the retained Will may come and the scenario still pass.
+# The store takes a few milliseconds; the look for it goes on for two seconds.
+RETAINED_LATE = 1.0
+
+
 def retained_check(run: Run) -> list[str]:
     """A fresh subscriber must get the Will as a retained message; then clear it.
 
@@ -439,14 +444,14 @@ def retained_check(run: Run) -> list[str]:
     for two seconds. One that gets another retained message, a Will an earlier round left
     behind, is no answer yet either: the new Will takes its place when it is stored.
 
-    A Will that was not there at the first look is a warning with the time it took. A
-    run with --quiet prints no warning of a scenario that passes, so one that took more
-    than a second fails the scenario: a store that got slow shows up before the two
-    seconds are used up, also where only failures are printed.
+    A Will that was not there at the first look is a warning with the time it took,
+    counted from that first look. A run with --quiet prints no warning of a scenario that
+    passes, so one that took more than RETAINED_LATE fails the scenario: a store that got
+    slow shows up before the two seconds are used up, also where only failures are printed.
     """
     topic = f"{ROOT}/{run.scenario.name}/will"
-    began = time.monotonic()
-    deadline = began + 2.0
+    deadline = time.monotonic() + 2.0
+    looked = None  # when the first subscriber had subscribed
     attempt = 0
     other = False  # a retained message was there, and it was not this Will
     while True:
@@ -456,6 +461,7 @@ def retained_check(run: Run) -> list[str]:
         try:
             c.connect()
             c.subscribe([(topic, 1)])
+            looked = looked or time.monotonic()
             m = c.poll(0.3)
             if m is not None and m.retain:
                 try:
@@ -463,11 +469,11 @@ def retained_check(run: Run) -> list[str]:
                 except (ValueError, AttributeError):
                     mine = False
                 if mine:
-                    took = time.monotonic() - began  # before the clearing publish is answered
+                    took = time.monotonic() - looked  # before the clearing publish is answered
                     c.publish(topic, b"", qos=1, retain=True)  # clear it for the next round
                     late = (f"the retained Will was there only at look {attempt}, "
-                            f"{took:.2f} s after the check began")
-                    if attempt > 1 and took > 1.0:
+                            f"{took:.2f} s after the first")
+                    if attempt > 1 and took > RETAINED_LATE:
                         return [late]
                     if attempt > 1:
                         run.warnings.append(late)

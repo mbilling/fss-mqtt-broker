@@ -2649,6 +2649,16 @@ mod tests {
         a_member_that_lost_its_stores(2).await;
     }
 
+    /// Up to which entry of the lease log the leader, node 0, holds an
+    /// acknowledgement of node `at`; `None` where it holds none.
+    fn acknowledged(cluster: &Cluster, at: usize) -> Option<u64> {
+        let id = raft_id(&cluster.nodes[at].name);
+        let metrics = cluster.nodes[0].parts.plane.raft().metrics();
+        let metrics = metrics.borrow_watched();
+        let of = metrics.replication.as_ref()?.get(&id)?;
+        of.as_ref().map(|entry| entry.index)
+    }
+
     /// The groups node `holder` holds, by `sets`: those that name node `lost`, and
     /// those that do not, each with its next member.
     fn with_and_without(
@@ -2752,7 +2762,7 @@ mod tests {
         let (with, without) = with_and_without(&sets, holder, lost);
         assert!(
             with.len() > 5 && without.len() > 5,
-            "{} and {}",
+            "holder {holder}, lost {lost}: {} and {}",
             with.len(),
             without.len()
         );
@@ -2765,21 +2775,23 @@ mod tests {
         let stood = epochs_of(&cluster, &with);
 
         let others: Vec<usize> = (0..6).filter(|at| *at != lost).collect();
+        let had = acknowledged(&cluster, lost);
+        assert!(
+            had.is_some(),
+            "the leader holds no acknowledgement of the node"
+        );
         cluster.rebuild(lost, factor).await;
         cluster.never_lead(&[lost]);
         cluster.heal(&[lost], &others);
         // Its lease store is slow, so that its store is without its fences for
-        // some ticks after the leader has heard that its lease log is gone.
+        // some ticks after the leader has heard that its lease log is gone. The
+        // leader has heard of it when the acknowledgement it holds of the node is
+        // below the one from before: nothing else takes one back.
         cluster.slow_lease_store(lost, Duration::from_secs(2));
-        let id = raft_id(&cluster.nodes[lost].name);
         until(
             "the leader never heard that the node's lease log is gone",
             60,
-            || {
-                !raft_view(cluster.nodes[0].parts.plane.raft())
-                    .fed
-                    .contains(&id)
-            },
+            || acknowledged(&cluster, lost) < had,
         )
         .await;
         let fenced = |cluster: &Cluster| {

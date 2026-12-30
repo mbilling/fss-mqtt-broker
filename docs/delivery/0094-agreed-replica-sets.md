@@ -1867,3 +1867,30 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   case asks every group once at the end. The start is asserted to be at the
   planner's wish, on which "one change" leans. And that the node's going
   moves nothing is now checked, by the epochs before and after.
+- **2026-12-30** — Answers to the review of 1bce84e. Test code and text only.
+  **The limit, run without the library's assertion.** The review asked what
+  the build that ships does where the debug build stops on the assertion.
+  The first draft of the case was run again as a probe, with debug
+  assertions off: a voter stops right after a non-voter came back with its
+  lease log lost, behind a slow lease store. The probe never got past that
+  moment. For twenty-eight minutes the process used a whole processor and
+  the paused clock did not move; three looks into it found a frame being
+  handed to a node, the leader's replication stream to that node building
+  its next request, and a task woken by the leader's changing metrics. So
+  the leader asks the node again at once and the node refuses, without an
+  end. In a broker that is a loop at the pace of the round trip between the
+  two, until the leader lets go of its log past that entry or another node
+  leads. The ADR says so now, and says which part was run and which was
+  read. The probe is not in the tree: a test that does not end is no test.
+  The same would follow for a voter that loses its lease log, the first of
+  the ADR's limits. That was not run.
+  For T10 and T11, beside the two-step change of voters: a count of refused
+  replication requests per member, so that such a loop is seen, and what an
+  operator does about it, which is to have another node lead.
+  The case's guard is now specific to the loss: it waits until the
+  acknowledgement the leader holds of the node is below the one from before,
+  where it had waited for the node to leave the set of those that follow
+  the log, which a long log could empty for another reason. The Will check
+  counts its second from the first look, after the subscriber has
+  subscribed, and the bound has a name. The ragged lines of the ADR's
+  paragraph are reflowed.
