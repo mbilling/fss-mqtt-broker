@@ -1806,10 +1806,12 @@ mod tests {
     /// stand off, so that no seal follows and the groups' records are asked for
     /// every two ticks from then on. Then one node falls silent: its links are up
     /// and carry nothing, and every read that asks one of its copies waits five
-    /// seconds for each answer that does not come. Over sixty ticks the planner
-    /// begins no more reads than one every five seconds, where one every two
-    /// ticks came due; and it does begin some. Then the node speaks again, the
-    /// holder is seen alive, the planner goes on, and the cluster comes to rest.
+    /// seconds for each answer that does not come. With every member answering, a
+    /// read begins about every second tick, eight and more in twenty. With the one
+    /// silent, over sixty ticks, the planner begins no more reads than one every
+    /// five seconds, where one every two ticks came due; and it does begin some.
+    /// Then the node speaks again, the holder is seen alive, the planner goes on,
+    /// and the cluster comes to rest with the holder's group back at it.
     #[tokio::test(start_paused = true)]
     async fn the_planner_reads_one_read_at_a_time() {
         let cluster = Cluster::start(5, 3).await;
@@ -1851,8 +1853,16 @@ mod tests {
             "a seal though the planner stands off"
         );
 
-        cluster.silence(3, &[0, 1, 2, 4]);
+        // With every member answering, a read begins about every second tick: the
+        // wait that follows comes with the silence, and of nothing else.
         let board = cluster.nodes[0].parts.planner.clone();
+        let began = board.shown().reads;
+        // SETTLE(cut-reads-answered): a count over a stretch of time. Twenty ticks.
+        tokio::time::sleep(20 * PLAN_TICK).await;
+        let answered = board.shown().reads - began;
+        assert!(answered >= 8, "{answered} reads begun in twenty ticks");
+
+        cluster.silence(3, &[0, 1, 2, 4]);
         let began = board.shown().reads;
         // SETTLE(cut-one-read): the claim is a count over a stretch of time. Sixty
         // ticks pass, in which a read came due thirty times. A read that waits five
@@ -1869,6 +1879,12 @@ mod tests {
         cluster.unbury(&others, &[4]);
         cluster.set_mode(&[0], Mode::Moving);
         cluster.at_rest().await;
+        // The holder is seen alive again: the ring wishes its group back to it.
+        assert_eq!(
+            cluster.holder(0, first),
+            Some(4),
+            "the group did not come back"
+        );
         cluster.stop().await;
     }
 

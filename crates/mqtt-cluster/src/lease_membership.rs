@@ -293,7 +293,9 @@ pub async fn apply_step(
     // the top of the driver's tick, and the driver has waited since: had this node
     // lost the lead and won it again meanwhile, with the node made a voter under
     // the leader between, the step would name a voter, and the lease group gives a
-    // leave to whoever it is asked for.
+    // leave to whoever it is asked for. What is left is the time of the tellings
+    // themselves, a second at the most, in which no election ends: one takes a
+    // second and a half at the least.
     let votes = raft_view(raft).voters;
     let may = step.start_over.difference(&votes).copied().collect();
     let unsure = start_over.tick(raft, &may).await;
@@ -2058,7 +2060,9 @@ mod tests {
 
     /// A step that names a node that votes gives it no leave: the step reads the
     /// group's voters before it tells anything. Such a step comes of a view that is
-    /// behind, where the node was made a voter under another leader meanwhile.
+    /// behind, where the node was made a voter under another leader meanwhile. The
+    /// driver's books hold no leave after it, and neither does the lease group: the
+    /// node then loses its lease log and is fed nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_that_votes_gets_no_leave_from_a_step_that_is_behind() {
         let names = ["sy1", "sy2"];
@@ -2095,8 +2099,19 @@ mod tests {
         let applied = apply_step(pair.leader(), &mut start_over, &behind).await;
         assert_eq!(applied.unwrap(), Applied::Done);
         assert_eq!(start_over.given, set(&[]), "a leave for a node that votes");
-        for plane in &pair.planes {
-            plane.raft().shutdown().await.unwrap();
+
+        // And the lease group itself holds none: the node loses its lease log, as a
+        // voter, and is fed nothing.
+        pair.planes[1].raft().shutdown().await.unwrap();
+        let (p3, s3) = node(names[1]).await;
+        link(&pair.planes[0], names[0], &p3, names[1]);
+        // SETTLE(start-over-not-given): the claim is a negative, that a leader that
+        // gave no leave feeds a voter whose log went backwards nothing. With a leave
+        // the node is fed within a tenth of this second.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!s3.is_armed(), "a voter's lost log was started over");
+        for raft in [pair.leader(), p3.raft()] {
+            let _ = raft.shutdown().await;
         }
     }
 

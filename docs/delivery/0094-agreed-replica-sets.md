@@ -1574,3 +1574,14 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   major one: the append could be acknowledged under the old set, before the
   holder had applied the change.
   Case H7 of the design is whole with this and the case of one read at a time.
+- **2026-12-30** — T9: the reviews of 6b7f110 and 399507f. Tests, comments
+  and the decision record; no line of the broker changes.
+  The test of a step that is behind now shows that the lease group itself
+  holds no leave, and not only the driver's books: the node then loses its
+  lease log, as a voter, and is fed nothing. With the leave told all the same
+  that line alone fails. The case of one read at a time counts, before the
+  silence, eight reads and more in twenty ticks, so that the wait is the
+  silent member's and nothing else's; and at its end the group of the holder
+  that was seen dead is back at it, so the others did see it alive again. ADR
+  0094 names a third limit of the leave: the second of the tellings, in which
+  no election ends.

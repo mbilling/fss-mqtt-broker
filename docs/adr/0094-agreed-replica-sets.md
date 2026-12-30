@@ -1512,11 +1512,15 @@ group has answered that the leave is taken back; the leader keeps the leave acro
 change of members, which is why that answer is waited for; and a leader that is elected
 holds none. A node that is unsure and votes was made a voter under another leader, and
 the driver's books are behind. Holding the removal would keep a dead voter in the
-quorum for as long as the group does not answer, and take no leave away. Two limits
+quorum for as long as the group does not answer, and take no leave away. Three limits
 remain. A voter that loses its lease log is not covered, armed or not; that is as it
-was. And a non-voter that loses its lease log in the half second before it is made a
+was. A non-voter that loses its lease log in the half second before it is made a
 voter, before the leader has heard of the loss, is made one with the leave taken back,
-and is then such a voter.
+and is then such a voter. And the step reads the voters once, before it tells the
+group, which takes a second at the most: a node made a voter under another leader
+within that second, with this node leading again by its end, would still be given a
+leave. No election ends within a second, one takes a second and a half at the least,
+so this is said for completeness.
 
 **What leans on the task.** A node that a set names stays in the lease group, and in
 the roster that the catch-up sweep, a group's first stamp and the reap wait for, until
