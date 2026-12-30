@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1147 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1148 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -767,6 +767,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::cut::tests::a_set_change_that_names_a_node_that_is_cut_off_stops_nothing_else`
 - `durable_node::cut::tests::a_set_change_that_names_a_node_that_is_silent_stops_nothing_else`
 - `durable_node::cut::tests::an_unarmed_cluster_still_acknowledges_on_both_sides_of_a_cut`
+- `durable_node::cut::tests::clients_that_write_while_a_carry_runs`
 - `durable_node::cut::tests::five_armed_nodes_settle_and_append_nothing_more`
 - `durable_node::cut::tests::the_planner_reads_one_read_at_a_time`
 - `durable_node::cut::tests::two_sides_of_a_cut_never_both_acknowledge_at_factor_2`

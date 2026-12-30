@@ -479,6 +479,32 @@ impl Cluster {
         kept
     }
 
+    /// What node `from` sends on the copies' plane, writes, reads and answers,
+    /// arrives at none of `at` from now on: each keeps it, in order, until it is
+    /// let go ([`let_copies_go`](Self::let_copies_go)). What they send to `from`
+    /// arrives. `from` waits its five seconds for an answer and goes on without.
+    /// A node of `at` that asks `from` something is handled there and hears
+    /// nothing, since the answer is kept: it waits its five seconds as well.
+    pub(super) fn keep_copies(&self, from: usize, at: &[usize]) {
+        for to in at {
+            let link = &self.links[&(from.min(*to), from.max(*to))];
+            link.set(&self.nodes[*to].name, Plane::Copies, Switch::Kept);
+        }
+    }
+
+    /// The nodes of `at` handle what they kept of node `from` on the copies'
+    /// plane, in order, and what it sends from now on. Gives how many frames
+    /// were kept.
+    pub(super) fn let_copies_go(&self, from: usize, at: &[usize]) -> usize {
+        let mut kept = 0;
+        for to in at {
+            let link = &self.links[&(from.min(*to), from.max(*to))];
+            kept += link.kept(&self.nodes[*to].name);
+            link.set(&self.nodes[*to].name, Plane::Copies, Switch::Open);
+        }
+        kept
+    }
+
     /// How many requests about agreed sets the lease log of node `at` holds: the
     /// arming, every set change and every seal, committed or not. The whole log, as
     /// long as nothing of it was let go behind a snapshot. No case writes enough
@@ -721,6 +747,21 @@ impl Cluster {
         done.map_err(|refused| format!("{refused:?}"))
     }
 
+    /// Drop the records of `key` up to and with the offset `up_to`, on node `at`,
+    /// and be answered when a write quorum holds the mark: the truncation whose
+    /// answer is a promise. [`truncate`](Self::truncate) answers at once and
+    /// promises nothing.
+    pub(super) async fn truncate_counted(
+        &self,
+        at: usize,
+        key: &str,
+        up_to: u64,
+    ) -> Result<(), String> {
+        let log = &self.nodes[at].parts.group_log;
+        let done = log.truncate_durable(&key.to_owned(), up_to).await;
+        done.map_err(|refused| format!("{refused:?}"))
+    }
+
     /// Remove `key` altogether, on node `at`.
     pub(super) async fn remove(&self, at: usize, key: &str) -> Result<(), String> {
         let log = &self.nodes[at].parts.group_log;
@@ -856,6 +897,7 @@ mod tests {
     use crate::planner::run::PLAN_TICK;
     use crate::NodeId;
     use openraft::async_runtime::WatchReceiver;
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -3459,5 +3501,476 @@ mod tests {
         tokio::time::sleep(PLAN_TICK * 10).await;
         assert_eq!(cluster.last_log(), last, "the lease log grew at rest");
         cluster.stop().await;
+    }
+    // ── clients while a carry runs ───────────────────────────────────────────
+
+    /// What a client of the carry case does with its key beside appending to it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Does {
+        Append,
+        Truncate,
+        Remove,
+    }
+
+    /// What the client of a key was answered about it.
+    #[derive(Debug, Default, Clone)]
+    struct Kept {
+        /// Every record it was acknowledged, by its offset.
+        acked: BTreeMap<u64, Vec<u8>>,
+        /// Up to here the records were let go for certain: by a counted truncation
+        /// that was acknowledged, or by a removal under an unsealed chain that an
+        /// acknowledged append of the same holder at the same epoch followed, since
+        /// that holder counts the removal's mark before it gives an offset.
+        gone: u64,
+        /// Up to here they may be gone: a removal, which answers whether or not a
+        /// quorum took it, or a counted truncation that was refused for want of a
+        /// quorum, which the holder's own copy can hold all the same.
+        maybe_gone: u64,
+        /// The last removal that no append has followed yet: who took it, at which
+        /// epoch, and the key's top then.
+        removed: Option<(usize, Epoch, u64)>,
+    }
+
+    /// Whether a refusal is one a client asks again after.
+    fn asks_again(refused: &str) -> bool {
+        let waits = ["NotOwner", "NoQuorum", "UnderReplicated"];
+        waits.iter().any(|kind| refused.starts_with(kind))
+    }
+
+    impl Kept {
+        /// An append that node `by` acknowledged at `offset`, the group at `epoch`
+        /// by that node before and after.
+        fn appended(
+            &mut self,
+            key: &str,
+            by: (usize, Option<Epoch>),
+            offset: u64,
+            record: Vec<u8>,
+        ) {
+            let gone = self.gone;
+            assert!(offset > gone, "{key}: offset {offset}, let go up to {gone}");
+            let twice = self.acked.insert(offset, record);
+            assert!(
+                twice.is_none(),
+                "{key}: offset {offset} was given out twice"
+            );
+            if let Some((at, epoch, top)) = self.removed.take() {
+                if by == (at, Some(epoch)) {
+                    self.gone = self.gone.max(top);
+                }
+            }
+        }
+
+        /// A counted truncation up to `up_to` and its answer. Whether it was done.
+        fn truncated(&mut self, key: &str, up_to: u64, answer: &Result<(), String>) -> bool {
+            match answer {
+                Ok(()) => {
+                    self.gone = self.gone.max(up_to);
+                    self.maybe_gone = self.maybe_gone.max(up_to);
+                    true
+                }
+                Err(refused) => {
+                    assert!(asks_again(refused), "{key}: truncation {refused}");
+                    if !refused.starts_with("NotOwner") {
+                        self.maybe_gone = self.maybe_gone.max(up_to);
+                    }
+                    false
+                }
+            }
+        }
+
+        /// A removal that node `by` was asked for at `epoch`, and its answer.
+        /// Whether it was done.
+        fn removed(&mut self, key: &str, by: (usize, Epoch), answer: &Result<(), String>) -> bool {
+            let top = self.acked.keys().next_back().copied().unwrap_or(0);
+            self.maybe_gone = self.maybe_gone.max(top);
+            match answer {
+                Ok(()) => {
+                    self.removed = Some((by.0, by.1, top));
+                    true
+                }
+                Err(refused) => {
+                    assert!(asks_again(refused), "{key}: removal {refused}");
+                    false
+                }
+            }
+        }
+    }
+
+    /// What the clients of the carry case were answered so far, all of them.
+    struct Answered {
+        /// The appends each client was acknowledged.
+        appends: Vec<Cell<usize>>,
+        /// The counted truncations each client was acknowledged.
+        truncations: Vec<Cell<usize>>,
+        /// The appends, counted truncations and removals that were done while the
+        /// group's carry was under way at the node that answered.
+        during: [Cell<usize>; 3],
+        /// Set when the clients are to stop.
+        stop: Cell<bool>,
+    }
+
+    /// Whether the carry of `group` has begun at node `at`, its holder, and is not
+    /// recorded: the chain is not sealed, the carry has taken its own key over,
+    /// and its record is not written. The record of the carry before stands on the
+    /// node's copy under the present epoch's tag then. Clients never touch that
+    /// key. A carry that was refused and waits for its next try counts as begun.
+    fn carrying(cluster: &Cluster, at: usize, group: GroupId) -> bool {
+        use crate::cluster_store::{carried_key, encode_carried};
+        let node = &cluster.nodes[at].parts;
+        let last = (node.plane).with_copies(|copy| copy.epoch_entries(carried_key(group)).pop());
+        let open = node.lease_store.state().chain_len(group) > 0;
+        let epoch = cluster.epoch(at, group);
+        let begun = |last: crate::cluster_log::EpochEntry| {
+            Some(last.epoch) == epoch && last.record != encode_carried(last.epoch)
+        };
+        open && last.is_some_and(begun)
+    }
+
+    /// One client of one key of `group`, the `n`th: it appends, and by `does` it
+    /// now and then truncates, counted, or removes, the last only while the chain
+    /// of the node it asks is not sealed: a removal under a sealed chain begins
+    /// the key at offset 1 again, by design. One operation at a time, each at the
+    /// node the first node's lease state names as holder, four a second, until it
+    /// is told to stop. It starts from `kept`, what the key holds, and gives what
+    /// it was answered.
+    async fn writer(
+        cluster: &Cluster,
+        group: GroupId,
+        (n, key, does): (usize, &str, Does),
+        mut kept: Kept,
+        told: &Answered,
+    ) -> Kept {
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(10);
+        for tries in 1_u32.. {
+            if told.stop.get() {
+                break;
+            }
+            let late = tokio::time::Instant::now() >= deadline;
+            assert!(!late, "{key}: its client was never told to stop");
+            let at = cluster.holder(0, group).expect("a holder");
+            let epoch = cluster.epoch(at, group);
+            let chained = cluster.nodes[at].parts.lease_store.state().chain_len(group) > 0;
+            // Up to the record below the top, if that was not let go already.
+            let below = kept.acked.keys().rev().nth(1).copied();
+            let below = below.filter(|offset| *offset > kept.maybe_gone);
+            let (did, done) = match (does, below, epoch) {
+                (Does::Truncate, Some(up_to), _) if tries % 4 == 0 => {
+                    let answer = cluster.truncate_counted(at, key, up_to).await;
+                    let done = kept.truncated(key, up_to, &answer);
+                    told.truncations[n].set(told.truncations[n].get() + usize::from(done));
+                    (Does::Truncate, done)
+                }
+                (Does::Remove, _, Some(epoch)) if tries % 5 == 0 && chained => {
+                    let answer = cluster.remove(at, key).await;
+                    (Does::Remove, kept.removed(key, (at, epoch), &answer))
+                }
+                _ => {
+                    let record = format!("{key} try {tries}").into_bytes();
+                    let answer = cluster.append(at, key, &record).await;
+                    if let Err(refused) = &answer {
+                        assert!(asks_again(refused), "{key}: append {refused}");
+                    }
+                    if let Ok(offset) = answer {
+                        // At one epoch before and after, or at none that counts.
+                        let stood = epoch.filter(|_| cluster.epoch(at, group) == epoch);
+                        kept.appended(key, (at, stood), offset, record);
+                        told.appends[n].set(told.appends[n].get() + 1);
+                    }
+                    (Does::Append, answer.is_ok())
+                }
+            };
+            if done && carrying(cluster, at, group) {
+                let during = &told.during[did as usize];
+                during.set(during.get() + 1);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        kept
+    }
+
+    /// Fail unless node `at` serves `key` as its client was answered: every
+    /// record that was acknowledged and not let go since, at its offset; nothing
+    /// at or below what was let go for certain; and beside those only tries of
+    /// the key's own client that were refused.
+    async fn serves_what_was_answered(cluster: &Cluster, at: usize, key: &str, kept: &Kept) {
+        let read = cluster.read_when_ready(at, key).await;
+        let served: BTreeMap<u64, Vec<u8>> = read.iter().cloned().collect();
+        assert_eq!(served.len(), read.len(), "{key}: an offset is served twice");
+        for (offset, record) in &kept.acked {
+            if let Some(found) = served.get(offset) {
+                assert_eq!(found, record, "{key}@{offset}: another record");
+            } else {
+                let let_go = *offset <= kept.maybe_gone;
+                assert!(let_go, "{key}@{offset}: acknowledged, kept, and not served");
+            }
+        }
+        let lowest = served.keys().next().copied();
+        let came_back = lowest.filter(|lowest| *lowest <= kept.gone);
+        assert_eq!(
+            came_back, None,
+            "{key}: let go up to {} and served",
+            kept.gone
+        );
+        let own = format!("{key} try ");
+        let other = served.iter().find(|(offset, record)| {
+            !kept.acked.contains_key(offset) && !record.starts_with(own.as_bytes())
+        });
+        assert_eq!(other, None, "{key}: served and never written");
+    }
+
+    /// Five armed nodes at factor 3 at rest, the first leading, every planner
+    /// told to seal and to move nothing. With them a group whose set does not
+    /// name the first node, by node indexes: its holder, its two other members,
+    /// and the one node beside the first that is not in it.
+    async fn before_a_carry() -> (Cluster, GroupId, [usize; 4]) {
+        let cluster = Cluster::start(5, 3).await;
+        cluster.never_lead(&[1, 2, 3, 4]);
+        cluster.formed(5).await;
+        cluster.arm().await;
+        cluster.at_rest().await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        cluster.set_mode(&[0, 1, 2, 3, 4], Mode::Still);
+        // SETTLE(cut-planner-stands-still): a mode holds from a planner's next
+        // round on, and the case's own set change must not meet one of its moves.
+        tokio::time::sleep(PLAN_TICK * 2).await;
+        let sets = sets_by_index(&cluster);
+        let without = sets.iter().find(|(_, set)| !set.contains(&0));
+        let (group, set) = without.expect("a group whose set does not name the first node");
+        let spare = (1..5).find(|at| !set.contains(at));
+        let spare = spare.expect("a node outside the set");
+        (cluster, *group, [set[0], set[1], set[2], spare])
+    }
+
+    /// What the `n`th key of the carry case is for: twenty keys whose clients
+    /// append, fifteen whose clients also truncate, fifteen whose clients also
+    /// remove, and thirty-two that nobody touches.
+    fn role(n: usize) -> Option<Does> {
+        match n {
+            0..20 => Some(Does::Append),
+            20..35 => Some(Does::Truncate),
+            35..50 => Some(Does::Remove),
+            _ => None,
+        }
+    }
+
+    /// Eighty-two keys of `group`, written through its holder, the first of
+    /// `set`: one record each, and a second with a counted truncation of the first
+    /// for the keys whose clients truncate and for the idle ones. Their takeover
+    /// then carries a mark beside an entry, and takes two rounds where the others
+    /// take one. Gives the keys and what each holds, once every member holds it.
+    async fn keys_before_a_carry(
+        cluster: &Cluster,
+        group: GroupId,
+        set: [usize; 3],
+    ) -> (Vec<String>, Vec<Kept>) {
+        let keys = keys_in(group, 82);
+        let mut held = Vec::new();
+        for (n, key) in keys.iter().enumerate() {
+            let mut kept = Kept::default();
+            assert_eq!(cluster.append_when_ready(set[0], key, b"before").await, 1);
+            kept.acked.insert(1, b"before".to_vec());
+            if matches!(role(n), Some(Does::Truncate) | None) {
+                assert_eq!(cluster.append_when_ready(set[0], key, b"second").await, 2);
+                kept.acked.insert(2, b"second".to_vec());
+                let done = cluster.truncate_counted(set[0], key, 1).await;
+                assert_eq!(done, Ok(()), "{key}: a counted truncation at rest");
+                (kept.gone, kept.maybe_gone) = (1, 1);
+            }
+            held.push(kept);
+        }
+        until("a member never took the keys", 120, || {
+            keys.iter().zip(&held).all(|(key, kept)| {
+                set.iter().all(|at| {
+                    let plane = &cluster.nodes[*at].parts.plane;
+                    let mark = plane.with_copies(|copy| copy.watermark(key));
+                    cluster.held(*at, key) == 1 && mark == kept.gone
+                })
+            })
+        })
+        .await;
+        (keys, held)
+    }
+
+    /// Clients write while a group is carried, and what they were answered holds.
+    ///
+    /// Five armed nodes at factor 3. A group's set is `[old, new, third]`, none of
+    /// them the lease leader. Fifty keys of it have a client each, one operation
+    /// at a time: twenty append, fifteen also truncate with the truncation that
+    /// is counted, fifteen also remove while the chain is not sealed. Thirty-two
+    /// more keys are idle.
+    ///
+    /// First `new` falls behind: what `old` sends it is kept. What the clients
+    /// are acknowledged then, appends and counted truncations, is held by `old`
+    /// and `third` alone, and so are six keys written then, of which `new` never
+    /// hears. The case then gives the group the set `[new, third, spare]` while
+    /// the clients run. The answers of `old` are kept too, so `new` cannot read
+    /// the old holder: it takes what it lacks from `third`, as it would if the
+    /// old holder were gone, and the keys it never heard of come by the carry's
+    /// listing alone. What `new` sends to `spare` on the copies' plane is kept as
+    /// well: every key's first touch then waits five seconds for that member, and
+    /// ten where the key has a truncation mark, and the carry, which takes
+    /// sixteen idle keys at a time, has begun and is not recorded for long after
+    /// the clients' own keys are served.
+    ///
+    /// Asserted first, or the case shows nothing: at least one append, one counted
+    /// truncation and one removal were answered by the new holder in that time,
+    /// between the carry's taking of its own key and its record. Then the kept
+    /// frames are let go, the planner seals the change as it was placed, every
+    /// client is acknowledged once more, and the clients stop.
+    ///
+    /// The group is then given to `third`, with what `new`, the node that wrote,
+    /// sends it kept: `third` cannot read the writer and has to go by its own copy
+    /// and by `spare`'s. There, for every key: every record that was acknowledged
+    /// and not let go is served at its offset; nothing comes back at or below
+    /// what was let go for certain; no offset was given out twice; and what else
+    /// is served is a try of the key's own client that was refused and adopted
+    /// later. At the end the planners move again and bring the group back to the
+    /// ring's wish, and its holder there serves the same.
+    #[tokio::test(start_paused = true)]
+    async fn clients_that_write_while_a_carry_runs() {
+        let (cluster, group, [old, new, third, spare]) = before_a_carry().await;
+        let (mut keys, mut held) = keys_before_a_carry(&cluster, group, [old, new, third]).await;
+        let cells = |n: usize| -> Vec<Cell<usize>> { (0..n).map(|_| Cell::new(0)).collect() };
+        let told = Answered {
+            appends: cells(50),
+            truncations: cells(50),
+            during: Default::default(),
+            stop: Cell::new(false),
+        };
+        let clients = (0..50).map(|n| {
+            let does = role(n).expect("a client's key");
+            writer(&cluster, group, (n, &keys[n], does), held[n].clone(), &told)
+        });
+        // Keys of the group that are written only once `new` is behind.
+        let late: Vec<String> = keys_in(group, 88).split_off(82);
+        let moved = while_a_carry_runs(
+            &cluster,
+            group,
+            [old, new, third, spare],
+            (&keys, &late),
+            &told,
+        );
+        let ((), kept) = tokio::join!(moved, futures_util::future::join_all(clients));
+        // Appends, counted truncations and removals, each answered at least once
+        // between the carry's taking of its own key and its record.
+        let during: Vec<usize> = told.during.iter().map(Cell::get).collect();
+        assert!(during.iter().all(|count| *count > 0), "{during:?}");
+        for (n, kept) in kept.into_iter().enumerate() {
+            held[n] = kept;
+        }
+        for key in late {
+            let acked = [(1, b"before".to_vec())].into_iter().collect();
+            held.push(Kept {
+                acked,
+                ..Kept::default()
+            });
+            keys.push(key);
+        }
+
+        // A holder that cannot read the node that wrote.
+        cluster.keep_copies(new, &[third]);
+        cluster.place(group, &[third, new, spare]).await;
+        for (key, kept) in keys.iter().zip(&held) {
+            serves_what_was_answered(&cluster, third, key, kept).await;
+        }
+        assert!(
+            cluster.let_copies_go(new, &[third]) > 0,
+            "no frame was kept"
+        );
+        cluster.set_mode(&[0, 1, 2, 3, 4], Mode::Moving);
+        cluster.at_rest().await;
+        assert_eq!(
+            cluster.holder(0, group),
+            Some(old),
+            "not at the ring's wish"
+        );
+        for (key, kept) in keys.iter().zip(&held) {
+            serves_what_was_answered(&cluster, old, key, kept).await;
+        }
+        cluster.stop().await;
+    }
+
+    /// What the carry case does beside its clients: a member falls behind, the
+    /// group is given a set that this member holds, the carry is held until every
+    /// kind of write was answered in it, and the change is sealed. Then the
+    /// clients are told to stop.
+    async fn while_a_carry_runs(
+        cluster: &Cluster,
+        group: GroupId,
+        [old, new, third, spare]: [usize; 4],
+        (keys, late): (&[String], &[String]),
+        told: &Answered,
+    ) {
+        let acks = || -> Vec<usize> { told.appends.iter().map(Cell::get).collect() };
+        let every = |more_than: &[usize]| {
+            let appends = told.appends.iter().zip(more_than);
+            appends.clone().all(|(now, then)| now.get() > *then)
+        };
+        until("a client was never acknowledged at rest", 60, || {
+            every(&[1; 50])
+        })
+        .await;
+        // The member that is to hold the group falls behind: what the holder
+        // sends it is kept, and what is acknowledged from here on is held by the
+        // holder and the third member alone.
+        cluster.keep_copies(old, &[new]);
+        for key in late {
+            assert_eq!(cluster.append_when_ready(old, key, b"before").await, 1);
+        }
+        let then = acks();
+        until(
+            "a client was never answered with a member behind",
+            120,
+            || every(&then) && told.truncations[20..35].iter().all(|done| done.get() > 0),
+        )
+        .await;
+        let mark = |at: usize, key: &str| {
+            let plane = &cluster.nodes[at].parts.plane;
+            plane.with_copies(|copy| copy.watermark(key))
+        };
+        let short = |key: &&String| cluster.held(new, key) < cluster.held(old, key);
+        let unmarked = |key: &&String| mark(new, key) < mark(old, key);
+        let unheard = |key: &&String| cluster.held(new, key) == 0;
+        let behind = (
+            keys[..20].iter().filter(short).count(),
+            keys[20..35].iter().filter(unmarked).count(),
+            late.iter().filter(unheard).count(),
+        );
+        assert_eq!(behind, (20, 15, late.len()), "entries, marks, whole keys");
+
+        cluster.keep_copies(new, &[spare]);
+        cluster.place(group, &[new, third, spare]).await;
+        let placed = cluster.epoch(0, group);
+        until(
+            "not every kind of write was answered while the carry ran",
+            120,
+            || told.during.iter().all(|during| during.get() > 0),
+        )
+        .await;
+        let under_way = carrying(cluster, new, group);
+        assert!(
+            under_way,
+            "the carry was recorded before its frames were let go"
+        );
+        assert!(
+            cluster.let_copies_go(new, &[spare]) > 0,
+            "no frame was kept"
+        );
+        assert!(cluster.let_copies_go(old, &[new]) > 0, "no frame was kept");
+        sealed(cluster, group).await;
+        let now = (cluster.set_of(0, group), cluster.epoch(0, group));
+        assert_eq!(now, (vec![new, third, spare], placed), "sealed as placed");
+        let then = acks();
+        until(
+            "a client was never acknowledged after the seal",
+            120,
+            || every(&then),
+        )
+        .await;
+        told.stop.set(true);
     }
 }

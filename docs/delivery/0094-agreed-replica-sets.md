@@ -2011,3 +2011,41 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   book which is not there means node 0 does not lead. And the guard that a
   leaving node holds more than twenty groups says why the count is the same in
   every run: the ring over the harness's fixed node names.
+- **2026-12-30** — Case H10 of task T9: clients that write while a group is
+  carried (`clients_that_write_while_a_carry_runs`). Test code only. Five armed
+  nodes at factor 3; fifty keys of one group with a client each, twenty that
+  append, fifteen that also truncate by the counted truncation, fifteen that
+  also remove while the chain is open; thirty-two idle keys. The member that is
+  to hold the group falls behind first: what the holder sends it is kept, so what
+  is acknowledged then, appends and counted truncations and six whole keys, is
+  with the holder and the third member alone. The group is then given a set that
+  the lagging member holds, with what it sends the set's new member kept, so
+  that every first touch waits and the carry is begun and not recorded for long.
+  In that time appends, counted truncations and removals are answered, some
+  hundreds, tens and tens in the runs made; the case asserts at least one of each
+  before anything else. The
+  planner seals the change as placed. Then the group is given to the third
+  member with the writer's frames to it kept, so that it has to read its own copy
+  and the new member's, and it serves every key as its client was answered; and
+  so does the holder at the ring's wish at the end.
+  **Three new harness methods:** the copies' plane of one direction of a link
+  kept and let go, and the counted truncation.
+  **What it holds, by taking each rule out once:** a removal under an open chain
+  leaves its mark (without it an offset is given out twice); an earlier set is
+  read from its holder or from both others (with one other copy enough, a record
+  acknowledged while the new holder lagged is lost); the carry takes over the
+  keys its listing names (without, the keys the holder never heard of are served
+  empty); and with neither of the carry's two takeovers, no write falls into the
+  carry at all. **What it does not hold, and does not claim:** that an offset
+  waits for a removal's mark to be counted, and that the counted truncation is
+  counted: both changes pass, since the marks reach every follower that is not
+  held in this case all the same. The store's own tests hold those two. The
+  carry's second pass over its own copy alone is not needed here either.
+  **Reviewed** by two readers, each checked by a second: nine findings, one
+  major, all taken. The major one: the first draft read the keys back only at
+  the ring's wish, and the planner brings the group there by a set that the
+  writer still holds, so that only the writer's copy was ever read. Hence the
+  holder that cannot read the writer. The lag then held no truncation and no
+  unknown key, and has both now. The rework was not read again; the changes it
+  answers to are the ones taken out above.
+  The harness has twenty-five tests. H11, H12 and the task's records are left.
