@@ -2454,6 +2454,9 @@ fn agreed_group(
 }
 
 #[cfg(test)]
+mod cut;
+
+#[cfg(test)]
 mod tests {
     use super::{
         admit_desired, build_durable_node, build_durable_node_with, stamp_decision, StampDecision,

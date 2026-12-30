@@ -1224,3 +1224,29 @@ listing of a group's keys on a copy, and the pause of a member that refuses the 
   arrive in their order, shown by the copy's fence; the lease group is cut
   while the copies answer, and the other way round; a catch-up over a link does
   not wait for itself. Mutations: 16, all caught.
+- **2026-12-30** — T9: several real nodes over one lease group, on a paused clock
+  (steps 13 and 15 of the design). Test code only.
+  The question of step 13 is answered: a lease group of real nodes forms under
+  tokio's paused clock. Three nodes and five, fifty times each, formed every
+  time, in 25 to 45 milliseconds of real time a run. So the cases run on a
+  paused clock, and a case takes as long as its work and not as long as its
+  waits. Paused is fast, not repeatable: the lease group draws its election
+  times at random.
+  `durable_node::cut::Cluster` holds the nodes. Real in it: the lease group, each
+  node's lease store, driver, planner, carry, sweep and purge, the group log,
+  the copies, the transport, and the encoding of every frame over the test
+  link. Stood in: gossip, which the harness writes into each node's ring; the
+  hub, in whose place the tests append on the store; the disk. It starts the
+  nodes with guarded copies, waits for the voters and the leases, arms the
+  state from the ring's sets once every member's copy is stamped, waits for
+  every chain to be sealed and the lease log to rest, cuts the links between
+  two sides and buries each side on the other.
+  Three tests. A lease group forms, with three nodes and with five. Five armed
+  nodes at factor 3 settle with nothing done by hand: every holder carries, the
+  leader's planner reads the records over the links and seals all 256 groups,
+  only the leader plans, and no entry follows over ten ticks. And the limit this
+  record is about, on a state that is not armed: a holder cut off with one of
+  its two followers acknowledges, the larger side takes the group over and
+  acknowledges too, both at the same offset. The armed case is next.
+  Taken out one at a time, the task's reading, its taking of what a read
+  brought and its proposing each make the five-node test fail.
