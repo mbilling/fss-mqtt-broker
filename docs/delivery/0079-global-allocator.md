@@ -45,3 +45,11 @@ frontmatter above · this file is the plan, progress log, and changelog.
   `mimalloc` as a workspace dependency.
 - 2026-09-28 — T1 done: PR #686 merged, issue #683 closed. T2 (the evidence)
   rides the next paid calibration.
+- 2026-12-31 — `mimalloc` 0.1.52 to 3.7.3 (pull request 1292). The crates changed
+  hands: 3.7.3 is published from mimalloc's own repository by its author, who is
+  an owner of both crates beside the earlier maintainer (checked at the registry).
+  The library compiled in goes from 3.3.2 to 3.7.3, still the v3 line. The
+  licence notices are corrected: the sys crate carries one `mimalloc/LICENSE`,
+  and the bindings crate ships no licence file, so the repository's LICENSE at
+  the tag v3.7.3 is committed under `licenses/texts/` (it is the same text). The
+  allocator's effect on the durable path was not measured again.
