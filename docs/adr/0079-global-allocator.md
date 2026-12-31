@@ -60,6 +60,11 @@ do not set an allocator; a library user keeps their own.
   `libmimalloc-sys` with the `cc` crate — the same C toolchain path `aws-lc-rs`
   already takes in the release build (`CC_<target>`), so the reproducible build
   recipe does not change.
+  Since 1.4.0 the crates are `mimalloc` and `libmimalloc-sys` 3.7.3. From that
+  version on they are published from mimalloc's own repository by the library's
+  author, who was added as an owner of both crates, and they carry the library's
+  version: the library compiled in moves from 3.3.2 to 3.7.3. The figures in
+  this record were measured with 3.3.2 and were not measured again.
 - **Default features only.** No `secure` mode, no override of the C `malloc`
   symbol: Rust allocations go to mimalloc; C code (aws-lc) keeps musl's.
 - **The FIPS variant** (`mqttd-fips`, ADR 0068) gets the same allocator — the
