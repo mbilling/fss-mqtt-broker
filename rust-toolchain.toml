@@ -9,6 +9,6 @@
 # baseline and must be paired with a re-run of the ADR 0045 rebuild-and-compare
 # check. Keep it at a released stable version (never `stable`, which drifts).
 [toolchain]
-channel = "1.97.0"
+channel = "1.98.0"
 components = ["clippy", "rustfmt"]
 profile = "minimal"

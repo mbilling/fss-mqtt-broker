@@ -408,6 +408,8 @@ and the crate declares 1.96 on its own. When `mqttd` depends on the crate (T2), 
 workspace's declared minimum has to move to 1.96. wasmtime raises its minimum with every
 monthly release (its policy is the current stable compiler and the two before it), so security updates of the
 runtime will keep pulling the toolchain pin forward: a standing cost of this choice.
+It has done so twice since: to 1.97 with wasmtime 50 (1.3.0), and to 1.98 with wasmtime 52
+(1.4.0), when the pin moved to 1.98.0 with it.
 
 **The FIPS variant** (`cargo check -p mqttd --features fips`) is untouched: `mqttd` does
 not depend on the crate yet. When it does, the runtime must be checked for a second

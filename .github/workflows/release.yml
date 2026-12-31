@@ -73,7 +73,7 @@ jobs:
       # rust-toolchain.toml pins the version; install the matching static-musl target.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.97.0"
+          toolchain: "1.98.0"
           targets: ${{ matrix.target }}
       # musl-tools gives the native-arch `musl-gcc` that aws-lc-rs's C
       # build needs; each arch builds on its own native runner (no cross).

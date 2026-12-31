@@ -165,27 +165,27 @@ pin = ["crates/mqtt-rules/src/funcs/re.rs", "cde008a07ac977d607a1a1f0d335b0d4b4a
 
 [[components]]
 name = "Rust standard library"
-version = "1.97.0 (std, core, alloc, compiler_builtins and their dependencies), rust-lang/rust commit 2d8144b7880597b6e6d3dfd63a9a9efae3f533d3"
+version = "1.98.0 (std, core, alloc, compiler_builtins and their dependencies), rust-lang/rust commit 88d9e12ae178fab0fb5cc050a94da85685d449ea"
 license = "MIT OR Apache-2.0, with parts under Unicode-3.0, MIT (compiler_builtins' libm) and the terms in Rust's notice file below; LLVM libunwind Apache-2.0 WITH LLVM-exception"
 used_by = ["mqttd", "mqttd-fips", "mqtt-bridge", "mqttd-operator"]
 via = "linked into every binary by rustc for the *-linux-musl targets; libunwind.a with it (crt-static)"
-source = "https://github.com/rust-lang/rust/tree/1.97.0"
+source = "https://github.com/rust-lang/rust/tree/1.98.0"
 files = [
-  "licenses/texts/rust-1.97.0/COPYRIGHT-library.txt",
+  "licenses/texts/rust-1.98.0/COPYRIGHT-library.txt",
   "LICENSE",
   "licenses/texts/spdx/Unicode-3.0.txt",
-  "licenses/texts/rust-1.97.0/compiler-builtins-LICENSE.txt",
-  "licenses/texts/rust-1.97.0/libm-LICENSE.txt",
+  "licenses/texts/rust-1.98.0/compiler-builtins-LICENSE.txt",
+  "licenses/texts/rust-1.98.0/libm-LICENSE.txt",
   "licenses/texts/spdx/Apache-2.0-WITH-LLVM-exception.txt",
 ]
-pin = ["rust-toolchain.toml", "channel = \"1.97.0\""]
+pin = ["rust-toolchain.toml", "channel = \"1.98.0\""]
 
 [[components]]
 name = "musl libc"
-version = "1.2.5, as the Rust 1.97.0 toolchain builds it for its *-linux-musl targets (src/ci/docker/scripts/musl.sh, with its CVE patches)"
+version = "1.2.5, as the Rust 1.98.0 toolchain builds it for its *-linux-musl targets (src/ci/docker/scripts/musl.sh, with its CVE patches)"
 license = "MIT"
 used_by = ["mqttd", "mqttd-fips", "mqtt-bridge", "mqttd-operator"]
 via = "linked statically into every binary (crt-static) from the toolchain's self-contained musl"
 source = "https://www.musl-libc.org/releases/musl-1.2.5.tar.gz"
 files = ["licenses/texts/musl-1.2.5/COPYRIGHT"]
-pin = ["rust-toolchain.toml", "channel = \"1.97.0\""]
+pin = ["rust-toolchain.toml", "channel = \"1.98.0\""]

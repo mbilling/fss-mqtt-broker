@@ -391,6 +391,8 @@ impl std::fmt::Debug for MeshConn {
     }
 }
 
+// The trait's functions are async; these answer from memory and await nothing.
+#[allow(clippy::unused_async_trait_impl)]
 impl RaftNetworkFactory<LeaseConfig> for MeshRaftNetwork {
     /// The v1 connection behind openraft-legacy's adapter, which sends a snapshot in
     /// `InstallSnapshot` chunks, as openraft 0.9 did.
