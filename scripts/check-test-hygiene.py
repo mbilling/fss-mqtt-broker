@@ -210,7 +210,13 @@ class Block:
 
     @property
     def is_loop(self) -> bool:
-        return bool(re.search(r"\b(loop|while|for)\b", self.header))
+        """A `loop`, a `while`, or a `for … in …` — not every `for`.
+
+        The bare word also stands in `impl Poll for Node {`, in `impl Settle for [Node; 3] {`
+        and in a `for<'a>` bound, and a block read as a loop there let a wait inside it pass as
+        a bounded poll. A loop's `for` has an `in` after it, before its brace.
+        """
+        return bool(re.search(r"\b(loop|while)\b|\bfor\b[^{]*\bin\b", self.header))
 
     @property
     def fn_name(self) -> str | None:
@@ -320,6 +326,13 @@ def parse(path: Path) -> RustFile:
 
     stack: list[Block] = []
     boundary = 0  # start of the text that will become the next block's header
+    # A `;` ends a statement only outside `(…)` and `[…]`. Inside them it is part of a type or
+    # an expression: `fn clients(keys: [&str; 3]) -> Vec<[Acked; 2]> {` is one header, and cut
+    # at its `;` the block had no function name at all, so a wait in it was filed under
+    # `<file>` and its marker vouched for nothing by name. The depth is counted per block: a
+    # closure body inside a call's parentheses starts again at nought.
+    depth = 0
+    outer: list[int] = []
     for i, ch in enumerate(code):
         if ch == "{":
             b = Block(
@@ -331,12 +344,19 @@ def parse(path: Path) -> RustFile:
             )
             f.blocks.append(b)
             stack.append(b)
+            outer.append(depth)
+            depth = 0
             boundary = i + 1
         elif ch == "}":
             if stack:
                 stack.pop().close = i
+                depth = outer.pop()
             boundary = i + 1
-        elif ch == ";":
+        elif ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif ch == ";" and depth == 0:
             boundary = i + 1
     return f
 
@@ -592,6 +612,7 @@ class Site:
     duration: str = ""
     note: str = ""
     callers: int = -1  # -1: the wait is inside a test fn, so it has exactly one caller
+    via: str = ""  # the trait a helper method implements: it is called through the trait
 
 
 def sleep_re(files: list[RustFile]) -> re.Pattern[str]:
@@ -603,23 +624,58 @@ def sleep_re(files: list[RustFile]) -> re.Pattern[str]:
     return re.compile(WAIT.pattern + rf"|\b(?:{alt})\s*\(")
 
 
-def call_sites(files: list[RustFile], name: str) -> int:
+def reach(home: str) -> str:
+    """The path prefix under which a method written in `home` is called without leaving its
+    module: the directory of a `mod.rs`, `lib.rs` or `main.rs` (its child modules live
+    there), the `<stem>/` directory of any other file, and for a module shared by a crate's
+    integration tests (`<crate>/tests/<name>/mod.rs`, which every test binary beside it
+    mounts with `mod <name>;`) the whole `tests/` directory."""
+    p = Path(home)
+    if p.name in ("mod.rs", "lib.rs", "main.rs"):
+        if p.parent.parent.name == "tests":
+            return str(p.parent.parent) + "/"
+        return str(p.parent) + "/"
+    return str(p.with_suffix("")) + "/"
+
+
+def call_sites(files: list[RustFile], name: str, home: str = "", method: bool = False) -> int:
     """How many times `name(` is called in test code, not counting its own definition.
 
     A helper that sleeps is one marker vouching for however many callers it has, and the
     census cannot even state the magnitude when the duration is a parameter. Counting the
     callers is what turns "add a third call site" into a regenerated, reviewable diff line
     (issue #260 round 2, finding 4c: one marker licensed three naked waits).
+
+    A name alone does not say whose call it is: `get` is on every map, and a helper method
+    called `get` was counted at every `.get(` of the test tree, so its count moved with
+    files that never call it. A free function is therefore counted wherever a call is not
+    a method call. A method (a helper that takes `self`) is counted where it is written
+    `.name(` in its own file `home` and in the files its module reaches ([`reach`]); where
+    none of those calls it, as a method of a plain file that its sibling files use, in
+    every file. That is the nearest a scan without types gets. It errs both ways: a
+    same-named method of another type in the files counted is counted with it, and a call
+    from outside them is missed unless nothing inside them calls the method at all.
     """
-    n = 0
-    pat = re.compile(rf"\b{re.escape(name)}\s*\(")
-    for f in files:
-        for m in pat.finditer(f.code):
-            if re.search(r"\bfn\s+$", f.code[max(0, m.start() - 12) : m.start()]):
+    pat = re.compile(rf"\b{re.escape(name)}\s*(?:::\s*<(?:[^<>()]|<[^<>()]*>)*>\s*)?\(")
+
+    def count(prefix: str | None) -> int:
+        n = 0
+        for f in files:
+            if prefix is not None and f.rel != home and not f.rel.startswith(prefix):
                 continue
-            if is_test_code(f, f.chain(m.start())):
-                n += 1
-    return n
+            for m in pat.finditer(f.code):
+                before = f.code[max(0, m.start() - 12) : m.start()]
+                if re.search(r"\bfn\s+$", before):
+                    continue
+                if bool(re.search(r"\.\s*$", before)) != method:
+                    continue
+                if is_test_code(f, f.chain(m.start())):
+                    n += 1
+        return n
+
+    if not method:
+        return count(None)
+    return count(reach(home)) or count(None)
 
 
 def scan_waits(files: list[RustFile]) -> list[Site]:
@@ -674,7 +730,27 @@ def scan_waits(files: list[RustFile]) -> list[Site]:
             host = fns[-1] if fns else None
             callers = -1
             if host is None or not host.is_test_fn:
-                callers = call_sites(files, (host.fn_name if host else None) or fn or "")
+                takes_self = bool(
+                    host
+                    and re.search(
+                        r"\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b", host.header
+                    )
+                )
+                callers = call_sites(
+                    files, (host.fn_name if host else None) or fn or "", f.rel, takes_self
+                )
+            # A method of an `impl Trait for Type` is reached through the trait, by the
+            # code under test as much as by a test: its callers by name say little.
+            via = ""
+            if host is not None and not host.is_test_fn and takes_self:
+                outer = [b for b in chain[: chain.index(host)] if not b.fn_name]
+                # A `where` clause can hold a `for<'a>` of its own: it is cut off first.
+                head = re.split(r"\bwhere\b", outer[-1].header)[0] if outer else ""
+                found = re.search(
+                    r"\bimpl\b(?:\s*<[^{]*?>)?\s+(?:[\w:]+::)?(\w+)(?:\s*<[^{]*?>)?\s+for\s+(?!<)",
+                    head,
+                )
+                via = found.group(1) if found else ""
 
             marker = settle_marker(f, line, chain[-1] if chain else None)
             if marker:
@@ -690,11 +766,21 @@ def scan_waits(files: list[RustFile]) -> list[Site]:
                         duration=dur,
                         note=note,
                         callers=callers,
+                        via=via,
                     )
                 )
             else:
                 sites.append(
-                    Site(f.rel, line, fn or "<file>", "c", duration=dur, note=note, callers=callers)
+                    Site(
+                        f.rel,
+                        line,
+                        fn or "<file>",
+                        "c",
+                        duration=dur,
+                        note=note,
+                        callers=callers,
+                        via=via,
+                    )
                 )
     return sites
 
@@ -787,10 +873,17 @@ def check_a(files: list[RustFile], sites: list[Site]) -> list[str]:
     return errs
 
 
+def reach_of(s: Site) -> str:
+    if s.callers < 0:
+        return "in the test itself"
+    if s.via:
+        return f"helper, a method of `{s.via}`, reached through the trait; {s.callers} call site(s) by name"
+    return f"helper, {s.callers} call site(s)"
+
+
 def census_rows(bs: list[Site]) -> list[str]:
     return [
-        f"| `{s.rel}` | `{s.fn}` | `{s.slug}` | {s.duration} | "
-        f"{'in the test itself' if s.callers < 0 else f'helper, {s.callers} call site(s)'} |"
+        f"| `{s.rel}` | `{s.fn}` | `{s.slug}` | {s.duration} | {reach_of(s)} |"
         for s in sorted(bs, key=lambda s: (s.rel, s.line))
     ]
 
@@ -827,7 +920,10 @@ Regenerate with `scripts/check-test-hygiene.py --write`.
 The **reach** column is why a helper cannot launder a wait: a `settle(ms)` helper with one
 marker would otherwise vouch for any number of waits at any number of call sites, and the
 census could not even state their magnitudes. The call-site count is derived, so adding a
-caller changes this file and the gate fails until it is regenerated and re-read.
+caller changes this file and the gate fails until it is regenerated and re-read. A helper
+that is a method of a trait implementation is named with its trait: where the trait is the
+broker's, the code under test calls it in every test that mounts the type, and the count
+beside it is only of the tests that call it by name.
 
 | site | test | slug | wait | reach |
 | --- | --- | --- | --- | --- |
@@ -2366,6 +2462,28 @@ IGNORE_ALLOWLIST: dict[str, tuple[str, str | None]] = {
         "builds a second broker binary (minutes), which the per-PR profile cannot afford",
         "nightly",
     ),
+    "crates/mqttd/tests/cluster_upgrade.rs::cleared_topics_can_be_retained_again_at_every_stage_of_a_roll": (
+        "builds the previous-release binary and waits out several retained digest rounds "
+        "(minutes); it rides the same nightly --ignored invocation as the roll",
+        "nightly",
+    ),
+    "crates/mqttd/tests/retained_return_proc.rs::a_killed_node_does_not_bring_a_cleared_value_back": (
+        "waits, at the shipped timings, for an absent node to leave the lease group and for "
+        "several retained digest rounds: about six minutes",
+        "nightly",
+    ),
+    "crates/mqttd/tests/retained_return_proc.rs::a_frozen_node_does_not_bring_a_cleared_value_back": (
+        "as the one above, with the node stopped instead of killed",
+        "nightly",
+    ),
+    "crates/mqttd/tests/retained_return_proc.rs::a_cleared_value_stays_gone_when_the_others_restarted_first": (
+        "as the one above, with every other node restarted before the return",
+        "nightly",
+    ),
+    "crates/mqttd/tests/retained_return_proc.rs::a_value_retained_after_its_clear_was_let_go_of_outlives_the_return": (
+        "as the one above, and it commits over 4,096 clears one at a time",
+        "nightly",
+    ),
     "crates/mqttd/tests/cluster_upgrade.rs::a_rolled_back_binary_reads_a_newer_config_under_warn": (
         "builds the previous-release binary from BASELINE_REF (minutes) — the 0039-T3 "
         "config-skew half, riding the same nightly --ignored invocation as the roll",
@@ -2844,6 +2962,80 @@ RUST_FIXTURES: list[tuple[str, str, bool, str]] = [
 ]
 
 
+# What the block scan has to see: (name, source, the function the wait at `sleep(` sits in, the
+# header of the innermost block around it, the loop headers in the file). A wait that is filed
+# under no function is checked by no rule that goes by function, and its marker is listed under
+# `<file>`, which vouches for nothing. A header that runs on past the end of a statement takes
+# the words of that statement for its own.
+#
+# One limit is known and has no fixture: a block inside a signature's brackets, as in
+# `fn w(k: [u8; { N }]) {`, still ends the header at its `}`, and that function has no name.
+# The depth that is put back when such a block closes changes no header, since the `}` has
+# moved the boundary already; it is kept so that the count is right for what follows.
+PARSE_FIXTURES: list[tuple[str, str, str, str, int]] = [
+    (
+        "an array type in a signature",
+        "#[cfg(test)]\nmod tests {\n    async fn clients(keys: [&str; 3]) -> Vec<[Acked; 2]> {\n"
+        "        sleep(TICK).await;\n    }\n}\n",
+        "clients",
+        "async fn clients(keys: [&str; 3]) -> Vec<[Acked; 2]>",
+        0,
+    ),
+    (
+        "a statement after an array expression",
+        "#[cfg(test)]\nmod tests {\n    fn once() {\n        let seen = [0u8; 4];\n"
+        "        let n = seen.len();\n        if n > 0 {\n            sleep(TICK);\n        }\n"
+        "    }\n}\n",
+        "once",
+        "if n > 0",
+        0,
+    ),
+    (
+        "a statement inside a closure in a call",
+        "#[cfg(test)]\nmod tests {\n    fn each() {\n        run(|x| {\n"
+        "            let n = x.len();\n            if n > 0 {\n                sleep(TICK);\n"
+        "            }\n        });\n    }\n}\n",
+        "each",
+        "if n > 0",
+        0,
+    ),
+    (
+        "a bracket in a literal is no bracket",
+        "#[cfg(test)]\nmod tests {\n    fn lit() {\n        let open = '(';\n"
+        "        let text = \"[ and (\";\n        let n = text.len();\n        if n > 0 {\n"
+        "            sleep(TICK);\n        }\n    }\n}\n",
+        "lit",
+        "if n > 0",
+        0,
+    ),
+    (
+        "an impl for an array type is no loop",
+        "#[cfg(test)]\nmod tests {\n    impl Settle for [Node; 3] {\n        fn settle(&self) {\n"
+        "            sleep(TICK);\n        }\n    }\n}\n",
+        "settle",
+        "fn settle(&self)",
+        0,
+    ),
+    (
+        "a bound with for<'a> is no loop",
+        "#[cfg(test)]\nmod tests {\n    fn bound<F>(f: F)\n    where\n"
+        "        F: for<'a> Fn(&'a [u8; 4]) -> bool,\n    {\n        sleep(TICK);\n    }\n}\n",
+        "bound",
+        "fn bound<F>(f: F) where F: for<'a> Fn(&'a [u8; 4]) -> bool,",
+        0,
+    ),
+    (
+        "the three loops are loops",
+        "#[cfg(test)]\nmod tests {\n    fn polls() {\n        for x in [a; 3] {\n"
+        "            step(x);\n        }\n        while let Some(y) = next() {\n            step(y);\n"
+        "        }\n        loop {\n            sleep(TICK);\n        }\n    }\n}\n",
+        "polls",
+        "loop",
+        3,
+    ),
+]
+
+
 def self_test() -> list[str]:
     """Run every fixture. Returns the failures, each naming the boundary it lost."""
     import tempfile
@@ -2880,6 +3072,22 @@ def self_test() -> list[str]:
                     f"{'flagged' if should else 'left alone'} — {why}"
                     + (f"\n      the gate said: {got[0]}" if got else "")
                 )
+        for name, src, fn, header, loops in PARSE_FIXTURES:
+            f = Path(td) / "fixture.rs"
+            f.write_text(src, encoding="utf-8")
+            rf = parse(f)
+            chain = rf.chain(rf.code.index("sleep("))
+            got = (
+                next((b.fn_name for b in reversed(chain) if b.fn_name), None),
+                " ".join(chain[-1].header.split()),
+                sum(1 for b in rf.blocks if b.is_loop),
+            )
+            if got != (fn, header, loops):
+                bad.append(
+                    f"parse: {name!r}: the wait is in `{got[0]}` under the header `{got[1]}` with "
+                    f"{got[2]} loop(s) in the file, and has to be in `{fn}` under `{header}` "
+                    f"with {loops}"
+                )
     return bad
 
 
@@ -2915,7 +3123,7 @@ def main() -> int:
         bad = self_test()
         for b in bad:
             print(f"  FAIL {b}", file=sys.stderr)
-        n = len(FIXTURES) + len(RUST_FIXTURES)
+        n = len(FIXTURES) + len(RUST_FIXTURES) + len(PARSE_FIXTURES)
         if bad:
             print(
                 f"\ncheck-test-hygiene --self-test: {len(bad)} of {n} fixture(s) failed — a rule "

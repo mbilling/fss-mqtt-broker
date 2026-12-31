@@ -3,14 +3,14 @@
 # repo root (see docker-compose.yml `build.context: ..`).
 # Base images are digest-pinned (OpenSSF Pinned-Dependencies); Dependabot's docker
 # ecosystem entry for /demo proposes the digest bumps.
-FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /src
 COPY . .
 # Pure-Rust TLS (rustls/ring) + OTLP-over-rustls: no OpenSSL/system crypto needed.
 # Also build the MQTT-over-QUIC demo client (ADR 0036) used by the `quic-demo` service.
 RUN cargo build --release --bin mqttd --example quic_demo
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*

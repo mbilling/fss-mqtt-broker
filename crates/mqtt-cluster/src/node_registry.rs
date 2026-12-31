@@ -29,6 +29,15 @@ pub fn raft_id(node: &NodeId) -> RaftNodeId {
     hrw::stable_id(node.0.as_bytes())
 }
 
+/// `name` as a node, if it is the name `id` stands for. An id is its name's hash
+/// ([`raft_id`]), so a pair that does not match names nobody: a name stored beside an
+/// id (ADR 0094 D1) is checked before anything is sent to it.
+#[must_use]
+pub fn named(id: RaftNodeId, name: &str) -> Option<NodeId> {
+    let node = NodeId(name.to_owned());
+    (raft_id(&node) == id).then_some(node)
+}
+
 /// The reverse mapping `RaftNodeId → NodeId`, learned as cluster nodes are observed.
 ///
 /// Forward (`NodeId → RaftNodeId`) needs no state — it is the pure [`raft_id`] hash.

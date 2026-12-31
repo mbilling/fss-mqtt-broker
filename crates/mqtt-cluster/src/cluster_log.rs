@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use mqtt_storage::repl::{DurabilityTier, LogEntry, PendingAppend, ReplError, ReplicatedLog};
 use mqtt_storage::Offset;
 use redb::{Database, Durability, ReadableTable, TableDefinition};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included};
 use std::path::Path;
 use std::sync::Arc;
@@ -383,6 +383,63 @@ fn r_decode_key(bytes: &[u8]) -> (String, Offset) {
     (key, Offset::from_be_bytes(o))
 }
 
+/// What a copy of a group is ([`ReplicaState::facts`]): what a reader judges it by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyFacts {
+    /// Whether the store has its fences from the lease state and has kept its rows
+    /// since ([`ReplicaState::filled`]).
+    pub filled: bool,
+    /// The epoch from which the copy stands ([`ReplicaState::start_of`]).
+    pub start: Epoch,
+    /// The set the copy's caught-up stamp names; empty without one.
+    pub stamp: BTreeSet<NodeId>,
+}
+
+/// One page of a group's keys on a copy ([`ReplicaState::group_keys_page`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeysPage {
+    /// The page's keys, in key order.
+    pub keys: Vec<String>,
+    /// Where the next page starts, to pass as its `after`. `None`: the group has no
+    /// more.
+    pub next: Option<String>,
+}
+
+/// The keys a copy holds of a group, with what the copy is
+/// ([`ReplicaTransport::list_group`]): for a reader that judges copies by their facts
+/// (ADR 0094 D4), as a [`VouchedRead`] is for one key.
+///
+/// It is no snapshot. A key that comes to be at or before a page's cursor while the
+/// listing runs is not in it, and the facts do not show that. Whoever lists a copy
+/// fences it first, so that nothing of an earlier epoch can still land on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupListing {
+    /// Every key the copy holds of the group with an entry or a truncation mark above
+    /// 0, in key order.
+    pub keys: Vec<String>,
+    /// What the copy is, taken at its least over the listing's pages.
+    pub facts: CopyFacts,
+}
+
+impl CopyFacts {
+    /// What two pages of one read say of a copy, taken at its least: filled only if
+    /// both said so, the higher start, and a stamp only if both named the same set.
+    /// A copy that changed between two pages vouches for no more than it did at
+    /// either.
+    #[must_use]
+    pub fn least(self, later: Self) -> Self {
+        Self {
+            filled: self.filled && later.filled,
+            start: self.start.max(later.start),
+            stamp: if self.stamp == later.stamp {
+                later.stamp
+            } else {
+                BTreeSet::default()
+            },
+        }
+    }
+}
+
 /// The follower side of replication: a replica's stored copy plus its fence epochs.
 ///
 /// [`apply`](ReplicaState::apply) is the entire follower protocol. The in-memory `logs`
@@ -426,6 +483,51 @@ pub struct ReplicaState {
     /// partition the store with no row belonging to two of them. That is what
     /// makes the split pure-performance: per-shard FIFO is per-group FIFO.
     dbs: Vec<Shard>,
+    /// Held shared by a batch from its decision to its apply
+    /// ([`apply_batch_sharded`](Self::apply_batch_sharded) lets go of the state lock in
+    /// between), and alone by whatever writes from outside the shard writers
+    /// ([`alone`](Self::alone)): the factor change's raise of the fences and the
+    /// collection's delete of a copy. Such a write waits for the batches under way, and
+    /// none is decided while it runs.
+    gate: Arc<std::sync::RwLock<()>>,
+    /// Per group, the keys this copy holds a row for: entries, or a truncation mark,
+    /// also a mark of 0. `None` until a group is first listed
+    /// ([`keys_of_group`](Self::keys_of_group)); from then on every apply keeps it. A
+    /// copy that never lists a group pays one branch an op. One that has pays, an op,
+    /// the key's hash and a lookup, and holds every key's text a second time.
+    by_group: Option<BTreeMap<GroupId, BTreeSet<String>>>,
+    /// Whether a listing, a carry or a purge read `by_group` since it was last asked
+    /// ([`drop_group_index_if_unused`](Self::drop_group_index_if_unused)).
+    index_used: bool,
+    /// Per group, how many keys this copy holds: an entry, or a truncation mark above
+    /// 0 ([`holds_key`](Self::holds_key)). A group without one has no entry. `None`
+    /// until [`count_rows`](Self::count_rows); from then on every apply keeps it, for
+    /// two lookups of the op's key. A store that never counts pays one branch an op.
+    /// What asks whether a copy holds anything of a group, for every group at every
+    /// pass and at a first write of an epoch, reads a number and builds no index
+    /// (ADR 0094 D4).
+    counts: Option<BTreeMap<GroupId, usize>>,
+    /// How often this copy was emptied of each group since the store was opened
+    /// ([`purge_group`](Self::purge_group)), a section counting as one. In memory
+    /// only: what decided on a caught-up stamp before a purge and lays it after
+    /// compares the two readings ([`purges_of`](Self::purges_of)).
+    purged: BTreeMap<GroupId, u64>,
+    /// How many of those wrote something: cleared a stamp, raised a start, removed a
+    /// key ([`purges`](Self::purges)).
+    purges_stored: u64,
+    /// Set once the store was found [filled](Self::filled). A fence row is written
+    /// and never taken away, so a store that is filled stays so for this value's
+    /// life, and the question, which every read that carries the copy's facts asks,
+    /// is 513 lookups only until then.
+    known_filled: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by the next [`ReplicaState::apply_batch_sharded`] on this thread, after
+    /// it has decided and before it writes: where a test puts what happens meanwhile.
+    static AFTER_DECIDE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Which shard owns `group` (ADR 0076 T2).
@@ -453,6 +555,16 @@ pub const R_SHARD_COUNT_FACT: &str = "shard_count";
 /// of files the per-shard batches get too shallow to amortize their own barrier,
 /// and every shard is another open redb handle to release at shutdown.
 pub const R_MAX_SHARDS: usize = 8;
+
+// A group's start row is numbered 840 above the group ([`ReplicaState::start_of`]) and
+// has to lie in the group's own file, whatever the number of files.
+const _: () = {
+    let mut files = 1;
+    while files <= R_MAX_SHARDS {
+        assert!(840 % files == 0);
+        files += 1;
+    }
+};
 
 /// A shard's file name within the data dir. Shard 0 of a **sharded** store is
 /// `replicas.0.redb`; a single-file store is `replicas.redb` and keeps that name
@@ -483,6 +595,46 @@ struct ShardPlan<'a> {
     watermarks: BTreeMap<String, Offset>,
 }
 
+/// What a node's lease state says of the node in a group, asked while a batch is
+/// decided ([`ReplicaState::apply_batch_gated`]).
+pub type CustodyGate<'a> = &'a (dyn Fn(GroupId) -> crate::custody::Custody + Sync);
+
+/// What became of a batch that was put to the custody rules
+/// ([`ReplicaState::apply_batch_gated`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Gated {
+    /// Op by op, whether the copy took it.
+    pub accepted: Vec<bool>,
+    /// The groups whose copy has to be emptied before it takes what was refused.
+    pub empty: BTreeSet<GroupId>,
+    /// How many ops the custody rules refused, by why ([`Gated::WHY`]).
+    pub refused: [u64; 5],
+}
+
+impl Gated {
+    /// What each count of [`refused`](Self::refused) is for: an epoch ahead of this
+    /// node's lease state; below the first epoch that names the node; an append at
+    /// an epoch whose set does not name it; rows held by a newcomer until the
+    /// group's first seal; a copy that is emptied first.
+    pub const WHY: [&'static str; 5] = [
+        "ahead of the lease state",
+        "below the naming epoch",
+        "not named at the epoch",
+        "held until the seal",
+        "being emptied",
+    ];
+}
+
+/// What phase 1 of a sharded batch decided, under the state lock.
+struct Decided<'a> {
+    gated: Gated,
+    /// Ops that are late duplicates of a superseded attempt: accepted, not applied.
+    superseded: Vec<bool>,
+    advanced: Fences,
+    plan: ShardPlan<'a>,
+    db: Option<Shard>,
+}
+
 impl ReplicaState {
     /// A fresh, empty **in-memory** replica (non-persistent).
     #[must_use]
@@ -499,6 +651,7 @@ impl ReplicaState {
         let db = Self::open_one(path.as_ref(), None)?;
         let mut state = Self {
             dbs: vec![Shard::Redb(Arc::new(db))],
+            gate: Arc::default(),
             ..Self::default()
         };
         state.load_all()?;
@@ -577,6 +730,7 @@ impl ReplicaState {
         }
         let mut state = Self {
             dbs,
+            gate: Arc::default(),
             ..Self::default()
         };
         state.load_all()?;
@@ -675,6 +829,13 @@ impl ReplicaState {
                         .into_iter()
                         .map(|l| Shard::Log(Arc::new(std::sync::Mutex::new(l))))
                         .collect(),
+                    gate: Arc::default(),
+                    by_group: None,
+                    index_used: false,
+                    counts: None,
+                    purged: BTreeMap::new(),
+                    purges_stored: 0,
+                    known_filled: std::sync::atomic::AtomicBool::new(false),
                 })
             }
         }
@@ -805,6 +966,21 @@ impl ReplicaState {
             truncated,
             caught_up,
         })
+    }
+
+    /// Take `advanced` as the fences, and `stored` as what the disk now holds, wherever
+    /// they are higher. A fence never falls.
+    fn raise(&mut self, advanced: &Fences, stored: Option<&Fences>) {
+        let lift = |fences: &mut Fences, to: &Fences| {
+            for (group, epoch) in to {
+                let fence = fences.entry(*group).or_insert(*epoch);
+                *fence = (*fence).max(*epoch);
+            }
+        };
+        if let Some(stored) = stored {
+            lift(&mut self.persisted_fences, stored);
+        }
+        lift(&mut self.fences, advanced);
     }
 
     /// The subset of `advanced` that moves a fence past what is on disk — the
@@ -1118,7 +1294,10 @@ fn commit_shard(shard: &Shard, plan: &ShardPlan) -> Result<(), ReplError> {
 
 impl ReplicaState {
     /// Apply one op's mutation to the in-memory copy (after it is durable on disk).
+    /// The one place that changes what the copy holds after the load: the group
+    /// index and the row counts are kept here and nowhere else.
     fn apply_in_memory(&mut self, epoch: Epoch, op: &ReplOp) {
+        let held = self.counts.is_some() && self.holds_key(op_key(op));
         match op {
             ReplOp::Append {
                 key,
@@ -1143,6 +1322,302 @@ impl ReplicaState {
                 self.truncated.remove(key);
             }
         }
+        if let Some(index) = &mut self.by_group {
+            let key = op_key(op);
+            let group = group_of_key(key);
+            if matches!(op, ReplOp::Remove { .. }) {
+                // A group with no row has no entry: the index does not grow with the
+                // groups a copy once held.
+                if let Some(keys) = index.get_mut(&group) {
+                    keys.remove(key);
+                    if keys.is_empty() {
+                        index.remove(&group);
+                    }
+                }
+            } else {
+                let keys = index.entry(group).or_default();
+                if !keys.contains(key) {
+                    keys.insert(key.to_owned());
+                }
+            }
+        }
+        if self.counts.is_some() {
+            self.count_after(op_key(op), held);
+        }
+    }
+
+    /// Move the count of the key's group after an op: `held` is whether the copy
+    /// held the key before it.
+    fn count_after(&mut self, key: &str, held: bool) {
+        let holds = self.holds_key(key);
+        let Some(counts) = self.counts.as_mut().filter(|_| held != holds) else {
+            return;
+        };
+        let group = group_of_key(key);
+        if holds {
+            *counts.entry(group).or_default() += 1;
+        } else if let Some(count) = counts.get_mut(&group) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&group);
+            }
+        }
+    }
+
+    /// Count the keys this copy holds, group by group, and keep the counts from here
+    /// on ([`rows_held`](Self::rows_held)). One pass over what the copy holds, with
+    /// no key copied; nothing when the counts stand.
+    pub fn count_rows(&mut self) {
+        if self.counts.is_some() {
+            return;
+        }
+        let mut counts: BTreeMap<GroupId, usize> = BTreeMap::new();
+        let entries = (self.logs.iter()).filter(|(_, log)| !log.is_empty());
+        for (key, _) in entries {
+            *counts.entry(group_of_key(key)).or_default() += 1;
+        }
+        // A key with entries and a mark is one key.
+        let has_entries = |key: &String| self.logs.get(key).is_some_and(|log| !log.is_empty());
+        let marks = (self.truncated.iter()).filter(|(key, mark)| **mark > 0 && !has_entries(key));
+        for (key, _) in marks {
+            *counts.entry(group_of_key(key)).or_default() += 1;
+        }
+        self.counts = Some(counts);
+    }
+
+    /// Whether this copy holds an entry or a truncation mark above 0 for any key of
+    /// `group`: the count where one is kept, else a pass over every key the copy
+    /// holds.
+    #[must_use]
+    pub fn rows_held(&self, group: GroupId) -> bool {
+        if let Some(counts) = &self.counts {
+            return counts.contains_key(&group);
+        }
+        let entries = (self.logs.iter()).filter(|(_, log)| !log.is_empty());
+        let marks = (self.truncated.iter()).filter(|(_, mark)| **mark > 0);
+        let mut keys = entries.map(|(key, _)| key).chain(marks.map(|(key, _)| key));
+        keys.any(|key| group_of_key(key) == group)
+    }
+
+    /// What a node answers a group listing asked over the wire with: the page of
+    /// `group`'s keys after `after` ([`group_keys_page`](Self::group_keys_page)) and
+    /// what the copy is ([`facts`](Self::facts)), under the one lock the caller holds.
+    /// A number that is no group's holds nothing and vouches for nothing: it comes
+    /// off the wire, and the copy's start row is found by adding it to a base.
+    pub fn listing_page(
+        &mut self,
+        group: GroupId,
+        after: &str,
+        max_bytes: usize,
+    ) -> (KeysPage, CopyFacts) {
+        if group >= crate::placement::NUM_GROUPS {
+            return Default::default();
+        }
+        (
+            self.group_keys_page(group, after, max_bytes),
+            self.facts(group),
+        )
+    }
+
+    /// Empty this copy of `group`, at most `at_most` keys at a time: what a node does
+    /// with a copy its lease state names nowhere, or names anew after a time it did
+    /// not (ADR 0094 D4, [`crate::custody`]). Returns how many keys went, and whether
+    /// more are left.
+    ///
+    /// In this order, each step durable before the next. The group's caught-up stamp
+    /// is cleared, in a write of its own: a copy that is being emptied vouches for
+    /// nothing, and if that write does not take, nothing is removed. Then, in one
+    /// batch, the group's start is raised to its fence, since the copy no longer
+    /// holds the group as its epochs left it, and the keys are removed at the group's
+    /// own fence, also one whose only row is a mark of 0. Memory follows the disk. A
+    /// batch that is cut leaves the stamp cleared and the start raised with keys still
+    /// there: the copy vouches for nothing below its fence, and the next call goes on.
+    ///
+    /// The fence, the start and the mark of a filled store are never removed, and
+    /// the fence is not raised: the copy still refuses what it refused. A store that
+    /// was never [filled](Self::filled) is left alone; it has no start to raise.
+    ///
+    /// On a state the shard writers share it has to run [`alone`](Self::alone), as
+    /// [`forget`](Self::forget) does.
+    pub fn purge_group(&mut self, group: GroupId, at_most: usize) -> (usize, bool) {
+        if !self.filled() {
+            return (0, false);
+        }
+        let stamped = |r: &Self| r.caught_up.get(&group).is_some_and(|set| !set.is_empty());
+        // Counted before anything goes: a stamp decided on what the copy held until
+        // now is not to be laid, also when this call is cut short.
+        *self.purged.entry(group).or_default() += 1;
+        if stamped(self) {
+            self.mark_groups_current(&[(group, Vec::new())]);
+            if stamped(self) {
+                return (0, true);
+            }
+            self.purges_stored += 1;
+        }
+        let fence = self.group_fence(group);
+        // One key more than this section removes says whether another is needed.
+        // The list is not the group's: a section costs what it removes.
+        let mut keys: Vec<String> = {
+            let rows = self.group_rows(group).into_iter().flatten();
+            rows.take(at_most.saturating_add(1)).cloned().collect()
+        };
+        let more = keys.len() > at_most;
+        keys.truncate(at_most);
+        let removes: Vec<ReplOp> = (keys.into_iter())
+            .map(|key| ReplOp::Remove { key })
+            .collect();
+        let rows = Fences::from([(group, fence), (Self::START_BASE + group, fence)]);
+        let to_store = self.unpersisted(&rows);
+        if removes.is_empty() && to_store.is_empty() {
+            return (0, false);
+        }
+        let ops: Vec<(Epoch, &ReplOp)> = removes.iter().map(|op| (fence, op)).collect();
+        if let Err(e) = self.persist_batch(&to_store, &ops) {
+            tracing::warn!(group, error = %e, "replica persist failed; the copy is not emptied");
+            return (0, true);
+        }
+        self.raise(&rows, Some(&to_store));
+        for op in &removes {
+            self.apply_in_memory(fence, op);
+        }
+        self.purges_stored += 1;
+        (removes.len(), more)
+    }
+
+    /// Whether the rows are counted group by group.
+    #[cfg(test)]
+    pub(crate) fn counts_rows(&self) -> bool {
+        self.counts.is_some()
+    }
+
+    /// Whether the index the group listings are answered from stands.
+    #[cfg(test)]
+    pub(crate) fn has_group_index(&self) -> bool {
+        self.by_group.is_some()
+    }
+
+    /// Let go of the index the group listings are answered from. It holds every key's
+    /// text a second time and costs every apply a hash and a lookup, so whoever lists
+    /// groups drops it when it has no more to list. The next listing builds it again.
+    pub fn drop_group_index(&mut self) {
+        self.by_group = None;
+    }
+
+    /// Let go of that index if nothing read it since this was last asked; whether it
+    /// went. Asked at an interval, an index that a listing, a carry or a purge still
+    /// uses stands, and one nobody used for two askings in a row is gone: the first
+    /// finds the mark of its last use and clears it, the second finds none.
+    pub fn drop_group_index_if_unused(&mut self) -> bool {
+        if std::mem::take(&mut self.index_used) {
+            return false;
+        }
+        self.by_group.take().is_some()
+    }
+
+    /// The keys of `group` this copy holds a row for. The first call builds the index,
+    /// for every group, in one pass over what the copy holds.
+    fn group_rows(&mut self, group: GroupId) -> Option<&BTreeSet<String>> {
+        // Marked at every use, not only where the index is built: one that stands
+        // and is read is in use.
+        self.index_used = true;
+        if self.by_group.is_none() {
+            let mut index: BTreeMap<GroupId, BTreeSet<String>> = BTreeMap::new();
+            for key in self.logs.keys().chain(self.truncated.keys()) {
+                index
+                    .entry(group_of_key(key))
+                    .or_default()
+                    .insert(key.clone());
+            }
+            self.by_group = Some(index);
+        }
+        self.by_group.as_ref().and_then(|index| index.get(&group))
+    }
+
+    /// Whether the copy holds something of `key`: an entry, or a truncation mark above
+    /// 0. A mark of 0 alone is the row a fence leaves, and is no key.
+    fn holds_key(&self, key: &str) -> bool {
+        self.logs.get(key).is_some_and(|log| !log.is_empty())
+            || self.truncated.get(key).is_some_and(|mark| *mark > 0)
+    }
+
+    /// Every key of `group` this copy holds an entry or a truncation mark for, in key
+    /// order.
+    ///
+    /// [`keys`](Self::keys) lists the keys with entries. A queue that was read to its
+    /// end holds none, and a mark at its last offset: it is listed here. What takes a
+    /// group over has to find it, or the queue's next record is written below the mark
+    /// the older copies hold, and a later merge drops it (ADR 0094 D4 step 5).
+    pub fn keys_of_group(&mut self, group: GroupId) -> Vec<String> {
+        self.group_rows(group);
+        let rows = self.by_group.as_ref().and_then(|index| index.get(&group));
+        let held = rows.into_iter().flatten().filter(|key| self.holds_key(key));
+        held.cloned().collect()
+    }
+
+    /// [`keys_of_group`](Self::keys_of_group) in pages: the keys after `after`, and
+    /// where the next page starts.
+    ///
+    /// A page costs what it walks, not what the group holds. It walks rows in key
+    /// order until their key text passes `max_bytes`, and at least one. Every row it
+    /// walks counts, also one that is no key: a copy holds a mark of 0 for every key
+    /// that was recovered empty, and a run of those is not walked in one go. So a page
+    /// can hold no key and still say that more follow.
+    ///
+    /// The cursor is a key and not a position, so a key removed between two pages
+    /// moves nothing. A key that comes to be at or before the cursor between two pages
+    /// is not seen: whoever pages has to see to it that none can, as a takeover does by
+    /// fencing the copy first and listing what its own writes add by itself.
+    pub fn group_keys_page(&mut self, group: GroupId, after: &str, max_bytes: usize) -> KeysPage {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.group_rows(group);
+        let rows = self.by_group.as_ref().and_then(|index| index.get(&group));
+        let later = rows
+            .into_iter()
+            .flat_map(|rows| rows.range::<str, _>((Excluded(after), Unbounded)));
+        let mut page = KeysPage::default();
+        let (mut walked, mut last) = (0, None::<&String>);
+        for row in later {
+            walked += row.len();
+            if walked > max_bytes && last.is_some() {
+                page.next = last.cloned();
+                return page;
+            }
+            if self.holds_key(row) {
+                page.keys.push(row.clone());
+            }
+            last = Some(row);
+        }
+        page
+    }
+
+    /// How often this copy was emptied of `group` since the store was opened, a
+    /// section counting as one.
+    #[must_use]
+    pub fn purges_of(&self, group: GroupId) -> u64 {
+        self.purged.get(&group).copied().unwrap_or(0)
+    }
+
+    /// How many purges of any group wrote something since the store was opened: a
+    /// stamp cleared, a start raised, a key removed. One that could not write is not
+    /// among them: what waits for a copy to be emptied has nothing to do after it.
+    #[must_use]
+    pub fn purges(&self) -> u64 {
+        self.purges_stored
+    }
+
+    /// Every key of `group` this copy holds a row for, also one whose only row is a
+    /// truncation mark of 0: what emptying the copy of the group has to remove.
+    #[cfg(test)]
+    pub(crate) fn rows_of_group(&mut self, group: GroupId) -> Vec<String> {
+        let rows = self.group_rows(group);
+        rows.into_iter().flatten().cloned().collect()
+    }
+
+    /// Whether this copy holds an entry or a truncation mark for any key of `group`
+    /// ([`rows_held`](Self::rows_held)).
+    #[must_use]
+    pub fn holds_rows(&self, group: GroupId) -> bool {
+        self.rows_held(group)
     }
 
     /// The highest leadership epoch this replica has acknowledged **for `key`'s
@@ -1214,18 +1689,216 @@ impl ReplicaState {
         true
     }
 
+    /// The fence row that [`fill_fences`](Self::fill_fences) leaves beside the groups'
+    /// own: a row for a group number no group has, which nothing else writes. A store
+    /// that holds it was filled and has lost nothing since. Counting the groups' rows
+    /// would not say that: the fence raise of a replication-factor change writes one
+    /// for every group too, also in a release that knows nothing of the fill.
+    const FILLED: GroupId = crate::placement::NUM_GROUPS;
+
+    /// Whether the store was [filled](Self::fill_fences) and has kept its rows since
+    /// (ADR 0094 D5). One that was not is new, or was never opened with that rule on,
+    /// or has lost its rows, and with them what it had promised to refuse.
+    ///
+    /// The mark, and a fence and a [start](Self::start_of) for every group, all three.
+    /// The mark lies in one of the store's files; a store that lost another of them,
+    /// and opened without it, has the mark and lacks that file's groups. And a store
+    /// that got its mark before starts were written has the mark and every fence: it
+    /// is filled once more, or it would give 0 for every start, which says that the
+    /// copy stands from the beginning.
+    #[must_use]
+    pub fn filled(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.known_filled.load(Relaxed) {
+            return true;
+        }
+        let row = |row: GroupId| self.fences.contains_key(&row);
+        let filled = row(Self::FILLED)
+            && (0..crate::placement::NUM_GROUPS).all(|g| row(g) && row(Self::START_BASE + g));
+        if filled {
+            self.known_filled.store(true, Relaxed);
+        }
+        filled
+    }
+
+    /// The first of the rows that hold the groups' starts: group `g`'s is the fence
+    /// row numbered `START_BASE + g`. A row for a group number no group has, like
+    /// [`FILLED`](Self::FILLED): a release that knows nothing of it reads a fence for a
+    /// group it does not have, and never asks for it. 840 is a multiple of every
+    /// number of files a store can have, so a group's start lies in the group's own
+    /// file ([`shard_of_group`] is a remainder) and is lost and kept with its rows.
+    const START_BASE: GroupId = 840;
+
+    /// The epoch from which this copy of `group` stands: what it took of an epoch
+    /// above this one it holds, as far as its own writes go; of this epoch and the
+    /// ones below it may hold a part, or nothing (ADR 0094 D5). 0 on a store that was
+    /// never [filled](Self::fill_fences).
+    #[must_use]
+    pub fn start_of(&self, group: GroupId) -> Epoch {
+        (self.fences.get(&(Self::START_BASE + group)).copied()).unwrap_or(0)
+    }
+
+    /// The highest epoch this copy has answered for in `group`; 0 if none.
+    #[must_use]
+    pub fn group_fence(&self, group: GroupId) -> Epoch {
+        self.fences.get(&group).copied().unwrap_or(0)
+    }
+
+    /// Store `rows` where the disk has none or a lower one, then take them where they
+    /// are higher. The one way a start is written: a row never falls, on disk or in
+    /// memory, also where the engine reads back the row it was given last.
+    fn raise_rows(&mut self, rows: &Fences) -> bool {
+        let to_store = self.unpersisted(rows);
+        if !to_store.is_empty() {
+            if let Err(e) = self.persist_batch(&to_store, &[]) {
+                tracing::warn!(error = %e, "writing the replica fences failed; retrying");
+                return false;
+            }
+        }
+        self.raise(rows, Some(&to_store));
+        true
+    }
+
+    /// Give every group that has no fence one, durably, at `epoch_of` the group: the
+    /// epoch its lease stands at by this node's applied lease state, once that state is
+    /// current (ADR 0094 D5); and leave the mark that says so ([`filled`](Self::filled)).
+    /// A fence that exists is left alone. The rows are of the kind an accepted write
+    /// leaves, so a release that knows nothing of this reads them. Returns whether they
+    /// were stored.
+    ///
+    /// Before that, each group that has no fence or no start gets its
+    /// [start](Self::start_of): the highest of the start and the fence it has and
+    /// `epoch_of` the group. Group by group, so a store that lost one of its files
+    /// starts that file's groups anew and no other; a store that was never filled gets
+    /// a start for every group. The starts are flushed first: a store that reads as
+    /// filled then has them, wherever the fill was cut. Tried again, a fill raises
+    /// them and never lowers one. A group without a lease starts at 0, and holds
+    /// nothing: a group gets its lease when the cluster is founded and keeps one from
+    /// then on, so no write was ever made for a group that has none.
+    ///
+    /// On a state the shard writers share it has to run [`alone`](Self::alone), as
+    /// [`raise_fences`](Self::raise_fences) does.
+    pub fn fill_fences(&mut self, epoch_of: impl Fn(GroupId) -> Epoch) -> bool {
+        let starts: Fences = (0..crate::placement::NUM_GROUPS)
+            .filter(|g| {
+                !self.fences.contains_key(g) || !self.fences.contains_key(&(Self::START_BASE + g))
+            })
+            .map(|g| {
+                let start = self.start_of(g).max(self.group_fence(g)).max(epoch_of(g));
+                (Self::START_BASE + g, start)
+            })
+            .collect();
+        if !self.raise_rows(&starts) {
+            return false;
+        }
+        let mut missing: Fences = (0..crate::placement::NUM_GROUPS)
+            .filter(|g| !self.fences.contains_key(g))
+            .map(|g| (g, epoch_of(g)))
+            .collect();
+        if !self.fences.contains_key(&Self::FILLED) {
+            missing.insert(Self::FILLED, 0);
+        }
+        if missing.is_empty() {
+            return true;
+        }
+        if let Err(e) = self.persist_batch(&missing, &[]) {
+            tracing::warn!(error = %e, "writing the replica fences failed; retrying");
+            return false;
+        }
+        self.persisted_fences.extend(missing.clone());
+        self.fences.extend(missing);
+        true
+    }
+
+    /// Raise every group's start to `epoch`: the copy as one that lost its rows and
+    /// was filled again when the leases stood there, without the fences that fill
+    /// would have found. For tests of what such a copy vouches for.
+    #[cfg(test)]
+    pub(crate) fn start_from(&mut self, epoch: Epoch) -> bool {
+        let starts = (0..crate::placement::NUM_GROUPS)
+            .map(|g| (Self::START_BASE + g, epoch))
+            .collect();
+        self.raise_rows(&starts)
+    }
+
+    /// What this copy of `group` is, for whoever reads it to judge by (ADR 0094 D4):
+    /// whether the store is [filled](Self::filled), the group's
+    /// [start](Self::start_of), and the set its caught-up stamp names, empty if it has
+    /// none.
+    #[must_use]
+    pub fn facts(&self, group: GroupId) -> CopyFacts {
+        CopyFacts {
+            filled: self.filled(),
+            start: self.start_of(group),
+            stamp: self.caught_up.get(&group).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Run `write` on a state the shard writers share, with no batch under way: it
+    /// waits for those that are and holds back the next. A batch decides, lets go of
+    /// the state while it writes to its file, and applies afterwards. Whatever writes
+    /// from outside the writers has to come through here, or it lands in between: a
+    /// raised fence was put back to the batch's epoch, and a deleted key got back the
+    /// entry the batch had decided on.
+    ///
+    /// It blocks, for as long as a batch takes to reach the disk: not for an async
+    /// worker.
+    pub fn alone<R>(state: &std::sync::Mutex<Self>, write: impl FnOnce(&mut Self) -> R) -> R {
+        let lock = || {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let gate = lock().gate.clone();
+        let _alone = gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        write(&mut lock())
+    }
+
+    /// [`raise_fences`](Self::raise_fences) on a state the shard writers share
+    /// ([`alone`](Self::alone)).
+    pub fn raise_fences_on(state: &std::sync::Mutex<Self>, floor: Epoch) -> bool {
+        Self::alone(state, |replicas| replicas.raise_fences(floor))
+    }
+
     /// Delete this node's copy of `key` (ADR 0080 §4 collection): a `Remove`
     /// applied at the group's own fence, so it persists like any op and leaves
     /// the fence where it was: a later owner's writes are judged exactly as
     /// before. Returns whether it was stored.
+    ///
+    /// On a [filled](Self::filled) store the copy also stops standing for what it
+    /// lets go of (ADR 0094 D5). First the group's caught-up stamp is cleared, in a
+    /// write of its own, and nothing is deleted while it stands. Then one write holds
+    /// the removal and raises the group's [start](Self::start_of) to its fence: the
+    /// copy no longer holds the group as its epochs left it. A store that was never
+    /// filled does what it did.
     pub fn forget(&mut self, key: &str) -> bool {
+        let group = group_of_key(key);
         let fence = self.fence_for_key(key);
-        self.apply(
-            fence,
-            &ReplOp::Remove {
-                key: key.to_string(),
-            },
-        )
+        let remove = ReplOp::Remove {
+            key: key.to_string(),
+        };
+        if !self.filled() {
+            return self.apply(fence, &remove);
+        }
+        // The fence was read above: clearing a stamp writes no fence and moves none.
+        let stamped = |r: &Self| r.caught_up.get(&group).is_some_and(|set| !set.is_empty());
+        if stamped(self) {
+            self.mark_groups_current(&[(group, Vec::new())]);
+            if stamped(self) {
+                return false;
+            }
+        }
+        let rows = Fences::from([(group, fence), (Self::START_BASE + group, fence)]);
+        let to_store = self.unpersisted(&rows);
+        if let Err(e) = self.persist_batch(&to_store, &[(fence, &remove)]) {
+            tracing::warn!(error = %e, "replica persist failed; the key is not deleted");
+            return false;
+        }
+        self.raise(&rows, Some(&to_store));
+        self.apply_in_memory(fence, &remove);
+        true
     }
 
     /// Whether `op` is an Append for an offset already held at a higher
@@ -1280,7 +1953,7 @@ impl ReplicaState {
             }
         }
         if to_persist.is_empty() {
-            self.fences.extend(advanced);
+            self.raise(&advanced, None);
             return accepted;
         }
         // One fsync for every accepted op in the batch (persist-before-mutate).
@@ -1289,8 +1962,7 @@ impl ReplicaState {
             tracing::warn!(error = %e, "replica batch persist failed; not acking the batch");
             return vec![false; batch.len()];
         }
-        self.persisted_fences.extend(to_fence);
-        self.fences.extend(advanced);
+        self.raise(&advanced, Some(&to_fence));
         for (i, ((epoch, op), ok)) in batch.iter().zip(&accepted).enumerate() {
             if *ok && !stale[i] {
                 self.apply_in_memory(*epoch, op);
@@ -1308,8 +1980,10 @@ impl ReplicaState {
     /// files exist at all, since redb serializes writers within one database.
     ///
     /// **Why this is safe.** Every op in `batch` belongs to `shard` (the sender
-    /// routes by group), and a shard's groups have exactly ONE writer. Nothing
-    /// else mutates a fence, log or watermark of those groups, so no decision
+    /// routes by group), and a shard's groups have exactly ONE writer. The two
+    /// writes that come from outside the writers, the factor change's raise of
+    /// the fences and the collection's delete of a copy, wait at the state's gate
+    /// ([`alone`](Self::alone)), so no decision
     /// made in phase 1 can be invalidated before phase 3 — the property the
     /// single-writer design already relied on, now stated per shard. Readers
     /// between the phases see pre-apply state, exactly as they do today between
@@ -1323,49 +1997,58 @@ impl ReplicaState {
         shard: usize,
         batch: &[(Epoch, ReplOp)],
     ) -> Vec<bool> {
+        Self::apply_batch_gated(state, shard, batch, None).accepted
+    }
+
+    /// [`apply_batch_sharded`](Self::apply_batch_sharded), every op first put to the
+    /// custody rules when `custody` is given (ADR 0094 D4, [`crate::custody::judge`]).
+    /// Without it no custody is read and no row is asked for: it is that function.
+    ///
+    /// Op by op, in the order they came, inside the decision: an op the fence
+    /// refuses is refused as ever, and one the fence would take is judged by what
+    /// this node's own lease state says of the node in the op's group, by the
+    /// group's fence as it stood before the batch, and by whether the copy holds
+    /// anything of the group. An op that is refused, or that needs the copy emptied
+    /// first, is not stored and raises no fence: the copy has answered for nothing
+    /// by it. The custody of a group is read once a batch, under the state lock, the
+    /// copy first and then the lease state; whether the copy holds rows is a count
+    /// ([`rows_held`](Self::rows_held)) and builds nothing.
+    ///
+    /// Nothing is remembered between two batches: a batch whose commit failed has
+    /// admitted nothing for a later one.
+    #[must_use]
+    pub fn apply_batch_gated(
+        state: &std::sync::Mutex<Self>,
+        shard: usize,
+        batch: &[(Epoch, ReplOp)],
+        custody: Option<CustodyGate<'_>>,
+    ) -> Gated {
         let lock = || {
             state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
+        let gate = lock().gate.clone();
+        let _batch = gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // ── phase 1: decide (locked) ────────────────────────────────────────
-        let (accepted, superseded, advanced, plan, db) = {
-            let this = lock();
-            let mut accepted = Vec::with_capacity(batch.len());
-            let mut superseded = vec![false; batch.len()];
-            let mut advanced = Fences::new();
-            let mut plan = ShardPlan::default();
-            for (i, (epoch, op)) in batch.iter().enumerate() {
-                let group = group_of_key(op_key(op));
-                let running = advanced
-                    .get(&group)
-                    .or_else(|| this.fences.get(&group))
-                    .copied()
-                    .unwrap_or(0);
-                if *epoch < running {
-                    accepted.push(false);
-                } else if this.is_stale_attempt(*epoch, op) {
-                    advanced.insert(group, *epoch);
-                    superseded[i] = true;
-                    accepted.push(true);
-                } else {
-                    advanced.insert(group, *epoch);
-                    if let ReplOp::Truncate { key, .. } = op {
-                        if !plan.watermarks.contains_key(key) {
-                            plan.watermarks.insert(key.clone(), this.watermark(key));
-                        }
-                    }
-                    plan.ops.push((*epoch, op));
-                    accepted.push(true);
-                }
+        let Decided {
+            mut gated,
+            superseded,
+            advanced,
+            plan,
+            db,
+        } = lock().decide(shard, batch, custody);
+        #[cfg(test)]
+        AFTER_DECIDE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
             }
-            plan.advanced = this.unpersisted(&advanced);
-            let db = this.dbs.get(shard).cloned();
-            (accepted, superseded, advanced, plan, db)
-        };
+        });
         if plan.ops.is_empty() {
-            lock().fences.extend(advanced);
-            return accepted;
+            lock().raise(&advanced, None);
+            return gated;
         }
         // ── phase 2: commit (UNLOCKED — this is the win) ────────────────────
         if let Some(db) = &db {
@@ -1374,23 +2057,95 @@ impl ReplicaState {
                     error = %e, shard,
                     "replica batch persist failed; not acking the batch"
                 );
-                return vec![false; batch.len()];
+                gated.accepted = vec![false; batch.len()];
+                return gated;
             }
         }
         // ── phase 3: apply (locked) ─────────────────────────────────────────
         let mut this = lock();
-        if db.is_some() {
-            this.persisted_fences
-                .extend(plan.advanced.iter().map(|(g, e)| (*g, *e)));
-        }
-        this.fences.extend(advanced);
-        for (i, ((epoch, op), ok)) in batch.iter().zip(&accepted).enumerate() {
+        this.raise(&advanced, db.is_some().then_some(&plan.advanced));
+        for (i, ((epoch, op), ok)) in batch.iter().zip(&gated.accepted).enumerate() {
             if *ok && !superseded[i] {
                 this.apply_in_memory(*epoch, op);
             }
         }
         this.reclaim_shard(shard);
-        accepted
+        gated
+    }
+
+    /// Phase 1 of a sharded batch: which ops the copy takes, the fences they
+    /// advance and what is to be stored. Called with the state locked.
+    fn decide<'a>(
+        &self,
+        shard: usize,
+        batch: &'a [(Epoch, ReplOp)],
+        custody: Option<CustodyGate<'_>>,
+    ) -> Decided<'a> {
+        use crate::custody::{judge, Verdict, Why};
+        let mut gated = Gated {
+            accepted: Vec::with_capacity(batch.len()),
+            ..Gated::default()
+        };
+        let mut superseded = vec![false; batch.len()];
+        let mut advanced = Fences::new();
+        let mut plan = ShardPlan::default();
+        // What the lease state says of this node, once a group of the batch.
+        let mut custodies: BTreeMap<GroupId, crate::custody::Custody> = BTreeMap::new();
+        for (i, (epoch, op)) in batch.iter().enumerate() {
+            let group = group_of_key(op_key(op));
+            let earlier = advanced.get(&group).copied();
+            if *epoch < earlier.unwrap_or_else(|| self.group_fence(group)) {
+                gated.accepted.push(false);
+                continue;
+            }
+            if let Some(custody) = custody {
+                let c = custodies.entry(group).or_insert_with(|| custody(group));
+                let before = self.group_fence(group);
+                let append = matches!(op, ReplOp::Append { .. });
+                // An op of the group taken earlier in this batch, at a lower epoch:
+                // the copy may hold rows by now, whatever the count says. It is taken
+                // to, also where the earlier op left none (a fence, a removal): the
+                // refusal is on the safe side, and the sender asks again.
+                let pending = earlier.is_some_and(|taken| taken < *epoch);
+                let refused =
+                    match judge(c, *epoch, append, before, || self.rows_held(group), pending) {
+                        Verdict::Admit => None,
+                        Verdict::Refuse(Why::Ahead) => Some(0),
+                        Verdict::Refuse(Why::BelowNaming) => Some(1),
+                        Verdict::Refuse(Why::NotNamedAt) => Some(2),
+                        Verdict::Refuse(Why::HeldUntilSeal) => Some(3),
+                        Verdict::Empty => {
+                            gated.empty.insert(group);
+                            Some(4)
+                        }
+                    };
+                if let Some(why) = refused {
+                    gated.refused[why] += 1;
+                    gated.accepted.push(false);
+                    continue;
+                }
+            }
+            advanced.insert(group, *epoch);
+            gated.accepted.push(true);
+            if self.is_stale_attempt(*epoch, op) {
+                superseded[i] = true;
+                continue;
+            }
+            if let ReplOp::Truncate { key, .. } = op {
+                if !plan.watermarks.contains_key(key) {
+                    plan.watermarks.insert(key.clone(), self.watermark(key));
+                }
+            }
+            plan.ops.push((*epoch, op));
+        }
+        plan.advanced = self.unpersisted(&advanced);
+        Decided {
+            gated,
+            superseded,
+            advanced,
+            plan,
+            db: self.dbs.get(shard).cloned(),
+        }
     }
 
     /// Give a log shard's dead space back (ADR 0078 T3) — a no-op for redb.
@@ -1459,11 +2214,15 @@ impl ReplicaState {
     /// older cohort) answers recovery reads as incomplete until its catch-up sweep
     /// completes and re-stamps, so a merge can never anchor on a copy that may
     /// predate history written under another set.
+    ///
+    /// Never for an empty `set`: a stamp that was cleared is the empty set, and
+    /// would be current for it. No set gossip forms is empty, its owner is in it.
     #[must_use]
     pub fn group_current(&self, group: GroupId, set: &[NodeId]) -> bool {
-        self.caught_up.get(&group).is_some_and(|stored| {
-            stored.len() == set.len() && set.iter().all(|n| stored.contains(n))
-        })
+        !set.is_empty()
+            && self.caught_up.get(&group).is_some_and(|stored| {
+                stored.len() == set.len() && set.iter().all(|n| stored.contains(n))
+            })
     }
 
     /// The replica set this node last completed catch-up against for `group`
@@ -1628,6 +2387,11 @@ impl ReplicaState {
     /// could push a page of small entries plus one large message past the peer
     /// frame limit, and that page could then never be sent. Walks the log from
     /// `after`, so paging a long log costs its size once, not once per page.
+    ///
+    /// A page holds an entry whenever one remains above `after`, whatever its budget.
+    /// The catch-up sweep counts on that: it asks for a page of one byte to learn
+    /// whether a copy holds anything above an offset
+    /// ([`PeerReplicaTransport::holds_above`](crate::repl_net::PeerReplicaTransport::holds_above)).
     #[must_use]
     pub fn epoch_entries_page(
         &self,
@@ -1658,6 +2422,106 @@ impl ReplicaState {
     }
 }
 
+impl KeyState {
+    /// One pipelined append resolved (ADR 0075): when the key's pipeline
+    /// drains, retries resume from the watermark — a failed tail's offsets are
+    /// reused at a higher seq, exactly as the serial scheme reused
+    /// `committed + 1`.
+    fn resolved(&mut self) {
+        self.pending = self.pending.saturating_sub(1);
+        if self.pending == 0 {
+            self.assigned = self.committed;
+            self.abort_floor = None;
+        }
+    }
+
+    /// A write quorum holds this key's truncation up to `mark`. A mark a removal left
+    /// ([`ClusterLog::let_go`]) is counted by it when it is not above: a later removal
+    /// can have left a higher one while this count was under way.
+    fn counted_to(&mut self, mark: Offset) {
+        if self.truncated <= mark {
+            self.uncounted = false;
+        }
+    }
+
+    /// The append staged at `offset` failed: it and everything staged above it are
+    /// taken back, and it counts as resolved. The watermark does not move; the retries
+    /// reuse these offsets at a higher seq (ADR 0042 T7), superseding any replica that
+    /// stored a failed attempt.
+    fn fail_from(&mut self, offset: Offset) {
+        self.abort_floor = Some(self.abort_floor.map_or(offset, |f| f.min(offset)));
+        let doomed: Vec<Offset> = self
+            .entries
+            .range((Excluded(self.committed), Included(self.assigned)))
+            .map(|(o, _)| *o)
+            .filter(|o| *o >= offset)
+            .collect();
+        for o in doomed {
+            self.entries.remove(&o);
+            self.tags.remove(&o);
+        }
+        self.resolved();
+    }
+}
+
+/// An append that was submitted and whose wait has not resolved. If the wait is
+/// dropped instead, by a caller that gave up or a task that was aborted, the append
+/// fails as one without a quorum does. Left staged it would be counted as under way
+/// for good: every later append to the key would wait behind its offset, and a log
+/// that was replaced would be kept for it ([`ClusterLog::busy`]).
+struct Unresolved {
+    state: Arc<tokio::sync::Mutex<BTreeMap<String, KeyState>>>,
+    notify: Arc<tokio::sync::Notify>,
+    key: String,
+    /// The life of the key the append was staged in ([`KeyState::incarnation`]).
+    incarnation: u64,
+    offset: Offset,
+    armed: bool,
+}
+
+impl Unresolved {
+    /// The wait ran to its end and did its own bookkeeping.
+    fn resolved(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Unresolved {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (key, offset) = (std::mem::take(&mut self.key), self.offset);
+        let incarnation = self.incarnation;
+        let fail = move |state: &mut BTreeMap<String, KeyState>| {
+            // Only the life of the key the append was staged in: removed since, and
+            // perhaps created again, the key holds nothing of this append.
+            if let Some(ks) = state
+                .get_mut(&key)
+                .filter(|ks| ks.incarnation == incarnation)
+            {
+                ks.fail_from(offset);
+            }
+        };
+        if let Ok(mut state) = self.state.try_lock() {
+            fail(&mut state);
+            drop(state);
+            self.notify.notify_waiters();
+            return;
+        }
+        // The state is in use this instant. Without a runtime the process is going
+        // down: the append stays counted, on a log that goes down with it, and there
+        // is nobody left to wait behind the offset.
+        let (state, notify) = (Arc::clone(&self.state), Arc::clone(&self.notify));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                fail(&mut *state.lock().await);
+                notify.notify_waiters();
+            });
+        }
+    }
+}
+
 /// Sends replication ops from the lease-holder to its followers.
 ///
 /// The seam between the sans-I/O quorum logic and the wire. A `deliver` returns
@@ -1667,7 +2531,55 @@ impl ReplicaState {
 #[async_trait]
 pub trait ReplicaTransport: Send + Sync {
     /// Deliver `op` to `replica` at `epoch`; return whether it accepted.
+    ///
+    /// A delivery puts its frame on the link when it is first polled, before it waits
+    /// for anything, and its time limit runs from then. A takeover's re-commit starts a
+    /// follower's deliveries in the order they have to arrive and awaits them
+    /// afterwards; it counts on both.
     async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool;
+
+    /// Whether a link to `replica` is registered. A delivery that came back with a no
+    /// over one was refused, or not answered; one over none was not sent. A link that
+    /// has died and was not taken down yet still counts. A transport that cannot tell
+    /// says yes.
+    fn linked(&self, _replica: &NodeId) -> bool {
+        true
+    }
+
+    /// The link to `replica`, if one is registered: a count that is another one
+    /// for every registration. A reader that keeps what a node said can tell by it
+    /// that the link it heard the node over was replaced, also where it never saw
+    /// the link gone: the node may have started again in between. A transport that
+    /// keeps no count gives 0 for a link that is there.
+    fn link(&self, replica: &NodeId) -> Option<u64> {
+        self.linked(replica).then_some(0)
+    }
+
+    /// Read `replica`'s copy of `key` with what the copy is ([`VouchedRead`]): for a
+    /// reader that judges copies by their facts (ADR 0094 D4). `None` if the replica
+    /// is unreachable, or cannot be asked: the frames are of a protocol version the
+    /// link has to have. The default asks nobody.
+    async fn read_vouched(&self, _replica: &NodeId, _key: &str) -> Option<VouchedRead> {
+        None
+    }
+
+    /// List the keys `replica`'s copy holds of `group`, with what the copy is
+    /// ([`GroupListing`]): for a holder that carries a group's keys forward (ADR 0094
+    /// D4). `None` if the replica is unreachable, did not answer every page, or cannot
+    /// be asked, as for [`read_vouched`](Self::read_vouched). The default asks nobody.
+    /// To be asked only of a copy the caller has fenced: see [`GroupListing`].
+    async fn list_group(&self, _replica: &NodeId, _group: GroupId) -> Option<GroupListing> {
+        None
+    }
+
+    /// Whether [`read_vouched`](Self::read_vouched) can be asked of `replica` over its
+    /// link as it stands: no when a link to it is up at a protocol version that does
+    /// not know the frames. A reader then leaves the replica alone, its fence too: a
+    /// copy it can never read never counts. A replica with no link is not ruled out
+    /// by this, and a transport that cannot tell says yes.
+    fn reads_facts(&self, _replica: &NodeId) -> bool {
+        true
+    }
 
     /// Read `replica`'s stored log for `key` (with its truncation low-water), for a new
     /// owner to rebuild the committed log on takeover (workstream F). Returns `None` if
@@ -1693,6 +2605,26 @@ pub trait ReplicaTransport: Send + Sync {
 impl<T: ReplicaTransport + ?Sized> ReplicaTransport for std::sync::Arc<T> {
     async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
         (**self).deliver(replica, epoch, op).await
+    }
+
+    fn linked(&self, replica: &NodeId) -> bool {
+        (**self).linked(replica)
+    }
+
+    fn link(&self, replica: &NodeId) -> Option<u64> {
+        (**self).link(replica)
+    }
+
+    async fn read_vouched(&self, replica: &NodeId, key: &str) -> Option<VouchedRead> {
+        (**self).read_vouched(replica, key).await
+    }
+
+    async fn list_group(&self, replica: &NodeId, group: GroupId) -> Option<GroupListing> {
+        (**self).list_group(replica, group).await
+    }
+
+    fn reads_facts(&self, replica: &NodeId) -> bool {
+        (**self).reads_facts(replica)
     }
 
     async fn read_replica(&self, replica: &NodeId, key: &str) -> Option<ReplicaRead> {
@@ -1740,7 +2672,40 @@ struct KeyState {
     /// pending append at or above it fails too (tail-fail — the committed range
     /// stays gap-free by construction). Cleared when the pipeline drains.
     abort_floor: Option<Offset>,
+    /// The group's newer log has read this key from the copies
+    /// ([`ClusterLog::settle`]): nothing staged here commits any more.
+    sealed: bool,
+    /// Which life of the key this state is: set by the first append submitted to it,
+    /// never used twice. A key can be removed while an append to it is under way, and
+    /// created again by the next one; the wait of the first then finds this state under
+    /// its key's name, and must leave it alone.
+    incarnation: u64,
+    /// The key was removed under a chain that is not sealed
+    /// ([`ClusterLog::let_go`]), and the mark that removal left, `truncated`, is not
+    /// known to be held by a write quorum: no offset is handed out until one holds it
+    /// ([`ClusterLog::count_start`]).
+    uncounted: bool,
+    /// This state began with a removal's mark ([`ClusterLog::let_go`]). A later
+    /// removal of the key on this log keeps a mark too, sealed chain or not: a
+    /// truncation up to the first mark can still be on its way to a follower, and a
+    /// key begun again at offset 1 would lie below it there. The log that replaces
+    /// this one needs no such memory: it writes at a higher epoch, and a truncation
+    /// of this log's that comes late is refused by the fence.
+    marked: bool,
 }
+
+/// Why [`ClusterLog::submit_open`] took nothing. The record comes back.
+#[derive(Debug)]
+pub enum Refused {
+    /// The log is [closed](ClusterLog::close): the group has a newer one.
+    Closed(Vec<u8>),
+    /// The key was removed under a chain that is not sealed, and the mark that removal
+    /// left is not held by a write quorum yet ([`ClusterLog::count_start`]).
+    StartNotCounted(Vec<u8>),
+}
+
+/// The source of [`KeyState::incarnation`].
+static INCARNATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The submit half's view of the owner's own durability (ADR 0075): either
 /// already known (inline apply, or a closed writer reading as not-durable) or
@@ -1883,6 +2848,44 @@ pub struct ClusterLog<T: ReplicaTransport> {
     /// Start the follower fan-out before the owner's own write is durable
     /// (experimental; [`overlap_replication`] is the process default).
     overlap: bool,
+    /// Set once the group has a newer log ([`close`](Self::close)): this one then
+    /// gives out no offset. What it has under way may still commit, until the newer
+    /// log reads the key ([`settle`](Self::settle)).
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    /// The highest seq this log has given out or taken over, for any key.
+    seq_high: Arc<std::sync::atomic::AtomicU64>,
+    /// Every seq this log gives out is above this: what the log it replaced had
+    /// reached ([`with_seq_base`](Self::with_seq_base)).
+    seq_base: u64,
+    /// Whether a re-commit sends a follower the top entry by itself, and nothing below
+    /// it unless the follower took that one ([`with_top_alone`](Self::with_top_alone)).
+    top_alone: bool,
+    /// What a write needs beside its quorum ([`with_holder_copy`](Self::with_holder_copy)).
+    /// Read by [`counted`] and [`follows`] only.
+    write_rule: WriteRule,
+}
+
+/// What a write needs beside the group's quorum to count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteRule {
+    /// Nothing: the holder's own copy is one vote among the others.
+    AnyQuorum,
+    /// The holder's own copy, which also goes first: a write it did not take is sent
+    /// to no follower.
+    HolderFirst,
+}
+
+/// Whether a write is counted: the group's quorum rule over `acks`, and, in a log
+/// whose holder's copy is in every acknowledgement, that copy (`local`) among them.
+fn counted(quorum: &Quorum, rule: WriteRule, local: bool, acks: Tally) -> bool {
+    (local || rule == WriteRule::AnyQuorum) && quorum.met(acks)
+}
+
+/// Whether the followers are sent a write that the holder's own copy answered with
+/// `local`: always, except in a log that puts the holder's copy first, where a write
+/// that copy did not take goes to nobody.
+fn follows(rule: WriteRule, local: bool) -> bool {
+    local || rule == WriteRule::AnyQuorum
 }
 
 // Manual Debug so the transport `T` need not be `Debug` (the trait requires
@@ -1928,6 +2931,11 @@ impl<T: ReplicaTransport> ClusterLog<T> {
             local_store: None,
             writer: None,
             overlap: overlap_replication(),
+            closed: Arc::default(),
+            seq_high: Arc::default(),
+            seq_base: 0,
+            top_alone: false,
+            write_rule: WriteRule::AnyQuorum,
         };
         log.set_quorum(replica_set, Quorum::majority(replica_set.len()));
         log
@@ -2026,11 +3034,7 @@ impl<T: ReplicaTransport> ClusterLog<T> {
     /// reused at a higher seq, exactly as the serial scheme reused
     /// `committed + 1`.
     fn pipeline_resolved(ks: &mut KeyState) {
-        ks.pending = ks.pending.saturating_sub(1);
-        if ks.pending == 0 {
-            ks.assigned = ks.committed;
-            ks.abort_floor = None;
-        }
+        ks.resolved();
     }
 
     /// The submit half of [`local_ack`](Self::local_ack) (ADR 0075): hands the
@@ -2091,8 +3095,9 @@ impl<T: ReplicaTransport> ClusterLog<T> {
                 lowest = Some(lowest.map_or(entry.offset, |l| l.min(entry.offset)));
                 ks.committed = ks.committed.max(entry.offset);
                 ks.entries.insert(entry.offset, entry.record);
-                // The re-commit convention (ADR 0042 T7): recovered entries were
-                // re-delivered with seqs 1..=n, so appends continue above them.
+                // The re-commit convention (ADR 0042 T7) of a log that replaced none:
+                // recovered entries were re-delivered with seqs 1..=n, so appends
+                // continue above them.
                 ks.seq += 1;
                 ks.tags.insert(entry.offset, ks.seq);
             }
@@ -2113,6 +3118,11 @@ impl<T: ReplicaTransport> ClusterLog<T> {
             local_store: None,
             writer: None,
             overlap: overlap_replication(),
+            closed: Arc::default(),
+            seq_high: Arc::default(),
+            seq_base: 0,
+            top_alone: false,
+            write_rule: WriteRule::AnyQuorum,
         };
         log.set_quorum(replica_set, Quorum::majority(replica_set.len()));
         log
@@ -2134,6 +3144,141 @@ impl<T: ReplicaTransport> ClusterLog<T> {
     #[must_use]
     pub fn epoch(&self) -> Epoch {
         self.lease.epoch
+    }
+
+    /// The group has a newer log, built over another replica set or lease. This one
+    /// gives out no offset from now on: the new log recovers each key from the copies
+    /// and gives the next offsets out itself. What this one has under way can still
+    /// commit, until the new log reads the key ([`settle`](Self::settle)). Answers the
+    /// highest seq this log reached, for the new one to start above
+    /// ([`with_seq_base`](Self::with_seq_base)).
+    pub fn close(&self) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.closed.store(true, SeqCst);
+        self.seq_high.load(SeqCst).max(self.seq_base)
+    }
+
+    /// Whether the group has a newer log ([`close`](Self::close)).
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The group's newer log is about to read `key` from the copies. Wait, for `wait`
+    /// at most, until this log has nothing under way for the key, and then let nothing
+    /// staged for it commit. Called on a [closed](Self::close) log.
+    ///
+    /// An append that was under way when the log was replaced is so either
+    /// acknowledged before the new log reads, and then a write quorum holds it for that
+    /// read to find, or it is not acknowledged at all. It used to be acknowledged
+    /// whenever its answers came in, also after the new log had read without it and
+    /// given its offset to another record. The wait is why it is seldom refused: an
+    /// append with nobody to send it again, a Will for one, would be lost by a refusal.
+    pub async fn settle(&self, key: &str, wait: std::time::Duration) {
+        let idle = async {
+            loop {
+                let resolved = self.commit_notify.notified();
+                tokio::pin!(resolved);
+                resolved.as_mut().enable();
+                let busy = self
+                    .state
+                    .lock()
+                    .await
+                    .get(key)
+                    .is_some_and(|ks| ks.pending > 0);
+                if !busy {
+                    return;
+                }
+                resolved.await;
+            }
+        };
+        let _ = tokio::time::timeout(wait, idle).await;
+        if let Some(ks) = self.state.lock().await.get_mut(key) {
+            ks.sealed = true;
+        }
+        self.commit_notify.notify_waiters();
+    }
+
+    /// Wait, for `wait` at most, until this log has nothing under way for any key. It
+    /// seals nothing: what is still under way afterwards goes on, and
+    /// [`settle`](Self::settle) is what stops it for a key.
+    ///
+    /// A fence for the whole group at a newer epoch (ADR 0094 D4 step 1) makes every
+    /// copy refuse what this log still has on its way. Waiting first lets those
+    /// writes land, as [`settle`](Self::settle) does for one key: an append with nobody
+    /// to send it again would be lost by the refusal.
+    pub async fn quiesce(&self, wait: std::time::Duration) {
+        let idle = async {
+            loop {
+                let resolved = self.commit_notify.notified();
+                tokio::pin!(resolved);
+                resolved.as_mut().enable();
+                let busy = self.state.lock().await.values().any(|ks| ks.pending > 0);
+                if !busy {
+                    return;
+                }
+                resolved.await;
+            }
+        };
+        let _ = tokio::time::timeout(wait, idle).await;
+    }
+
+    /// Whether anything is still under way on this log, for any key. A log that cannot
+    /// be asked right now counts as busy.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.state
+            .try_lock()
+            .map_or(true, |state| state.values().any(|ks| ks.pending > 0))
+    }
+
+    /// Give out seqs above `base` only: what the log this one replaces had reached
+    /// ([`close`](Self::close)). A write of that log can still be on its way to a copy;
+    /// under an equal tag it would replace what this log wrote at the same offset.
+    #[must_use]
+    pub fn with_seq_base(mut self, base: u64) -> Self {
+        self.seq_base = base;
+        self
+    }
+
+    /// Send a re-commit's top entry to a follower by itself and wait for the answer;
+    /// a follower that does not take it is sent nothing below it. For a cluster whose
+    /// copies can refuse now and take writes a moment later, as a store whose barrier
+    /// lifts does (ADR 0094 D5): sent the whole burst, such a copy keeps the top at its
+    /// old tag and takes the entries below at the new ones. It costs every re-commit
+    /// one more round trip to each follower, so it comes on with those rules.
+    #[must_use]
+    pub fn with_top_alone(mut self, on: bool) -> Self {
+        self.top_alone = on;
+        self
+    }
+
+    /// Count a write only when this node's own copy holds it, and send no follower a
+    /// write that copy did not take: the write rule of a log over an agreed replica
+    /// set (ADR 0094 D2).
+    ///
+    /// It is what lets a takeover read the holder's copy alone
+    /// (`cluster_store::agreed`): every write this log ever counted is on that copy,
+    /// and no other copy holds an attempt at this epoch that the holder's copy never
+    /// took, whose tag a later life of the holder could give out again. It goes for
+    /// every counted write: an append, a re-commit and its empty fence, a truncation
+    /// mark, a key's start above a floor, and a durable truncation. A `Local`-tier
+    /// append then means the holder's own durable copy and nothing else. Overlapped
+    /// replication, which sends before the own copy has answered, is off in such a log.
+    #[must_use]
+    pub fn with_holder_copy(mut self, on: bool) -> Self {
+        self.write_rule = if on {
+            WriteRule::HolderFirst
+        } else {
+            WriteRule::AnyQuorum
+        };
+        self
+    }
+
+    /// `seq` was given out or taken over.
+    fn note_seq(&self, seq: u64) {
+        self.seq_high
+            .fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Seed `key`'s committed state from `entries` recovered from a quorum of
@@ -2179,6 +3324,7 @@ impl<T: ReplicaTransport> ClusterLog<T> {
         // tags; a replica-set rebuild recovers at the SAME epoch, and counting from `n`
         // stamped the next appends below the tags already on disk.
         ks.seq = ks.seq.max(seq_floor);
+        self.note_seq(ks.seq);
         // Recovered entries all sit above `floor` (the merge dropped anything at
         // or below it), so both watermarks are at least `floor`.
         ks.committed = ks.committed.max(floor);
@@ -2215,9 +3361,24 @@ impl<T: ReplicaTransport> ClusterLog<T> {
     /// it must — so the re-delivered copy is exactly as ordered as the one it
     /// replaces, never dips, and never outranks a later in-flight append the way
     /// re-tagging ABOVE the counter would.
+    ///
+    /// The count starts above the seqs of the log this one replaced
+    /// ([`with_seq_base`](Self::with_seq_base)), not at 1: that log may have been
+    /// re-committing the same key at this epoch, numbering from 1 as well, and a
+    /// delivery of its still on the way would land under an equal tag.
     #[must_use]
     pub fn retag(&self, entries: &[EpochEntry]) -> Vec<EpochEntry> {
-        let mut prev = 0u64;
+        self.retag_above(entries, 0)
+    }
+
+    /// [`retag`](Self::retag), with every seq above `above` as well: for a takeover
+    /// that read copies holding tags of this epoch up to `above`. They are what an
+    /// earlier try of the same takeover left, which may have merged other copies and
+    /// so put other records at these offsets. Numbered from the same start, this try's
+    /// records would stand under that try's tags on the copies that took both, and
+    /// beside them on a copy that took only the first.
+    fn retag_above(&self, entries: &[EpochEntry], above: u64) -> Vec<EpochEntry> {
+        let mut prev = self.seq_base.max(above);
         entries
             .iter()
             .map(|e| {
@@ -2308,6 +3469,188 @@ impl<T: ReplicaTransport> ClusterLog<T> {
 }
 
 impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
+    /// Send `op` to `nodes` at once, this node's own copy included if it is one of them.
+    /// Yields each node's index with whether it accepted.
+    fn send_to(&self, nodes: &[NodeId], op: &ReplOp) -> tokio::task::JoinSet<(usize, bool)> {
+        let mut sends = tokio::task::JoinSet::new();
+        let epoch = self.lease.epoch;
+        for (i, node) in nodes.iter().enumerate() {
+            if *node == self.local {
+                match self.local_ack_split(epoch, op) {
+                    LocalAck::Done(accepted) => sends.spawn(async move { (i, accepted) }),
+                    LocalAck::Pending(rx) => {
+                        sends.spawn(async move { (i, rx.await.unwrap_or(false)) })
+                    }
+                };
+                continue;
+            }
+            let (transport, node, op) = (self.transport.clone(), node.clone(), op.clone());
+            sends.spawn(async move { (i, transport.deliver(&node, epoch, &op).await) });
+        }
+        sends
+    }
+
+    /// Start `key`'s offsets above `floor`, unless it has a record. A write quorum has the
+    /// start on disk first, as a truncation up to it: a copy that begins above offset 1
+    /// without one reads as a copy with a hole ([`ReplicaState::complete`]). That goes for
+    /// a start this log took over from a recovery as well, which may have found it on one
+    /// copy only.
+    ///
+    /// Nothing may append to `key` until this returns: the truncation would drop it.
+    ///
+    /// # Errors
+    /// [`ReplError::NoQuorum`]. This log's own view of the key has not moved then. The
+    /// copies that took the truncation keep it, which does no harm: the next try
+    /// truncates up to the same floor or a higher one.
+    pub async fn start_above(&self, key: &str, floor: Offset) -> Result<(), ReplError> {
+        let floor = match self.state.lock().await.get(key) {
+            Some(ks) if !ks.entries.is_empty() || ks.pending > 0 => return Ok(()),
+            Some(ks) => floor.max(ks.committed),
+            None => floor,
+        };
+        if floor == 0 {
+            return Ok(());
+        }
+        let op = ReplOp::Truncate {
+            key: key.to_string(),
+            up_to: floor,
+        };
+        // Everyone at once, this node's own copy among them, at index 0. Or, where the
+        // holder's copy goes first, that copy alone and then the followers.
+        let mut acks = Tally::default();
+        let (set, first) = if self.write_rule == WriteRule::HolderFirst {
+            if !self.local_ack(self.lease.epoch, &op).await {
+                return Err(ReplError::NoQuorum);
+            }
+            acks.add(self.local_in_prefix);
+            (self.followers.clone(), 0)
+        } else {
+            let mut set = vec![self.local.clone()];
+            set.extend(self.followers.iter().cloned());
+            (set, 1)
+        };
+        let mut sends = self.send_to(&set, &op);
+        while !self.quorum.met(acks) {
+            match sends.join_next().await {
+                Some(Ok((i, true))) if i < first => acks.add(self.local_in_prefix),
+                Some(Ok((i, true))) => acks.add(self.followers_in_prefix[i - first]),
+                Some(_) => {}
+                None => return Err(ReplError::NoQuorum),
+            }
+        }
+        sends.detach_all(); // the rest still get theirs
+        let mut state = self.state.lock().await;
+        let ks = state.entry(key.to_string()).or_default();
+        // A removal's mark at or below this floor was counted with it (`let_go`).
+        ks.counted_to(floor);
+        ks.committed = ks.committed.max(floor);
+        ks.truncated = ks.truncated.max(floor);
+        ks.assigned = ks.assigned.max(floor);
+        Ok(())
+    }
+
+    /// This node, the followers and `members`, each once.
+    fn everyone(&self, members: &BTreeSet<NodeId>) -> Vec<NodeId> {
+        let mut nodes: BTreeSet<&NodeId> = members.iter().chain(&self.followers).collect();
+        nodes.insert(&self.local);
+        nodes.into_iter().cloned().collect()
+    }
+
+    /// The first half of letting go of `key`, whose one live record is at `last`: this
+    /// node and every one of `members` confirms, durably, that it dropped everything
+    /// before `last`. So what a member that then misses the second half,
+    /// [`forget_on`](Self::forget_on), keeps is the record at `last` or a truncation
+    /// mark, never something older. (Except a copy that already missed the removal of a
+    /// 1.3.0 owner, after which the offsets started over: what that one keeps is older
+    /// and has a higher offset, and only the second half clears it away.)
+    ///
+    /// `members` are asked whether they are in the replica set or not. One outside it
+    /// can hold a copy from when it was, and come back into the set with it.
+    ///
+    /// # Errors
+    /// [`ReplError::Backend`] naming the members that did not confirm.
+    pub async fn drop_before(
+        &self,
+        members: &BTreeSet<NodeId>,
+        key: &str,
+        last: Offset,
+    ) -> Result<(), ReplError> {
+        let nodes = self.everyone(members);
+        let mut sends = self.send_to(
+            &nodes,
+            &ReplOp::Truncate {
+                key: key.to_string(),
+                up_to: last.saturating_sub(1),
+            },
+        );
+        let mut silent: BTreeSet<usize> = (0..nodes.len()).collect();
+        while let Some(answer) = sends.join_next().await {
+            if let Ok((i, true)) = answer {
+                silent.remove(&i);
+            }
+        }
+        if !silent.is_empty() {
+            let silent: Vec<&str> = silent.iter().map(|i| nodes[*i].0.as_ref()).collect();
+            return Err(ReplError::Backend(format!(
+                "{} did not confirm letting go of what came before offset {last}",
+                silent.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Raise the fence of this node's own copy, for `key`'s group, to this log's epoch,
+    /// and answer when the copy holds it durably (ADR 0094 D4 step 1). It is a
+    /// truncation up to 0: it changes no data, and it goes through the writer every
+    /// write to the copy goes through, so what was queued before it is in the copy
+    /// when it answers and what comes after at an older epoch is refused. `false`
+    /// when the copy refused or could not store it. It touches no key of this log.
+    pub async fn fence_own_copy(&self, key: &str) -> bool {
+        let fence = ReplOp::Truncate {
+            key: key.to_string(),
+            up_to: 0,
+        };
+        self.local_ack(self.lease.epoch, &fence).await
+    }
+
+    /// Tell `nodes` to drop `key`, at this log's epoch, all at once: nodes that are
+    /// not this log's followers, which a removal through the log does not reach.
+    /// Whether each did is not judged, only that it has answered or not.
+    pub async fn remove_on(&self, nodes: &[NodeId], key: &str) {
+        let removal = ReplOp::Remove {
+            key: key.to_string(),
+        };
+        let mut sends = self.send_to(nodes, &removal);
+        while sends.join_next().await.is_some() {}
+    }
+
+    /// The second half of letting go of `key`: the record at `last` goes, on this node and
+    /// `members`. Whether it did is not waited for, only that each has answered or not.
+    ///
+    /// Answers `false`, with the record still there, when it is no longer the last one.
+    pub async fn forget_on(&self, members: &BTreeSet<NodeId>, key: &str, last: Offset) -> bool {
+        {
+            let mut state = self.state.lock().await;
+            if state
+                .get(key)
+                .is_none_or(|ks| ks.committed != last || ks.pending > 0)
+            {
+                return false;
+            }
+            // Also a key this log has let go (`KeyState::marked`): what is forgotten
+            // here starts again above its group's floor, which is above its mark.
+            state.remove(key);
+        }
+        let mut sends = self.send_to(
+            &self.everyone(members),
+            &ReplOp::Remove {
+                key: key.to_string(),
+            },
+        );
+        while sends.join_next().await.is_some() {}
+        true
+    }
+
     /// Re-commit a recovered log to a **write quorum** at this owner's epoch
     /// ([ADR 0042](../../../docs/adr/0042-durable-plane-stress-harness.md) T6,
     /// exhibit ②).
@@ -2343,6 +3686,227 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         self.recommit_tagged(key, &untagged).await.map(|_| ())
     }
 
+    /// A truncation of `key` up to `up_to`, at this log's epoch, counted like a write:
+    /// this node's own copy first, then every follower at once. Whether a write quorum
+    /// holds it durably.
+    async fn truncate_counted(&self, key: &str, up_to: Offset) -> bool {
+        let mark = ReplOp::Truncate {
+            key: key.to_string(),
+            up_to,
+        };
+        let local = self.local_ack(self.lease.epoch, &mark).await;
+        if !follows(self.write_rule, local) {
+            return false;
+        }
+        let mut acks = self.tally_with_local(local);
+        let mut inflight = tokio::task::JoinSet::new();
+        for (f, follower) in self.followers.iter().enumerate() {
+            let transport = self.transport.clone();
+            let follower = follower.clone();
+            let epoch = self.lease.epoch;
+            let op = mark.clone();
+            inflight.spawn(async move { (f, transport.deliver(&follower, epoch, &op).await) });
+        }
+        while let Some(res) = inflight.join_next().await {
+            if let Ok((f, true)) = res {
+                acks.add(self.followers_in_prefix[f]);
+            }
+        }
+        counted(&self.quorum, self.write_rule, local, acks)
+    }
+
+    /// Remove `key` and keep a mark where it ended: the removal of a group whose
+    /// chain is not sealed (ADR 0094, task T8, choice 7). A plain removal leaves
+    /// nothing, and the key's next life starts at offset 1; a member of an earlier set
+    /// that missed the removal still holds the old life's mark, and the takeover that
+    /// reads it drops every offset of the new life at or below that mark.
+    ///
+    /// The mark is the key's committed top, and the next life is numbered above it.
+    /// Never higher: a mark above what was committed, on this node's copy alone,
+    /// would hide what the next holder acknowledges at those offsets, for the next
+    /// holder numbers on from what it reads. (The `Local` tier commits on this copy
+    /// alone, and its top can do the same: ADR 0094, "What it does not fix".) An
+    /// attempt that failed, or was under way, above the top is left where it is: the
+    /// next life writes over it, at a higher tag.
+    ///
+    /// The mark goes to this node's own copy first and then to every follower, all
+    /// awaited. When the write rule counts it the key may live again at once. When
+    /// not, the key is given no offset until [`count_start`](Self::count_start) has
+    /// put the mark on a write quorum: a follower that missed the mark and took the
+    /// next life's appends would hold the old life with the new one written over its
+    /// start, and as the next holder serve that.
+    ///
+    /// What was under way for the key belongs to the life that ended, and is refused.
+    /// A key nothing was committed to has nothing to keep a mark at, and is removed
+    /// as before.
+    ///
+    /// # Errors
+    /// None of its own: the removal answers as `remove` does, counted or not.
+    pub async fn let_go(&self, key: &str) -> Result<(), ReplError> {
+        let top = {
+            let mut state = self.state.lock().await;
+            let top = state
+                .get(key)
+                .map_or(0, |ks| ks.committed.max(ks.truncated));
+            if top > 0 {
+                let left = KeyState {
+                    committed: top,
+                    truncated: top,
+                    assigned: top,
+                    seq: state.get(key).map_or(0, |ks| ks.seq),
+                    uncounted: true,
+                    marked: true,
+                    ..KeyState::default()
+                };
+                state.insert(key.to_owned(), left);
+            }
+            top
+        };
+        if top == 0 {
+            return self.remove_plain(key).await;
+        }
+        // A wait parked behind an earlier offset of the old life looks again, and
+        // finds that its key is not the one it was staged in.
+        self.commit_notify.notify_waiters();
+        if self.truncate_counted(key, top).await {
+            self.start_counted(key, top).await;
+        } else {
+            tracing::debug!(
+                key,
+                mark = top,
+                "a removal's mark reached no write quorum: the key gets no offset until one holds it"
+            );
+        }
+        Ok(())
+    }
+
+    /// The removal that leaves nothing of `key`: its state here, and its rows on this
+    /// node's own copy and on every follower. Nobody's answer is judged.
+    async fn remove_plain(&self, key: &str) -> Result<(), ReplError> {
+        {
+            let mut state = self.state.lock().await;
+            // Whether the key's count of attempts outlives it. A count begun again
+            // gives the record at offset k an attempt number of k or more above the
+            // log's base. A copy that misses this removal keeps the old life's tags,
+            // and it takes the next life's record at an equal or higher tag only: at
+            // a lower one it answers for the record and stores nothing
+            // (`is_stale_attempt`). So the count can go where every tag the old life
+            // left is at most its offset above the base, which is so exactly while
+            // the count has not run ahead of the committed top: no attempt failed
+            // or is under way, in this life or in an earlier one whose count was
+            // kept. Else it stays, and the next life is numbered on from it. A key
+            // that once had a failed attempt therefore keeps its count through
+            // every later removal on this log, and has to.
+            let ahead = |ks: &KeyState| ks.seq.saturating_sub(self.seq_base) > ks.committed;
+            if let Some(ks) = state.remove(key).filter(ahead) {
+                let count = KeyState {
+                    seq: ks.seq,
+                    ..KeyState::default()
+                };
+                state.insert(key.to_owned(), count);
+            }
+        }
+        // A wait parked behind an earlier offset looks again, and finds its key gone.
+        self.commit_notify.notify_waiters();
+        let op = ReplOp::Remove {
+            key: key.to_owned(),
+        };
+        let _ = self.local_ack(self.lease.epoch, &op).await;
+        for follower in &self.followers {
+            let _ = self
+                .transport
+                .deliver(follower, self.lease.epoch, &op)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Put the mark a removal left for `key` ([`let_go`](Self::let_go)) on a write
+    /// quorum, at this log's epoch, so that the key may be given offsets again. A key
+    /// whose mark is counted, or that holds none, needs nothing.
+    ///
+    /// # Errors
+    /// [`ReplError::NoQuorum`]: no write quorum holds the mark, and the key stays
+    /// without offsets, as an append without a quorum is refused.
+    pub async fn count_start(&self, key: &str) -> Result<(), ReplError> {
+        let mark = match self.state.lock().await.get(key) {
+            Some(ks) if ks.uncounted => ks.truncated,
+            // Counted by another caller, or removed for good since.
+            _ => return Ok(()),
+        };
+        if !self.truncate_counted(key, mark).await {
+            return Err(ReplError::NoQuorum);
+        }
+        self.start_counted(key, mark).await;
+        Ok(())
+    }
+
+    /// A write quorum holds `key`'s mark up to `mark`: the key may live again,
+    /// unless a later removal has left a higher mark meanwhile.
+    async fn start_counted(&self, key: &str, mark: Offset) {
+        if let Some(ks) = self.state.lock().await.get_mut(key) {
+            ks.counted_to(mark);
+        }
+    }
+
+    /// Put `key`'s truncation mark, `floor`, on a write quorum of this log's set, at
+    /// this log's epoch.
+    ///
+    /// A takeover reads the mark with the entries, and kept it in memory only: the
+    /// copies it read from had it, and its own copy and the new members did not. An
+    /// owner that then came back by its own copy alone, which ADR 0094 D4 lets a
+    /// holder do, started the key's offsets below the mark the older copies still
+    /// held, and the next recovery that read one of those dropped everything the
+    /// owner had acknowledged since.
+    ///
+    /// # Errors
+    /// [`ReplError::NoQuorum`] when no write quorum took it.
+    pub async fn commit_floor(&self, key: &str, floor: Offset) -> Result<(), ReplError> {
+        if self.truncate_counted(key, floor).await {
+            Ok(())
+        } else {
+            tracing::warn!(
+                key,
+                floor,
+                epoch = self.lease.epoch,
+                "a takeover could not put the key's truncation mark on a write quorum; \
+                 refusing to serve the key"
+            );
+            Err(ReplError::NoQuorum)
+        }
+    }
+
+    /// [`recommit_tagged`](Self::recommit_tagged), with the truncation mark the
+    /// recovery read: the mark goes to a write quorum first
+    /// ([`commit_floor`](Self::commit_floor)), then the entries. A mark of 0 is none.
+    /// With a mark and no entry the mark's round is all there is: it has raised the
+    /// fences of a quorum as the empty re-commit would. The entries are numbered above
+    /// `above`, the highest seq of this epoch on any copy the recovery read
+    /// (`retag_above`); 0 when it read none.
+    ///
+    /// The mark and the entries are counted in two rounds, so they can land on two
+    /// different quorums. A later read finds both all the same: every read rule meets
+    /// every acknowledgement of this epoch, the mark's and the entries' alike.
+    ///
+    /// # Errors
+    /// [`ReplError::NoQuorum`] as for the two.
+    pub async fn recommit_with_floor(
+        &self,
+        key: &str,
+        entries: &[EpochEntry],
+        floor: Offset,
+        above: u64,
+    ) -> Result<Vec<EpochEntry>, ReplError> {
+        if floor > 0 {
+            self.commit_floor(key, floor).await?;
+            if entries.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+        self.recommit_numbered(key, self.retag_above(entries, above))
+            .await
+    }
+
     /// [`recommit_key`](Self::recommit_key) over a TAGGED base (issue #634): each
     /// entry is re-delivered at [`retag`](Self::retag)'s tag, and the entries as
     /// re-delivered are returned so the caller seeds the log with the tags the
@@ -2357,7 +3921,20 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
         key: &str,
         entries: &[EpochEntry],
     ) -> Result<Vec<EpochEntry>, ReplError> {
-        let entries = self.retag(entries);
+        self.recommit_numbered(key, self.retag(entries)).await
+    }
+
+    /// Re-deliver `entries` at the tags they carry, which are this epoch's.
+    async fn recommit_numbered(
+        &self,
+        key: &str,
+        entries: Vec<EpochEntry>,
+    ) -> Result<Vec<EpochEntry>, ReplError> {
+        // Noted before anything is sent: a log that replaces this one meanwhile has to
+        // start above these seqs too.
+        if let Some(top) = entries.last() {
+            self.note_seq(top.seq);
+        }
         let result = self.recommit_retagged(key, &entries).await;
         if let Some(ks) = self.state.lock().await.get_mut(key) {
             for e in &entries {
@@ -2367,6 +3944,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 }
                 ks.seq = ks.seq.max(e.seq);
             }
+            self.note_seq(ks.seq);
         }
         result.map(|()| entries)
     }
@@ -2385,25 +3963,7 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             // through `apply`, advancing each follower's fence to this epoch. It must reach
             // the same write quorum a real re-commit would — an owner that cannot fence to
             // quorum must not serve (ADR 0042 T6, ADR 0017).
-            let fence = ReplOp::Truncate {
-                key: key.to_string(),
-                up_to: 0,
-            };
-            let mut acks = self.tally_with_local(self.local_ack(self.lease.epoch, &fence).await);
-            let mut inflight = tokio::task::JoinSet::new();
-            for (f, follower) in self.followers.iter().enumerate() {
-                let transport = self.transport.clone();
-                let follower = follower.clone();
-                let epoch = self.lease.epoch;
-                let op = fence.clone();
-                inflight.spawn(async move { (f, transport.deliver(&follower, epoch, &op).await) });
-            }
-            while let Some(res) = inflight.join_next().await {
-                if let Ok((f, true)) = res {
-                    acks.add(self.followers_in_prefix[f]);
-                }
-            }
-            return if self.quorum.met(acks) {
+            return if self.truncate_counted(key, 0).await {
                 Ok(())
             } else {
                 tracing::warn!(
@@ -2415,45 +3975,72 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
                 Err(ReplError::NoQuorum)
             };
         }
-        // Fan every (entry, follower) delivery out concurrently — recovery-time,
-        // one wave — and count per-entry acks, the owner's copy included (durable,
-        // ADR 0042 T8: each self-ack counts only once the entry is applied to the
-        // node's own replica copy). Each entry goes out at the tag `retag` chose:
-        // under a NEW epoch that is seqs 1..=n (ADR 0042 T7), superseding every
-        // older copy; under the SAME epoch it is the tag the entry already carries,
-        // so the delivery is a pure re-apply (#634).
-        let recommit_op = |_: usize, entry: &EpochEntry| ReplOp::Append {
+        // From the top down, on the owner's own copy and on each follower (ADR 0094 D8).
+        // Whenever the re-commit stops, what it re-tagged on a copy is then the top of
+        // that copy, with no new tag below an old one, and the next owner's merge reads
+        // tags that rise along the offsets. (A follower that takes the top entry, loses
+        // the next frames and takes later ones, over a link that came back in between,
+        // is the exception; this owner sees it in the answers, and tries the re-commit
+        // again if it has no quorum without that follower.) Going from the lowest offset up left
+        // new tags below old ones, and the merge took the old ones, acknowledged
+        // entries, for a deposed owner's tail and cut them. Each entry goes out at the
+        // tag `retag` chose: under a NEW epoch that is n rising seqs (ADR 0042 T7),
+        // from 1 or from above the seqs of a log this one replaced, superseding every
+        // older copy; under the SAME epoch it is the tag the entry
+        // already carries, so the delivery is a pure re-apply (#634).
+        let recommit_op = |entry: &EpochEntry| ReplOp::Append {
             key: key.to_string(),
             offset: entry.offset,
             seq: entry.seq,
             record: entry.record.clone(),
         };
-        let mut acks: Vec<Tally> = Vec::with_capacity(entries.len());
-        for (i, entry) in entries.iter().enumerate() {
-            acks.push(
-                self.tally_with_local(
-                    self.local_ack(self.lease.epoch, &recommit_op(i, entry))
-                        .await,
-                ),
-            );
+        // The owner's copy counts only once the entry is applied to it (durable, ADR
+        // 0042 T8), one entry after the other. It stops at the first write its copy
+        // refuses: going on would put new tags below the old one it left there.
+        let mut acks = vec![Tally::default(); entries.len()];
+        let mut stored = vec![false; entries.len()];
+        for (i, entry) in entries.iter().enumerate().rev() {
+            stored[i] = self.local_ack(self.lease.epoch, &recommit_op(entry)).await;
+            acks[i] = self.tally_with_local(stored[i]);
+            if !stored[i] {
+                break;
+            }
         }
+        // Where the holder's copy goes first, a re-commit that copy did not take whole
+        // goes to no follower.
+        if !follows(self.write_rule, stored.iter().all(|took| *took)) {
+            tracing::warn!(
+                key,
+                epoch = self.lease.epoch,
+                "the holder's own copy did not take a takeover's re-commit; refusing to serve \
+                 the recovered log"
+            );
+            return Err(ReplError::NoQuorum);
+        }
+        // One task for each follower (`send_top_down`).
+        let top_alone = self.top_alone;
         let mut inflight = tokio::task::JoinSet::new();
         for (f, follower) in self.followers.iter().enumerate() {
-            for (i, entry) in entries.iter().enumerate() {
-                let transport = self.transport.clone();
-                let follower = follower.clone();
-                let epoch = self.lease.epoch;
-                let op = recommit_op(i, entry);
-                inflight
-                    .spawn(async move { (i, f, transport.deliver(&follower, epoch, &op).await) });
-            }
+            let transport = self.transport.clone();
+            let follower = follower.clone();
+            let epoch = self.lease.epoch;
+            let ops: Vec<ReplOp> = entries.iter().rev().map(recommit_op).collect();
+            inflight.spawn(async move {
+                let accepted = send_top_down(&transport, &follower, epoch, &ops, top_alone).await;
+                (f, accepted)
+            });
         }
         while let Some(res) = inflight.join_next().await {
-            if let Ok((i, f, true)) = res {
-                acks[i].add(self.followers_in_prefix[f]);
+            if let Ok((f, accepted)) = res {
+                // `accepted` is in the order sent: the top entry first.
+                for (i, _) in accepted.iter().rev().enumerate().filter(|(_, ok)| **ok) {
+                    acks[i].add(self.followers_in_prefix[f]);
+                }
             }
         }
-        if acks.iter().all(|a| self.quorum.met(*a)) {
+        let all_counted = (acks.iter().zip(&stored))
+            .all(|(acks, took)| counted(&self.quorum, self.write_rule, *took, *acks));
+        if all_counted {
             Ok(())
         } else {
             tracing::warn!(
@@ -2464,6 +4051,48 @@ impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
             Err(ReplError::NoQuorum)
         }
     }
+}
+
+/// Send one follower a re-commit's entries, `ops`, top entry first, and say which it
+/// took, in that order.
+///
+/// With `top_alone` the top entry goes by itself and is answered first, and a follower
+/// that does not take it is sent nothing below it ([`ClusterLog::with_top_alone`]).
+/// The others are started in order, and a delivery puts its frame on the link when it
+/// starts, so the follower is sent them, and applies them, top down as well. Their
+/// answers are awaited together.
+async fn send_top_down<T: ReplicaTransport>(
+    transport: &T,
+    follower: &NodeId,
+    epoch: Epoch,
+    ops: &[ReplOp],
+    top_alone: bool,
+) -> Vec<bool> {
+    let mut accepted = Vec::with_capacity(ops.len());
+    let mut ops = ops.iter();
+    if top_alone {
+        if let Some(top) = ops.next() {
+            accepted.push(transport.deliver(follower, epoch, top).await);
+        }
+        if accepted.first() != Some(&true) {
+            accepted.resize(accepted.len() + ops.len(), false);
+            return accepted;
+        }
+    }
+    let mut sent = Vec::with_capacity(ops.len());
+    for op in ops {
+        let mut delivery = transport.deliver(follower, epoch, op);
+        let started =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(delivery.as_mut().poll(cx))).await;
+        sent.push((delivery, started));
+    }
+    for (delivery, started) in sent {
+        accepted.push(match started {
+            std::task::Poll::Ready(accepted) => accepted,
+            std::task::Poll::Pending => delivery.await,
+        });
+    }
+    accepted
 }
 
 /// One stored entry together with its writing tags (ADR 0042 T7): the leadership
@@ -2496,6 +4125,18 @@ pub struct ReplicaRead {
     pub complete: bool,
     /// The replica's stored entries for the key, in offset order, with tags.
     pub entries: Vec<EpochEntry>,
+}
+
+/// A copy's read with what the copy is ([`ReplicaTransport::read_vouched`]): the reader
+/// judges the copy by its facts, entry by entry (ADR 0094 D4).
+#[derive(Debug, Clone, Default)]
+pub struct VouchedRead {
+    /// The read. Its `complete` says that the key is gap-free on the copy, and
+    /// nothing else: no stamp and no set went into it.
+    pub read: ReplicaRead,
+    /// What the copy of the key's group is, read under the lock the entries were
+    /// read under.
+    pub facts: CopyFacts,
 }
 
 /// Merge per-replica reads of one key's log into its recovered committed log: drop any
@@ -2577,34 +4218,28 @@ pub fn merge_replica_logs_tagged(reads: &[ReplicaRead]) -> Vec<EpochEntry> {
     out
 }
 
-#[async_trait]
-impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
-    type Key = String;
-
-    async fn append(&self, key: &String, record: Vec<u8>) -> Result<Offset, ReplError> {
-        self.append_tiered(key, record, DurabilityTier::Quorum)
-            .await
-    }
-
-    async fn append_tiered(
-        &self,
-        key: &String,
-        record: Vec<u8>,
-        tier: DurabilityTier,
-    ) -> Result<Offset, ReplError> {
-        self.submit_tiered(key, record, tier).await.await
-    }
-
+impl<T: ReplicaTransport + Clone + 'static> ClusterLog<T> {
     // One straight-line pipeline stage (submit → wait → in-order commit);
     // splitting it would scatter the ordering invariants it exists to keep
     // adjacent (ADR 0075).
+    //
+    /// [`ReplicatedLog::submit_tiered`], unless this log was [closed](Self::close) or
+    /// the key was [let go](Self::let_go) and its mark is not counted: then nothing is
+    /// staged or sent, and the record comes back, for the group's newer log or for
+    /// another try once the mark is counted.
+    ///
+    /// Whoever holds the pending has to drive it: the group's newer log waits for it
+    /// before it reads the key ([`settle`](Self::settle)).
+    ///
+    /// # Errors
+    /// [`Refused`], with the record.
     #[allow(clippy::too_many_lines)]
-    async fn submit_tiered(
+    pub async fn submit_open(
         &self,
-        key: &String,
+        key: &str,
         record: Vec<u8>,
         tier: DurabilityTier,
-    ) -> PendingAppend {
+    ) -> Result<PendingAppend, Refused> {
         // ADR 0072: `Local` returns once the owner's OWN durable copy has the
         // op (required acks = 1, and the local ack only counts when durable —
         // ADR 0042 T8 — so this is single-copy durability, not zero-copy);
@@ -2618,9 +4253,26 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
         // stage the entry, and hand the op to the shared writer, whose FIFO
         // then preserves same-key offset order. No durability is awaited here,
         // so a session's whole window can be in flight at once.
+        let incarnation;
         let (offset, op, local) = {
             let mut state = self.state.lock().await;
-            let ks = state.entry(key.clone()).or_default();
+            let ks = state.entry(key.to_owned()).or_default();
+            // The seq is noted before the log is found open: a close that reads the
+            // high-water after this has it, and one that came before is seen here.
+            let seq = ks.seq.max(self.seq_base) + 1;
+            self.note_seq(seq);
+            // A closed log first: its mark is not this log's to count any more.
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Refused::Closed(record));
+            }
+            if ks.uncounted {
+                return Err(Refused::StartNotCounted(record));
+            }
+            if ks.incarnation == 0 {
+                ks.incarnation =
+                    INCARNATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            }
+            incarnation = ks.incarnation;
             if ks.assigned < ks.committed {
                 ks.assigned = ks.committed;
             }
@@ -2631,10 +4283,10 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
             // Every attempt gets a fresh seq (ADR 0042 T7) — a retry that
             // reuses this offset after a failure supersedes the failed attempt
             // everywhere.
-            ks.seq += 1;
+            ks.seq = seq;
             ks.tags.insert(offset, ks.seq);
             let op = ReplOp::Append {
-                key: key.clone(),
+                key: key.to_owned(),
                 offset,
                 seq: ks.seq,
                 record,
@@ -2657,8 +4309,17 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
         let epoch = self.lease.epoch;
         let quorum = self.quorum.clone();
         let overlap = self.overlap;
-        let key = key.clone();
-        PendingAppend::new(async move {
+        let write_rule = self.write_rule;
+        let key = key.to_owned();
+        let unresolved = Unresolved {
+            state: Arc::clone(&self.state),
+            notify: Arc::clone(&self.commit_notify),
+            key: key.clone(),
+            incarnation,
+            offset,
+            armed: true,
+        };
+        let wait = async move {
             // Fan out to every follower **concurrently** and count acks until
             // the requirement is met — the leader's own copy is one ack,
             // counted only once it is DURABLY applied (ADR 0042 T8). A slow or
@@ -2672,7 +4333,7 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
             // The ack rule below is unchanged — the same tally, counted only
             // after the local outcome is known — so this moves timing only.
             let mut inflight = tokio::task::JoinSet::new();
-            let overlapped = !local_only && overlap;
+            let overlapped = !local_only && overlap && follows(write_rule, false);
             if overlapped {
                 for (f, follower) in followers.iter().enumerate() {
                     let transport = transport.clone();
@@ -2697,15 +4358,17 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
             }
             // `Local` needs the owner's own copy only; the others the group's
             // quorum rule, joint while a factor change is open (ADR 0080 §4).
+            // Where the holder's copy goes first, a write it did not take is sent to no
+            // follower, and the one vote of a `Local` append can only be that copy.
             let met_now = |acks: Tally| {
                 if local_only {
                     acks.all >= 1
                 } else {
-                    quorum.met(acks)
+                    counted(&quorum, write_rule, local_durable, acks)
                 }
             };
             if !met_now(acks) {
-                if !overlapped {
+                if !overlapped && follows(write_rule, local_durable) {
                     for (f, follower) in followers.iter().enumerate() {
                         let transport = transport.clone();
                         let follower = follower.clone();
@@ -2759,9 +4422,14 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
                 notified.as_mut().enable();
                 {
                     let mut guard = state.lock().await;
-                    let Some(ks) = guard.get_mut(&key) else {
-                        // The key was removed mid-flight (session discard):
-                        // there is no watermark left to commit into.
+                    let Some(ks) = guard
+                        .get_mut(&key)
+                        .filter(|ks| ks.incarnation == incarnation)
+                    else {
+                        // The key was removed mid-flight (session discard), and
+                        // perhaps created again by a later append: there is no
+                        // watermark left to commit into, and the new one is not
+                        // this append's.
                         return Err(ReplError::NoQuorum);
                     };
                     if ks.abort_floor.is_some_and(|floor| offset >= floor) {
@@ -2772,23 +4440,13 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
                         notify.notify_waiters();
                         return Err(ReplError::NoQuorum);
                     }
-                    if !met {
-                        // Not durable: fail this offset and everything staged
-                        // above it. Do not advance the watermark; the retries
+                    if !met || ks.sealed {
+                        // Not durable, or the group's newer log has read the key
+                        // without this append (`settle`): fail this offset and
+                        // everything staged above it. Do not advance the watermark; the retries
                         // reuse these offsets at a higher seq (ADR 0042 T7),
                         // superseding any replica that stored a failed attempt.
-                        ks.abort_floor = Some(ks.abort_floor.map_or(offset, |f| f.min(offset)));
-                        let doomed: Vec<Offset> = ks
-                            .entries
-                            .range((Excluded(ks.committed), Included(ks.assigned)))
-                            .map(|(o, _)| *o)
-                            .filter(|o| *o >= offset)
-                            .collect();
-                        for o in doomed {
-                            ks.entries.remove(&o);
-                            ks.tags.remove(&o);
-                        }
-                        Self::pipeline_resolved(ks);
+                        ks.fail_from(offset);
                         notify.notify_waiters();
                         return Err(ReplError::NoQuorum);
                     }
@@ -2807,7 +4465,52 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
                 }
                 notified.await;
             }
-        })
+        };
+        Ok(PendingAppend::new(async move {
+            let result = wait.await;
+            unresolved.resolved();
+            result
+        }))
+    }
+}
+
+#[async_trait]
+impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
+    type Key = String;
+
+    async fn append(&self, key: &String, record: Vec<u8>) -> Result<Offset, ReplError> {
+        self.append_tiered(key, record, DurabilityTier::Quorum)
+            .await
+    }
+
+    async fn append_tiered(
+        &self,
+        key: &String,
+        record: Vec<u8>,
+        tier: DurabilityTier,
+    ) -> Result<Offset, ReplError> {
+        self.submit_tiered(key, record, tier).await.await
+    }
+
+    async fn submit_tiered(
+        &self,
+        key: &String,
+        mut record: Vec<u8>,
+        tier: DurabilityTier,
+    ) -> PendingAppend {
+        loop {
+            match self.submit_open(key, record, tier).await {
+                Ok(pending) => return pending,
+                // The key was let go: its mark is counted first, and without a
+                // quorum for it the append is refused as one without a quorum is.
+                Err(Refused::StartNotCounted(back)) if self.count_start(key).await.is_ok() => {
+                    record = back;
+                }
+                // Or the group has a newer log. Whoever routes by group asks for it
+                // and submits there; a caller that holds this one is refused.
+                Err(_) => return PendingAppend::ready(Err(ReplError::NoQuorum)),
+            }
+        }
     }
 
     async fn read(
@@ -2857,7 +4560,11 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
             key: key.clone(),
             up_to,
         };
-        let mut acks = self.tally_with_local(self.local_ack(self.lease.epoch, &op).await);
+        let local = self.local_ack(self.lease.epoch, &op).await;
+        if !follows(self.write_rule, local) {
+            return Err(ReplError::NoQuorum);
+        }
+        let mut acks = self.tally_with_local(local);
         for (f, follower) in self.followers.iter().enumerate() {
             if self
                 .transport
@@ -2867,7 +4574,7 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
                 acks.add(self.followers_in_prefix[f]);
             }
         }
-        if !self.quorum.met(acks) {
+        if !counted(&self.quorum, self.write_rule, local, acks) {
             return Err(ReplError::NoQuorum);
         }
         if let Some(ks) = self.state.lock().await.get_mut(key) {
@@ -2915,19 +4622,16 @@ impl<T: ReplicaTransport + Clone + 'static> ReplicatedLog for ClusterLog<T> {
     }
 
     async fn remove(&self, key: &String) -> Result<(), ReplError> {
-        {
-            let mut state = self.state.lock().await;
-            state.remove(key);
+        // A key this log has let go keeps a mark at every later removal too
+        // (`KeyState::marked`).
+        let marked = {
+            let state = self.state.lock().await;
+            state.get(key).is_some_and(|ks| ks.marked)
+        };
+        if marked {
+            return self.let_go(key).await;
         }
-        let op = ReplOp::Remove { key: key.clone() };
-        let _ = self.local_ack(self.lease.epoch, &op).await;
-        for follower in &self.followers {
-            let _ = self
-                .transport
-                .deliver(follower, self.lease.epoch, &op)
-                .await;
-        }
-        Ok(())
+        self.remove_plain(key).await
     }
 
     async fn epoch_for(&self, _key: &String) -> Result<u64, ReplError> {
@@ -3039,6 +4743,29 @@ mod tests {
             }
         ));
         assert!(truncated.complete("q/c"));
+    }
+
+    /// A copy is never current for the empty set: not without a stamp, and not with
+    /// one that was cleared, which is the empty set and would match it. In both
+    /// engines, and after a reopen.
+    #[test]
+    fn an_empty_set_is_never_current() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            let mut r = open();
+            assert!(!r.group_current(7, &[]), "{backend:?}: no stamp");
+            r.mark_groups_current(&[(7, Vec::new()), (9, vec![n("a")])]);
+            assert!(r
+                .caught_up_set(7)
+                .is_some_and(std::collections::BTreeSet::is_empty));
+            assert!(!r.group_current(7, &[]), "{backend:?}: a cleared stamp");
+            assert!(r.group_current(9, &[n("a")]) && !r.group_current(9, &[]));
+            drop(r);
+            let r = open();
+            assert!(!r.group_current(7, &[]), "{backend:?}: after a reopen");
+            assert!(r.group_current(9, &[n("a")]));
+        }
     }
 
     /// ADR 0043 P1: the caught-up watermark gates currency per (group, replica
@@ -3777,6 +5504,134 @@ mod tests {
         let (page, more) = r.epoch_entries_page("q/p", 5, 25);
         assert!(page.is_empty() && !more);
         assert_eq!(r.epoch_entries_page("q/none", 0, 25), (Vec::new(), false));
+    }
+
+    /// A fence does not fall. A batch decides with the state locked, writes with it
+    /// released and applies with it locked again. A factor change that raised the fences
+    /// in between had its raise put back to the batch's epoch when the batch applied, in
+    /// memory and on disk, and the node then took writes from before the change again.
+    #[test]
+    fn a_fence_raised_while_a_batch_is_written_does_not_fall() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replicas.redb");
+        let ap = |offset| ReplOp::Append {
+            key: "q/a".to_string(),
+            offset,
+            seq: offset,
+            record: b"v".to_vec(),
+        };
+        {
+            let state = Arc::new(Mutex::new(ReplicaState::open(&path).unwrap()));
+            let (start, started) = std::sync::mpsc::channel::<()>();
+            let (raised, done) = std::sync::mpsc::channel::<()>();
+            let change = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    started.recv().unwrap();
+                    let stored = ReplicaState::raise_fences_on(&state, 9);
+                    let _ = raised.send(());
+                    stored
+                })
+            };
+            super::AFTER_DECIDE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    start.send(()).unwrap();
+                    // SETTLE(fence-raise-waits): the raise has to wait for this batch,
+                    // and a raise that is waiting shows nothing to poll. It used to go
+                    // ahead here and answer at once, which ends the wait early; with the
+                    // fix the wait runs out and the batch goes on.
+                    let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+                }));
+            });
+            let accepted = ReplicaState::apply_batch_sharded(&state, 0, &[(5, ap(1))]);
+            assert_eq!(accepted, [true], "the batch was decided before the raise");
+            let stored = change.join().unwrap();
+            assert!(stored, "the raise was stored");
+
+            let mut r = state.lock().unwrap();
+            assert_eq!(r.fence_for_key("q/a"), 9, "the raise stands");
+            assert!(
+                !r.apply(5, &ap(2)),
+                "a write from before the change is refused"
+            );
+        }
+        let mut r = ReplicaState::open(&path).unwrap();
+        assert!(!r.apply(5, &ap(2)), "and the raise is what the disk holds");
+    }
+
+    /// The collection deletes a copy this node no longer has to hold, from outside the
+    /// shard writers. A delete that ran between a batch's decision and its apply left
+    /// the entry the batch had decided on behind, in memory and on disk: a copy that was
+    /// checked and deleted, with one entry in it again and a hole below.
+    #[test]
+    fn a_copy_deleted_while_a_batch_is_written_stays_deleted_or_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replicas.redb");
+        let ap = |offset| ReplOp::Append {
+            key: "q/a".to_string(),
+            offset,
+            seq: offset,
+            record: b"v".to_vec(),
+        };
+        let offsets =
+            |r: &ReplicaState| -> Vec<u64> { r.entries("q/a").iter().map(|e| e.offset).collect() };
+        let held = {
+            let state = Arc::new(Mutex::new(ReplicaState::open(&path).unwrap()));
+            assert!(state.lock().unwrap().apply(5, &ap(1)));
+            let (start, started) = std::sync::mpsc::channel::<()>();
+            let (deleted, done) = std::sync::mpsc::channel::<()>();
+            let collection = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    started.recv().unwrap();
+                    let stored = ReplicaState::alone(&state, |r| r.forget("q/a"));
+                    let _ = deleted.send(());
+                    stored
+                })
+            };
+            super::AFTER_DECIDE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    start.send(()).unwrap();
+                    // SETTLE(copy-delete-waits): the delete has to wait for this batch,
+                    // and a delete that is waiting shows nothing to poll. It used to go
+                    // ahead here and answer at once, which ends the wait early; with the
+                    // fix the wait runs out and the batch goes on.
+                    let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+                }));
+            });
+            let accepted = ReplicaState::apply_batch_sharded(&state, 0, &[(5, ap(2))]);
+            assert_eq!(accepted, [true]);
+            let stored = collection.join().unwrap();
+            assert!(stored, "the delete was stored");
+            let held = offsets(&state.lock().unwrap());
+            assert!(held.is_empty(), "the deleted copy holds {held:?}");
+            held
+        };
+        let reopened = ReplicaState::open(&path).unwrap();
+        assert_eq!(offsets(&reopened), held, "and the disk holds the same");
+    }
+
+    /// Whatever a batch brings back from its decision, a fence only rises, and so does
+    /// what the state takes the disk to hold.
+    #[test]
+    fn a_batch_cannot_lower_a_fence() {
+        let mut r = ReplicaState::new();
+        let op = ReplOp::Append {
+            key: "q/a".to_string(),
+            offset: 1,
+            seq: 1,
+            record: b"v".to_vec(),
+        };
+        assert!(r.apply(9, &op));
+        let group = group_of_key("q/a");
+        let older = super::Fences::from([(group, 5)]);
+        r.raise(&older, Some(&older));
+        assert_eq!(r.fence_for_key("q/a"), 9);
+        let between = super::Fences::from([(group, 7)]);
+        assert!(
+            r.unpersisted(&between).is_empty(),
+            "the disk is still taken to hold 9"
+        );
     }
 
     /// ADR 0080 §4: once a node has applied a factor change, an op at or below the
@@ -4523,6 +6378,2817 @@ mod tests {
         }
     }
 
+    /// The owner's own copy refuses one write and takes the next ones. The re-commit
+    /// stops on that copy there: had it gone on, the entries below would carry new tags
+    /// under the old one it left, and the merge would cut that one, acknowledged, as a
+    /// tail.
+    #[tokio::test]
+    async fn a_takeover_whose_own_copy_refuses_a_write_leaves_no_new_tag_below_it() {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b.clone(), c.clone()];
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        let local = Arc::new(Mutex::new(ReplicaState::new()));
+        let key = "q/x".to_string();
+        for (offset, record) in [(1, b"one".as_slice()), (2, b"two"), (3, b"three")] {
+            let op = ReplOp::Append {
+                key: key.clone(),
+                offset,
+                seq: offset,
+                record: record.to_vec(),
+            };
+            assert!(local.lock().unwrap().apply(1, &op));
+            assert!(sim.plant(&b, 1, &op) && sim.plant(&c, 1, &op));
+        }
+        let recovered = super::merge_replica_logs_tagged(&[sim.read(&b, &key), sim.read(&c, &key)]);
+
+        // The writer refuses its first write, as after a failed commit, and makes the
+        // rest. The owner dies before it sends anything.
+        let (writer, mut ops) = tokio::sync::mpsc::unbounded_channel::<super::DurableWrite>();
+        let store = local.clone();
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Some((epoch, op, reply)) = ops.recv().await {
+                let stored = !std::mem::take(&mut first) && store.lock().unwrap().apply(epoch, &op);
+                reply.send(stored);
+            }
+        });
+        let transport = StopsAfter {
+            to: sim.clone(),
+            left: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stopped: Arc::new(tokio::sync::Notify::new()),
+        };
+        let stopped = transport.stopped.clone();
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 2,
+        };
+        let log = ClusterLog::new(a, lease, &set, transport)
+            .with_local_store(local.clone())
+            .with_owner_writer(writer);
+        let takeover = {
+            let key = key.clone();
+            tokio::spawn(async move { log.recommit_tagged(&key, &recovered).await })
+        };
+        stopped.notified().await;
+        takeover.abort();
+
+        let own = {
+            let r = local.lock().unwrap();
+            ReplicaRead {
+                watermark: r.watermark(&key),
+                complete: r.complete(&key),
+                entries: r.epoch_entries(&key),
+            }
+        };
+        let merged = merge_replica_logs(&[own, sim.read(&b, &key)]);
+        let records: Vec<_> = merged.iter().map(|e| e.record.as_slice()).collect();
+        assert_eq!(records, [b"one".as_slice(), b"two", b"three"]);
+    }
+
+    /// A log that replaces another gives out seqs above every seq the other gave out,
+    /// also those of a re-commit the other was still sending when it was replaced, and
+    /// re-tags from there itself. Both number a key's entries in offset order at the
+    /// same epoch; counted from 1 on both, a delivery of the old log's that is still on
+    /// its way would land under an equal tag on what the new one wrote.
+    #[tokio::test]
+    async fn a_log_that_replaces_another_retags_above_its_recommit() {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b.clone(), c.clone()];
+        let sim = SimCluster::new(&[b, c]);
+        let entry = |offset: u64| super::EpochEntry {
+            epoch: 1,
+            seq: offset,
+            offset,
+            record: vec![0],
+        };
+        let recovered = vec![entry(1), entry(2), entry(3)];
+        let lease = || OwnershipLease {
+            holder: a.clone(),
+            epoch: 2,
+        };
+        // The old log's re-commit is on its way: no delivery has been answered.
+        let transport = StopsAfter {
+            to: sim.clone(),
+            left: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stopped: Arc::new(tokio::sync::Notify::new()),
+        };
+        let stopped = transport.stopped.clone();
+        let old = Arc::new(ClusterLog::new(a.clone(), lease(), &set, transport));
+        let recommit = {
+            let (old, recovered) = (old.clone(), recovered.clone());
+            tokio::spawn(async move { old.recommit_tagged("q/x", &recovered).await })
+        };
+        stopped.notified().await;
+
+        let base = old.close();
+        assert_eq!(base, 3, "the seqs the old log is sending count");
+        let new = ClusterLog::new(a.clone(), lease(), &set, sim).with_seq_base(base);
+        let seqs: Vec<u64> = new.retag(&recovered).iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [4, 5, 6]);
+        recommit.abort();
+    }
+
+    /// A store counts as filled only once it was filled, keeps that and a fence for
+    /// every group over a reopen, and is not made so by anything else: that is how a
+    /// store that lost its rows is told from one that did not (ADR 0094 D5). A fence it
+    /// already had is left alone. Both backends.
+    #[test]
+    fn a_filled_store_holds_a_fence_for_every_group_and_keeps_them() {
+        use crate::placement::NUM_GROUPS;
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let key = "q/held".to_string();
+            let held = group_of_key(&key);
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(!r.filled(), "a new store");
+                let op = ReplOp::Append {
+                    key: key.clone(),
+                    offset: 1,
+                    seq: 1,
+                    record: b"m".to_vec(),
+                };
+                assert!(r.apply(9, &op));
+                assert!(!r.filled(), "a write");
+                // Some at 0: a group without a lease is filled so, and the row counts.
+                assert!(r.fill_fences(|group| if group % 2 == 0 { 0 } else { group + 3 }));
+                assert!(r.filled());
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert!(r.filled(), "{backend:?}: lost over a reopen");
+            for group in 0..NUM_GROUPS {
+                let expected = match group {
+                    g if g == held => 9,
+                    g if g % 2 == 0 => 0,
+                    g => g + 3,
+                };
+                assert_eq!(r.fences.get(&group), Some(&expected), "{backend:?}");
+            }
+
+            // A factor change's fence raise gives every group a fence too. It is not
+            // a fill, now or after a reopen.
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.raise_fences(5));
+                assert!((0..NUM_GROUPS).all(|g| r.fences.get(&g) == Some(&5)));
+                assert!(!r.filled(), "{backend:?}: a fence raise counted as a fill");
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert!(!r.filled(), "{backend:?}: a fence raise counted as a fill");
+        }
+    }
+
+    /// Keys of one group, for the listing tests: `n` of them, in key order.
+    fn keys_in_one_group(n: usize) -> (crate::lease_raft::GroupId, Vec<String>) {
+        let group = group_of_key("q/first");
+        let mut keys: Vec<String> = (0..1_000_000)
+            .map(|i| format!("q/k{i}"))
+            .filter(|key| group_of_key(key) == group)
+            .take(n)
+            .collect();
+        keys.sort();
+        (group, keys)
+    }
+
+    fn append_at(key: &str, offset: Offset) -> ReplOp {
+        ReplOp::Append {
+            key: key.to_string(),
+            offset,
+            seq: offset,
+            record: b"m".to_vec(),
+        }
+    }
+
+    fn truncate_to(key: &str, up_to: Offset) -> ReplOp {
+        ReplOp::Truncate {
+            key: key.to_string(),
+            up_to,
+        }
+    }
+
+    /// A queue that was read to its end holds no entry and a mark at its last offset.
+    /// The listing of keys with entries does not have it; the listing of a group does,
+    /// before and after a reopen. A mark of 0 alone, which a fence leaves, is a row and
+    /// no key. A removed key is in neither. Both backends.
+    #[test]
+    fn a_drained_queue_is_listed_by_its_mark() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (group, keys) = keys_in_one_group(4);
+            let [drained, live, fenced, removed] = [&keys[0], &keys[1], &keys[2], &keys[3]];
+            let check = |r: &mut ReplicaState, when: &str| {
+                assert_eq!(r.keys(), vec![live.clone()], "{backend:?} {when}");
+                let listed = vec![drained.clone(), live.clone()];
+                assert_eq!(r.keys_of_group(group), listed, "{backend:?} {when}");
+                let rows = vec![drained.clone(), live.clone(), fenced.clone()];
+                assert_eq!(r.rows_of_group(group), rows, "{backend:?} {when}");
+                assert!(r.holds_rows(group), "{backend:?} {when}");
+                let elsewhere = (0..crate::placement::NUM_GROUPS)
+                    .find(|g| *g != group)
+                    .unwrap();
+                assert_eq!(r.keys_of_group(elsewhere), Vec::<String>::new());
+                assert!(!r.holds_rows(elsewhere));
+            };
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                // Listed once before anything is applied: the index exists from here on.
+                assert_eq!(r.keys_of_group(group), Vec::<String>::new());
+                for offset in 1..=3 {
+                    assert!(r.apply(1, &append_at(drained, offset)));
+                }
+                assert!(r.apply(1, &truncate_to(drained, 3)));
+                assert!(r.apply(1, &append_at(live, 1)));
+                assert!(r.apply(1, &truncate_to(fenced, 0)));
+                assert!(r.apply(1, &append_at(removed, 1)));
+                assert!(r.apply(
+                    1,
+                    &ReplOp::Remove {
+                        key: removed.clone()
+                    }
+                ));
+                check(&mut r, "as applied");
+            }
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            check(&mut r, "after a reopen");
+        }
+    }
+
+    /// The group's keys in pages: every key once, in order, each page within its
+    /// budget but never without a row; and a key removed between two pages moves
+    /// nothing.
+    #[test]
+    fn pages_of_a_groups_keys_survive_a_removal_between_them() {
+        let (group, keys) = keys_in_one_group(9);
+        let mut r = ReplicaState::new();
+        for key in &keys {
+            assert!(r.apply(1, &append_at(key, 1)));
+        }
+        // Two keys a page by the budget; a budget below one key still gives one.
+        let budget = keys[0].len() + keys[1].len();
+        let first = r.group_keys_page(group, "", budget);
+        assert_eq!(
+            (&first.keys[..], &first.next),
+            (&keys[..2], &Some(keys[1].clone()))
+        );
+        let one = r.group_keys_page(group, &keys[1], 1);
+        assert_eq!(
+            (&one.keys[..], &one.next),
+            (&keys[2..3], &Some(keys[2].clone()))
+        );
+        // The page's last key and the one after it are removed before the next page.
+        for gone in [&keys[2], &keys[3]] {
+            assert!(r.apply(1, &ReplOp::Remove { key: gone.clone() }));
+        }
+        let mut seen = Vec::new();
+        let mut after = one.next;
+        while let Some(from) = after {
+            let page = r.group_keys_page(group, &from, budget);
+            assert!(page.keys.len() <= 2 && !page.keys.is_empty());
+            seen.extend(page.keys);
+            after = page.next;
+        }
+        assert_eq!(seen, keys[4..]);
+        // Past the last key, and in a group the copy holds nothing of: no key, no more.
+        let last = keys.last().unwrap();
+        assert_eq!(
+            r.group_keys_page(group, last, budget),
+            super::KeysPage::default()
+        );
+        let elsewhere = (0..crate::placement::NUM_GROUPS)
+            .find(|g| *g != group)
+            .unwrap();
+        assert_eq!(
+            r.group_keys_page(elsewhere, "", budget),
+            super::KeysPage::default()
+        );
+    }
+
+    /// A page counts every row it walks, also one that is no key. A copy holds a mark
+    /// of 0 for every key that was recovered empty; a run of them is walked a budget
+    /// at a time, in pages that hold no key and say where the next one starts.
+    #[test]
+    fn a_page_walks_no_further_than_its_budget_over_rows_that_are_no_keys() {
+        let (group, keys) = keys_in_one_group(12);
+        let mut r = ReplicaState::new();
+        // Ten rows that are no keys, between a key at each end.
+        assert!(r.apply(1, &append_at(&keys[0], 1)));
+        for fenced in &keys[1..11] {
+            assert!(r.apply(1, &truncate_to(fenced, 0)));
+        }
+        assert!(r.apply(1, &append_at(&keys[11], 1)));
+        assert_eq!(r.keys_of_group(group), [keys[0].clone(), keys[11].clone()]);
+
+        let budget: usize = keys[..3].iter().map(String::len).sum();
+        let first = r.group_keys_page(group, "", budget);
+        assert_eq!(
+            (&first.keys[..], &first.next),
+            (&keys[..1], &Some(keys[2].clone()))
+        );
+        let second = r.group_keys_page(group, &keys[2], budget);
+        assert!(second.keys.is_empty(), "{second:?}");
+        assert!(second
+            .next
+            .as_ref()
+            .is_some_and(|next| *next > keys[2] && *next < keys[11]));
+
+        let (mut seen, mut pages, mut after) = (Vec::new(), 0, Some(String::new()));
+        while let Some(from) = after {
+            let page = r.group_keys_page(group, &from, budget);
+            seen.extend(page.keys);
+            after = page.next;
+            pages += 1;
+        }
+        assert_eq!(seen, [keys[0].clone(), keys[11].clone()]);
+        assert!(
+            pages >= 4,
+            "twelve rows at about three a page took {pages} pages"
+        );
+    }
+
+    /// The index holds no entry for a group the copy has no row of: a removal makes
+    /// none for a group that had none, and takes the entry of a group it empties. And
+    /// the index can be let go of; the next listing builds it again.
+    #[test]
+    fn the_group_index_keeps_no_empty_group_and_can_be_dropped() {
+        let (group, keys) = keys_in_one_group(2);
+        let other = (0..1_000_000)
+            .map(|i| format!("q/o{i}"))
+            .find(|key| group_of_key(key) != group)
+            .unwrap();
+        let mut r = ReplicaState::new();
+        assert!(r.apply(1, &append_at(&keys[0], 1)));
+        assert!(r.apply(1, &truncate_to(&keys[1], 0)));
+        assert_eq!(r.keys_of_group(group), keys[..1]);
+        let indexed = |r: &ReplicaState| -> Vec<crate::lease_raft::GroupId> {
+            r.by_group.as_ref().unwrap().keys().copied().collect()
+        };
+        assert_eq!(indexed(&r), [group]);
+        // A removal in a group the copy holds nothing of.
+        assert!(r.apply(1, &ReplOp::Remove { key: other.clone() }));
+        assert_eq!(indexed(&r), [group]);
+        // The group's last rows go.
+        for key in &keys {
+            assert!(r.apply(1, &ReplOp::Remove { key: key.clone() }));
+        }
+        assert!(indexed(&r).is_empty());
+        assert!(!r.holds_rows(group));
+
+        assert!(r.apply(1, &append_at(&keys[1], 1)));
+        r.drop_group_index();
+        assert!(r.by_group.is_none());
+
+        // Asked at an interval, the index goes two askings after its last use: the
+        // first clears the mark of that use, the second lets the index go. A use in
+        // between keeps it, also one that only read an index that stood.
+        assert_eq!(r.keys_of_group(group), keys[1..]);
+        assert!(!r.drop_group_index_if_unused() && r.has_group_index());
+        assert_eq!(r.keys_of_group(group), keys[1..]);
+        assert!(!r.drop_group_index_if_unused() && r.has_group_index());
+        assert!(r.drop_group_index_if_unused() && !r.has_group_index());
+        assert!(!r.drop_group_index_if_unused(), "there was none to let go");
+        assert!(r.apply(1, &append_at(&other, 1)));
+        assert_eq!(r.keys_of_group(group), keys[1..]);
+        assert_eq!(
+            indexed(&r),
+            [
+                group_of_key(&other).min(group),
+                group_of_key(&other).max(group)
+            ]
+        );
+    }
+
+    /// The index of a group's keys follows every apply: over seeded appends,
+    /// truncations and removals, a copy that has listed a group before lists what a
+    /// copy that never did finds by looking at everything it holds.
+    #[test]
+    fn the_group_index_follows_every_apply() {
+        let (group, keys) = keys_in_one_group(6);
+        let other = (0..1_000_000)
+            .map(|i| format!("q/o{i}"))
+            .find(|key| group_of_key(key) != group)
+            .unwrap();
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut kept = ReplicaState::new();
+        assert!(kept.keys_of_group(group).is_empty());
+        let mut ops = Vec::new();
+        for step in 0..600 {
+            let key = match next(7) {
+                6 => &other,
+                i => &keys[usize::try_from(i).unwrap()],
+            };
+            let op = match next(10) {
+                0..=5 => append_at(key, next(8) + 1),
+                6..=8 => truncate_to(key, next(9)),
+                _ => ReplOp::Remove { key: key.clone() },
+            };
+            // Through the batch path every other time: it keeps the index as well.
+            if step % 2 == 0 {
+                assert!(kept.apply(1, &op));
+            } else {
+                assert_eq!(kept.apply_batch(&[(1, op.clone())]), [true]);
+            }
+            ops.push(op);
+            // A copy that is given the same ops and lists the group for the first time.
+            let mut fresh = ReplicaState::new();
+            for op in &ops {
+                assert!(fresh.apply(1, op));
+            }
+            assert_eq!(
+                kept.keys_of_group(group),
+                fresh.keys_of_group(group),
+                "step {step}"
+            );
+            assert_eq!(
+                kept.rows_of_group(group),
+                fresh.rows_of_group(group),
+                "step {step}"
+            );
+            assert_eq!(
+                kept.holds_rows(group),
+                fresh.holds_rows(group),
+                "step {step}"
+            );
+        }
+        assert!(ops.len() == 600 && !kept.rows_of_group(group).is_empty());
+    }
+
+    /// What the fence round of ADR 0094 D4 sends is a truncation up to 0 at the new
+    /// epoch. On a copy it raises the group's fence and changes nothing else, for a key
+    /// the copy holds and for one it does not; it is on disk when it is answered; and
+    /// from then on the copy takes nothing at an older epoch. Both backends.
+    #[test]
+    fn a_truncation_to_zero_raises_the_groups_fence_and_changes_no_data() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let key = "q/held".to_string();
+            let group = group_of_key(&key);
+            let other = (0..100_000)
+                .map(|i| format!("f/{i}"))
+                .find(|k| group_of_key(k) == group)
+                .unwrap();
+            let append = |offset| ReplOp::Append {
+                key: key.clone(),
+                offset,
+                seq: offset,
+                record: b"m".to_vec(),
+            };
+            let fence = |key: &str| ReplOp::Truncate {
+                key: key.to_string(),
+                up_to: 0,
+            };
+            let state = |r: &ReplicaState| {
+                let held: Vec<Offset> = r.entries(&key).iter().map(|e| e.offset).collect();
+                (
+                    held,
+                    r.watermark(&key),
+                    r.keys(),
+                    r.complete(&key),
+                    r.complete(&other),
+                )
+            };
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.apply(3, &append(1)));
+                assert!(r.apply(3, &append(2)));
+                let before = state(&r);
+                assert_eq!(r.fence_for_key(&key), 3);
+                // On a key of the group the copy does not hold, then on one it does.
+                assert!(r.apply(9, &fence(&other)));
+                assert_eq!(r.fence_for_key(&key), 9, "{backend:?}");
+                assert!(r.apply(11, &fence(&key)));
+                assert_eq!(r.fence_for_key(&key), 11, "{backend:?}");
+                assert_eq!(state(&r), before, "{backend:?}: the fence changed data");
+                assert!(
+                    !r.apply(10, &append(3)),
+                    "{backend:?}: an older epoch got in"
+                );
+                assert!(!r.apply(10, &fence(&key)), "{backend:?}: a fence fell");
+            }
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert_eq!(r.fence_for_key(&key), 11, "{backend:?}: lost over a reopen");
+            assert!(!r.apply(10, &append(3)));
+            assert!(r.apply(11, &append(3)));
+        }
+    }
+
+    /// The holder fences its own copy through the log: at the log's epoch, on the
+    /// copy the log writes to, and with the copy's answer.
+    #[tokio::test]
+    async fn the_holder_fences_its_own_copy_at_its_epoch() {
+        let (a, b) = (n("a"), n("b"));
+        let set = vec![a.clone(), b.clone()];
+        let key = "q/held";
+        let copy = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let log_at = |epoch| {
+            let lease = OwnershipLease {
+                holder: a.clone(),
+                epoch,
+            };
+            ClusterLog::new(
+                a.clone(),
+                lease,
+                &set,
+                SimCluster::new(std::slice::from_ref(&b)),
+            )
+            .with_local_store(copy.clone())
+        };
+        assert!(log_at(7).fence_own_copy(key).await);
+        assert_eq!(copy.lock().unwrap().fence_for_key(key), 7);
+        assert!(copy.lock().unwrap().keys().is_empty());
+        // A log at an older epoch is refused by the copy, and says so.
+        assert!(!log_at(6).fence_own_copy(key).await);
+        assert_eq!(copy.lock().unwrap().fence_for_key(key), 7);
+    }
+
+    /// A log of `a` at `epoch` over [a, b, c], writing to `own` as its own copy.
+    fn log_over_three(
+        epoch: Epoch,
+        sim: &Arc<SimCluster>,
+        own: &Arc<std::sync::Mutex<ReplicaState>>,
+    ) -> ClusterLog<Arc<SimCluster>> {
+        let set = vec![n("a"), n("b"), n("c")];
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch,
+        };
+        ClusterLog::new(n("a"), lease, &set, sim.clone()).with_local_store(own.clone())
+    }
+
+    /// A takeover writes the truncation mark it read: to its own copy and to its
+    /// followers, counted like a write. With entries above the mark, the mark goes
+    /// first and the entries after it.
+    #[tokio::test]
+    async fn a_takeover_writes_the_mark_it_read() {
+        let (b, c) = (n("b"), n("c"));
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        let own = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let log = log_over_three(2, &sim, &own);
+        let watermarks = |key: &str| {
+            let followers = sim.replicas.lock().unwrap();
+            let on = |node: &NodeId| followers.get(node).unwrap().watermark(key);
+            [own.lock().unwrap().watermark(key), on(&b), on(&c)]
+        };
+
+        // A mark and no entry.
+        assert_eq!(
+            log.recommit_with_floor("q/empty", &[], 100, 0)
+                .await
+                .unwrap(),
+            []
+        );
+        assert_eq!(watermarks("q/empty"), [100, 100, 100]);
+        assert_eq!(own.lock().unwrap().fence_for_key("q/empty"), 2);
+
+        // A mark and two entries above it.
+        let entries: Vec<super::EpochEntry> = [101, 102]
+            .into_iter()
+            .map(|offset| super::EpochEntry {
+                epoch: 1,
+                seq: offset,
+                offset,
+                record: vec![1],
+            })
+            .collect();
+        let sent = log
+            .recommit_with_floor("q/two", &entries, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            sent.iter().map(|e| e.offset).collect::<Vec<_>>(),
+            [101, 102]
+        );
+        assert_eq!(watermarks("q/two"), [100, 100, 100]);
+        assert_eq!(sim.entries(&b, "q/two"), [101, 102]);
+        assert_eq!(own.lock().unwrap().entries("q/two").len(), 2);
+
+        // No mark: the re-commit as it was, its fence for an empty log included.
+        assert_eq!(
+            log.recommit_with_floor("q/none", &[], 0, 0).await.unwrap(),
+            []
+        );
+        assert_eq!(watermarks("q/none"), [0, 0, 0]);
+        let followers = sim.replicas.lock().unwrap();
+        assert_eq!(followers.get(&b).unwrap().fence_for_key("q/none"), 2);
+    }
+
+    /// The mark is a counted write: without a write quorum the takeover is refused,
+    /// and the entries are not sent.
+    #[tokio::test]
+    async fn a_mark_that_no_quorum_took_refuses_the_takeover() {
+        let (b, c) = (n("b"), n("c"));
+        let entry = super::EpochEntry {
+            epoch: 1,
+            seq: 1,
+            offset: 101,
+            record: vec![1],
+        };
+        // Its own copy refuses (it has taken a later epoch), and one follower is down.
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        sim.down(&c);
+        let own = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let later = ReplOp::Truncate {
+            key: "q/k".to_string(),
+            up_to: 0,
+        };
+        assert!(own.lock().unwrap().apply(9, &later));
+        let log = log_over_three(2, &sim, &own);
+        let refused = log
+            .recommit_with_floor("q/k", std::slice::from_ref(&entry), 100, 0)
+            .await;
+        assert!(matches!(refused, Err(ReplError::NoQuorum)));
+        assert_eq!(
+            sim.entries(&b, "q/k"),
+            Vec::<u64>::new(),
+            "the entries went out"
+        );
+
+        // Its own copy alone is no quorum of three either.
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        sim.down(&b);
+        sim.down(&c);
+        let own = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let log = log_over_three(2, &sim, &own);
+        let refused = log.recommit_with_floor("q/k", &[], 100, 0).await;
+        assert!(matches!(refused, Err(ReplError::NoQuorum)));
+    }
+
+    /// Why the mark has to be written. A group moves to a node whose copy is new; the
+    /// node restarts and comes back by its own copy; then it is lost. With the mark
+    /// only in the first takeover's memory, the node's copy says the key starts at 1,
+    /// its appends go below the mark the older copies hold, and the next recovery
+    /// drops every one of them.
+    #[tokio::test]
+    async fn a_move_a_restart_and_a_failover_keep_what_was_appended() {
+        let (b, c) = (n("b"), n("c"));
+        let key = "q/moved".to_string();
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        // The older copies: everything up to 100 was acknowledged and let go of.
+        let mark = ReplOp::Truncate {
+            key: key.clone(),
+            up_to: 100,
+        };
+        for node in [&b, &c] {
+            assert!(sim
+                .replicas
+                .lock()
+                .unwrap()
+                .get_mut(node)
+                .unwrap()
+                .apply(1, &mark));
+        }
+        let own = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+
+        // The group moves to `a` at epoch 2. Its recovery reads no entry and a mark.
+        let log = log_over_three(2, &sim, &own);
+        log.recommit_with_floor(&key, &[], 100, 0).await.unwrap();
+        log.seed_key(&key, Vec::new(), 100, 0).await;
+        drop(log);
+
+        // `a` restarts and goes by its own copy, as the holder of an epoch may.
+        let floor = own.lock().unwrap().watermark(&key);
+        let log = log_over_three(2, &sim, &own);
+        log.seed_key(&key, Vec::new(), floor, 0).await;
+        for record in 0..5u8 {
+            log.append(&key, vec![record]).await.unwrap();
+        }
+
+        // `a` is lost. The next holder reads the two copies that are left.
+        let reads = [sim.read(&b, &key), sim.read(&c, &key)];
+        let kept = merge_replica_logs(&reads);
+        assert_eq!(
+            kept.iter().map(|e| e.record[0]).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4],
+            "acknowledged appends were dropped below an older copy's mark"
+        );
+        assert_eq!(kept[0].offset, 101);
+    }
+
+    /// A removal through the log reaches the log's followers. A node outside them
+    /// can hold a copy of the key too: one that an earlier set named. `remove_on`
+    /// reaches the nodes it is given.
+    #[tokio::test]
+    async fn a_removal_reaches_a_node_that_is_no_follower() {
+        let (a, b, d) = (n("a"), n("b"), n("d"));
+        let set = vec![a.clone(), b.clone()];
+        let sim = SimCluster::new(&[b.clone(), d.clone()]);
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 4,
+        };
+        let log = ClusterLog::new(a, lease, &set, sim.clone());
+        let key = "q/gone".to_string();
+        // The node outside the set holds a copy from an earlier epoch.
+        let old = ReplOp::Append {
+            key: key.clone(),
+            offset: 1,
+            seq: 1,
+            record: b"old".to_vec(),
+        };
+        assert!(sim
+            .replicas
+            .lock()
+            .unwrap()
+            .get_mut(&d)
+            .unwrap()
+            .apply(2, &old));
+        log.append(&key, b"new".to_vec()).await.unwrap();
+        log.remove(&key).await.unwrap();
+        assert_eq!(sim.entries(&b, &key), Vec::<u64>::new());
+        assert_eq!(
+            sim.entries(&d, &key),
+            [1],
+            "the removal reached a node it does not name"
+        );
+        log.remove_on(std::slice::from_ref(&d), &key).await;
+        assert_eq!(sim.entries(&d, &key), Vec::<u64>::new());
+        // A node that is down is not waited for.
+        sim.down(&d);
+        log.remove_on(&[d], &key).await;
+    }
+
+    /// A store that lost one of its files and opened without it is not a filled store,
+    /// although the fill's mark may lie in a file it kept: with three files the mark is
+    /// in the second, and the first is the one a store can open without.
+    #[test]
+    fn a_store_that_lost_a_file_is_not_a_filled_store() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut r = ReplicaState::open_sharded(dir.path(), 3).unwrap();
+            assert!(r.fill_fences(|_| 4));
+            assert!(r.filled());
+        }
+        assert!(ReplicaState::open_sharded(dir.path(), 3).unwrap().filled());
+        std::fs::remove_file(dir.path().join(super::shard_file_name(0))).unwrap();
+        let r = ReplicaState::open_sharded(dir.path(), 3).unwrap();
+        assert!(
+            r.fences.contains_key(&ReplicaState::FILLED),
+            "the mark is kept"
+        );
+        assert!(
+            !r.filled(),
+            "a store without one of its files counted as filled"
+        );
+    }
+
+    /// The start of every group on `r`.
+    fn starts(r: &ReplicaState) -> Vec<Epoch> {
+        (0..crate::placement::NUM_GROUPS)
+            .map(|g| r.start_of(g))
+            .collect()
+    }
+
+    /// A key of `group`, and a first record for it.
+    fn first_of(group: crate::lease_raft::GroupId) -> (String, ReplOp) {
+        let key = (0..1_000_000)
+            .map(|i| format!("q/s{i}"))
+            .find(|key| group_of_key(key) == group)
+            .unwrap();
+        let op = append_at(&key, 1);
+        (key, op)
+    }
+
+    /// A store that is filled for the first time gets a start for every group, with
+    /// the fence: the epoch the group's lease stands at, also where that is 0, and the
+    /// fence of a group it had answered for above it. The rows are there after a
+    /// reopen. Both backends.
+    #[test]
+    fn a_filled_store_starts_every_group_at_the_fill() {
+        use crate::placement::NUM_GROUPS;
+        let epoch_of = |group| if group % 2 == 0 { 0 } else { group + 3 };
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, wrote) = first_of(7);
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert_eq!(starts(&r), vec![0; 256], "a new store has no start");
+                assert!(r.apply(90, &wrote));
+                assert!((0..NUM_GROUPS).all(|g| !r.fences.contains_key(&(840 + g))));
+                assert!(r.fill_fences(epoch_of));
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            for group in 0..NUM_GROUPS {
+                let row = r.fences.get(&(ReplicaState::START_BASE + group));
+                let expected = if group == 7 { 90 } else { epoch_of(group) };
+                assert_eq!(row, Some(&expected), "{backend:?} group {group}");
+                assert_eq!(r.start_of(group), expected);
+            }
+            assert!(r.filled());
+        }
+    }
+
+    /// A store that has the fill's mark and a fence for every group, and no starts,
+    /// got its mark before starts were written. It does not read as filled: left so,
+    /// every start would read 0, which says the copy stands from the beginning. It
+    /// is filled once more and has its starts then.
+    #[test]
+    fn a_store_with_the_mark_and_no_starts_is_filled_once_more() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.raise_fences(5));
+                assert!(r.raise_rows(&super::Fences::from([(ReplicaState::FILLED, 0)])));
+                assert!(!r.filled(), "{backend:?}: filled without a start");
+            }
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert!(!r.filled(), "{backend:?}: filled without a start");
+            assert!(r.fill_fences(|_| 3));
+            assert!(r.filled());
+            assert_eq!(starts(&r), vec![5; 256]);
+        }
+    }
+
+    /// A group that had a fence before the store was filled, from a factor change's
+    /// fence raise or from a write, still gets its start: at that fence, where the
+    /// lease stands below it.
+    #[test]
+    fn a_group_fenced_before_the_fill_still_gets_its_start() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.raise_fences(5));
+                assert_eq!(starts(&r), vec![0; 256]);
+                assert!(r.fill_fences(|group| if group < 100 { 3 } else { 8 }));
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            for group in 0..crate::placement::NUM_GROUPS {
+                let start = if group < 100 { 5 } else { 8 };
+                assert_eq!(r.start_of(group), start, "{backend:?} group {group}");
+                assert_eq!(
+                    r.group_fence(group),
+                    5,
+                    "a fence that was there is left alone"
+                );
+            }
+        }
+    }
+
+    /// A group's start row lies in the group's own file, whatever the number of files:
+    /// it is lost with the group's rows and kept with them.
+    #[test]
+    fn a_start_row_lies_in_its_groups_file() {
+        for files in 1..=super::R_MAX_SHARDS {
+            for group in 0..crate::placement::NUM_GROUPS {
+                let row = ReplicaState::START_BASE + group;
+                assert_eq!(
+                    super::shard_of_group(row, files),
+                    super::shard_of_group(group, files),
+                    "{files} files, group {group}"
+                );
+            }
+        }
+    }
+
+    /// A store that lost one of its files starts that file's groups anew when it is
+    /// filled again, and no other group: with four files the lost one holds the fill's
+    /// mark, with three it does not, and it makes no difference.
+    #[test]
+    fn a_store_that_lost_a_file_starts_only_that_files_groups_anew() {
+        use crate::placement::NUM_GROUPS;
+        for files in [4_u64, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let files_n = usize::try_from(files).unwrap();
+            {
+                let mut r = ReplicaState::open_sharded(dir.path(), files_n).unwrap();
+                assert!(r.fill_fences(|_| 4));
+            }
+            std::fs::remove_file(dir.path().join(super::shard_file_name(0))).unwrap();
+            let mark_lost = ReplicaState::FILLED.is_multiple_of(files);
+            assert_eq!(mark_lost, files == 4);
+            {
+                let mut r = ReplicaState::open_sharded(dir.path(), files_n).unwrap();
+                assert_eq!(r.fences.contains_key(&ReplicaState::FILLED), !mark_lost);
+                assert!(!r.filled());
+                for group in 0..NUM_GROUPS {
+                    let kept = !group.is_multiple_of(files);
+                    assert_eq!(r.fences.contains_key(&(840 + group)), kept, "group {group}");
+                }
+                assert!(r.fill_fences(|_| 9));
+                assert!(r.filled());
+            }
+            let r = ReplicaState::open_sharded(dir.path(), files_n).unwrap();
+            assert!(r.filled(), "{files} files");
+            for group in 0..NUM_GROUPS {
+                let expected = if group.is_multiple_of(files) { 9 } else { 4 };
+                assert_eq!(r.start_of(group), expected, "{files} files, group {group}");
+                assert_eq!(
+                    r.group_fence(group),
+                    expected,
+                    "{files} files, group {group}"
+                );
+            }
+        }
+    }
+
+    /// A start never falls. Here a group's start stands above its fence, because the
+    /// lease had moved on when the store was filled; deleting a key of the group
+    /// raises the start to the fence, which is lower, and the start stays. Both
+    /// backends, and after a reopen.
+    #[test]
+    fn a_start_never_falls() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (key, wrote) = first_of(7);
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.apply(5, &wrote));
+                assert!(r.fill_fences(|_| 9));
+                assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9));
+                assert!(r.forget(&key));
+                assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9), "{backend:?}");
+                // And a fill tried again does not lower one either.
+                assert!(r.fill_fences(|_| 1));
+                assert_eq!(r.start_of(7), 9);
+            }
+            let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9), "{backend:?}");
+            assert!(r.keys().is_empty());
+        }
+    }
+
+    /// Deleting a key on a filled store raises its group's start to the group's
+    /// fence: the copy no longer holds the group as its epochs left it. On a store
+    /// that was never filled the deletion writes what it always wrote, and no start.
+    #[test]
+    fn a_collected_key_raises_its_groups_start_on_a_filled_store_and_writes_no_row_on_another() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            for filled in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (key, wrote) = first_of(7);
+                {
+                    let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                    if filled {
+                        assert!(r.fill_fences(|_| 2));
+                    }
+                    assert!(r.apply(6, &wrote));
+                    assert_eq!(r.start_of(7), if filled { 2 } else { 0 });
+                    assert!(r.forget(&key));
+                }
+                let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                let which = format!("{backend:?}, filled {filled}");
+                assert!(r.keys().is_empty(), "{which}");
+                assert_eq!(r.group_fence(7), 6, "{which}");
+                assert_eq!(r.start_of(7), if filled { 6 } else { 0 }, "{which}");
+                assert_eq!(r.fences.contains_key(&(840 + 7)), filled, "{which}");
+                assert_eq!(r.start_of(8), if filled { 2 } else { 0 }, "another group");
+            }
+        }
+    }
+
+    /// On a filled store a deletion clears the group's caught-up stamp first: a copy
+    /// that lets go of a key does not go on vouching for the group. A store that was
+    /// never filled keeps its stamp, as it did.
+    #[test]
+    fn a_collected_key_clears_its_groups_stamp_first_on_a_filled_store() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            for filled in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (key, wrote) = first_of(7);
+                let set = vec![n("a"), n("b")];
+                {
+                    let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                    if filled {
+                        assert!(r.fill_fences(|_| 2));
+                    }
+                    assert!(r.apply(6, &wrote));
+                    r.mark_groups_current(&[(7, set.clone()), (8, set.clone())]);
+                    assert!(r.forget(&key));
+                }
+                let r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                let which = format!("{backend:?}, filled {filled}");
+                assert_eq!(r.group_current(7, &set), !filled, "{which}");
+                assert!(r.group_current(8, &set), "{which}: another group's stamp");
+            }
+        }
+    }
+
+    /// An armed lease state that has minted up to `high`, for a leased group at
+    /// `high` whose entry from before the arming is sealed, naming this node at
+    /// `named_at`.
+    fn custody_at(high: Epoch, named_at: &[Epoch]) -> crate::custody::Custody {
+        crate::custody::Custody {
+            armed: true,
+            high,
+            leased: true,
+            present: high,
+            legacy: None,
+            named_at: named_at.to_vec(),
+        }
+    }
+
+    /// The file of a two-file store that holds group 7, which a batch for it names.
+    const SHARD_OF_7: usize = 1;
+
+    /// A filled store that counts its rows, as a guarded node's is.
+    fn guarded(dir: &std::path::Path, backend: super::StoreBackend) -> Mutex<ReplicaState> {
+        assert_eq!(super::shard_of_group(7, 2), SHARD_OF_7);
+        let mut r = ReplicaState::open_store(dir, 2, backend).unwrap();
+        assert!(r.fill_fences(|_| 0));
+        r.count_rows();
+        Mutex::new(r)
+    }
+
+    /// The gated apply with no custody is the sharded apply, and so is one under a
+    /// lease state that is not armed and has minted every epoch it is asked about:
+    /// over seeded batches of appends, truncations, removals and stale epochs, the
+    /// same answers, and the same rows on disk, as the batch apply that decides and
+    /// writes under one lock gives. The sharded apply is the gated one by now, and
+    /// would be no measure of it. Both backends.
+    #[test]
+    fn the_gated_apply_with_no_custody_is_the_sharded_apply() {
+        let unarmed = |_| crate::custody::Custody {
+            high: u64::MAX,
+            ..crate::custody::Custody::default()
+        };
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+            let keys: Vec<String> = (0..9).map(|i| format!("q/g{i}")).collect();
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let mut batches = Vec::new();
+            for _ in 0..60 {
+                let batch: Vec<(Epoch, ReplOp)> = (0..=next(4))
+                    .map(|_| {
+                        let key = &keys[usize::try_from(next(9)).unwrap()];
+                        let op = match next(10) {
+                            0..=5 => append_at(key, next(6) + 1),
+                            6..=8 => truncate_to(key, next(7)),
+                            _ => ReplOp::Remove { key: key.clone() },
+                        };
+                        (next(4) + 1, op)
+                    })
+                    .collect();
+                batches.push(batch);
+            }
+            let content = |r: &ReplicaState| {
+                let of =
+                    |key: &String| (r.epoch_entries(key), r.watermark(key), r.fence_for_key(key));
+                keys.iter().map(of).collect::<Vec<_>>()
+            };
+            let mut answers = Vec::new();
+            for (way, dir) in dirs.iter().enumerate() {
+                let state = Mutex::new(ReplicaState::open_store(dir.path(), 1, backend).unwrap());
+                let mut said = Vec::new();
+                for batch in &batches {
+                    said.push(match way {
+                        0 => state.lock().unwrap().apply_batch(batch),
+                        1 => ReplicaState::apply_batch_gated(&state, 0, batch, None).accepted,
+                        _ => {
+                            let gated =
+                                ReplicaState::apply_batch_gated(&state, 0, batch, Some(&unarmed));
+                            assert_eq!((gated.empty.len(), gated.refused), (0, [0; 5]));
+                            gated.accepted
+                        }
+                    });
+                }
+                drop(state);
+                let reopened = ReplicaState::open_store(dir.path(), 1, backend).unwrap();
+                answers.push((said, content(&reopened)));
+            }
+            assert!(answers[0].0.iter().flatten().any(|taken| *taken));
+            assert!(answers[0].0.iter().flatten().any(|taken| !*taken));
+            assert_eq!(answers[0], answers[1], "{backend:?}: no custody");
+            assert_eq!(
+                answers[0], answers[2],
+                "{backend:?}: a state that is not armed"
+            );
+        }
+    }
+
+    /// An older op that is in line before the first write of the epoch that names
+    /// the node: a truncation at the old epoch, then an append at the new one. On a
+    /// copy without rows the truncation is refused and leaves no mark, and the
+    /// append is taken. On a copy with rows both are refused, and the group is to be
+    /// emptied first. Neither refusal raises the fence. Both backends.
+    #[test]
+    fn an_older_op_queued_before_the_first_write_of_the_naming_epoch_leaves_no_mark() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            for rows in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (key, _) = first_of(7);
+                let state = guarded(dir.path(), backend);
+                if rows {
+                    assert!(state.lock().unwrap().apply(2, &append_at(&key, 1)));
+                }
+                let custody = |_| custody_at(5, &[5]);
+                let batch = [(2, truncate_to(&key, 9)), (5, append_at(&key, 1))];
+                let gated =
+                    ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&custody));
+                let which = format!("{backend:?}, rows {rows}");
+                let r = state.lock().unwrap();
+                if rows {
+                    assert_eq!(gated.accepted, [false, false], "{which}");
+                    assert_eq!(gated.empty, BTreeSet::from([7]), "{which}");
+                    assert_eq!(gated.refused, [0, 1, 0, 0, 1], "{which}");
+                    assert_eq!(r.group_fence(7), 2, "{which}: no fence was raised");
+                } else {
+                    assert_eq!(gated.accepted, [false, true], "{which}");
+                    assert!(gated.empty.is_empty(), "{which}");
+                    assert_eq!(gated.refused, [0, 1, 0, 0, 0], "{which}");
+                    assert_eq!((r.watermark(&key), r.group_fence(7)), (0, 5), "{which}");
+                    assert_eq!(r.entries(&key).len(), 1, "{which}");
+                }
+            }
+        }
+    }
+
+    /// Two new epochs of one group in one batch, on a node whose lease state has
+    /// minted the first only: the second is ahead of the state, which cannot say
+    /// whom it names, and an append of it is refused. So is any op ahead of the
+    /// state that follows a lower one taken in the same batch: the copy holds rows
+    /// by then. Alone on an empty copy, an op ahead that is no append is taken, a
+    /// fence among them, and an append is not.
+    #[test]
+    fn an_op_ahead_of_the_state_is_taken_only_as_no_append_onto_an_empty_copy() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let (key, _) = first_of(7);
+            let custody = |_| custody_at(5, &[5]);
+            let gate = |batch: &[(Epoch, ReplOp)]| {
+                let dir = tempfile::tempdir().unwrap();
+                let state = guarded(dir.path(), backend);
+                let gated =
+                    ReplicaState::apply_batch_gated(&state, SHARD_OF_7, batch, Some(&custody));
+                let fence = state.lock().unwrap().group_fence(7);
+                (gated.accepted, gated.refused[0], fence)
+            };
+            let two_epochs = [(5, append_at(&key, 1)), (6, append_at(&key, 2))];
+            assert_eq!(gate(&two_epochs), (vec![true, false], 1, 5), "{backend:?}");
+            let then_a_fence = [(5, append_at(&key, 1)), (6, truncate_to(&key, 0))];
+            assert_eq!(
+                gate(&then_a_fence),
+                (vec![true, false], 1, 5),
+                "{backend:?}"
+            );
+            let a_fence = [(6, truncate_to(&key, 0))];
+            assert_eq!(gate(&a_fence), (vec![true], 0, 6), "{backend:?}");
+            let an_append = [(6, append_at(&key, 1))];
+            assert_eq!(gate(&an_append), (vec![false], 1, 0), "{backend:?}");
+        }
+    }
+
+    /// One op of group 7 through the gate, onto a copy whose fence is `fence`, with
+    /// rows or without, under `custody`: whether it was taken, why it was refused,
+    /// whether the copy is to be emptied, and the copy's fence afterwards.
+    fn gate_one(
+        custody: &crate::custody::Custody,
+        (rows, fence): (bool, Epoch),
+        (epoch, op): (Epoch, &ReplOp),
+    ) -> (bool, Option<usize>, bool, Epoch) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = guarded(dir.path(), super::StoreBackend::Redb);
+        let key = super::op_key(op).to_owned();
+        let held = if rows {
+            append_at(&key, 1)
+        } else {
+            truncate_to(&key, 0)
+        };
+        assert!(state.lock().unwrap().apply(fence, &held));
+        assert_eq!(state.lock().unwrap().rows_held(7), rows);
+        let reading = |_| custody.clone();
+        let batch = [(epoch, op.clone())];
+        let gated = ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&reading));
+        let why = gated.refused.iter().position(|count| *count == 1);
+        assert_eq!(gated.refused.iter().sum::<u64>(), u64::from(why.is_some()));
+        let after = state.lock().unwrap().group_fence(7);
+        (gated.accepted[0], why, gated.empty.contains(&7), after)
+    }
+
+    /// Every rule of the gate, reached through the batch apply: one op against a
+    /// copy of group 7 with a fence of 4, with and without rows, under a lease state
+    /// built for the rule. What the copy answers, why it refused, whether it is to be
+    /// emptied, and that a refusal raises no fence.
+    #[test]
+    fn every_rule_of_the_gate_is_reached_through_the_batch_apply() {
+        use crate::custody::Custody;
+        let (key, _) = first_of(7);
+        let state = |legacy: Option<bool>, named_at: &[Epoch]| Custody {
+            legacy,
+            ..custody_at(10, named_at)
+        };
+        let unleased = Custody {
+            leased: false,
+            present: 0,
+            ..custody_at(10, &[])
+        };
+        let unarmed = Custody {
+            high: 10,
+            ..Custody::default()
+        };
+        let (fence, append) = (truncate_to(&key, 0), append_at(&key, 9));
+        let (rows, empty) = ((true, 4), (false, 4));
+        let taken = |at: Epoch| (true, None, false, at);
+        let refused = |why: usize| (false, Some(why), false, 4);
+        let named = state(None, &[10]);
+
+        // 1: an epoch the state has not minted.
+        assert_eq!(gate_one(&named, empty, (11, &append)), refused(0));
+        assert_eq!(gate_one(&named, rows, (11, &fence)), refused(0));
+        assert_eq!(gate_one(&named, empty, (11, &fence)), taken(11));
+        assert_eq!(
+            gate_one(&named, (true, 12), (12, &fence)),
+            taken(12),
+            "answered for"
+        );
+        // 2: a state that is not armed, a group without a lease.
+        assert_eq!(gate_one(&unarmed, rows, (10, &append)), taken(10));
+        assert_eq!(gate_one(&unleased, rows, (10, &append)), taken(10));
+        // 3: below the first epoch that names the node, which is above the fence.
+        assert_eq!(gate_one(&state(None, &[8]), empty, (6, &fence)), refused(1));
+        // 4: an append at an epoch whose set names another node.
+        assert_eq!(
+            gate_one(&state(None, &[8]), empty, (9, &append)),
+            refused(2)
+        );
+        // 5: at the fence.
+        assert_eq!(gate_one(&state(None, &[]), rows, (4, &fence)), taken(4));
+        // 6: the node is in the set from before the arming.
+        let from_before = state(Some(true), &[2, 10]);
+        assert_eq!(gate_one(&from_before, rows, (10, &append)), taken(10));
+        // 7: named at or below the fence: the ordinary new epoch of a kept copy.
+        assert_eq!(
+            gate_one(&state(None, &[3, 10]), rows, (10, &append)),
+            taken(10)
+        );
+        // 8: nothing names the node, before the first seal.
+        assert_eq!(
+            gate_one(&state(Some(false), &[]), rows, (10, &fence)),
+            taken(10)
+        );
+        // 9: named anew, and the copy holds nothing.
+        assert_eq!(gate_one(&named, empty, (10, &append)), taken(10));
+        // 10: a newcomer with rows, before the first seal.
+        let newcomer = state(Some(false), &[10]);
+        assert_eq!(gate_one(&newcomer, rows, (10, &append)), refused(3));
+        assert_eq!(gate_one(&newcomer, rows, (10, &fence)), refused(3));
+        // 11: named anew, with rows: the copy is emptied first.
+        assert_eq!(
+            gate_one(&named, rows, (10, &append)),
+            (false, Some(4), true, 4)
+        );
+    }
+
+    /// One batch over two groups that the node's lease state says different things
+    /// of: each op is judged by its own group's reading. Here one group names the
+    /// node at the epoch and the other names another node there.
+    #[test]
+    fn two_groups_in_one_batch_are_each_judged_by_their_own_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = guarded(dir.path(), super::StoreBackend::Redb);
+        let (ours, _) = first_of(7);
+        // A group of the same file of the store.
+        let other = (8..crate::placement::NUM_GROUPS)
+            .find(|group| super::shard_of_group(*group, 2) == SHARD_OF_7)
+            .unwrap();
+        let (theirs, _) = first_of(other);
+        let reading = |group| custody_at(5, if group == 7 { &[5] } else { &[] });
+        for order in [[&theirs, &ours], [&ours, &theirs]] {
+            let batch = order.map(|key| (5, append_at(key, 1)));
+            let gated = ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&reading));
+            let taken = order.map(|key| *key == ours);
+            assert_eq!(gated.accepted, taken);
+            assert_eq!(gated.refused, [0, 0, 1, 0, 0]);
+        }
+        let copy = state.lock().unwrap();
+        assert_eq!((copy.group_fence(7), copy.group_fence(other)), (5, 0));
+    }
+
+    /// The first write of a new epoch asks whether the copy holds anything of the
+    /// group. It reads a count: the index of the keys is not built for it.
+    #[test]
+    fn a_first_write_of_a_new_epoch_on_a_copy_whose_index_was_dropped_builds_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, wrote) = first_of(7);
+        let state = guarded(dir.path(), super::StoreBackend::Redb);
+        assert!(state.lock().unwrap().apply(2, &wrote));
+        let _ = state.lock().unwrap().keys_of_group(7);
+        state.lock().unwrap().drop_group_index();
+        // Named from 5 on a copy with rows: the rows decide, and are asked for.
+        let custody = |_| custody_at(5, &[5]);
+        let batch = [(5, append_at(&key, 2))];
+        let gated = ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&custody));
+        assert_eq!((gated.accepted, gated.refused[4]), (vec![false], 1));
+        assert!(!state.lock().unwrap().has_group_index());
+    }
+
+    /// A purge empties a copy from outside the shard writers. One that ran between
+    /// a batch's decision and its apply would leave what the batch had decided on
+    /// behind, in a copy that was emptied: a mark with nothing under it. The purge
+    /// waits for the batch, and takes what the batch wrote with the rest.
+    #[test]
+    fn a_write_decided_while_a_purge_runs_lands_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, wrote) = first_of(7);
+        {
+            let state = Arc::new(guarded(dir.path(), super::StoreBackend::Redb));
+            assert!(state.lock().unwrap().apply(2, &wrote));
+            let (start, started) = std::sync::mpsc::channel::<()>();
+            let (purged, done) = std::sync::mpsc::channel::<()>();
+            // The group is past this copy's fence, and nothing names the node.
+            let custody = |_| custody_at(5, &[]);
+            let purge = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    started.recv().unwrap();
+                    let keys = crate::custody::purge(&state, &custody, 7, &|| true);
+                    let _ = purged.send(());
+                    keys
+                })
+            };
+            super::AFTER_DECIDE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    start.send(()).unwrap();
+                    // SETTLE(purge-waits-for-batch): the purge has to wait for this
+                    // batch, and a purge that is waiting shows nothing to poll. Were it
+                    // to go ahead here it would answer at once and end the wait early;
+                    // as built the wait runs out and the batch goes on.
+                    let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+                }));
+            });
+            // A truncation at the epoch the copy has answered for: taken.
+            let batch = [(2, truncate_to(&key, 1))];
+            let gated = ReplicaState::apply_batch_gated(&state, SHARD_OF_7, &batch, Some(&custody));
+            assert_eq!(gated.accepted, [true], "decided before the purge");
+            assert_eq!(purge.join().unwrap(), 1, "the purge took the key");
+            let mut r = state.lock().unwrap();
+            assert!(r.rows_of_group(7).is_empty(), "a mark was left behind");
+        }
+        let mut r = ReplicaState::open_store(dir.path(), 2, super::StoreBackend::Redb).unwrap();
+        assert!(r.rows_of_group(7).is_empty(), "and on disk");
+    }
+
+    /// What a count of the rows has to come to: for every group, the keys the copy
+    /// holds an entry or a truncation mark above 0 of, found by looking at everything.
+    fn recount(r: &ReplicaState) -> BTreeMap<crate::lease_raft::GroupId, usize> {
+        let mut keys: std::collections::BTreeSet<&String> = r.logs.keys().collect();
+        keys.extend(r.truncated.keys());
+        let mut counts = BTreeMap::new();
+        for key in keys.into_iter().filter(|key| r.holds_key(key)) {
+            *counts.entry(group_of_key(key)).or_default() += 1;
+        }
+        counts
+    }
+
+    /// The counts of a copy's rows follow every apply: over seeded appends,
+    /// truncations to 0 and above, removals and keys that come back, they are what a
+    /// recount finds, group by group, and a group without a key has no count. A store
+    /// that is opened again holds none until it counts, and then counts the same.
+    /// Both backends.
+    #[test]
+    fn the_row_counts_equal_a_recount_after_seeded_ops_and_after_a_reopen() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let keys: Vec<String> = (0..12).map(|i| format!("q/c{i}")).collect();
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let last = {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                // Something is held before the count is taken.
+                assert!(r.apply(1, &append_at(&keys[0], 1)));
+                assert!(r.apply(1, &truncate_to(&keys[1], 0)));
+                assert!(r.apply(1, &truncate_to(&keys[2], 3)));
+                r.count_rows();
+                assert_eq!(r.counts.as_ref(), Some(&recount(&r)), "{backend:?}");
+                for step in 0..400 {
+                    let key = &keys[usize::try_from(next(12)).unwrap()];
+                    let op = match next(10) {
+                        0..=4 => append_at(key, next(8) + 1),
+                        5..=7 => truncate_to(key, next(9)),
+                        _ => ReplOp::Remove { key: key.clone() },
+                    };
+                    if step % 2 == 0 {
+                        assert!(r.apply(1, &op));
+                    } else {
+                        assert_eq!(r.apply_batch(&[(1, op)]), [true]);
+                    }
+                    let counted = r.counts.clone().expect("the counts are kept");
+                    assert_eq!(counted, recount(&r), "{backend:?}, step {step}");
+                    assert!(counted.values().all(|count| *count > 0));
+                    for group in 0..crate::placement::NUM_GROUPS {
+                        assert_eq!(r.rows_held(group), counted.contains_key(&group));
+                    }
+                }
+                assert!(!recount(&r).is_empty(), "the ops left nothing to count");
+                recount(&r)
+            };
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert_eq!(r.counts, None, "{backend:?}: a count that was never taken");
+            r.count_rows();
+            assert_eq!(r.counts, Some(last), "{backend:?}: after a reopen");
+        }
+    }
+
+    /// A truncation mark of 0 alone is the row a fence leaves for a key that was
+    /// recovered empty, and is no key: the group holds nothing, counted or not. A mark
+    /// above 0 is a queue read to its end, and is one.
+    #[test]
+    fn a_mark_of_zero_alone_is_no_row() {
+        for counted in [true, false] {
+            let (key, _) = first_of(7);
+            let mut r = ReplicaState::new();
+            if counted {
+                r.count_rows();
+            }
+            assert!(r.apply(1, &truncate_to(&key, 0)));
+            assert!(!r.rows_held(7), "counted {counted}");
+            assert_eq!(r.rows_of_group(7), vec![key.clone()], "the row is there");
+            assert!(r.apply(1, &truncate_to(&key, 4)));
+            assert!(r.rows_held(7), "counted {counted}");
+            assert!(!r.rows_held(8));
+            assert!(r.apply(1, &ReplOp::Remove { key: key.clone() }));
+            assert!(!r.rows_held(7), "counted {counted}");
+        }
+    }
+
+    /// A store that never asked for the counts keeps none, whatever it applies, and
+    /// answers by looking at what it holds.
+    #[test]
+    fn an_unguarded_store_keeps_no_count() {
+        let (key, wrote) = first_of(7);
+        let mut r = ReplicaState::new();
+        assert!(r.apply(1, &wrote));
+        assert_eq!(r.apply_batch(&[(1, append_at(&key, 2))]), [true]);
+        assert!(r.forget(&key));
+        assert!(r.apply(1, &wrote));
+        assert_eq!(r.counts, None);
+        assert!(r.rows_held(7) && !r.rows_held(8));
+    }
+
+    /// Emptying a copy of a group removes every key of the group, also one that is
+    /// only a mark of 0, a section at a time, and nothing of another group. The fence
+    /// stays where it was, the start is raised to it, the stamp is cleared, and the
+    /// store is still filled. After a reopen the same. Both backends.
+    #[test]
+    fn a_purged_group_is_gone_with_its_marks_and_its_stamp_and_keeps_its_fence() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (group, keys) = keys_in_one_group(5);
+            let (other_key, other) = first_of(if group == 7 { 8 } else { 7 });
+            let other_group = group_of_key(&other_key);
+            let set = vec![n("a"), n("b")];
+            {
+                let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+                assert!(r.fill_fences(|_| 2));
+                r.count_rows();
+                assert!(r.apply(6, &append_at(&keys[0], 1)));
+                assert!(r.apply(6, &append_at(&keys[1], 1)));
+                assert!(r.apply(6, &truncate_to(&keys[2], 9)));
+                assert!(r.apply(6, &truncate_to(&keys[3], 0)));
+                assert!(r.apply(4, &other));
+                r.mark_groups_current(&[(group, set.clone()), (other_group, set.clone())]);
+
+                assert_eq!(r.purge_group(group, 3), (3, true), "{backend:?}");
+                assert!(!r.group_current(group, &set), "the stamp goes first");
+                assert_eq!(r.start_of(group), 6, "and the start with the first section");
+                assert_eq!(r.purge_group(group, 3), (1, false), "{backend:?}");
+                assert_eq!(r.purge_group(group, 3), (0, false), "nothing is left");
+                assert!(r.rows_of_group(group).is_empty() && !r.rows_held(group));
+            }
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            let which = format!("{backend:?}, after a reopen");
+            assert!(r.rows_of_group(group).is_empty(), "{which}");
+            assert_eq!((r.group_fence(group), r.start_of(group)), (6, 6), "{which}");
+            assert!(!r.group_current(group, &set), "{which}");
+            assert!(r.filled(), "{which}");
+            // Another group is as it was.
+            assert_eq!(r.keys(), vec![other_key.clone()], "{which}");
+            assert_eq!(
+                (r.group_fence(other_group), r.start_of(other_group)),
+                (4, 2)
+            );
+            assert!(r.group_current(other_group, &set), "{which}");
+            // And the copy still refuses what it refused.
+            assert!(!r.apply(5, &append_at(&keys[0], 1)), "{which}");
+        }
+    }
+
+    /// A start never falls when a copy is emptied either, and a store that was never
+    /// filled is not emptied: it has no start to raise, and nothing counts its copies
+    /// by one.
+    #[test]
+    fn a_purge_raises_no_start_above_its_own_and_leaves_an_unfilled_store_alone() {
+        let (key, wrote) = first_of(7);
+        let mut r = ReplicaState::new();
+        assert!(r.apply(5, &wrote));
+        assert_eq!(r.purge_group(7, 10), (0, false));
+        assert_eq!(r.keys(), vec![key.clone()]);
+
+        assert!(r.fill_fences(|_| 9));
+        assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9));
+        assert_eq!(r.purge_group(7, 10), (1, false));
+        assert_eq!((r.group_fence(7), r.start_of(7)), (5, 9));
+        assert!(r.keys().is_empty());
+    }
+
+    /// The start rows change nothing the fences are read for: a write is judged by
+    /// its group's fence and not by the start, a key's fence is its group's, a factor
+    /// change's fence raise moves the groups' fences and leaves the starts, and the
+    /// store is filled as before.
+    #[test]
+    fn the_start_rows_change_nothing_the_fences_are_read_for() {
+        for backend in [super::StoreBackend::Redb, super::StoreBackend::Log] {
+            let dir = tempfile::tempdir().unwrap();
+            let (key, wrote) = first_of(7);
+            let mut r = ReplicaState::open_store(dir.path(), 2, backend).unwrap();
+            assert!(r.apply(5, &wrote));
+            assert!(r.fill_fences(|_| 9));
+            assert_eq!((r.fence_for_key(&key), r.start_of(7)), (5, 9));
+            // Below the start and at the fence: taken. Below the fence: refused.
+            assert!(r.apply(5, &append_at(&key, 2)));
+            assert!(!r.apply(4, &append_at(&key, 3)));
+            let before = starts(&r);
+            assert!(r.raise_fences(7));
+            assert_eq!(r.group_fence(7), 7);
+            assert_eq!(r.group_fence(8), 9, "a fence above the floor stays");
+            assert_eq!(starts(&r), before, "{backend:?}");
+            assert_eq!(r.fences.get(&ReplicaState::FILLED), Some(&0));
+            assert!(r.filled());
+        }
+    }
+
+    /// What a copy says of itself: whether its store is filled, the group's start, and
+    /// the set its caught-up stamp names.
+    #[test]
+    fn the_facts_of_a_copy_are_its_fill_its_start_and_its_stamp() {
+        let set = vec![n("a"), n("b")];
+        let mut r = ReplicaState::new();
+        assert_eq!(r.facts(7), super::CopyFacts::default());
+        r.mark_groups_current(&[(7, set.clone())]);
+        assert!(r.fill_fences(|group| group + 1));
+        let facts = r.facts(7);
+        assert!(facts.filled);
+        assert_eq!(facts.start, 8);
+        assert_eq!(facts.stamp, set.iter().cloned().collect());
+        let other = r.facts(9);
+        assert_eq!(
+            (other.filled, other.start, other.stamp.len()),
+            (true, 10, 0)
+        );
+    }
+
+    /// What a 1.3.0 binary makes of a store that holds the fill's mark and the starts.
+    /// This is 1.3.0's loop over the fence rows of the redb engine, word for word: it
+    /// parses the number after `fence/` and keeps the row. The starts and the mark are
+    /// fences of groups it does not have, which it never asks for; every group it has
+    /// reads the fence it had.
+    #[test]
+    fn a_1_3_binary_reads_the_start_rows_as_fences_of_groups_it_does_not_have() {
+        use crate::placement::NUM_GROUPS;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, wrote) = first_of(7);
+        let had: Vec<Epoch> = {
+            let mut r = ReplicaState::open_store(dir.path(), 2, super::StoreBackend::Redb).unwrap();
+            assert!(r.apply(90, &wrote));
+            assert!(r.fill_fences(|group| group + 3));
+            (0..NUM_GROUPS).map(|g| r.group_fence(g)).collect()
+        };
+        let mut fences = super::Fences::new();
+        let mut rows = Vec::new();
+        for file in 0..2 {
+            let db = redb::Database::open(dir.path().join(super::shard_file_name(file))).unwrap();
+            let txn = db.begin_read().unwrap();
+            for item in txn
+                .open_table(super::R_META)
+                .unwrap()
+                .range::<&str>(..)
+                .unwrap()
+            {
+                let (k, v) = item.unwrap();
+                if let Some(group) = k.value().strip_prefix(super::R_FENCE_PREFIX) {
+                    if let Ok(group) = group.parse::<crate::lease_raft::GroupId>() {
+                        fences.insert(group, v.value());
+                    }
+                }
+                rows.push(k.value().to_string());
+            }
+        }
+        for group in 0..NUM_GROUPS {
+            assert_eq!(
+                fences.get(&group),
+                Some(&had[usize::try_from(group).unwrap()])
+            );
+            assert!(
+                rows.contains(&format!("fence/{}", 840 + group)),
+                "group {group}"
+            );
+        }
+        assert_eq!(
+            fences.get(&(840 + 7)),
+            Some(&90),
+            "the start, as a fence of group 847"
+        );
+        let beyond: Vec<_> = fences.keys().filter(|g| **g >= NUM_GROUPS).collect();
+        assert_eq!(
+            beyond.len(),
+            257,
+            "the mark and a start a group, and nothing else"
+        );
+        assert!(beyond
+            .iter()
+            .all(|g| **g == 256 || (840..840 + 256).contains(*g)));
+    }
+
+    /// An append whose wait is dropped, by a task that was aborted here, is no longer
+    /// under way: the log is not busy with it, and the next append to the key takes its
+    /// offset instead of waiting behind it for good.
+    #[tokio::test]
+    async fn an_append_whose_wait_is_dropped_is_no_longer_under_way() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b, c];
+        let sim = SimCluster::new(&[n("b"), n("c")]);
+        let transport = StopsAfter {
+            to: sim,
+            left: Arc::new(AtomicUsize::new(0)),
+            stopped: Arc::new(tokio::sync::Notify::new()),
+        };
+        let (left, stopped) = (transport.left.clone(), transport.stopped.clone());
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let key = "q/x".to_string();
+
+        // Its deliveries are out and never answered; whoever waited for it gives up.
+        let wait = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, b"given up".to_vec()).await })
+        };
+        stopped.notified().await;
+        assert!(log.busy());
+        wait.abort();
+        assert!(wait.await.is_err_and(|e| e.is_cancelled()));
+        assert!(!log.busy(), "a dropped wait still counts as under way");
+
+        // The same while the log's state is in use: the guard cannot have it there and
+        // then, and takes the append back as soon as it can.
+        let wait = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, b"given up too".to_vec()).await })
+        };
+        for _ in 0..100 {
+            if log.busy() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let in_use = log.state.lock().await;
+        wait.abort();
+        assert!(wait.await.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(in_use.get(&key).map(|ks| ks.pending), Some(1));
+        drop(in_use);
+        for _ in 0..100 {
+            if !log.busy() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!log.busy(), "the guard never took the append back");
+
+        left.store(usize::MAX, Ordering::SeqCst);
+        assert_eq!(log.append(&key, b"next".to_vec()).await.unwrap(), 1);
+        let read = log.read(&key, 0, 10).await.unwrap();
+        let records: Vec<_> = read.iter().map(|e| e.record.as_slice()).collect();
+        assert_eq!(records, [b"next".as_slice()]);
+    }
+
+    /// A transport whose deliveries wait until the test opens it.
+    #[derive(Clone)]
+    struct Held {
+        to: Arc<SimCluster>,
+        open: tokio::sync::watch::Receiver<bool>,
+        waiting: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for Held {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            self.waiting
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut open = self.open.clone();
+            if open.wait_for(|open| *open).await.is_err() {
+                return false;
+            }
+            self.to.deliver(replica, epoch, op).await
+        }
+    }
+
+    /// A log of `a` over [a, b, c] with one append under way: both deliveries are out
+    /// and wait for `open`.
+    async fn one_append_under_way() -> (
+        Arc<ClusterLog<Held>>,
+        tokio::task::JoinHandle<Result<Offset, ReplError>>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b, c];
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let transport = Held {
+            to: SimCluster::new(&[n("b"), n("c")]),
+            open: opened,
+            waiting: waiting.clone(),
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let append = {
+            let log = log.clone();
+            tokio::spawn(async move { log.append(&"q/x".to_string(), b"held".to_vec()).await })
+        };
+        for _ in 0..1000 {
+            if waiting.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            waiting.load(Ordering::SeqCst),
+            2,
+            "the append's deliveries are not out"
+        );
+        assert!(log.busy());
+        (log, append, open)
+    }
+
+    /// The wait for a whole log is no wait when nothing is under way: not a moment of
+    /// its bound passes.
+    #[tokio::test(start_paused = true)]
+    async fn quiesce_returns_at_once_when_nothing_is_under_way() {
+        let (a, b) = (n("a"), n("b"));
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let set = vec![a.clone(), b.clone()];
+        let log = ClusterLog::new(a, lease, &set, SimCluster::new(&[b]));
+        log.append(&"q/x".to_string(), b"done".to_vec())
+            .await
+            .unwrap();
+        let before = tokio::time::Instant::now();
+        log.quiesce(std::time::Duration::from_hours(1)).await;
+        assert_eq!(tokio::time::Instant::now(), before);
+    }
+
+    /// It returns when the last thing under way resolves, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn quiesce_returns_when_the_last_append_resolves() {
+        let (log, append, open) = one_append_under_way().await;
+        let before = tokio::time::Instant::now();
+        let quiet = {
+            let log = log.clone();
+            tokio::spawn(async move { log.quiesce(std::time::Duration::from_hours(1)).await })
+        };
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !quiet.is_finished(),
+            "it did not wait for the append under way"
+        );
+        open.send(true).unwrap();
+        quiet.await.unwrap();
+        assert_eq!(append.await.unwrap().unwrap(), 1);
+        assert!(!log.busy());
+        assert!(
+            before.elapsed() < std::time::Duration::from_hours(1),
+            "it waited out its bound"
+        );
+    }
+
+    /// It gives up after its bound and stops nothing: the append commits when its
+    /// followers answer later.
+    #[tokio::test(start_paused = true)]
+    async fn quiesce_gives_up_after_its_bound_and_seals_nothing() {
+        let (log, append, open) = one_append_under_way().await;
+        let before = tokio::time::Instant::now();
+        log.quiesce(std::time::Duration::from_secs(2)).await;
+        assert_eq!(before.elapsed(), std::time::Duration::from_secs(2));
+        assert!(log.busy(), "the append is still under way");
+        open.send(true).unwrap();
+        assert_eq!(
+            append.await.unwrap().unwrap(),
+            1,
+            "the wait stopped the append"
+        );
+    }
+
+    /// The two lives of a key, all under way at once: an append, the key's removal,
+    /// and the next append, which creates the key again at the same offset. Every
+    /// delivery waits for `open`.
+    struct TwoLives<T: ReplicaTransport = Held> {
+        log: Arc<ClusterLog<T>>,
+        key: String,
+        old: tokio::task::JoinHandle<Result<Offset, ReplError>>,
+        removal: tokio::task::JoinHandle<Result<(), ReplError>>,
+        new: tokio::task::JoinHandle<Result<Offset, ReplError>>,
+        open: tokio::sync::watch::Sender<bool>,
+    }
+
+    async fn two_lives() -> TwoLives {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b, c];
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let transport = Held {
+            to: SimCluster::new(&[n("b"), n("c")]),
+            open: opened,
+            waiting: waiting.clone(),
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let key = "q/x".to_string();
+        let held = |deliveries: usize| {
+            let waiting = waiting.clone();
+            async move {
+                for _ in 0..1000 {
+                    if waiting.load(Ordering::SeqCst) >= deliveries {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(waiting.load(Ordering::SeqCst) >= deliveries);
+            }
+        };
+        let append = |record: &'static [u8]| {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, record.to_vec()).await })
+        };
+        // An append to both followers; the removal, which tells them one after the
+        // other and has dropped the key by then; the next append.
+        let old = append(b"old");
+        held(2).await;
+        let removal = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.remove(&key).await })
+        };
+        held(3).await;
+        let new = append(b"new");
+        held(5).await;
+        TwoLives {
+            log,
+            key,
+            old,
+            removal,
+            new,
+            open,
+        }
+    }
+
+    /// A wait that outlived its key is dropped. Its guard finds the key's next life
+    /// under the same name, with an append staged at the offset its own had, and must
+    /// leave it alone: it took that append back, and the offset was handed out again.
+    #[tokio::test]
+    async fn a_dropped_wait_leaves_the_next_life_of_its_key_alone() {
+        let lives = two_lives().await;
+        lives.old.abort();
+        assert!(lives.old.await.is_err_and(|e| e.is_cancelled()));
+        assert!(
+            lives.log.busy(),
+            "the old wait's guard took the new append back"
+        );
+        lives.open.send(true).unwrap();
+        assert_eq!(lives.new.await.unwrap().unwrap(), 1);
+        lives.removal.await.unwrap().unwrap();
+        let read = lives.log.read(&lives.key, 0, 10).await.unwrap();
+        let records: Vec<_> = read.iter().map(|e| e.record.as_slice()).collect();
+        assert_eq!(records, [b"new".as_slice()]);
+    }
+
+    /// The same when the old wait runs to its end. It used to commit into the key's
+    /// next life: its own offset there, at which the new append then waited for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_that_outlived_its_key_does_not_commit_into_its_next_life() {
+        let lives = two_lives().await;
+        lives.open.send(true).unwrap();
+        assert!(lives.old.await.unwrap().is_err(), "it has no key any more");
+        let new = tokio::time::timeout(std::time::Duration::from_secs(5), lives.new).await;
+        assert_eq!(
+            new.expect("the new append never resolved")
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        lives.removal.await.unwrap().unwrap();
+    }
+
+    /// A transport that holds the appends at one offset until the test opens it, and
+    /// counts them. Everything else, a removal's mark among it, goes straight through.
+    #[derive(Clone)]
+    struct HeldAt {
+        to: Arc<SimCluster>,
+        offset: Offset,
+        open: tokio::sync::watch::Receiver<bool>,
+        waiting: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for HeldAt {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            if matches!(op, ReplOp::Append { offset, .. } if *offset == self.offset) {
+                self.waiting
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut open = self.open.clone();
+                if open.wait_for(|open| *open).await.is_err() {
+                    return false;
+                }
+            }
+            self.to.deliver(replica, epoch, op).await
+        }
+    }
+
+    type HeldLog = (
+        Arc<ClusterLog<HeldAt>>,
+        tokio::sync::watch::Sender<bool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    );
+
+    /// A log of `a` over [a, b, c] whose appends at `offset` wait for the sender.
+    fn log_holding(offset: Offset) -> HeldLog {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b, c];
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = HeldAt {
+            to: SimCluster::new(&[n("b"), n("c")]),
+            offset,
+            open: opened,
+            waiting: waiting.clone(),
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        (log, open, waiting)
+    }
+
+    /// Let the tasks run until `deliveries` appends are held back.
+    async fn held_back(waiting: &std::sync::atomic::AtomicUsize, deliveries: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        for _ in 0..1000 {
+            if waiting.load(SeqCst) >= deliveries {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(waiting.load(SeqCst) >= deliveries);
+    }
+
+    /// The two lives of a key around a removal that keeps a mark. One record is
+    /// committed; an append at the next offset is under way; then the removal, which
+    /// has returned; then the next append, which is given the offset the old one had.
+    /// The deliveries of both appends wait for `open`; the mark's do not.
+    async fn two_lives_around_a_mark() -> TwoLives<HeldAt> {
+        let (log, open, waiting) = log_holding(2);
+        let key = "q/x".to_string();
+        log.append(&key, b"base".to_vec()).await.unwrap();
+        let append = |record: &'static [u8]| {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, record.to_vec()).await })
+        };
+        let old = append(b"old");
+        held_back(&waiting, 2).await;
+        let removal = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.let_go(&key).await })
+        };
+        for _ in 0..1000 {
+            if removal.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(removal.is_finished(), "the mark waited for an append");
+        let new = append(b"new");
+        held_back(&waiting, 4).await;
+        TwoLives {
+            log,
+            key,
+            old,
+            removal,
+            new,
+            open,
+        }
+    }
+
+    /// An append under way at a removal that keeps a mark belongs to the life that
+    /// ended. Its wait, dropped, leaves the next life alone: the append staged there,
+    /// at the offset its own had, is not its own.
+    #[tokio::test]
+    async fn a_dropped_wait_leaves_the_life_after_a_removals_mark_alone() {
+        let lives = two_lives_around_a_mark().await;
+        lives.old.abort();
+        assert!(lives.old.await.is_err_and(|e| e.is_cancelled()));
+        assert!(
+            lives.log.busy(),
+            "the old wait's guard took the new append back"
+        );
+        lives.open.send(true).unwrap();
+        assert_eq!(lives.new.await.unwrap().unwrap(), 2, "above the mark");
+        lives.removal.await.unwrap().unwrap();
+        let read = lives.log.read(&lives.key, 0, 10).await.unwrap();
+        let records: Vec<_> = (read.iter())
+            .map(|e| (e.offset, e.record.as_slice()))
+            .collect();
+        assert_eq!(records, [(2, b"new".as_slice())]);
+    }
+
+    /// The same when the old wait runs to its end: it is refused, for its key is not
+    /// the one it was staged in, and it commits nothing into the next life.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_under_way_at_a_removal_belongs_to_the_life_that_ended() {
+        let lives = two_lives_around_a_mark().await;
+        lives.open.send(true).unwrap();
+        assert!(lives.old.await.unwrap().is_err(), "it has no key any more");
+        let new = tokio::time::timeout(std::time::Duration::from_secs(5), lives.new).await;
+        assert_eq!(
+            new.expect("the new append never resolved")
+                .unwrap()
+                .unwrap(),
+            2
+        );
+        lives.removal.await.unwrap().unwrap();
+        let read = lives.log.read(&lives.key, 0, 10).await.unwrap();
+        let records: Vec<_> = (read.iter())
+            .map(|e| (e.offset, e.record.as_slice()))
+            .collect();
+        assert_eq!(records, [(2, b"new".as_slice())]);
+    }
+
+    /// An append whose own deliveries are in, and which waits behind an earlier offset
+    /// that is still under way, is woken by the removal and refused then: not when
+    /// some other append of the log happens to resolve. With a record committed the
+    /// removal keeps a mark; without one it is the plain removal.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_behind_an_earlier_offset_is_woken_by_the_removal() {
+        for committed in [true, false] {
+            let (log, open, waiting) = log_holding(if committed { 2 } else { 1 });
+            let key = "q/x".to_string();
+            if committed {
+                log.append(&key, b"base".to_vec()).await.unwrap();
+            }
+            let append = |record: &'static [u8]| {
+                let (log, key) = (log.clone(), key.clone());
+                tokio::spawn(async move { log.append(&key, record.to_vec()).await })
+            };
+            let first = append(b"one");
+            held_back(&waiting, 2).await;
+            let second = append(b"two");
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!second.is_finished(), "it waits behind the first");
+            log.let_go(&key).await.unwrap();
+            let second = tokio::time::timeout(std::time::Duration::from_secs(1), second).await;
+            let second = second.expect("nothing woke it");
+            assert!(second.unwrap().is_err(), "committed: {committed}");
+            open.send(true).unwrap();
+            assert!(first.await.unwrap().is_err());
+        }
+    }
+
+    /// The mark is the committed top, and an attempt above it is left where it is:
+    /// here one that is still queued for this node's own copy when the removal comes,
+    /// its wait given up. The next life is given that offset again and writes over
+    /// the attempt.
+    #[tokio::test]
+    async fn the_next_life_writes_over_an_attempt_the_removal_left_above_its_mark() {
+        let copy = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let (writer, mut queued) = tokio::sync::mpsc::unbounded_channel::<super::DurableWrite>();
+        let (park, mut parked) = tokio::sync::watch::channel(false);
+        let store = copy.clone();
+        tokio::spawn(async move {
+            while let Some((epoch, op, reply)) = queued.recv().await {
+                let _ = parked.wait_for(|parked| !*parked).await;
+                reply.send(store.lock().unwrap().apply(epoch, &op));
+            }
+        });
+        let set = vec![n("a"), n("b"), n("c")];
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let followers = SimCluster::new(&[n("b"), n("c")]);
+        let log = ClusterLog::new(n("a"), lease, &set, followers)
+            .with_local_store(copy.clone())
+            .with_owner_writer(writer);
+        let log = Arc::new(log);
+        let key = "q/x".to_string();
+        for _ in 0..5 {
+            log.append(&key, b"r".to_vec()).await.unwrap();
+        }
+        // A sixth is handed to the writer, which is held back, and given up.
+        park.send(true).unwrap();
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        drop(log.submit_tiered(&key, b"six".to_vec(), tier).await);
+        let removal = {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.let_go(&key).await })
+        };
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        park.send(false).unwrap();
+        removal.await.unwrap().unwrap();
+        let held = || {
+            let copy = copy.lock().unwrap();
+            let entries = copy.entries(&key);
+            let entries: Vec<_> = (entries.iter())
+                .map(|e| (e.offset, e.record.clone()))
+                .collect();
+            (copy.watermark(&key), entries)
+        };
+        assert_eq!(held(), (5, vec![(6, b"six".to_vec())]), "left as it is");
+        assert_eq!(log.append(&key, b"new".to_vec()).await.unwrap(), 6);
+        assert_eq!(held(), (5, vec![(6, b"new".to_vec())]), "written over");
+    }
+
+    /// A key let go while no write quorum takes the mark is removed all the same, and
+    /// is given no offset until a write quorum holds the mark. The follower that
+    /// missed it holds it before it holds the first record of the key's next life.
+    #[tokio::test]
+    async fn a_key_let_go_without_a_quorum_gets_no_offset_before_its_mark_is_counted() {
+        let (log, sim, followers) = group(1);
+        let key = "q/x".to_string();
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        log.let_go(&key).await.unwrap();
+        assert_eq!(log.live_range(&key).await.unwrap(), None, "removed");
+        // No offset: the record comes back, and an append is refused as one without
+        // a quorum is.
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        match log.submit_open(&key, b"new".to_vec(), tier).await {
+            Err(super::Refused::StartNotCounted(record)) => assert_eq!(record, b"new"),
+            other => panic!("not refused for its start: {:?}", other.map(|_| ())),
+        }
+        assert!(matches!(
+            log.count_start(&key).await,
+            Err(ReplError::NoQuorum)
+        ));
+        let refused = log.append(&key, b"new".to_vec()).await;
+        assert!(matches!(refused, Err(ReplError::NoQuorum)));
+        // One follower back makes a write quorum with this node.
+        sim.up(&followers[0]);
+        assert_eq!(log.append(&key, b"new".to_vec()).await.unwrap(), 4);
+        let read = sim.read(&followers[0], &key);
+        let held: Vec<Offset> = read.entries.iter().map(|e| e.offset).collect();
+        assert_eq!((read.watermark, held), (3, vec![4]));
+    }
+
+    /// A key let go while a write quorum takes the mark may live again at once: the
+    /// removal's own count is the count, and nothing is asked a second time. And a log
+    /// that was closed hands a record back for the group's newer log whatever its key's
+    /// mark: that mark is not this log's to count any more.
+    #[tokio::test]
+    async fn a_key_let_go_with_a_quorum_may_live_again_at_once() {
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        let (log, sim, followers) = group(1);
+        let (counted, short) = ("q/counted".to_string(), "q/short".to_string());
+        for key in [&counted, &short] {
+            log.append(key, b"old".to_vec()).await.unwrap();
+        }
+        log.let_go(&counted).await.unwrap();
+        // Nothing reaches the followers from here on: an offset now needs no count.
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        assert!(log
+            .submit_open(&counted, b"new".to_vec(), tier)
+            .await
+            .is_ok());
+
+        log.let_go(&short).await.unwrap();
+        log.close();
+        let refused = log.submit_open(&short, b"new".to_vec(), tier).await;
+        assert!(matches!(refused, Err(super::Refused::Closed(_))));
+    }
+
+    /// A count frees the key only when it reached the mark: a later removal can have
+    /// left a higher one while the count was under way.
+    #[tokio::test]
+    async fn a_count_below_the_mark_does_not_free_the_key() {
+        let (log, sim, followers) = group(1);
+        let key = "q/x".to_string();
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        log.let_go(&key).await.unwrap();
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        log.start_counted(&key, 2).await;
+        let refused = log.submit_open(&key, b"new".to_vec(), tier).await;
+        assert!(matches!(refused, Err(super::Refused::StartNotCounted(_))));
+        log.start_counted(&key, 3).await;
+        assert!(log.submit_open(&key, b"new".to_vec(), tier).await.is_ok());
+    }
+
+    /// A key that starts above a floor has its removal's mark counted with the floor:
+    /// the truncation the floor is put with reaches the mark.
+    #[tokio::test]
+    async fn starting_above_a_floor_counts_a_removals_mark_with_it() {
+        let (log, sim, followers) = group(1);
+        let key = "r/x".to_string();
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        log.let_go(&key).await.unwrap();
+        sim.up(&followers[0]);
+        sim.up(&followers[1]);
+        log.start_above(&key, 0).await.unwrap();
+        let tier = mqtt_storage::repl::DurabilityTier::Quorum;
+        let pending = log.submit_open(&key, b"new".to_vec(), tier).await;
+        let pending = pending.expect("the floor's count was the mark's");
+        assert_eq!(pending.await.unwrap(), 4);
+        assert_eq!(sim.read(&followers[1], &key).watermark, 3);
+    }
+
+    /// A key that never reached an offset has nothing to keep a mark at. It is removed
+    /// as before, from the followers too: one of them can hold what this log never
+    /// read.
+    #[tokio::test]
+    async fn a_key_that_never_reached_an_offset_is_removed_as_before() {
+        let (log, sim, followers) = group(1);
+        let key = "q/x".to_string();
+        let stray = ReplOp::Append {
+            key: key.clone(),
+            offset: 5,
+            seq: 1,
+            record: b"stray".to_vec(),
+        };
+        assert!(sim.plant(&followers[0], 1, &stray));
+        log.let_go(&key).await.unwrap();
+        assert_eq!(sim.entries(&followers[0], &key), Vec::<u64>::new());
+        assert_eq!(log.append(&key, b"new".to_vec()).await.unwrap(), 1);
+    }
+
+    /// A mark that no write quorum took is on this node's copy alone, and it is not
+    /// above what was committed, an attempt that failed above it or not. The next
+    /// holder numbers on from what it reads, and a mark above that would hide what it
+    /// then acknowledges.
+    #[tokio::test]
+    async fn a_removals_mark_is_never_above_what_was_committed() {
+        let copy = Arc::new(std::sync::Mutex::new(ReplicaState::new()));
+        let (b, set) = (n("b"), vec![n("a"), n("b"), n("c")]);
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let sim = SimCluster::new(&[n("b"), n("c")]);
+        let log = ClusterLog::new(n("a"), lease, &set, sim.clone()).with_local_store(copy.clone());
+        let key = "q/x".to_string();
+        for _ in 0..2 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        sim.down(&b);
+        sim.down(&n("c"));
+        // An attempt that fails: on this node's copy, and nowhere else.
+        assert!(log.append(&key, b"lost".to_vec()).await.is_err());
+        assert_eq!(copy.lock().unwrap().entries(&key).len(), 3);
+        log.let_go(&key).await.unwrap();
+        assert_eq!(copy.lock().unwrap().watermark(&key), 2);
+
+        sim.up(&b);
+        assert_eq!(log.append(&key, b"new".to_vec()).await.unwrap(), 3);
+        let read = sim.read(&b, &key);
+        let held: Vec<_> = (read.entries.iter())
+            .map(|e| (e.offset, e.record.clone()))
+            .collect();
+        assert_eq!((read.watermark, held), (2, vec![(3, b"new".to_vec())]));
+    }
+
+    /// Why the mark is not put above the committed top. A holder took a removal's mark
+    /// onto its own copy alone and was deposed; the next holder numbered on from what
+    /// it read, the two committed records, and acknowledged a third. A merge that
+    /// reads the old holder's copy again keeps that record with the mark at the top.
+    /// With the mark one higher, at an attempt of the old holder's that failed, the
+    /// merge drops it.
+    #[test]
+    fn a_mark_above_the_committed_top_would_hide_what_the_next_holder_acknowledged() {
+        let key = "q/x".to_string();
+        let read_of = |epoch: Epoch, records: [&str; 3], mark: Offset| {
+            let mut copy = ReplicaState::new();
+            for (offset, record) in (1..).zip(records) {
+                let op = ReplOp::Append {
+                    key: key.clone(),
+                    offset,
+                    seq: offset,
+                    record: record.as_bytes().to_vec(),
+                };
+                assert!(copy.apply(epoch, &op));
+            }
+            let mark = ReplOp::Truncate {
+                key: key.clone(),
+                up_to: mark,
+            };
+            assert!(copy.apply(epoch, &mark));
+            ReplicaRead {
+                watermark: copy.watermark(&key),
+                complete: copy.complete(&key),
+                entries: copy.epoch_entries(&key),
+            }
+        };
+        let merged = |old_holders_mark: Offset| -> Vec<(Offset, Vec<u8>)> {
+            let old = read_of(1, ["a", "b", "an attempt that failed"], old_holders_mark);
+            let next = read_of(2, ["a", "b", "acknowledged"], 0);
+            let merged = super::merge_replica_logs_tagged(&[old, next]);
+            merged.into_iter().map(|e| (e.offset, e.record)).collect()
+        };
+        assert_eq!(merged(2), [(3, b"acknowledged".to_vec())]);
+        assert!(merged(3).is_empty(), "the mark the removal must not leave");
+    }
+
+    /// A transport whose followers store what they are sent while their answers are
+    /// lost, and miss removals, for as long as `lossy` says.
+    #[derive(Clone)]
+    struct Lossy {
+        to: Arc<SimCluster>,
+        lossy: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for Lossy {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            let lossy = self.lossy.load(std::sync::atomic::Ordering::SeqCst);
+            if lossy && matches!(op, ReplOp::Remove { .. }) {
+                return false;
+            }
+            self.to.deliver(replica, epoch, op).await && !lossy
+        }
+    }
+
+    /// A key that is removed and begun again is numbered above the attempts of the
+    /// life that ended, where one of them was not committed. Two attempts failed
+    /// here, the second stored on the followers with its answer lost, and the
+    /// removal missed them. Begun at attempt 1 again, the next life's first record
+    /// carried a lower tag than what the followers held: they answered that they had
+    /// it and stored nothing, and the record was acknowledged on this node alone.
+    #[tokio::test]
+    async fn the_next_life_of_a_removed_key_is_numbered_above_its_old_attempts() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (b, set) = (n("b"), vec![n("a"), n("b"), n("c")]);
+        let sim = SimCluster::new(&[n("b"), n("c")]);
+        let lossy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let transport = Lossy {
+            to: sim.clone(),
+            lossy: lossy.clone(),
+        };
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let log = ClusterLog::new(n("a"), lease, &set, transport);
+        let key = "q/x".to_string();
+        for attempt in [b"first".to_vec(), b"second".to_vec()] {
+            assert!(log.append(&key, attempt).await.is_err());
+        }
+        let held = || {
+            let read = sim.read(&b, &key);
+            let held = read.entries.into_iter();
+            held.map(|e| (e.offset, e.record)).collect::<Vec<_>>()
+        };
+        assert_eq!(held(), [(1, b"second".to_vec())], "the attempt it kept");
+        log.remove(&key).await.unwrap();
+        assert_eq!(held().len(), 1, "it missed the removal");
+
+        lossy.store(false, SeqCst);
+        assert_eq!(log.append(&key, b"next".to_vec()).await.unwrap(), 1);
+        assert_eq!(held(), [(1, b"next".to_vec())], "acknowledged, not stored");
+    }
+
+    /// A key whose every attempt was committed is numbered from 1 again after its
+    /// removal, and a key's first write is numbered 1 whatever the log's other keys
+    /// have reached: as in every release before. A holder that restarts at its epoch
+    /// numbers from 1 too, so these are the tags a copy that missed a removal can be
+    /// outdone at; a count that only ever rose would leave such a copy above every
+    /// record of the key's next life.
+    #[tokio::test]
+    async fn a_key_whose_every_attempt_was_committed_is_numbered_from_1_again() {
+        let (log, sim, followers) = group(1);
+        let (key, busy) = ("q/x".to_string(), "q/busy".to_string());
+        let first_tag = |key: &String| {
+            let read = sim.read(&followers[0], key);
+            read.entries.first().map(|e| (e.offset, e.seq))
+        };
+        for _ in 0..9 {
+            log.append(&busy, b"b".to_vec()).await.unwrap();
+        }
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        assert_eq!(
+            first_tag(&key),
+            Some((1, 1)),
+            "whatever another key reached"
+        );
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"new".to_vec()).await.unwrap();
+        assert_eq!(first_tag(&key), Some((1, 1)), "from 1 again");
+    }
+
+    /// A key that once had a failed attempt keeps its count of attempts through every
+    /// later removal, also one of a life in which every attempt was committed: that
+    /// life's records carry tags above their offsets on every copy, and a count
+    /// begun again would number the next life below them.
+    #[tokio::test]
+    async fn a_count_that_ran_ahead_once_is_kept_through_every_later_removal() {
+        let (log, sim, followers) = group(1);
+        let key = "q/x".to_string();
+        let first_tag = || {
+            let read = sim.read(&followers[0], &key);
+            read.entries.first().map(|e| (e.offset, e.seq))
+        };
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        assert!(log.append(&key, b"lost".to_vec()).await.is_err());
+        sim.up(&followers[0]);
+        sim.up(&followers[1]);
+        log.remove(&key).await.unwrap();
+        // A life in which every attempt is committed, numbered on from the first.
+        log.append(&key, b"second".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 2)));
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"third".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 3)), "the count was begun again");
+    }
+
+    /// On a log that numbers above a base, which is every log that replaced another,
+    /// a key's first record carries the base plus one. Its count has not run ahead by
+    /// that, and goes with the key as on any log: the next life is numbered from the
+    /// base again.
+    #[tokio::test]
+    async fn a_key_on_a_log_with_a_base_is_numbered_from_the_base_again() {
+        let followers = vec![n("b"), n("c")];
+        let set = vec![n("a"), n("b"), n("c")];
+        let sim = SimCluster::new(&followers);
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let log = ClusterLog::new(n("a"), lease, &set, sim.clone()).with_seq_base(100);
+        let key = "q/x".to_string();
+        let first_tag = || {
+            let read = sim.read(&followers[0], &key);
+            read.entries.first().map(|e| (e.offset, e.seq))
+        };
+        for _ in 0..3 {
+            log.append(&key, b"old".to_vec()).await.unwrap();
+        }
+        assert_eq!(first_tag(), Some((1, 101)));
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"new".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 101)), "not from the base again");
+
+        // A count that ran ahead on such a log is kept all the same: one attempt
+        // fails, the key is removed, lives a life in which every attempt commits, and
+        // is removed again. The base taken off, its count is still ahead.
+        let key = "q/y".to_string();
+        let first_tag = || {
+            let read = sim.read(&followers[0], &key);
+            read.entries.first().map(|e| (e.offset, e.seq))
+        };
+        sim.down(&followers[0]);
+        sim.down(&followers[1]);
+        assert!(log.append(&key, b"lost".to_vec()).await.is_err());
+        sim.up(&followers[0]);
+        sim.up(&followers[1]);
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"second".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 102)));
+        log.remove(&key).await.unwrap();
+        log.append(&key, b"third".to_vec()).await.unwrap();
+        assert_eq!(first_tag(), Some((1, 103)), "the count was begun again");
+    }
+
+    /// An append under way at a removal is an attempt beyond what was committed: the
+    /// count is kept, and the key's next record is numbered above it. At an equal
+    /// tag the old attempt, coming late to a follower, would take the place of the
+    /// record that was acknowledged there.
+    #[tokio::test]
+    async fn the_next_record_is_numbered_above_an_append_that_was_under_way_at_the_removal() {
+        let (a, b) = (n("a"), n("b"));
+        let sim = SimCluster::new(&[n("b"), n("c")]);
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = HeldAt {
+            to: sim.clone(),
+            offset: 1,
+            open: opened,
+            waiting: waiting.clone(),
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 1,
+        };
+        let set = vec![a.clone(), n("b"), n("c")];
+        let log = Arc::new(ClusterLog::new(a, lease, &set, transport));
+        let key = "q/x".to_string();
+        let append = |record: &'static [u8]| {
+            let (log, key) = (log.clone(), key.clone());
+            tokio::spawn(async move { log.append(&key, record.to_vec()).await })
+        };
+        let old = append(b"old");
+        held_back(&waiting, 2).await;
+        log.remove(&key).await.unwrap();
+        let new = append(b"new");
+        held_back(&waiting, 4).await;
+        open.send(true).unwrap();
+        assert!(old.await.unwrap().is_err());
+        assert_eq!(new.await.unwrap().unwrap(), 1);
+        // Whichever of the two reached the follower first.
+        let read = sim.read(&b, &key);
+        let held: Vec<_> = (read.entries.iter())
+            .map(|e| (e.offset, e.seq, e.record.clone()))
+            .collect();
+        assert_eq!(held, [(1, 2, b"new".to_vec())], "offset, attempt, record");
+    }
+
+    /// A key this log has let go keeps a mark at every later removal on the log, the
+    /// plain one too: a truncation up to the first mark can still be on its way to a
+    /// follower, and a key begun again at 1 would lie below it there. A key the log
+    /// never let go is removed as before.
+    #[tokio::test]
+    async fn a_key_let_go_once_keeps_a_mark_at_every_later_removal_on_the_log() {
+        let (log, sim, followers) = group(1);
+        let (key, other) = ("q/x".to_string(), "q/y".to_string());
+        for _ in 0..3 {
+            log.append(&key, b"first".to_vec()).await.unwrap();
+            log.append(&other, b"first".to_vec()).await.unwrap();
+        }
+        log.let_go(&key).await.unwrap();
+        assert_eq!(log.append(&key, b"second".to_vec()).await.unwrap(), 4);
+        log.remove(&key).await.unwrap();
+        assert_eq!(sim.read(&followers[0], &key).watermark, 4);
+        assert_eq!(log.append(&key, b"third".to_vec()).await.unwrap(), 5);
+
+        log.remove(&other).await.unwrap();
+        assert_eq!(sim.read(&followers[0], &other).watermark, 0);
+        assert_eq!(log.append(&other, b"second".to_vec()).await.unwrap(), 1);
+    }
+
+    /// A transport that refuses the first delivery to `refuser`, without passing it on,
+    /// and makes every other: a copy that takes no write now and does a moment later.
+    #[derive(Clone)]
+    struct RefusesFirst {
+        to: Arc<SimCluster>,
+        refuser: NodeId,
+        refused: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for RefusesFirst {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            if *replica == self.refuser && !self.refused.swap(true, SeqCst) {
+                return false;
+            }
+            self.to.deliver(replica, epoch, op).await
+        }
+    }
+
+    /// A follower that does not take the top entry of a re-commit is sent nothing below
+    /// it. A store whose barrier lifts (ADR 0094 D5) refuses and then takes: sent the
+    /// whole burst, it kept the top at its old tag and took the entries below at the
+    /// new ones, which is the copy a later merge cuts acknowledged entries from.
+    #[tokio::test]
+    async fn a_follower_that_refuses_the_top_of_a_recommit_is_sent_nothing_below_it() {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b.clone(), c.clone()];
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        let local = Arc::new(Mutex::new(ReplicaState::new()));
+        let key = "q/x".to_string();
+        for (offset, record) in [(1, b"one".as_slice()), (2, b"two"), (3, b"three")] {
+            let op = ReplOp::Append {
+                key: key.clone(),
+                offset,
+                seq: offset,
+                record: record.to_vec(),
+            };
+            assert!(local.lock().unwrap().apply(1, &op));
+            assert!(sim.plant(&b, 1, &op) && sim.plant(&c, 1, &op));
+        }
+        let recovered = super::merge_replica_logs_tagged(&[sim.read(&b, &key), sim.read(&c, &key)]);
+        let transport = RefusesFirst {
+            to: sim.clone(),
+            refuser: c.clone(),
+            refused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 2,
+        };
+        let log = ClusterLog::new(a, lease, &set, transport)
+            .with_local_store(local)
+            .with_top_alone(true);
+        // The owner's copy and one follower make the quorum.
+        log.recommit_tagged(&key, &recovered).await.unwrap();
+
+        let tags = |node: &NodeId| -> Vec<(Epoch, u64)> {
+            let read = sim.read(node, &key);
+            read.entries.iter().map(|e| (e.epoch, e.seq)).collect()
+        };
+        assert_eq!(tags(&b), [(2, 1), (2, 2), (2, 3)]);
+        assert_eq!(
+            tags(&c),
+            [(1, 1), (1, 2), (1, 3)],
+            "new tags went in below the top it kept"
+        );
+    }
+
+    /// A transport that makes `left` deliveries and then none: every later one hangs,
+    /// as the deliveries of an owner that has died do for those who wait for them.
+    #[derive(Clone)]
+    struct StopsAfter {
+        to: Arc<SimCluster>,
+        left: Arc<std::sync::atomic::AtomicUsize>,
+        stopped: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for StopsAfter {
+        async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            let made = self.left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+            if made.is_ok() {
+                return self.to.deliver(replica, epoch, op).await;
+            }
+            self.stopped.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// The same when the owner dies in its fan-out. Its own copy has every entry at the
+    /// new epoch, one follower has them all and the other the two at the top. Whatever a
+    /// follower was sent before the owner died is the top of its copy.
+    #[tokio::test]
+    async fn a_takeover_that_stops_in_its_fan_out_costs_nothing_acknowledged() {
+        let (a, b, c) = (n("a"), n("b"), n("c"));
+        let set = vec![a.clone(), b.clone(), c.clone()];
+        let sim = SimCluster::new(&[b.clone(), c.clone()]);
+        let local = Arc::new(Mutex::new(ReplicaState::new()));
+        let key = "q/x".to_string();
+        for (offset, record) in [(1, b"one".as_slice()), (2, b"two"), (3, b"three")] {
+            let op = ReplOp::Append {
+                key: key.clone(),
+                offset,
+                seq: offset,
+                record: record.to_vec(),
+            };
+            assert!(local.lock().unwrap().apply(1, &op));
+            assert!(sim.plant(&b, 1, &op) && sim.plant(&c, 1, &op));
+        }
+        let recovered = super::merge_replica_logs_tagged(&[sim.read(&b, &key), sim.read(&c, &key)]);
+        let untouched = ReplicaRead {
+            watermark: 0,
+            complete: true,
+            entries: recovered.clone(),
+        };
+
+        // All three to the first follower, and the two at the top to the second.
+        let transport = StopsAfter {
+            to: sim.clone(),
+            left: Arc::new(std::sync::atomic::AtomicUsize::new(5)),
+            stopped: Arc::new(tokio::sync::Notify::new()),
+        };
+        let stopped = transport.stopped.clone();
+        let lease = OwnershipLease {
+            holder: a.clone(),
+            epoch: 2,
+        };
+        let log = ClusterLog::new(a, lease, &set, transport).with_local_store(local);
+        let takeover = {
+            let key = key.clone();
+            tokio::spawn(async move { log.recommit_tagged(&key, &recovered).await })
+        };
+        stopped.notified().await;
+        takeover.abort();
+
+        let tags = |node: &NodeId| -> Vec<(Epoch, u64)> {
+            let read = sim.read(node, &key);
+            read.entries.iter().map(|e| (e.epoch, e.seq)).collect()
+        };
+        assert_eq!(tags(&b), [(2, 1), (2, 2), (2, 3)], "what the owner left");
+        assert_eq!(tags(&c), [(1, 1), (2, 2), (2, 3)], "what the owner left");
+        // The next owner reads the second follower and a copy the owner never reached.
+        let merged = merge_replica_logs(&[sim.read(&c, &key), untouched]);
+        let records: Vec<_> = merged.iter().map(|e| e.record.as_slice()).collect();
+        assert_eq!(records, [b"one".as_slice(), b"two", b"three"]);
+    }
+
+    /// A takeover that dies half way costs nothing that was acknowledged. It re-tags a
+    /// key's entries at its own epoch, on its own copy first, from the top down. It used
+    /// to go from the lowest offset up: an owner that died after one or two of three left
+    /// a copy with new tags below old ones, the next merge read the old ones as a stale
+    /// tail, and two acknowledged entries, or one, were gone.
+    #[tokio::test]
+    async fn a_takeover_that_stops_half_way_costs_nothing_acknowledged() {
+        for writes in [1, 2] {
+            let (a, b, c) = (n("a"), n("b"), n("c"));
+            let set = vec![a.clone(), b.clone(), c.clone()];
+            let sim = SimCluster::new(&[b.clone(), c.clone()]);
+            let local = Arc::new(Mutex::new(ReplicaState::new()));
+            let key = "q/x".to_string();
+            // Three entries, acknowledged at epoch 1, on every copy.
+            for (offset, record) in [(1, b"one".as_slice()), (2, b"two"), (3, b"three")] {
+                let op = ReplOp::Append {
+                    key: key.clone(),
+                    offset,
+                    seq: offset,
+                    record: record.to_vec(),
+                };
+                assert!(local.lock().unwrap().apply(1, &op));
+                assert!(sim.plant(&b, 1, &op) && sim.plant(&c, 1, &op));
+            }
+            let copies = |local: &Arc<Mutex<ReplicaState>>| {
+                let own = {
+                    let r = local.lock().unwrap();
+                    ReplicaRead {
+                        watermark: r.watermark(&key),
+                        complete: r.complete(&key),
+                        entries: r.epoch_entries(&key),
+                    }
+                };
+                [own, sim.read(&b, &key), sim.read(&c, &key)]
+            };
+
+            // The new owner's writer makes `writes` of its own writes and then stops,
+            // as a node that dies does.
+            let (writer, mut ops) = tokio::sync::mpsc::unbounded_channel::<super::DurableWrite>();
+            let (stopped, at_the_stop) = tokio::sync::oneshot::channel();
+            let store = local.clone();
+            tokio::spawn(async move {
+                let mut never_made = Vec::new();
+                let mut stopped = Some(stopped);
+                let mut made = 0;
+                while let Some((epoch, op, reply)) = ops.recv().await {
+                    if made < writes {
+                        made += 1;
+                        let stored = store.lock().unwrap().apply(epoch, &op);
+                        reply.send(stored);
+                    } else {
+                        never_made.push(reply);
+                        if let Some(stopped) = stopped.take() {
+                            let _ = stopped.send(());
+                        }
+                    }
+                }
+            });
+            let lease = OwnershipLease {
+                holder: a.clone(),
+                epoch: 2,
+            };
+            let log = ClusterLog::new(a, lease, &set, sim.clone())
+                .with_local_store(local.clone())
+                .with_owner_writer(writer);
+            let recovered = super::merge_replica_logs_tagged(&copies(&local));
+            let takeover = {
+                let key = key.clone();
+                tokio::spawn(async move { log.recommit_tagged(&key, &recovered).await })
+            };
+            at_the_stop.await.unwrap();
+            takeover.abort();
+
+            // The next owner reads every copy.
+            let merged = merge_replica_logs(&copies(&local));
+            let records: Vec<_> = merged.iter().map(|e| e.record.as_slice()).collect();
+            assert_eq!(
+                records,
+                [b"one".as_slice(), b"two", b"three"],
+                "after {writes} of the dead owner's writes"
+            );
+        }
+    }
+
     /// The replica-side stale-attempt guard (ADR 0042 T7): a late duplicate of a
     /// superseded attempt — same offset, lower `(epoch, seq)` — is discharged
     /// idempotently: accepted, but the newer version stands, across a reopen too.
@@ -4920,6 +9586,239 @@ mod tests {
                 "overlap={overlap}: both followers were asked"
             );
         }
+    }
+
+    // --- ADR 0094 D2: the holder's own copy in every counted write ----------
+
+    type CountedLog = Arc<ClusterLog<CountingFollowers>>;
+    type Parked = tokio::sync::mpsc::UnboundedReceiver<super::DurableWrite>;
+
+    /// A log of `a` over [a, b, c] at epoch 1. Its own writes go to a writer the test
+    /// answers; its followers take everything and count what they are sent.
+    fn log_with_a_parked_writer(holder_copy: bool) -> (CountedLog, CountingFollowers, Parked) {
+        let followers = CountingFollowers::default();
+        let (writer, parked) = tokio::sync::mpsc::unbounded_channel::<super::DurableWrite>();
+        let set = vec![n("a"), n("b"), n("c")];
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let log = ClusterLog::new(n("a"), lease, &set, followers.clone())
+            .with_local_store(Arc::new(std::sync::Mutex::new(ReplicaState::new())))
+            .with_owner_writer(writer)
+            .with_overlap(false)
+            .with_holder_copy(holder_copy);
+        (Arc::new(log), followers, parked)
+    }
+
+    /// Run `write` while the test, as the node's writer, answers the log's own writes
+    /// with `answers`, in turn.
+    async fn answering<F: std::future::Future>(
+        parked: &mut Parked,
+        answers: &[bool],
+        write: F,
+    ) -> F::Output {
+        tokio::pin!(write);
+        let mut answers = answers.iter();
+        loop {
+            tokio::select! {
+                done = &mut write => return done,
+                Some((_, _, reply)) = parked.recv() => {
+                    reply.send(*answers.next().expect("an own write the test did not script"));
+                }
+            }
+        }
+    }
+
+    /// One counted write: its name, what the own copy answers to the writes it makes,
+    /// how many of those come before the one under test, and the write itself, which
+    /// says whether it was counted.
+    type CountedWrite = (
+        &'static str,
+        &'static [bool],
+        usize,
+        fn(CountedLog) -> futures_util::future::BoxFuture<'static, bool>,
+    );
+
+    fn two_entries() -> Vec<super::EpochEntry> {
+        let entry = |offset| super::EpochEntry {
+            epoch: 0,
+            seq: 0,
+            offset,
+            record: vec![1],
+        };
+        vec![entry(1), entry(2)]
+    }
+
+    fn key_x() -> String {
+        "x".to_string()
+    }
+
+    /// Append one record to the key "x" at `tier`.
+    async fn append_x(log: &CountedLog, tier: DurabilityTier) -> Result<Offset, ReplError> {
+        let key = key_x();
+        log.submit_tiered(&key, b"m".to_vec(), tier).await.await
+    }
+
+    /// Every write the log counts, each with an own copy that refuses it.
+    fn counted_writes() -> [CountedWrite; 7] {
+        use futures_util::FutureExt;
+        [
+            ("an append", &[false], 0, |log| {
+                async move { append_x(&log, DurabilityTier::Quorum).await.is_ok() }.boxed()
+            }),
+            ("a Local-tier append", &[false], 0, |log| {
+                async move { append_x(&log, DurabilityTier::Local).await.is_ok() }.boxed()
+            }),
+            ("the fence of an empty re-commit", &[false], 0, |log| {
+                async move { log.recommit_tagged(&key_x(), &[]).await.is_ok() }.boxed()
+            }),
+            // The top entry is taken and the one below it refused.
+            ("a re-commit", &[true, false], 0, |log| {
+                async move { log.recommit_tagged(&key_x(), &two_entries()).await.is_ok() }.boxed()
+            }),
+            ("a truncation mark", &[false], 0, |log| {
+                async move { log.commit_floor(&key_x(), 5).await.is_ok() }.boxed()
+            }),
+            ("a key's start above a floor", &[false], 0, |log| {
+                async move { log.start_above(&key_x(), 5).await.is_ok() }.boxed()
+            }),
+            // One append first, which the own copy takes: there is something to let go.
+            ("a durable truncation", &[true, false], 1, |log| {
+                async move {
+                    assert_eq!(append_x(&log, DurabilityTier::Quorum).await.unwrap(), 1);
+                    log.truncate_durable(&key_x(), 1).await.is_ok()
+                }
+                .boxed()
+            }),
+        ]
+    }
+
+    /// In a log that puts the holder's copy first, a write that copy does not take is
+    /// not counted, whatever the followers would have said, and no follower is sent it.
+    /// That goes for every write the log counts. Without the rule each of them is
+    /// counted by the two followers, as it always was.
+    #[tokio::test]
+    async fn a_write_the_holders_copy_did_not_take_is_not_counted_and_goes_to_nobody() {
+        for (name, answers, before, write) in counted_writes() {
+            for holder_copy in [true, false] {
+                let (log, followers, mut parked) = log_with_a_parked_writer(holder_copy);
+                let sent = || followers.0.load(std::sync::atomic::Ordering::SeqCst);
+                let counted = answering(&mut parked, answers, write(log)).await;
+                // What the followers were sent before the write under test: each of
+                // those went to both.
+                let after = sent() - 2 * before;
+                if holder_copy {
+                    assert!(!counted, "{name}: counted without the holder's copy");
+                    assert_eq!(after, 0, "{name}: a follower was sent it");
+                } else {
+                    assert!(counted, "{name}: two followers of three are a quorum");
+                    assert!(after >= 2, "{name}: the followers were not sent it");
+                }
+            }
+        }
+    }
+
+    /// The same writes with an own copy that takes them: counted with the rule as
+    /// without it, and sent to the followers. And the followers are sent nothing
+    /// before the own copy has answered.
+    #[tokio::test]
+    async fn a_write_the_holders_copy_took_is_counted_as_before() {
+        for (name, answers, _, write) in counted_writes() {
+            for holder_copy in [true, false] {
+                let (log, followers, mut parked) = log_with_a_parked_writer(holder_copy);
+                let all = vec![true; answers.len()];
+                assert!(
+                    answering(&mut parked, &all, write(log)).await,
+                    "{name}, holder's copy first {holder_copy}"
+                );
+                // A `Local` append sends to its followers from a task of its own.
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                let sent = followers.0.load(std::sync::atomic::Ordering::SeqCst);
+                assert!(sent >= 2, "{name}: the followers were sent {sent} frames");
+            }
+        }
+        let (log, followers, mut parked) = log_with_a_parked_writer(true);
+        let append = {
+            let log = log.clone();
+            tokio::spawn(async move { append_x(&log, DurabilityTier::Quorum).await })
+        };
+        let (_, _, reply) = parked.recv().await.expect("the own write");
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(followers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        reply.send(true);
+        assert_eq!(append.await.unwrap().unwrap(), 1);
+    }
+
+    /// The two rules by themselves. A write is counted with the holder's copy among a
+    /// quorum, never by the others alone; and it follows to the others only once the
+    /// holder's copy took it. Without the rule both are what they were. (At a write's
+    /// site the count cannot be reached without the holder's copy while the write is
+    /// not sent without it: the count is the second lock on the same door.)
+    #[test]
+    fn the_holders_copy_rules_by_themselves() {
+        use super::{counted, follows, Quorum, Tally, WriteRule};
+        let (any, first) = (WriteRule::AnyQuorum, WriteRule::HolderFirst);
+        let tally = |n: usize| {
+            let mut tally = Tally::default();
+            for _ in 0..n {
+                tally.add(true);
+            }
+            tally
+        };
+        for width in 1..=7 {
+            let quorum = Quorum::majority(width);
+            for acks in 0..=width {
+                let met = acks > width / 2;
+                for local in [true, false] {
+                    let name = format!("{width} members, {acks} acks, own copy {local}");
+                    assert_eq!(counted(&quorum, any, local, tally(acks)), met, "{name}");
+                    assert_eq!(
+                        counted(&quorum, first, local, tally(acks)),
+                        met && local,
+                        "{name}"
+                    );
+                }
+            }
+        }
+        assert!(follows(any, false) && follows(any, true) && follows(first, true));
+        assert!(!follows(first, false));
+    }
+
+    /// Overlapped replication sends to the followers before the own copy has answered.
+    /// A log that puts the holder's copy first does not overlap, whatever it was told.
+    #[tokio::test]
+    async fn a_log_that_puts_the_holders_copy_first_does_not_overlap() {
+        let followers = CountingFollowers::default();
+        let (writer, mut parked) = tokio::sync::mpsc::unbounded_channel::<super::DurableWrite>();
+        let set = vec![n("a"), n("b"), n("c")];
+        let lease = OwnershipLease {
+            holder: n("a"),
+            epoch: 1,
+        };
+        let log: CountedLog = Arc::new(
+            ClusterLog::new(n("a"), lease, &set, followers.clone())
+                .with_local_store(Arc::new(std::sync::Mutex::new(ReplicaState::new())))
+                .with_owner_writer(writer)
+                .with_overlap(true)
+                .with_holder_copy(true),
+        );
+        let append = {
+            let log = log.clone();
+            tokio::spawn(async move { append_x(&log, DurabilityTier::Quorum).await })
+        };
+        let (_, _, reply) = parked.recv().await.expect("the own write");
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(followers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        reply.send(false);
+        assert!(matches!(append.await.unwrap(), Err(ReplError::NoQuorum)));
+        assert_eq!(followers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// A mid-pipeline failure fails every staged offset above it (tail-fail),

@@ -15,10 +15,20 @@
 //!
 //! The test: a v5 client with Session Expiry Interval 2 s subscribes; the node dies
 //! with the client still connected; a fresh node over the same data directory must
-//! report the session gone a few seconds later.
+//! report the session gone when the interval has passed.
+//!
+//! Both lifetimes run on one wall clock that the test moves. A deadline is an
+//! absolute time in whole seconds, and on the system clock the control raced it: the
+//! restarted node had to be seen holding the session before a deadline one to two
+//! seconds after the detach, by a gauge that is refreshed once a second, after the
+//! sweep that expires. A restart that came late in the wall clock's second failed
+//! it, as in CI on 2026-12-29. On the test's clock the session is held for as long
+//! as the test lets it, and the two cases are told apart: a deadline written at the
+//! detach passes one second earlier than one made anew at the restart.
 
 mod common;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +40,26 @@ use tokio::net::TcpListener;
 
 const EXPIRY_S: u32 = 2;
 
+/// The wall clock of both lifetimes, moved by the test.
+#[derive(Debug)]
+struct TestClock(AtomicU64);
+
+impl TestClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(1_800_000_000)))
+    }
+
+    fn advance(&self, secs: u64) {
+        self.0.fetch_add(secs, Ordering::Relaxed);
+    }
+}
+
+impl mqttd::clock::Clock for TestClock {
+    fn now_epoch_secs(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 struct Node {
     addr: std::net::SocketAddr,
     metrics: Arc<Metrics>,
@@ -37,8 +67,9 @@ struct Node {
     hub: tokio::task::JoinHandle<()>,
 }
 
-/// An on-disk node (as `common::start_persistent_node`) with metrics attached.
-async fn start_node(data_dir: &std::path::Path) -> Node {
+/// An on-disk node (as `common::start_persistent_node`) with metrics attached, on
+/// the test's clock.
+async fn start_node(data_dir: &std::path::Path, clock: Arc<TestClock>) -> Node {
     use mqtt_cluster::NodeId;
     use mqtt_storage::logged::ReplicatedSessionStore;
     use mqtt_storage::persistent_log::PersistentLog;
@@ -63,6 +94,7 @@ async fn start_node(data_dir: &std::path::Path) -> Node {
     let metrics = Arc::new(Metrics::new("expiry-restart"));
     let (mut hub, hub_tx) = Hub::with_config(NodeId("node-expiry".into()), store);
     hub.attach_metrics(metrics.clone());
+    hub.attach_clock(clock);
     let hub = tokio::spawn(hub.run());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -101,11 +133,13 @@ impl Node {
 
 /// Lifetime #1 ends with the node dying; `detach_first` decides whether the client had
 /// already disconnected (its deadline written) or was still connected. Lifetime #2 must
-/// recover the session and then expire it on its interval.
+/// recover the session and then expire it on its interval: counted from the detach
+/// where one wrote the deadline, and from the restart where none did.
 async fn session_expires_after_restart(detach_first: bool) {
     let dir = TempDir::new();
+    let clock = TestClock::new();
 
-    let node = start_node(dir.path()).await;
+    let node = start_node(dir.path(), clock.clone()).await;
     let (mut sub, ack) = Client::connect_v5(
         node.addr,
         "crash-held",
@@ -127,8 +161,12 @@ async fn session_expires_after_restart(detach_first: bool) {
     node.kill().await;
     drop(sub);
 
+    // One second passes while the node is down. A deadline the detach wrote is one
+    // second ahead now; one made at the restart will be two.
+    clock.advance(1);
+
     // The restarted node recovers the session from disk ...
-    let node = start_node(dir.path()).await;
+    let node = start_node(dir.path(), clock.clone()).await;
     let restarted = Instant::now();
     let seen_by = restarted + Duration::from_secs(10);
     while node.sessions() != Some(1) {
@@ -140,9 +178,13 @@ async fn session_expires_after_restart(detach_first: bool) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // ... and, with no connection, must expire it within its interval (plus the sweep's
-    // one-second granularity and generous slack).
-    let expired_by = restarted + Duration::from_secs(u64::from(EXPIRY_S) + 10);
+    // ... and, with no connection, must expire it when its interval has passed. The
+    // deadline of the detach passes with one more second; had the restarted node
+    // made a new one in its place, the session would be held a second longer. A
+    // record that never had one gets its interval from the restart. The sweep runs
+    // once a second of real time, and the bound has generous slack.
+    clock.advance(u64::from(EXPIRY_S) - u64::from(detach_first));
+    let expired_by = Instant::now() + Duration::from_secs(10);
     while node.sessions() != Some(0) {
         assert!(
             Instant::now() < expired_by,

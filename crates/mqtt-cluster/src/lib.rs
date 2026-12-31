@@ -14,6 +14,7 @@
 pub mod cluster_identity;
 pub mod cluster_log;
 pub mod cluster_store;
+pub mod custody;
 pub mod decommission;
 pub mod durable_node;
 pub mod durable_plane;
@@ -28,6 +29,7 @@ pub mod lease_store;
 pub mod node_registry;
 pub mod peer;
 pub mod placement;
+pub mod planner;
 pub mod raft_mesh;
 pub mod repl_net;
 pub mod replay;
@@ -37,6 +39,8 @@ pub mod stage_timing;
 pub mod swim;
 pub mod swim_auth;
 pub mod swim_driver;
+#[cfg(test)]
+mod testlink;
 
 use mqtt_core::Message;
 

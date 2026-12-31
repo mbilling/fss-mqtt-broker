@@ -91,7 +91,12 @@ to vote to own a group or run its `ClusterLog` at the granted epoch.
 `MembershipReconciler::decide` changes from "make every member a voter" to computing a
 target *(voters, learners)* split per §1, and `apply_action` reconciles toward it:
 
-- add new members as learners (`add_learner`, blocking so they catch up first);
+- add new members as learners (`add_learner`) and wait for them to catch up, since
+  1.4.0 for at most `LEARNER_WAIT` (two seconds). A member is made a voter only once
+  the leader's replication has reached it, and one it has not reached fills no vacancy:
+  the seat goes to the next candidate or stays empty (`RaftView::caught_up`). A lease
+  asks less of a member: that it follows the leader's log (`RaftView::fed`). 1.3.0
+  made a member a voter as soon as the membership named it;
 - `change_membership(target_voters)` — promoting filled vacancies and **demoting** any
   removed voter to a *learner* (retain it; it is still a cluster member that should keep
   the log), not dropping it;

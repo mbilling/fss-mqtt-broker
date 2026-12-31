@@ -80,6 +80,11 @@ pub enum LeaseError {
 /// the same rule, enforced there. A change to fencing semantics must land in
 /// BOTH, and this model's tests are the specification the production path is
 /// judged against.
+///
+/// One rule is the production path's alone. A node can refuse a write before it
+/// reaches the fence, by its own applied lease state
+/// ([`Admission`](crate::durable_plane::Admission), ADR 0094 D5); this model has no
+/// lease state per replica. That rule only ever refuses more than the fence does.
 #[derive(Debug, Clone)]
 pub struct LeaseGroup {
     /// node -> highest epoch acknowledged (monotonic).

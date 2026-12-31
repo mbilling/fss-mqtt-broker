@@ -1417,9 +1417,13 @@ impl Metrics {
         let retained_tombstones = register_gauge(
             &mut registry,
             "retained_tombstones",
-            "Retained tombstone fences currently held awaiting cluster-wide \
-             convergence (issue #229); sustained growth means an absent durable \
-             member or chronic divergence",
+            "Cleared retained topics this node remembers, so that a node that was away \
+             cannot bring the old value back (issue #229); the newest 4096 are kept, so \
+             up to that is normal, and up to about twice that where retained messages \
+             change all the time; sustained growth beyond means a member that is \
+             connected but not in the lease group, does not converge or does not confirm \
+             the removal, or retained traffic so steady that no two nodes ever hold the \
+             same set when they compare",
         );
         let misplaced_sessions = register_gauge(
             &mut registry,
@@ -2889,8 +2893,7 @@ impl Metrics {
             .record(clamp_gauge(write_floor), &[]);
     }
 
-    /// Set the count of retained tombstone fences held awaiting cluster-wide
-    /// convergence (issue #229).
+    /// Set the count of cleared retained topics this node remembers (issue #229).
     pub fn set_retained_tombstones(&self, n: usize) {
         self.retained_tombstones.set(clamp_gauge(n));
         self.otel.retained_tombstones.record(clamp_gauge(n), &[]);

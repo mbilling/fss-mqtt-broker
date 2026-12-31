@@ -138,17 +138,50 @@ impl<L: ReplicatedLog<Key = String>> ReplicatedRetained<L> {
         Ok(last.and_then(|e| decode_retained(&e.record, e.offset)))
     }
 
-    /// REAP `topic`'s committed record entirely — tombstone discharge (issue #229):
-    /// called only once the cluster has observably converged past a clear, so the
-    /// fence the record provided is no longer needed by anyone. Routed like any
-    /// write (`NotOwner` off the owner). A record that resurfaces from an old
-    /// replica after a reap merely re-arms a redundant fence — harmless by
-    /// construction, never a resurrection.
+    /// REAP the clear `topic` was given at `token` — tombstone discharge (issue #229):
+    /// called only once the cluster has observably converged past it. Routed like any
+    /// write (`NotOwner` off the owner), and like any write not to be overlapped with
+    /// another one for the same topic.
+    ///
+    /// With `for_good` the clear goes through [`ReplicatedLog::retire`], so the topic's
+    /// tokens keep rising after it: a node that missed the clear holds a token below that
+    /// of whatever is retained next. Without, its record is just removed and the topic
+    /// starts over, as in every release before 1.4.0, which is what a cluster with a
+    /// member of such a release has to do.
+    ///
+    /// A value committed since the clear, or a later clear, is not what was converged
+    /// past; it stays, and that is no error.
     ///
     /// # Errors
-    /// Storage/routing errors as for any durable write.
-    pub async fn reap(&self, topic: &str) -> Result<(), StorageError> {
-        Ok(self.log.remove(&retained_key(topic)).await?)
+    /// Storage/routing errors as for any durable write, and with `for_good` also when a
+    /// member that still counts did not confirm that it holds nothing from before the
+    /// clear, or when the log was writing the topic and left the clear in place. The
+    /// clear is then still in the log.
+    pub async fn reap(
+        &self,
+        topic: &str,
+        token: (u64, Offset),
+        for_good: bool,
+    ) -> Result<(), StorageError> {
+        let clear = self.get(topic).await?;
+        if !clear.is_some_and(|e| e.tombstone && e.token() == token) {
+            return Ok(());
+        }
+        let key = retained_key(topic);
+        if !for_good {
+            self.log.remove(&key).await?;
+        } else if !self.log.retire(&key, token.1).await? {
+            // The log did not find the clear to be its last record: a write for the
+            // topic was under way. If the clear is still what the topic holds, it has
+            // not gone.
+            let still = self.get(topic).await?;
+            if still.is_some_and(|e| e.tombstone && e.token() == token) {
+                return Err(StorageError::Unavailable(format!(
+                    "the clear of {topic} could not be let go of while the topic was written"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Every topic with a committed retained record — values **and** tombstones —
@@ -215,11 +248,17 @@ pub trait DurableRetained: Send + Sync + std::fmt::Debug {
     /// As [`ReplicatedRetained::topics`].
     async fn topics(&self) -> Result<Vec<String>, StorageError>;
 
-    /// Reap `topic`'s record entirely — tombstone discharge (issue #229).
+    /// Reap the clear `topic` was given at `token` — tombstone discharge (issue #229).
+    /// Success means that clear is not in the log; a newer record may be.
     ///
     /// # Errors
     /// As [`ReplicatedRetained::reap`].
-    async fn reap(&self, topic: &str) -> Result<(), StorageError>;
+    async fn reap(
+        &self,
+        topic: &str,
+        token: (u64, Offset),
+        for_good: bool,
+    ) -> Result<(), StorageError>;
 }
 
 #[async_trait]
@@ -247,8 +286,13 @@ impl<L: ReplicatedLog<Key = String>> DurableRetained for ReplicatedRetained<L> {
         Self::topics(self).await
     }
 
-    async fn reap(&self, topic: &str) -> Result<(), StorageError> {
-        Self::reap(self, topic).await
+    async fn reap(
+        &self,
+        topic: &str,
+        token: (u64, Offset),
+        for_good: bool,
+    ) -> Result<(), StorageError> {
+        Self::reap(self, topic, token, for_good).await
     }
 }
 
@@ -343,10 +387,70 @@ fn decode_retained(record: &[u8], offset: Offset) -> Option<RetainedEntry> {
 mod tests {
     use super::{decode_retained, encode_retained, AppProps, ReplicatedRetained};
     use crate::persistent_log::PersistentLog;
-    use crate::repl::{InMemoryReplicatedLog, ReplicatedLog};
+    use crate::repl::{InMemoryReplicatedLog, LogEntry, ReplError, ReplicatedLog};
 
     fn store() -> ReplicatedRetained<InMemoryReplicatedLog> {
         ReplicatedRetained::new(InMemoryReplicatedLog::new())
+    }
+
+    /// A log that finds a write under way whenever it is asked to retire a record.
+    #[derive(Debug)]
+    struct Writing(InMemoryReplicatedLog);
+
+    #[async_trait::async_trait]
+    impl ReplicatedLog for Writing {
+        type Key = String;
+
+        async fn append(&self, key: &String, record: Vec<u8>) -> Result<u64, ReplError> {
+            self.0.append(key, record).await
+        }
+
+        async fn read(
+            &self,
+            key: &String,
+            after: u64,
+            limit: usize,
+        ) -> Result<Vec<LogEntry>, ReplError> {
+            self.0.read(key, after, limit).await
+        }
+
+        async fn truncate(&self, key: &String, up_to: u64) -> Result<(), ReplError> {
+            self.0.truncate(key, up_to).await
+        }
+
+        async fn remove(&self, key: &String) -> Result<(), ReplError> {
+            self.0.remove(key).await
+        }
+
+        async fn retire(&self, _key: &String, _last: u64) -> Result<bool, ReplError> {
+            Ok(false)
+        }
+    }
+
+    /// A clear that the log left in place has not been let go of: the caller is told,
+    /// and goes on holding it. It used to be told that the clear had gone.
+    #[tokio::test]
+    async fn a_clear_the_log_left_in_place_is_not_reported_as_gone() {
+        let store = ReplicatedRetained::new(Writing(InMemoryReplicatedLog::new()));
+        store
+            .set("t", b"v", 0, &AppProps::default(), None)
+            .await
+            .unwrap();
+        let clear = store.clear("t").await.unwrap();
+
+        assert!(store.reap("t", clear, true).await.is_err());
+        assert!(store.get("t").await.unwrap().is_some_and(|e| e.tombstone));
+
+        // A value retained since is not the clear that was asked about: no error.
+        let value = store
+            .set("t", b"next", 0, &AppProps::default(), None)
+            .await
+            .unwrap();
+        assert!(store.reap("t", clear, true).await.is_ok());
+        assert_eq!(
+            store.get("t").await.unwrap().map(|e| e.token()),
+            Some(value)
+        );
     }
 
     #[test]
@@ -483,6 +587,40 @@ mod tests {
             r.set("t", b"v3", 1, &AppProps::default(), None)
                 .await
                 .unwrap(),
+            (0, 3)
+        );
+    }
+
+    /// A reaped clear leaves no record, and the topic's tokens keep rising past it, also
+    /// over a restart. A value, or a clear other than the one named, is not reaped.
+    #[tokio::test]
+    async fn a_reaped_clear_is_gone_and_the_tokens_go_on() {
+        async fn check(r: &ReplicatedRetained<std::sync::Arc<impl ReplicatedLog<Key = String>>>) {
+            let none = AppProps::default();
+            r.set("t", b"v1", 0, &none, None).await.unwrap();
+            let clear = r.clear("t").await.unwrap();
+            r.reap("t", (0, 1), true).await.unwrap();
+            assert_eq!(r.get("t").await.unwrap().unwrap().token(), clear);
+            r.reap("t", clear, true).await.unwrap();
+            assert_eq!(r.get("t").await.unwrap(), None);
+            assert!(r.topics().await.unwrap().is_empty());
+            r.reap("t", clear, true).await.unwrap(); // again is no error
+        }
+        let none = AppProps::default();
+        let r = ReplicatedRetained::new(std::sync::Arc::new(InMemoryReplicatedLog::new()));
+        check(&r).await;
+        let value = r.set("t", b"v2", 0, &none, None).await.unwrap();
+        assert_eq!(value, (0, 3));
+        r.reap("t", value, true).await.unwrap();
+        assert_eq!(r.get("t").await.unwrap().unwrap().payload, b"v2");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.redb");
+        let open =
+            || ReplicatedRetained::new(std::sync::Arc::new(PersistentLog::open(&path).unwrap()));
+        check(&open()).await;
+        assert_eq!(
+            open().set("t", b"v2", 0, &none, None).await.unwrap(),
             (0, 3)
         );
     }
