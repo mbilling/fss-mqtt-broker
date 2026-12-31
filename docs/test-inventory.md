@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1150 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1153 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -751,6 +751,8 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::cut::tests::a_carry_its_seal_and_an_emptied_copy_across_a_cut`
 - `durable_node::cut::tests::a_dead_holders_groups_are_taken_over_sealed_and_left_alone_at_factor_2`
 - `durable_node::cut::tests::a_dead_holders_groups_are_taken_over_sealed_and_left_alone_at_factor_3`
+- `durable_node::cut::tests::a_disarming_with_one_node_behind_refuses_only_a_new_epoch_at_factor_2`
+- `durable_node::cut::tests::a_disarming_with_one_node_behind_refuses_only_a_new_epoch_at_factor_3`
 - `durable_node::cut::tests::a_far_behind_node_catches_up_while_groups_move`
 - `durable_node::cut::tests::a_holder_that_stops_before_the_new_epoch_leaves_them_unserved_at_factor_2`
 - `durable_node::cut::tests::a_holder_that_stops_before_the_new_epoch_leaves_them_unserved_at_factor_3`
@@ -766,6 +768,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `durable_node::cut::tests::a_node_behind_on_the_lease_log_that_is_named_again`
 - `durable_node::cut::tests::a_set_change_that_names_a_node_that_is_cut_off_stops_nothing_else`
 - `durable_node::cut::tests::a_set_change_that_names_a_node_that_is_silent_stops_nothing_else`
+- `durable_node::cut::tests::an_arming_while_the_old_holder_is_behind`
 - `durable_node::cut::tests::an_unarmed_cluster_still_acknowledges_on_both_sides_of_a_cut`
 - `durable_node::cut::tests::clients_that_write_while_a_carry_runs`
 - `durable_node::cut::tests::five_armed_nodes_settle_and_append_nothing_more`

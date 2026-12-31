@@ -13,12 +13,12 @@ use crate::lease::Epoch;
 use crate::lease_assign::Founding;
 use crate::lease_group::{propose, LeaseRaft, LEASE_WAIT};
 use crate::lease_membership::raft_view;
-use crate::lease_raft::{GroupId, LeaseConfig, LeaseRequest, SetChange};
+use crate::lease_raft::{GroupId, LeaseConfig, LeaseRequest, RaftNodeId, SetChange};
 use crate::lease_store::LeaseStore;
 use crate::node_registry::raft_id;
 use crate::peer::PROTO_AGREED_SETS;
 use crate::placement::{Placement, WriteFloor, NUM_GROUPS};
-use crate::planner::arm::arm_request;
+use crate::planner::arm::{arm_request, disarm_request, DisarmFault};
 use crate::planner::rule::Mode;
 use crate::planner::run::Board;
 use crate::swim::MemberState;
@@ -816,6 +816,15 @@ impl Cluster {
     /// read by the stamps. A lease that lands between the look at the state and the
     /// arming makes the arming do nothing, and it is proposed again.
     pub(super) async fn arm(&self) {
+        let sets = self.stamped().await;
+        let all: Vec<usize> = (0..self.nodes.len()).collect();
+        self.arm_on(&sets, &all).await;
+    }
+
+    /// The first half of [`arm`](Self::arm): wait until every group is held by
+    /// the first of its ring set and every member's sweep has stamped its copy,
+    /// and give the ring's sets, which an arming gives the groups.
+    pub(super) async fn stamped(&self) -> BTreeMap<GroupId, Vec<NodeId>> {
         let sets = self.owned().await;
         until("a member's copy was never stamped", 120, || {
             sets.iter().all(|(group, set)| {
@@ -829,15 +838,20 @@ impl Cluster {
             })
         })
         .await;
+        sets
+    }
+
+    /// The second half of [`arm`](Self::arm): the arming with `sets` is proposed
+    /// until every node of `at` has applied it. A case that keeps a node behind
+    /// on the lease log leaves that node out.
+    pub(super) async fn arm_on(&self, sets: &BTreeMap<GroupId, Vec<NodeId>>, at: &[usize]) {
         let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
-        while !self
-            .nodes
-            .iter()
-            .all(|node| node.parts.lease_store.is_armed())
-        {
+        let armed = |at: &usize| self.nodes[*at].parts.lease_store.is_armed();
+        let mut fault = None;
+        while !at.iter().all(armed) {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the state was never armed"
+                "the state was never armed: {fault:?}"
             );
             if let Some(leader) = self
                 .leader()
@@ -845,12 +859,83 @@ impl Cluster {
             {
                 let raft = leader.parts.plane.raft();
                 let state = leader.parts.lease_store.state();
-                if let Ok(request) = arm_request(&state, &sets, &raft_view(raft).fed) {
-                    let _ = propose(raft, request).await;
+                match arm_request(&state, sets, &raft_view(raft).fed) {
+                    Ok(request) => drop(propose(raft, request).await),
+                    Err(why) => fault = Some(why),
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Whether the leader's lease state could be disarmed now, and if not, why:
+    /// every chain is sealed and every group stands as the ring wishes it, under
+    /// the ring's owner. The sets it is compared with are the planner's wishes,
+    /// and not the ring's sets as a holder counts them, which begin with whoever
+    /// holds the group and would say nothing of the holder.
+    pub(super) fn may_disarm(&self) -> Result<(), DisarmFault> {
+        let wished = self.wished_ids();
+        let formed = |group: GroupId| wished[&group].clone();
+        let leader = self.leader().expect("a leader");
+        disarm_request(&leader.parts.lease_store.state(), &formed).map(|_| ())
+    }
+
+    /// [`wished_sets`](Self::wished_sets) by the nodes' ids in the lease group.
+    fn wished_ids(&self) -> BTreeMap<GroupId, Vec<RaftNodeId>> {
+        let ids = |(group, set): (GroupId, Vec<NodeId>)| (group, set.iter().map(raft_id).collect());
+        self.wished_sets().into_iter().map(ids).collect()
+    }
+
+    /// Disarm the lease state: the request is proposed until no node of `at` is
+    /// armed. A case that keeps a node behind on the lease log leaves that node
+    /// out. An entry that mints between the look at the state and the disarming
+    /// makes the disarming do nothing, and it is proposed again. Fail where the
+    /// state cannot be disarmed ([`may_disarm`](Self::may_disarm)).
+    pub(super) async fn disarm_on(&self, at: &[usize]) {
+        let wished = self.wished_ids();
+        let formed = |group: GroupId| wished[&group].clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
+        let armed = |at: &usize| self.nodes[*at].parts.lease_store.is_armed();
+        while at.iter().any(armed) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the state was never disarmed"
+            );
+            if let Some(leader) = self
+                .leader()
+                .filter(|leader| leader.parts.lease_store.is_armed())
+            {
+                let state = leader.parts.lease_store.state();
+                let request = disarm_request(&state, &formed);
+                let request = request.unwrap_or_else(|fault| panic!("no disarming: {fault:?}"));
+                let _ = propose(leader.parts.plane.raft(), request).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The lease of `group` is given again to the node that holds it: a new epoch
+    /// under the same holder. For a state that is not armed. The unarmed assigner
+    /// makes no request like it, since it leaves a group that is at its owner
+    /// alone; a case uses it for an epoch that a node behind has not heard of.
+    pub(super) async fn mint(&self, group: GroupId) {
+        let leader = self.leader().expect("a leader");
+        let at = self.index_of(&leader.name);
+        let lease = leader.parts.lease_store.state().get(group);
+        let lease = lease.expect("a lease");
+        let request = LeaseRequest::Assign {
+            group,
+            node: lease.holder,
+        };
+        let asked = propose(leader.parts.plane.raft(), request).await;
+        asked.expect("the lease group took the request");
+        assert!(self.epoch(at, group) > Some(lease.epoch), "no new epoch");
+        assert_eq!(self.holder(at, group), self.holder_at(lease.holder));
+    }
+
+    /// Where the node with this id in the lease group stands among the nodes.
+    fn holder_at(&self, id: RaftNodeId) -> Option<usize> {
+        (self.nodes.iter()).position(|node| raft_id(&node.name) == id)
     }
 
     /// Wait until every chain is empty on every node and the lease log has stood for
@@ -890,9 +975,10 @@ mod tests {
     use crate::cluster_log::ReplicaState;
     use crate::lease::Epoch;
     use crate::lease_membership::raft_view;
-    use crate::lease_raft::GroupId;
+    use crate::lease_raft::{GroupId, Refusal};
     use crate::node_registry::raft_id;
     use crate::placement::NUM_GROUPS;
+    use crate::planner::arm::DisarmFault;
     use crate::planner::rule::{Hold, Mode, OPEN_REPAIRS_MAX};
     use crate::planner::run::PLAN_TICK;
     use crate::NodeId;
@@ -3972,5 +4058,648 @@ mod tests {
         )
         .await;
         told.stop.set(true);
+    }
+
+    // ── an arming with the old holder behind ─────────────────────────────────
+
+    /// What the arming case starts from: five unarmed nodes at factor 3, the first
+    /// leading, every planner told to seal and to move nothing once there is an
+    /// arming. A group that the last node holds has three keys with one record
+    /// each, on every member, and every member's stamp covers the whole set.
+    struct Unarmed {
+        cluster: Cluster,
+        /// The sets an arming gives the groups: the ring's, holder first.
+        sets: BTreeMap<GroupId, Vec<NodeId>>,
+        group: GroupId,
+        /// The group's holder, the last node.
+        old: usize,
+        /// The follower the case gives the group to: the first node where it is
+        /// one, since that one leads the lease group and cannot be behind on it;
+        /// else the second member of the set.
+        new: usize,
+        /// The other follower.
+        third: usize,
+        keys: Vec<String>,
+    }
+
+    async fn before_an_arming() -> Unarmed {
+        let cluster = Cluster::start(5, 3).await;
+        cluster.never_lead(&[1, 2, 3, 4]);
+        cluster.formed(5).await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        // The planners are told before there is an arming they could act on. One
+        // that moves would give a group it has sealed back to the ring's owner,
+        // which here is a node that has not heard that it lost it.
+        cluster.set_mode(&[0, 1, 2, 3, 4], Mode::Still);
+        let sets = cluster.stamped().await;
+        let held_by_last = |(_, set): &(&GroupId, &Vec<NodeId>)| cluster.index_of(&set[0]) == 4;
+        let (group, set) = sets.iter().find(held_by_last).expect("such a group");
+        let at: Vec<usize> = set.iter().map(|name| cluster.index_of(name)).collect();
+        let (new, third) = if at[2] == 0 {
+            (at[2], at[1])
+        } else {
+            (at[1], at[2])
+        };
+        let keys = keys_in(*group, 3);
+        for key in &keys {
+            assert_eq!(cluster.append_when_ready(at[0], key, b"before").await, 1);
+        }
+        // The entry from before an arming is read from copies that vouch for it:
+        // stamped for the whole set, with no gap in the key.
+        until(
+            "a member never held the first records under a whole stamp",
+            120,
+            || {
+                at.iter().all(|member| {
+                    let plane = &cluster.nodes[*member].parts.plane;
+                    let whole = plane.with_copies(|copy| copy.group_current(*group, set));
+                    whole && keys.iter().all(|key| cluster.held(*member, key) == 1)
+                })
+            },
+        )
+        .await;
+        let (group, old) = (*group, at[0]);
+        Unarmed {
+            cluster,
+            sets,
+            group,
+            old,
+            new,
+            third,
+            keys,
+        }
+    }
+
+    /// Node `at` appends `record` to each of `keys` and is acknowledged at
+    /// `offset` at the first try, and each node of `takers` comes to hold as
+    /// many records.
+    async fn one_more(
+        cluster: &Cluster,
+        at: usize,
+        keys: &[String],
+        (offset, record): (u64, &[u8]),
+        takers: &[usize],
+    ) {
+        for key in keys {
+            let acked = cluster.append(at, key, record).await;
+            assert_eq!(acked, Ok(offset), "{key}: node {at}");
+        }
+        let held = usize::try_from(offset).expect("an offset");
+        until("a member never took the record", 60, || {
+            let has = |at: &usize| keys.iter().all(|key| cluster.held(*at, key) == held);
+            takers.iter().all(has)
+        })
+        .await;
+    }
+
+    /// How many writes the copy of node `at` refused because their epoch was
+    /// below the start of a group's tenure, all groups together.
+    fn below_the_tenure(cluster: &Cluster, at: usize) -> u64 {
+        cluster.nodes[at].parts.plane.admission().refused().0
+    }
+
+    /// How many writes the copy of node `at` refused as ahead of its lease state.
+    fn ahead_of_it(cluster: &Cluster, at: usize) -> u64 {
+        cluster.nodes[at].parts.plane.admission().refused_by_gate()[0]
+    }
+
+    /// What the copy of node `at` holds of each of `keys`: offsets and records.
+    fn rows_of(cluster: &Cluster, at: usize, keys: &[String]) -> Vec<Vec<(u64, Vec<u8>)>> {
+        let plane = &cluster.nodes[at].parts.plane;
+        let rows = |key: &String| {
+            let rows = plane.with_copies(|copy| copy.entries(key));
+            rows.into_iter()
+                .map(|row| (row.offset, row.record))
+                .collect()
+        };
+        keys.iter().map(rows).collect()
+    }
+
+    /// The end of the arming case: node `old` hears of the lease group again. Its
+    /// copy comes to hold what the copy of `new` holds, which is `served` for
+    /// each of `keys`; then the planners may move, the group goes back to it,
+    /// and it serves the same.
+    async fn back_to_the_old_holder(
+        cluster: &Cluster,
+        group: GroupId,
+        (old, new): (usize, usize),
+        keys: &[String],
+        served: &[(u64, Vec<u8>)],
+    ) {
+        for from in [0, 1, 2, 3] {
+            cluster.let_go(from, &[old]);
+        }
+        let armed = || cluster.nodes[old].parts.lease_store.is_armed();
+        until(
+            "the old holder's copy never became the new holder's",
+            120,
+            || armed() && rows_of(cluster, old, keys) == rows_of(cluster, new, keys),
+        )
+        .await;
+        for rows in rows_of(cluster, old, keys) {
+            assert_eq!(rows, served, "the old holder's copy");
+        }
+        cluster.set_mode(&[0, 1, 2, 3, 4], Mode::Moving);
+        cluster.at_rest().await;
+        assert_eq!(cluster.holder(0, group), Some(old), "not the ring's owner");
+        for key in keys {
+            assert_eq!(cluster.read_when_ready(old, key).await, served, "{key}");
+        }
+    }
+
+    /// An arming that the holder of a group does not hear of costs nothing that
+    /// was acknowledged: not what the holder goes on acknowledging at its old
+    /// epoch, and not what it acknowledges after the group was given to another
+    /// node, with a member that has not heard of that either. The words are those
+    /// of ADR 0094, D4, D5 and D7.
+    ///
+    /// Five unarmed nodes at factor 3. The last node holds a group with one record
+    /// in each of three keys. From here it hears nothing of the lease group: what
+    /// the others send it there is kept. The other four are armed. The old holder
+    /// is acknowledged a second record in each key: its followers are armed, and
+    /// take what it sends at its old epoch, which is the one the arming put on
+    /// the group's chain for everything from before.
+    ///
+    /// Then one follower is kept from the lease group too, and the case gives the
+    /// group to the other. The old holder is acknowledged a third record in each
+    /// key, by itself and the follower that has not heard of the change. The new
+    /// holder's copy refuses all three, below the start of the group's new tenure,
+    /// and so lacks records that were acknowledged. A read at the new holder is
+    /// refused. That shows little by itself: the old holder and the other follower
+    /// refuse its fence, as ahead of their lease state, so it can read neither of
+    /// the group's two earlier epochs from enough copies, and could not write
+    /// back what it read.
+    ///
+    /// The follower is let go. It applies the change and takes the new holder's
+    /// fence, and the new holder carries the group and serves the three records
+    /// of each key; the planner seals. The third record it can only have from the
+    /// follower's copy: the entry from before the arming is read from more than
+    /// half of the set's copies, or from every member where all answer, and not
+    /// from the holder's own. The old holder is refused now, by each follower
+    /// below the tenure's start, and its own copy keeps the record it tried. The
+    /// new holder is acknowledged a fourth record, at that record's offset. The
+    /// old holder still has not heard of the arming.
+    ///
+    /// Then it is let go. It is named under an epoch above its copy's fence, so
+    /// its copy is emptied, the record it tried with it, and filled from the new
+    /// holder's. The planners may move: the group goes back to it, the ring's
+    /// owner, and it serves the four records that were acknowledged.
+    ///
+    /// Not drawn: an arming that gives the group another set than the one its
+    /// holder counts over, which the decision record names as a limit; factor 2,
+    /// where the new holder cannot read without the old one; a copy that does not
+    /// vouch for the entry from before the arming, without a stamp or with a gap,
+    /// since every copy here vouches (the custody rules' own tests hold that);
+    /// a write of the old holder while the new one carries; a truncation or a
+    /// removal at the old epoch; and the old holder's other groups.
+    #[tokio::test(start_paused = true)]
+    async fn an_arming_while_the_old_holder_is_behind() {
+        let Unarmed {
+            cluster,
+            sets,
+            group,
+            old,
+            new,
+            third,
+            keys,
+        } = before_an_arming().await;
+        let others = [0, 1, 2, 3];
+        let armed = |at: usize| cluster.nodes[at].parts.lease_store.is_armed();
+        let chain = || cluster.nodes[0].parts.lease_store.state().chain_len(group);
+        let records = |all: &[&[u8]]| -> Vec<(u64, Vec<u8>)> {
+            let all = all.iter().map(|record| record.to_vec());
+            (1..).zip(all).collect()
+        };
+        for from in others {
+            cluster.keep_leases(from, &[old]);
+        }
+        cluster.arm_on(&sets, &others).await;
+        let before = cluster.epoch(old, group).expect("a lease");
+        assert!(!armed(old), "the old holder heard of the arming");
+        assert_eq!(cluster.holder(0, group), Some(old), "an arming moved it");
+        assert!(cluster.epoch(0, group) > Some(before), "no new epoch");
+        // It goes on, with followers that are armed.
+        one_more(&cluster, old, &keys, (2, b"during"), &[old, new, third]).await;
+
+        // The group is given to one follower; the other does not hear of it.
+        let to_third: Vec<usize> = (others.into_iter()).filter(|from| *from != third).collect();
+        for from in &to_third {
+            cluster.keep_leases(*from, &[third]);
+        }
+        let ahead = [old, third].map(|at| ahead_of_it(&cluster, at));
+        cluster.place(group, &[new, old, third]).await;
+        let moved = cluster.epoch(0, group).expect("a lease");
+        until("the new holder never applied the change", 30, || {
+            cluster.epoch(new, group) == Some(moved)
+        })
+        .await;
+        let refused = below_the_tenure(&cluster, new);
+        one_more(&cluster, old, &keys, (3, b"across"), &[old, third]).await;
+        assert!(below_the_tenure(&cluster, new) >= refused + 3, "the floor");
+        for key in &keys {
+            assert_eq!(cluster.held(new, key), 2, "{key}: the new holder's copy");
+        }
+        let alone = cluster.read(new, &keys[0]).await;
+        assert!(alone.is_err(), "read from one copy: {alone:?}");
+        for (n, at) in [old, third].into_iter().enumerate() {
+            let rose = ahead_of_it(&cluster, at) > ahead[n];
+            assert!(rose, "node {at} did not refuse the new holder's fence");
+        }
+
+        // The follower hears of the change, and the new holder reads its copy.
+        for from in &to_third {
+            cluster.let_go(*from, &[third]);
+        }
+        until("the change was never carried and sealed", 120, || {
+            chain() == 0
+        })
+        .await;
+        let three = records(&[b"before", b"during", b"across"]);
+        for key in &keys {
+            assert_eq!(cluster.read_when_ready(new, key).await, three, "{key}");
+        }
+        let floor = [new, third].map(|at| below_the_tenure(&cluster, at));
+        let late = cluster.append(old, &keys[0], b"late").await;
+        assert!(late.is_err(), "the old holder was acknowledged: {late:?}");
+        for (n, at) in [new, third].into_iter().enumerate() {
+            let rose = below_the_tenure(&cluster, at) > floor[n];
+            assert!(rose, "node {at} did not refuse it below the tenure");
+        }
+        for key in &keys {
+            assert_eq!(cluster.append_when_ready(new, key, b"after").await, 4);
+        }
+        let four = records(&[b"before", b"during", b"across", b"after"]);
+        assert_eq!(cluster.read_when_ready(new, &keys[0]).await, four);
+        assert!(!armed(old), "the old holder heard of the arming");
+        assert_eq!(cluster.epoch(old, group), Some(before), "it is not behind");
+        // Its own copy took the try that was refused, at the offset the new
+        // holder has since given to another record.
+        let own = rows_of(&cluster, old, &keys[..1]).remove(0);
+        assert_eq!(own.last(), Some(&(4, b"late".to_vec())), "its own copy");
+
+        back_to_the_old_holder(&cluster, group, (old, new), &keys, &four).await;
+        cluster.stop().await;
+    }
+
+    // ── a disarming with one node behind ─────────────────────────────────────
+
+    /// What the disarming case starts from: five armed nodes, the first leading,
+    /// every group at the planner's wish and sealed, every planner told to move
+    /// nothing, and a lease state that can be disarmed.
+    struct Armed {
+        cluster: Cluster,
+        /// Three groups, by what the last node is to each: it holds the first,
+        /// follows in the second, and is not named by the third.
+        groups: [GroupId; 3],
+        /// One key of each, which the case writes itself.
+        keys: Vec<String>,
+        /// What was acknowledged of each of those keys, with its offset.
+        acked: Vec<Vec<(u64, Vec<u8>)>>,
+        /// A second key of each, with one record, for a client.
+        clients: Vec<String>,
+    }
+
+    /// The start of the disarming case at `factor`. Each key has a record on
+    /// every member. On the way the third group is given another holder by the
+    /// case and written to there. The state cannot be disarmed then, and the
+    /// reason names the group: first for its open chain, and when that is
+    /// sealed, for its holder. The planner then brings it back to the ring's
+    /// owner, and the state can be.
+    async fn before_a_disarming(factor: u8) -> Armed {
+        const ALL: [usize; 5] = [0, 1, 2, 3, 4];
+        let cluster = Cluster::start(5, factor).await;
+        cluster.never_lead(&[1, 2, 3, 4]);
+        cluster.formed(5).await;
+        cluster.arm().await;
+        cluster.at_rest().await;
+        until("the founder does not lead the lease group", 30, || {
+            cluster.leader_among(&[0]).is_some()
+        })
+        .await;
+        let sets = sets_by_index(&cluster);
+        let find = |wanted: &dyn Fn(&Vec<usize>) -> bool| {
+            let found = sets.iter().find(|(_, set)| wanted(set));
+            *found.expect("such a group").0
+        };
+        let groups = [
+            find(&|set| set[0] == 4),
+            find(&|set| set[0] != 4 && set.contains(&4)),
+            find(&|set| !set.contains(&4)),
+        ];
+        let (mut keys, mut clients) = (Vec::new(), Vec::new());
+        for group in groups {
+            let set = &sets[&group];
+            let two = keys_in(group, 2);
+            for key in &two {
+                assert_eq!(cluster.append_when_ready(set[0], key, b"before").await, 1);
+            }
+            until("a member never took the first records", 60, || {
+                let has = |at: &usize| two.iter().all(|key| cluster.held(*at, key) == 1);
+                set.iter().all(has)
+            })
+            .await;
+            keys.push(two[0].clone());
+            clients.push(two[1].clone());
+        }
+        let mut acked = vec![vec![(1, b"before".to_vec())]; 3];
+
+        cluster.set_mode(&ALL, Mode::Still);
+        // SETTLE(cut-disarm-planner-stands-still): a mode holds from a planner's next
+        // round on, and the case's own set change must not meet one of its moves.
+        tokio::time::sleep(PLAN_TICK * 2).await;
+        let (moved, wished) = (groups[2], &sets[&groups[2]]);
+        let mut swapped = wished.clone();
+        swapped.swap(0, 1);
+        cluster.place(moved, &swapped).await;
+        let open = DisarmFault::Refused(Refusal::Chain(moved));
+        assert_eq!(cluster.may_disarm(), Err(open), "over an open chain");
+        until("the move was never sealed", 60, || {
+            cluster.nodes[0].parts.lease_store.state().chain_len(moved) == 0
+        })
+        .await;
+        assert_eq!(cluster.may_disarm(), Err(DisarmFault::Differs(moved)));
+        let offset = cluster
+            .append_when_ready(swapped[0], &keys[2], b"moved")
+            .await;
+        acked[2].push((offset, b"moved".to_vec()));
+        cluster.set_mode(&ALL, Mode::Moving);
+        cluster.at_rest().await;
+        assert_eq!(cluster.holder(0, moved), Some(wished[0]), "not back");
+        cluster.set_mode(&ALL, Mode::Still);
+        // SETTLE(cut-disarm-planner-stands-still-again): as above. A set change
+        // between the look at the state and the disarming would leave it undone.
+        tokio::time::sleep(PLAN_TICK * 2).await;
+        assert_eq!(cluster.may_disarm(), Ok(()));
+        Armed {
+            cluster,
+            groups,
+            keys,
+            acked,
+            clients,
+        }
+    }
+
+    /// The nodes of `at` are disarmed while each of `keys` has a client
+    /// ([`client_of`]), from a tick before the request until two ticks after the
+    /// last of them has applied it. Gives what each client was acknowledged. Fail
+    /// if two acknowledgements of one key are more than a tick apart.
+    async fn disarmed_under_clients(
+        cluster: &Cluster,
+        keys: &[String],
+        at: &[usize],
+    ) -> Vec<Vec<(u64, Vec<u8>)>> {
+        let stop = Cell::new(false);
+        let disarm = async {
+            // SETTLE(cut-disarm-clients-before): the clients write for a tick under
+            // the armed state before the disarming is asked for.
+            tokio::time::sleep(PLAN_TICK).await;
+            cluster.disarm_on(at).await;
+            // SETTLE(cut-disarm-clients-after): and for two ticks under the state
+            // without agreed sets, in which the assigner's first tick comes.
+            tokio::time::sleep(PLAN_TICK * 2).await;
+            stop.set(true);
+        };
+        let clients = keys.iter().map(|key| client_of(cluster, key, &stop));
+        let clients = futures_util::future::join_all(clients);
+        let ((), clients) = tokio::join!(disarm, clients);
+        for (key, (acked, gap)) in keys.iter().zip(&clients) {
+            let often = acked.len() > 20 && *gap <= SERVED_WITHIN;
+            assert!(often, "{key}: {} records, {gap:?} apart", acked.len());
+        }
+        clients.into_iter().map(|(acked, _)| acked).collect()
+    }
+
+    /// The holder of the group of each of `keys` is acknowledged `record`, and
+    /// it is written down in `acked`. `at_once`: at the first try; else it is
+    /// asked again where it refuses for a moment.
+    async fn each_goes_on(
+        cluster: &Cluster,
+        keys: &[&String],
+        (record, at_once): (&[u8], bool),
+        acked: &mut [&mut Vec<(u64, Vec<u8>)>],
+    ) {
+        for (key, acked) in keys.iter().zip(acked.iter_mut()) {
+            let group = crate::placement::group_of_key(key);
+            let holder = cluster.holder(0, group).expect("a holder");
+            let offset = if at_once {
+                let first = cluster.append(holder, key, record).await;
+                first.unwrap_or_else(|refused| panic!("{key}: {refused} at the first try"))
+            } else {
+                cluster.append_when_ready(holder, key, record).await
+            };
+            acked.push((offset, record.to_vec()));
+        }
+    }
+
+    /// Node `behind` hears of the lease group again and applies what it missed:
+    /// no node is armed then, and its lease state is the first node's.
+    async fn hears_of_the_disarming(cluster: &Cluster, behind: usize) {
+        for from in [0, 1, 2, 3] {
+            cluster.let_go(from, &[behind]);
+        }
+        let armed = |at: usize| cluster.nodes[at].parts.lease_store.is_armed();
+        until("the node behind never applied the disarming", 60, || {
+            !armed(behind) && leases_of(cluster, behind) == leases_of(cluster, 0)
+        })
+        .await;
+        assert!(!(0..5).any(armed), "a node is armed");
+    }
+
+    /// Who holds each group, at which epoch, by the first node's lease state.
+    fn lease_table(cluster: &Cluster) -> Vec<Option<(usize, Epoch)>> {
+        let lease = |group| cluster.holder(0, group).zip(cluster.epoch(0, group));
+        (0..NUM_GROUPS).map(lease).collect()
+    }
+
+    /// Fail unless, after twenty ticks more, the lease log ends at `log` and
+    /// every lease is as in `before`, but for `minted`, which has a later epoch
+    /// under the same holder: since `before` was taken, nothing was asked of the
+    /// lease group but the case's own new epoch.
+    async fn no_lease_moved(
+        cluster: &Cluster,
+        before: &[Option<(usize, Epoch)>],
+        (minted, log): (GroupId, u64),
+    ) {
+        // SETTLE(cut-disarmed-rests): the claim is a negative, that the assigner
+        // moves no lease after a disarming. Twenty more of its ticks pass.
+        tokio::time::sleep(PLAN_TICK * 20).await;
+        assert_eq!(cluster.last_log(), log, "the lease log grew");
+        let now = lease_table(cluster);
+        for (group, (now, then)) in (0..NUM_GROUPS).zip(now.iter().zip(before)) {
+            let (now, then) = (now.expect("a lease"), then.expect("a lease"));
+            let same = if group == minted {
+                now.0 == then.0 && now.1 > then.1
+            } else {
+                now == then
+            };
+            assert!(same, "group {group}: {then:?}, then {now:?}");
+        }
+    }
+
+    /// A disarming that one node does not hear of. Five armed nodes at `factor`,
+    /// every group where the ring wishes it. What the others send the last node
+    /// in the lease group is kept, and the other four are disarmed, while a
+    /// client appends to a key of each of three groups, ten times a tick: one the
+    /// node behind holds, one it follows in, one that does not name it. No
+    /// client waits a tick for an acknowledgement. No lease has another holder
+    /// or epoch after the disarming, and every holder forms, by the ring, the
+    /// set the planner left. The words are those of ADR 0094, D4, D5 and D7.
+    ///
+    /// First nothing is refused, and nothing waits, at either factor: a
+    /// disarming mints no epoch, so every holder writes at an epoch the node
+    /// behind has, over a set that names it where it did before. A record is
+    /// acknowledged at the first try in each of the three groups: by the node
+    /// behind itself, by the holder it follows, whose record it takes, and in
+    /// the third. Over six ticks more its custody rules and its floor refuse
+    /// nothing, its rows stay, and the lease log gets no entry: the assigner
+    /// finds every group under the ring's owner.
+    ///
+    /// Then the group it follows in gets a new epoch under the same holder, by
+    /// an assignment of the case's own. The node behind has not heard of that
+    /// epoch, and refuses what the holder sends at it as ahead of its lease
+    /// state, which is the rule for any node behind on the lease log, armed or
+    /// not. Its rows stay. At factor 3 the holder is acknowledged at the first
+    /// try, with the third member. At factor 2 it is refused for want of a
+    /// quorum, ten tries half a second apart: its set is itself and the node
+    /// behind, and its new log cannot write back what it read. The other two
+    /// groups go on at the first try at both factors, the node's own too: its
+    /// followers are disarmed, and the epoch it writes at is their present one.
+    /// The node is armed still.
+    ///
+    /// The node is let go and applies the disarming and the new epoch: no node
+    /// is armed, and its lease state is the first node's. The holder of each of
+    /// the three groups is acknowledged once more and serves exactly what was
+    /// acknowledged, each record at its offset; the clients' keys are served as
+    /// they were acknowledged. After twenty ticks more the lease log holds one
+    /// entry more than right after the disarming, the case's new epoch, and
+    /// every other lease is as before the disarming.
+    ///
+    /// Not drawn: a node that is behind by more than the disarming. ADR 0094
+    /// names as a limit the stamp that a member keeps which was taken out of a
+    /// set and named again, and leaves open what a node that was down may claim
+    /// by its old stamp; unarmed rules count such a stamp, and that is for the
+    /// task that brings a disarming into a broker. Nor: a truncation or a
+    /// removal sent to the node behind; a write at an epoch whose set does not
+    /// name it; a copy that nothing names, which the node's pass over its copies
+    /// must keep while its fence is the present epoch; and what the node's copy
+    /// holds afterwards of the group that got the new epoch.
+    async fn a_disarming(factor: u8) {
+        let Armed {
+            cluster,
+            groups,
+            keys,
+            mut acked,
+            clients,
+        } = before_a_disarming(factor).await;
+        let (behind, others) = (4, [0, 1, 2, 3]);
+        let armed = |at: usize| cluster.nodes[at].parts.lease_store.is_armed();
+        let refusals = || {
+            let admission = cluster.nodes[behind].parts.plane.admission();
+            (admission.refused_by_gate(), admission.refused())
+        };
+        let rows = || [0, 1].map(|n| cluster.held(behind, &keys[n]));
+        let leases = lease_table(&cluster);
+        for from in others {
+            cluster.keep_leases(from, &[behind]);
+        }
+        let written = disarmed_under_clients(&cluster, &clients, &others).await;
+        assert!(armed(behind), "the node behind heard of the disarming");
+        assert_eq!(lease_table(&cluster), leases, "a disarming moved a lease");
+        assert_eq!(cluster.ring_sets(), cluster.wished_sets(), "the sets");
+        let log = cluster.last_log();
+
+        let refused = refusals();
+        let [own, follows, third] = &mut acked[..] else {
+            unreachable!("three keys")
+        };
+        let all: Vec<&String> = keys.iter().collect();
+        each_goes_on(
+            &cluster,
+            &all,
+            (b"disarmed", true),
+            &mut [own, follows, third],
+        )
+        .await;
+        until("the node behind never took what it follows in", 60, || {
+            rows() == [2, 2]
+        })
+        .await;
+        // SETTLE(cut-disarmed-nothing-refused): the claim is a negative, that the
+        // node behind refuses and empties nothing. Its pass comes every five ticks.
+        tokio::time::sleep(PLAN_TICK * 6).await;
+        assert_eq!(
+            (refusals(), rows()),
+            (refused, [2, 2]),
+            "refused or emptied"
+        );
+        assert_eq!(
+            (lease_table(&cluster), cluster.last_log()),
+            (leases.clone(), log)
+        );
+
+        cluster.mint(groups[1]).await;
+        let holder = cluster.holder(0, groups[1]).expect("a holder");
+        assert!(cluster.epoch(behind, groups[1]) < cluster.epoch(0, groups[1]));
+        if factor == 3 {
+            each_goes_on(&cluster, &[&keys[1]], (b"minted", true), &mut [follows]).await;
+        }
+        for _ in 0..if factor == 2 { 10 } else { 0 } {
+            let waits = cluster.append(holder, &keys[1], b"try minted").await;
+            let short = waits.as_ref().is_err_and(|why| why.starts_with("NoQuorum"));
+            assert!(short, "without the node behind: {waits:?}");
+            // SETTLE(cut-disarmed-two-wait): the claim is a negative, that a group
+            // of two is not acknowledged without its second member. Ten tries.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        until(
+            "the node behind never refused a write ahead of it",
+            30,
+            || refusals().0[0] > refused.0[0],
+        )
+        .await;
+        each_goes_on(
+            &cluster,
+            &[&keys[0], &keys[2]],
+            (b"meanwhile", true),
+            &mut [own, third],
+        )
+        .await;
+        assert_eq!(rows(), [3, 2], "the rows of the node behind");
+        assert!(armed(behind), "the node behind heard of the disarming");
+
+        hears_of_the_disarming(&cluster, behind).await;
+        each_goes_on(
+            &cluster,
+            &all,
+            (b"after", false),
+            &mut [own, follows, third],
+        )
+        .await;
+        for (n, key) in keys.iter().enumerate() {
+            let holder = cluster.holder(0, groups[n]).expect("a holder");
+            assert_eq!(
+                cluster.read_when_ready(holder, key).await,
+                acked[n],
+                "{key}"
+            );
+        }
+        served_as_acknowledged(&cluster, &clients, &written).await;
+        no_lease_moved(&cluster, &leases, (groups[1], log + 1)).await;
+        cluster.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disarming_with_one_node_behind_refuses_only_a_new_epoch_at_factor_3() {
+        a_disarming(3).await;
+    }
+
+    /// The same at factor 2, where the group with the new epoch waits for the
+    /// node behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_disarming_with_one_node_behind_refuses_only_a_new_epoch_at_factor_2() {
+        a_disarming(2).await;
     }
 }

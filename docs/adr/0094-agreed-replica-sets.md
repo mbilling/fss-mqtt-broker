@@ -677,7 +677,8 @@ body as it was, so a record keeps naming the epoch whose log carried.
 With every answer comes what the member's copy is, for a group whose chain is empty
 too: from that the lease leader sees which copy does not vouch for the group's
 epoch, a store that was lost and filled again, before it lets the group rest on it.
-Nothing proposes a seal yet. The leader's planner does (task T9).
+The leader's planner proposes the seals (its rule as built is below). No broker
+starts the planner yet.
 
 **The task that carries. As built, 2026-12-29; the driver starts it where copies
 are guarded, which no broker does yet.** Nobody asks a holder to carry: the lease state changes, and a task of
@@ -770,9 +771,10 @@ before.
   has not been given them yet counts every group. A group the lease state holds no
   set for has no lease there and is not under agreed sets: a key of it on the node is
   verified and handed off as before, never let go unverified. Nothing in
-  this task moves a draining node out of its sets; the lease leader's planner does
-  (task T9), and until then an armed drain only waits. A node alone in its cluster is
-  done at once, as before.
+  this task moves a draining node out of its sets. The lease leader's planner does,
+  once it is told that the node is leaving; what tells it in a broker is the
+  operations task's (T10), and until then an armed drain only waits. A node alone in
+  its cluster is done at once, as before.
 
 ### D5 — A fence never falls, and a copy that lost its store stays silent
 
@@ -891,13 +893,27 @@ until a seal makes room.
   disarming, and after arming a running cluster it waits for every group's first seal.
 - **A node that has not applied the disarming yet** goes on by the agreed sets. It
   refuses an append at an epoch its state has not minted or whose set does not name it,
-  which at factor 2 pauses a group that counts on it until it has caught up. And it
+  which at factor 2 pauses a group that counts on it until it has caught up. A
+  disarming alone pauses nothing: it mints no epoch, so every holder writes on at an
+  epoch that node has, over a set that names it where it did before, and the pause
+  begins with the next epoch a group gets. And it
   deletes nothing it was counted for, an append or a truncation: a copy that nothing
   names is emptied only below the group's present epoch. These are rules of the node's
   own and do not rest on the leader. If a disarming is made to mint an epoch for every
   lease, the last of them can be relaxed (choice 12).
 - **Open for task T11:** what a node that was down for a whole armed period may claim
-  after a disarming by the caught-up stamp it had before.
+  after a disarming by the caught-up stamp it had before. The same stands for a node
+  that is only behind on the lease log. One that applies, in one go, a change that
+  takes it out of a set, the change that names it again, their seals and the
+  disarming is never emptied, since only an armed state empties a copy, and ends
+  with its old rows and a stamp for the same members: unarmed rules then count it
+  for what was written and removed while it was out. A disarming does not ask how
+  far each node has applied the lease log. At factor 2 such a stamp can leave an
+  acknowledged append on one copy while two are stamped for it. And after a
+  disarming a node with any stamp is taken to hold the history when its set changes,
+  so the stamp passes to the new set without the answer of a member that is gone.
+  All three were found by reading the code while the harness case of a disarming
+  was drawn (2026-12-31); none was run.
 - **After the disarming** each node builds a new snapshot, because the stored one is
   kept as bytes and may be of an armed state, and then drops the lease-log entries an
   older release cannot read: the refused ones and the disarming itself among them. A
@@ -1037,6 +1053,15 @@ closes with the group's first seal.
   refused though every member answers and one vouches, until the operator accepts
   the loss (D6). At factor 2 one lost follower does not hold the group: the holder's
   copy held every acknowledgement.
+- A node that a set or an unsealed earlier set names stays in the lease group, and in
+  the roster that the catch-up sweep, a group's first stamp and the reap wait for,
+  until a seal takes away its last mention (the planner's task, below). Those waits
+  are then the cluster's and not one group's. Where no spare can take a dead
+  member's place, three nodes at factor 3, it stays named until it returns.
+- A move that can wait is capped (choice 6): sixteen groups with unsealed sets by
+  the planner's own wish, each after ten ticks of an unchanged view. A node that
+  joins or leaves a cluster of 256 groups is rebalanced over some minutes. That
+  time was not measured on a cluster.
 - A set with a member the lease state holds no usable name for is no set a copy can
   be current for. The nodes it does name, and any node that holds a stamp for the
   group, keep their stamps as they are, sweep for about two minutes at the usual
@@ -1365,8 +1390,10 @@ it was built, and what they found is in it.
 request, and set changes come with the round after it.
 
 **Changes a group cannot wait for** all go into one request: a first set for a group
-without a lease; a dead holder's group to the first live member, in the order the set
-stands in, that is not known to have lost its copy; a live holder that cannot serve
+without a lease; a dead holder's group to a live member of its set, one that is not
+known to have lost its copy before one that is, one that follows the lease log before
+one that does not, one that stays before one that is leaving, and among equals the
+first in the order the set stands in; a live holder that cannot serve
 hands over to a follower that follows the lease log and is known to vouch for the
 present epoch; a live holder with too few members to write gets a spare for each that
 is missing. Each waits one tick for the nodes it leans on, which are the present set
@@ -1378,13 +1405,18 @@ writes, and the move toward the set the ring wishes for. Sixteen groups with uns
 sets stop further wishes and thirty-two stop further repairs; repairs go first where
 room is short. A group that is held does not count. And a change that can wait never
 hands a group to a member that does not follow the lease log: that member would not
-learn of it, and a group that served would serve no more.
+learn of it, and a group that served would serve no more. A follower that is leaving
+waits for an empty chain like the rest: choice 5 allowed its replacement while a chain
+stands, and that was not built.
 
 **The tests** between any of these and the request: the store's own read rule finds no
 epoch a holder could not read; the members of the new set that can take a write are a
 write quorum of it; the chain is below its limit. A change that cannot wait and fails
 one is a hold with the reason, named with the epoch where that is the reason. One that
-can wait is dropped without a word: the group serves as it is.
+can wait is dropped without a word: the group serves as it is. So a dead holder's group
+is held also where it could be read and the new set would have no live write quorum.
+The lease state refuses a change to the set a group has, which means the same members
+in the same order: the same members in another order are a change, and get an epoch.
 
 **What vouching means.** A copy vouches for an epoch when it stands from before it. For
 the set from before the arming the store's bound is the first agreed epoch and not that
@@ -1596,6 +1628,34 @@ second one, twelve begin.
 **Not shown.** That a read under way is dropped when the lead is lost. The case of the
 lost lead sees the planner's board, and no read. The read is a task the lead owns and
 goes with it; no test fails if it were kept.
+
+**An arming and a disarming that one node does not hear of**, on the same harness
+(2026-12-31). The arming: the holder of a group is kept from the lease group, the
+others are armed, and it goes on acknowledging at its old epoch with followers that
+are armed. The group is then given to one follower while the other has not heard of
+that either, and the old holder is acknowledged once more, by itself and that
+follower. The new holder serves nothing until the follower has heard, then reads
+those records from the follower's copy and serves all of them. When the old holder
+hears at last, its copy is emptied and filled, a record it had tried in vain with it,
+and the group goes back to it with what was acknowledged and nothing else. The case
+fails where the entry from before the arming is read from one copy, where an arming
+starts the tenure at its new epoch, where a change of holder does not move the
+tenure's start, where a copy takes a write below it, and where a copy named again
+above its fence is not emptied. It is drawn at factor 3, with every copy vouching
+and with appends only.
+
+The disarming, at factor 3 and at factor 2: clients write while four of five nodes
+are disarmed, and none waits a tick. Right after it every group is acknowledged at
+the first try, the groups of the node that is behind too, and that node refuses
+nothing. A group that then gets a new epoch is refused by the node behind: at factor 3
+it goes on, at factor 2 it waits until the node has heard. In the end no node is
+armed, what was acknowledged is served, and no lease has moved but by the case's own
+new epoch. The case fails where a copy takes a write ahead of its lease state, where
+a disarming does not ask who holds a group or is applied over an open chain, and
+where the assigner gives a group at its owner a new lease. Not drawn: a node behind
+by more than the disarming, which is the open point of D7; a truncation or a removal
+sent to the node behind; a write at an epoch whose set does not name it; and a copy
+that nothing names.
 
 ## Alternatives
 
