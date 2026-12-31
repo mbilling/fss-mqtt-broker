@@ -54,9 +54,13 @@ include = ["liblz4/lib/LICENSE"]
 ignore = ["liblz4/LICENSE", "liblz4/contrib/*", "liblz4/examples/*", "liblz4/programs/*", "liblz4/tests/*"]
 
 [crates.libmimalloc-sys]
-why = "mimalloc v3 is compiled unless the `v2` feature is on, and nothing here enables it."
-include = ["c_src/mimalloc/v3/LICENSE"]
-ignore = ["c_src/mimalloc/v2/LICENSE"]
+why = "The crate builds and links the mimalloc C library it carries. Since 3.7 the two mimalloc crates come from mimalloc's own repository and carry its version."
+include = ["mimalloc/LICENSE"]
+
+[crates.mimalloc]
+why = "The Rust bindings, MIT like the library and from the same repository; the crate's package leaves out the licence file. The text is the repository's LICENSE at the tag v3.7.3, which is also the one libmimalloc-sys carries."
+extra = ["licenses/texts/mimalloc-3.7.3/LICENSE"]
+expect = [["Cargo.toml", "version = \"3.7.3\""]]
 
 # ── vendored data and code inside Rust crates ────────────────────────────────────
 
