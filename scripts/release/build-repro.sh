@@ -9,7 +9,7 @@
 # bytes and confirm they match.
 #
 # Determinism comes from four things, all fixed here:
-#   1. rustc pinned by rust-toolchain.toml (channel 1.97.0).
+#   1. rustc pinned by rust-toolchain.toml (channel 1.98.0).
 #   2. Cargo.lock pinned (--locked): the exact dependency graph, no resolution.
 #   3. Path remapping: absolute build/registry paths are rewritten to fixed
 #      logical roots so the binary does not embed the machine it was built on.

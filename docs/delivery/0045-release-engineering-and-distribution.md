@@ -87,3 +87,19 @@ is gated on the ADR 0044 readiness checklist being green.
   Also fixed the workspace `repository` placeholder (`TODO/mqtt-broker` →
   `mbilling/fss-mqtt-broker`). Remaining for closure: the first signed `v0.x` tag, which
   exercises signing/provenance/SBOM end to end and flips the ADR to Accepted.
+- 2026-12-31 — The toolchain pin moves from 1.97.0 to 1.98.0 with wasmtime 52
+  (pull request 1291), whose Cranelift crates need it. Moved with it: the
+  workspace's minimum Rust version, the release workflow's toolchain, the
+  nightly minimum-version job, the guides, and the licence notices of what the
+  toolchain links into every binary. The standard library's notices are the
+  1.98.0 toolchain's own `COPYRIGHT-library.html` as text, made by the same
+  conversion as before (it reproduces the 1.97.0 text byte for byte from the
+  1.97.0 page); that page names five times as many crates as 1.97.0's, and the
+  notices file grows from about 1 MB to about 2.2 MB with it. compiler_builtins'
+  and libm's licence files and the musl the toolchain builds (1.2.5, the same
+  script and patches) are unchanged between the two tags. **Not re-run: the
+  rebuild-and-compare check** that this file's header asks for at every move of
+  the pin. It needs the musl target, `musl-gcc` and the pinned zig, which the
+  machine this was made on does not have; the release workflow runs the same
+  script. Until one release build is compared, the byte-reproducibility of a
+  1.98.0 build is a claim.

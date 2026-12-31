@@ -962,12 +962,12 @@ be found. Each is tracked; none is a silent surprise.
 
 ## Supported Rust, platforms, and stability
 
-- **Minimum supported Rust: 1.97** for the broker and its libraries (what the
+- **Minimum supported Rust: 1.98** for the broker and its libraries (what the
   WebAssembly runtime behind the rule engine's `jq` needs, ADR 0086; it follows that
   runtime's releases); the `mqttd-operator` crate alone builds on **1.95**.
   Both are verified nightly against those exact toolchains rather than asserted — see the `msrv` job in
   [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml).
-- **Builds** are produced with a pinned **1.97.0** toolchain
+- **Builds** are produced with a pinned **1.98.0** toolchain
   ([`rust-toolchain.toml`](rust-toolchain.toml)). That is a *reproducibility*
   anchor, not a requirement on you: it is what makes "rebuild the tag and get
   identical bytes" checkable (ADR 0045 T2).
@@ -1150,7 +1150,7 @@ Bare metal: [`deploy/systemd/`](deploy/systemd/) · tutorial: [SECURED-CLUSTER-T
 
 **Binaries:** [GitHub Releases](https://github.com/mbilling/fss-mqtt-broker/releases) (`mqttd-*`, `mqttd-fips-*`, `mqtt-bridge-*`)
 
-**Source** (Rust ≥ 1.97)
+**Source** (Rust ≥ 1.98)
 ```sh
 git clone https://github.com/mbilling/fss-mqtt-broker && cd fss-mqtt-broker
 cargo build --release --bin mqttd

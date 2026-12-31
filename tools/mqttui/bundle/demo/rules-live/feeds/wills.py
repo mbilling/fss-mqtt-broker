@@ -428,28 +428,66 @@ def compare_props(want: dict, got: dict) -> list[str]:
     return out
 
 
+# How long after the first look the retained Will may come and the scenario still pass.
+# The store takes a few milliseconds; the look for it goes on for two seconds.
+RETAINED_LATE = 1.0
+
+
 def retained_check(run: Run) -> list[str]:
-    """A fresh subscriber must get the Will as a retained message; then clear it."""
+    """A fresh subscriber must get the Will as a retained message; then clear it.
+
+    The Will reaches the subscribers that are there at once. It is the retained message
+    of its topic from the moment the broker has stored it, and with the durable session
+    store that is a commit: a few milliseconds later, more on a busy machine, and nothing
+    waits for it, since a Will has no publisher to answer. A subscriber that comes in
+    between gets neither. So a fresh subscriber is tried again until one gets the Will,
+    for two seconds. One that gets another retained message, a Will an earlier round left
+    behind, is no answer yet either: the new Will takes its place when it is stored.
+
+    A Will that was not there at the first look is a warning with the time it took,
+    counted from that first look. A run with --quiet prints no warning of a scenario that
+    passes, so one that took more than RETAINED_LATE fails the scenario: a store that got
+    slow shows up before the two seconds are used up, also where only failures are printed.
+    """
     topic = f"{ROOT}/{run.scenario.name}/will"
-    c = Client(run.host, run.port, f"wills-retained-{run.scenario.name}-{os.getpid()}",
-               timeout=5)
-    try:
-        c.connect()
-        c.subscribe([(topic, 1)])
-        m = c.poll(2.0)
-        if m is None or not m.retain:
-            return ["a fresh subscriber did not get the Will as a retained message"]
+    deadline = time.monotonic() + 2.0
+    looked = None  # when the first subscriber had subscribed
+    attempt = 0
+    other = False  # a retained message was there, and it was not this Will
+    while True:
+        attempt += 1
+        name = f"wills-retained-{run.scenario.name}-{os.getpid()}-{attempt}"
+        c = Client(run.host, run.port, name, timeout=5)
         try:
-            if json.loads(m.payload).get("token") != run.token:
+            c.connect()
+            c.subscribe([(topic, 1)])
+            looked = looked or time.monotonic()
+            m = c.poll(0.3)
+            if m is not None and m.retain:
+                try:
+                    mine = json.loads(m.payload).get("token") == run.token
+                except (ValueError, AttributeError):
+                    mine = False
+                if mine:
+                    took = time.monotonic() - looked  # before the clearing publish is answered
+                    c.publish(topic, b"", qos=1, retain=True)  # clear it for the next round
+                    late = (f"the retained Will was there only at look {attempt}, "
+                            f"{took:.2f} s after the first")
+                    if attempt > 1 and took > RETAINED_LATE:
+                        return [late]
+                    if attempt > 1:
+                        run.warnings.append(late)
+                    return []
+                other = True
+        except (MqttError, OSError) as e:
+            return [f"the retained check failed: {e}"]
+        finally:
+            c.disconnect()
+        if time.monotonic() >= deadline:
+            if other:
                 return ["the retained message is not this Will"]
-        except ValueError:
-            return ["the retained message is not this Will"]
-        c.publish(topic, b"", qos=1, retain=True)  # clear it for the next round
-        return []
-    except (MqttError, OSError) as e:
-        return [f"the retained check failed: {e}"]
-    finally:
-        c.disconnect()
+            return ["a fresh subscriber did not get the Will as a retained message"]
+        time.sleep(0.05)
 
 
 class Reporter:

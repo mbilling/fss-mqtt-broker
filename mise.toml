@@ -2,7 +2,7 @@
 #
 # DELIBERATELY DECLARES NO RUST VERSION. `rust-toolchain.toml` is the pin — the
 # reproducible-build anchor of ADR 0045 T2, and what rustup, CI and the release
-# pipeline already obey. Repeating "1.97.0" here would create a second source of
+# pipeline already obey. Repeating "1.98.0" here would create a second source of
 # truth for the one value the build's reproducibility rests on, and the second
 # copy is always the one that goes stale (the same reasoning retired this repo's
 # hand-maintained CHANGELOG and its ADR index).

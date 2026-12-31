@@ -185,6 +185,8 @@ mod tests {
         router: Router,
     }
 
+    // The trait's functions are async; these answer from memory and await nothing.
+    #[allow(clippy::unused_async_trait_impl)]
     impl RaftNetworkFactory<LeaseConfig> for Router {
         type Network = Adapter<LeaseConfig, Conn, SnapshotData>;
         async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {

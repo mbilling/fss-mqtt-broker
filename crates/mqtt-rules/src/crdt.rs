@@ -145,13 +145,10 @@ fn siphash24(k0: u64, k1: u64, data: &[u8]) -> u64 {
         k0 ^ 0x6c79_6765_6e65_7261,
         k1 ^ 0x7465_6462_7974_6573,
     ];
-    let mut words = data.chunks_exact(8);
-    for word in &mut words {
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(word);
-        absorb(&mut v, u64::from_le_bytes(bytes));
+    let (words, rest) = data.as_chunks::<8>();
+    for word in words {
+        absorb(&mut v, u64::from_le_bytes(*word));
     }
-    let rest = words.remainder();
     let mut last = [0u8; 8];
     last[..rest.len()].copy_from_slice(rest);
     last[7] = data.len().to_le_bytes()[0];
@@ -1013,7 +1010,7 @@ impl Hll {
         let top = usize::from(HLL_MAX_RANK);
         let mut z = m * tau(1.0 - of(top) / m);
         for rank in (1..top).rev() {
-            z = 0.5 * (z + of(rank));
+            z = f64::midpoint(z, of(rank));
         }
         z += m * sigma(of(0) / m);
         let estimate = (ALPHA * m * m / z).round();

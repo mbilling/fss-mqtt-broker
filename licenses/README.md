@@ -61,8 +61,8 @@ pinned Rust toolchain links in, which `cargo tree` does not list either:
 
 | Component | Version | Licence | Texts |
 |---|---|---|---|
-| The Rust standard library (std, core, alloc, compiler_builtins and their dependencies), with LLVM's libunwind | Rust 1.97.0 | MIT OR Apache-2.0, with parts under Unicode-3.0, MIT (libm) and other terms | [texts/rust-1.97.0/COPYRIGHT-library.txt](texts/rust-1.97.0/COPYRIGHT-library.txt) (the toolchain's own `COPYRIGHT-library.html` as text), compiler_builtins' and libm's licences beside it, [texts/spdx/Unicode-3.0.txt](texts/spdx/Unicode-3.0.txt) |
-| musl libc | 1.2.5, as Rust 1.97.0 builds it | MIT | [texts/musl-1.2.5/COPYRIGHT](texts/musl-1.2.5/COPYRIGHT) |
+| The Rust standard library (std, core, alloc, compiler_builtins and their dependencies), with LLVM's libunwind | Rust 1.98.0 | MIT OR Apache-2.0, with parts under Unicode-3.0, MIT (libm) and other terms | [texts/rust-1.98.0/COPYRIGHT-library.txt](texts/rust-1.98.0/COPYRIGHT-library.txt) (the toolchain's own `COPYRIGHT-library.html` as text), compiler_builtins' and libm's licences beside it, [texts/spdx/Unicode-3.0.txt](texts/spdx/Unicode-3.0.txt) |
+| musl libc | 1.2.5, as Rust 1.98.0 builds it | MIT | [texts/musl-1.2.5/COPYRIGHT](texts/musl-1.2.5/COPYRIGHT) |
 
 The zig texts were taken from zig's source at its 0.16.0 release commit
 (`24fdd5b7a4c1c8b5deb5b56756b9dbc8e08c86a8`). `scripts/release/build-repro.sh` compares

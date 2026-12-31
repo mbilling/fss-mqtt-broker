@@ -390,9 +390,9 @@ jobs:
     timeout-minutes: 45
     # The declared `rust-version` is a PROMISE to anyone pinning an older
     # toolchain, and nothing checked it: every other job runs `stable` or the
-    # 1.97.0 reproducibility pin, so the declared version was an untested claim.
+    # 1.98.0 reproducibility pin, so the declared version was an untested claim.
     #
-    # The workspace declares 1.97 since wasmtime 50 (1.96 from ADR 0086): wasmtime, the runtime behind the
+    # The workspace declares 1.98 since wasmtime 52 (1.97 from wasmtime 50, 1.96 from ADR 0086): wasmtime, the runtime behind the
     # rule engine's jq, needs it, and its minimum moves with its monthly releases
     # (the current stable compiler and the two before it). mqttd-operator links
     # neither and declares 1.95, checked on its own: kube 5.1 raised its floor
@@ -403,7 +403,7 @@ jobs:
     # dependency bump or a new language feature — rare, and fine to learn about
     # within a day — while the check costs ~20 minutes on a cold cache.
     #
-    # rust-toolchain.toml pins 1.97.0 for EVERY cargo invocation in this repo and
+    # rust-toolchain.toml pins 1.98.0 for EVERY cargo invocation in this repo and
     # overrides an installed default: exactly the trap the fuzz job documents
     # ("a `cargo +nightly` that ignores the dated install is exactly the bug that
     # made the first pin a no-op"). RUSTUP_TOOLCHAIN is what beats it — so it is
@@ -414,7 +414,7 @@ jobs:
       fail-fast: false # each declared MSRV is its own promise; report both
       matrix:
         include:
-          - toolchain: "1.97.0"
+          - toolchain: "1.98.0"
             args: "--workspace"
             why: "the workspace rust-version"
           - toolchain: "1.95.0"

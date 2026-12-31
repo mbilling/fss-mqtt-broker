@@ -537,6 +537,8 @@ fn stored_meta(meta: &Meta, snapshot_idx: u64) -> io::Result<Vec<u8>> {
     ser(&StoredMeta::new(meta.clone(), id))
 }
 
+// The trait's functions are async; these answer from memory and await nothing.
+#[allow(clippy::unused_async_trait_impl)]
 impl RaftLogReader<LeaseConfig> for LeaseStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
@@ -577,6 +579,9 @@ impl RaftLogReader<LeaseConfig> for LeaseStore {
     }
 }
 
+// The trait's functions are async. Those here that only read memory await nothing;
+// the ones that write await the disk.
+#[allow(clippy::unused_async_trait_impl)]
 impl RaftLogStorage<LeaseConfig> for LeaseStore {
     type LogReader = Self;
 
@@ -689,6 +694,9 @@ impl RaftSnapshotBuilder<LeaseConfig> for LeaseStore {
     }
 }
 
+// The trait's functions are async. Those here that only read memory await nothing;
+// the ones that write await the disk.
+#[allow(clippy::unused_async_trait_impl)]
 impl RaftStateMachine<LeaseConfig> for LeaseStore {
     type SnapshotData = SnapshotData;
     type SnapshotBuilder = Self;
@@ -804,6 +812,8 @@ impl RaftStateMachine<LeaseConfig> for LeaseStore {
 
 /// Where a snapshot sent in chunks (openraft-legacy's v1 transfer, the one mqttd 1.3
 /// speaks) is assembled before [`install_snapshot`](RaftStateMachine::install_snapshot).
+// The trait's functions are async; these answer from memory and await nothing.
+#[allow(clippy::unused_async_trait_impl)]
 impl SnapshotReceiverFactory<LeaseConfig> for LeaseStore {
     type SnapshotReceiver = SnapshotData;
 
@@ -863,6 +873,8 @@ mod tests {
     /// Builds the in-memory store for openraft's conformance suite.
     struct InMemory;
 
+    // The trait's functions are async; these answer from memory and await nothing.
+    #[allow(clippy::unused_async_trait_impl)]
     impl StoreBuilder<LeaseConfig, LeaseStore, LeaseStore> for InMemory {
         async fn build(&self) -> Result<((), LeaseStore, LeaseStore), StorageError<LeaseConfig>> {
             let store = LeaseStore::new();
@@ -876,6 +888,8 @@ mod tests {
         n: AtomicU64,
     }
 
+    // The trait's function is async; this one opens its file and awaits nothing.
+    #[allow(clippy::unused_async_trait_impl)]
     impl StoreBuilder<LeaseConfig, LeaseStore, LeaseStore> for OnDisk {
         async fn build(&self) -> Result<((), LeaseStore, LeaseStore), StorageError<LeaseConfig>> {
             let path = self.dir.path().join(format!(

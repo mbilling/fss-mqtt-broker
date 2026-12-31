@@ -37,8 +37,8 @@ Those last two are **gates, not suggestions** — CI runs with `RUSTFLAGS: -D
 warnings`, so a warning is a failed build. Run both before you push; it is the
 single most common reason a first PR goes red.
 
-Minimum supported Rust is **1.97** (the `mqttd-operator` crate alone builds on **1.95**).
-`rust-toolchain.toml` pins **1.97.0**, which is a reproducible-build anchor, not
+Minimum supported Rust is **1.98** (the `mqttd-operator` crate alone builds on **1.95**).
+`rust-toolchain.toml` pins **1.98.0**, which is a reproducible-build anchor, not
 a requirement on you — it is simply what `cargo` will use in this repo unless you
 override it.
 
