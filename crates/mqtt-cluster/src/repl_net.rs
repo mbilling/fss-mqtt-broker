@@ -29,13 +29,14 @@
 //! they are driven directly so the over-the-wire protocol, ack correlation, and
 //! fencing are pinned by tests over real framed streams.
 
-use crate::cluster_log::{ReplOp, ReplicaTransport};
+use crate::cluster_log::{CopyFacts, GroupListing, ReplOp, ReplicaTransport};
 use crate::lease::Epoch;
+use crate::lease_raft::GroupId;
 use crate::peer::{PeerMessage, ReplicaEntryWire};
 use crate::NodeId;
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -67,6 +68,17 @@ pub struct PeerReplicaTransport {
     next_id: AtomicU64,
     /// How long to wait for a peer's reply before treating it as unreachable.
     rpc_timeout: Duration,
+    /// About how many bytes of key text one page of a group listing may walk
+    /// ([`READ_PAGE_BYTES`]; a test asks for less, to see several pages).
+    listing_page_bytes: AtomicU32,
+}
+
+impl Inner {
+    /// Give the link to `node` that is about to be registered its count.
+    fn count(&mut self, node: &NodeId) {
+        self.registered += 1;
+        self.links.insert(node.clone(), self.registered);
+    }
 }
 
 impl Default for PeerReplicaTransport {
@@ -78,11 +90,21 @@ impl Default for PeerReplicaTransport {
 #[derive(Debug, Default)]
 struct Inner {
     followers: HashMap<NodeId, mpsc::UnboundedSender<PeerMessage>>,
+    /// The count each link got at its registration ([`ReplicaTransport::link`]),
+    /// kept past the link's end: a link is there while `followers` has it. And the
+    /// last count given.
+    links: HashMap<NodeId, u64>,
+    registered: u64,
     /// The peer-bus proto each link negotiated, where the caller said (#758): a
     /// link at [`crate::peer::PROTO_REPLICA_READ_PAGED`] or above reads in pages.
     protos: HashMap<NodeId, u32>,
     /// In-flight pages of paged recovery-reads (#758), keyed by `req_id`.
     pending_chunks: HashMap<u64, PendingChunk>,
+    /// In-flight pages of reads that carry the copy's facts (ADR 0094), keyed by
+    /// `req_id`.
+    pending_vouched: HashMap<u64, PendingVouched>,
+    /// In-flight pages of group listings (ADR 0094), keyed by `req_id`.
+    pending_listings: HashMap<u64, PendingListing>,
     pending: HashMap<u64, Pending>,
     /// In-flight recovery-reads (workstream F), keyed by `req_id`.
     pending_reads: HashMap<u64, PendingRead>,
@@ -115,6 +137,54 @@ struct PendingChunk {
     reply: oneshot::Sender<ChunkReply>,
 }
 
+/// One page of a read that carries the copy's facts, as the wire gives it
+/// ([`PeerMessage::ReplicaReadVouchedChunk`]).
+#[derive(Debug)]
+pub struct VouchedPage {
+    /// The copy's truncation low-water for the key.
+    pub watermark: u64,
+    /// Whether the key is gap-free on the copy.
+    pub gap_free: bool,
+    /// The page's entries.
+    pub entries: Vec<ReplicaEntryWire>,
+    /// Whether entries remain above the page.
+    pub more: bool,
+    /// Whether the copy's store is filled.
+    pub filled: bool,
+    /// The start of the copy of the key's group.
+    pub start: u64,
+    /// The set the copy's caught-up stamp names; empty without one.
+    pub stamp: Vec<String>,
+}
+
+#[derive(Debug)]
+struct PendingVouched {
+    node: NodeId,
+    reply: oneshot::Sender<VouchedPage>,
+}
+
+/// One page of a group's keys with what it says of the copy, as the wire gives it
+/// ([`PeerMessage::ReplicaGroupKeysReply`]).
+#[derive(Debug)]
+pub struct ListingPage {
+    /// The page's keys, in key order.
+    pub keys: Vec<String>,
+    /// The cursor for the next page; none when the group has no more.
+    pub next: Option<String>,
+    /// Whether the copy's store is filled.
+    pub filled: bool,
+    /// The start of the copy of the group.
+    pub start: u64,
+    /// The set the copy's caught-up stamp names; empty without one.
+    pub stamp: Vec<String>,
+}
+
+#[derive(Debug)]
+struct PendingListing {
+    node: NodeId,
+    reply: oneshot::Sender<ListingPage>,
+}
+
 #[derive(Debug)]
 struct PendingRead {
     node: NodeId,
@@ -139,7 +209,15 @@ impl PeerReplicaTransport {
             inner: Mutex::new(Inner::default()),
             next_id: AtomicU64::new(0),
             rpc_timeout,
+            listing_page_bytes: AtomicU32::new(READ_PAGE_BYTES),
         }
+    }
+
+    /// Ask for group listings in pages of about `bytes` of key text: for a test that
+    /// wants several pages of a few short keys.
+    #[cfg(test)]
+    pub(crate) fn set_listing_page_bytes(&self, bytes: u32) {
+        self.listing_page_bytes.store(bytes, Ordering::Relaxed);
     }
 
     /// Register (or replace) the outbound link channel for a replica.
@@ -149,6 +227,7 @@ impl PeerReplicaTransport {
     pub fn register(&self, node: NodeId, tx: mpsc::UnboundedSender<PeerMessage>) {
         let mut inner = self.lock();
         inner.protos.remove(&node);
+        inner.count(&node);
         inner.followers.insert(node, tx);
     }
 
@@ -162,6 +241,7 @@ impl PeerReplicaTransport {
     ) {
         let mut inner = self.lock();
         inner.protos.insert(node.clone(), proto);
+        inner.count(&node);
         inner.followers.insert(node, tx);
     }
 
@@ -213,6 +293,8 @@ impl PeerReplicaTransport {
         for id in failed_chunks {
             inner.pending_chunks.remove(&id);
         }
+        (inner.pending_vouched).retain(|_, pending| pending.node != *node);
+        (inner.pending_listings).retain(|_, pending| pending.node != *node);
     }
 
     /// Resolve a pending request with the replica's verdict.
@@ -257,8 +339,122 @@ impl PeerReplicaTransport {
         }
     }
 
-    /// Ask one page of `key` from `replica`, above offset `after`.
-    async fn read_page(&self, replica: &NodeId, key: &str, after: u64) -> Option<ChunkReply> {
+    /// Resolve one page of a read that carries the copy's facts (ADR 0094).
+    ///
+    /// Called by the link handler when a [`PeerMessage::ReplicaReadVouchedChunk`]
+    /// arrives.
+    pub fn complete_read_vouched(&self, req_id: u64, page: VouchedPage) {
+        if let Some(p) = self.lock().pending_vouched.remove(&req_id) {
+            let _ = p.reply.send(page);
+        }
+    }
+
+    /// Resolve one page of a group listing (ADR 0094).
+    ///
+    /// Called by the link handler when a [`PeerMessage::ReplicaGroupKeysReply`]
+    /// arrives.
+    pub fn complete_group_keys(&self, req_id: u64, page: ListingPage) {
+        if let Some(p) = self.lock().pending_listings.remove(&req_id) {
+            let _ = p.reply.send(page);
+        }
+    }
+
+    /// Ask one page of a group listing, after the cursor `after`. As for a read with
+    /// facts ([`read_vouched_page`](Self::read_vouched_page)), the link's sender, its
+    /// protocol version and the pending page are taken under one lock, for every
+    /// page.
+    async fn group_keys_page(
+        &self,
+        replica: &NodeId,
+        group: GroupId,
+        after: &str,
+    ) -> Option<ListingPage> {
+        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let mut inner = self.lock();
+            let speaks = (inner.protos.get(replica))
+                .is_some_and(|proto| *proto >= crate::peer::PROTO_AGREED_SETS);
+            if !speaks {
+                return None;
+            }
+            let tx = inner.followers.get(replica).cloned()?;
+            let pending = PendingListing {
+                node: replica.clone(),
+                reply: reply_tx,
+            };
+            inner.pending_listings.insert(req_id, pending);
+            let frame = PeerMessage::ReplicaGroupKeys {
+                req_id,
+                group,
+                after: after.to_owned(),
+                max_bytes: self.listing_page_bytes.load(Ordering::Relaxed),
+            };
+            if tx.send(frame).is_err() {
+                inner.pending_listings.remove(&req_id);
+                return None;
+            }
+        }
+        let Ok(page) = tokio::time::timeout(self.rpc_timeout, reply_rx).await else {
+            self.lock().pending_listings.remove(&req_id);
+            return None;
+        };
+        page.ok()
+    }
+
+    /// Ask one page of a read that carries the copy's facts. The link's sender, its
+    /// protocol version and the pending page are taken under ONE lock: a link that
+    /// came back below [`crate::peer::PROTO_AGREED_SETS`] between two pages is sent
+    /// nothing, where a check made once before the first page would send it a frame
+    /// it ends the link on.
+    async fn read_vouched_page(
+        &self,
+        replica: &NodeId,
+        key: &str,
+        after: u64,
+    ) -> Option<VouchedPage> {
+        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let mut inner = self.lock();
+            let speaks = (inner.protos.get(replica))
+                .is_some_and(|proto| *proto >= crate::peer::PROTO_AGREED_SETS);
+            if !speaks {
+                return None;
+            }
+            let tx = inner.followers.get(replica).cloned()?;
+            let pending = PendingVouched {
+                node: replica.clone(),
+                reply: reply_tx,
+            };
+            inner.pending_vouched.insert(req_id, pending);
+            let frame = PeerMessage::ReplicaReadVouched {
+                req_id,
+                key: key.to_string(),
+                after,
+                max_bytes: READ_PAGE_BYTES,
+            };
+            if tx.send(frame).is_err() {
+                inner.pending_vouched.remove(&req_id);
+                return None;
+            }
+        }
+        let Ok(page) = tokio::time::timeout(self.rpc_timeout, reply_rx).await else {
+            self.lock().pending_vouched.remove(&req_id);
+            return None;
+        };
+        page.ok()
+    }
+
+    /// Ask one page of `key` from `replica`, above offset `after`, of about
+    /// `max_bytes` of records.
+    async fn read_page(
+        &self,
+        replica: &NodeId,
+        key: &str,
+        after: u64,
+        max_bytes: u32,
+    ) -> Option<ChunkReply> {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
         {
@@ -275,7 +471,7 @@ impl PeerReplicaTransport {
                 req_id,
                 key: key.to_string(),
                 after,
-                max_bytes: READ_PAGE_BYTES,
+                max_bytes,
             };
             if tx.send(frame).is_err() {
                 inner.pending_chunks.remove(&req_id);
@@ -306,7 +502,8 @@ impl PeerReplicaTransport {
         let mut complete = true;
         let mut entries: Vec<ReplicaEntryWire> = Vec::new();
         loop {
-            let (wm, page_complete, page, more) = self.read_page(replica, key, after).await?;
+            let (wm, page_complete, page, more) =
+                self.read_page(replica, key, after, READ_PAGE_BYTES).await?;
             watermark = watermark.max(wm);
             complete &= page_complete;
             let progressed = page.last().is_some_and(|e| e.offset > after);
@@ -341,6 +538,25 @@ impl PeerReplicaTransport {
                 })
                 .collect(),
         })
+    }
+
+    /// Whether `replica` holds an entry of `key` above offset `after`, for a copy that
+    /// holds a truncation mark there and no entry (the catch-up sweep, ADR 0043 P1).
+    /// One entry of a page from there on a link that pages reads (#758), the whole
+    /// read on one that does not. `None`: no link, or no answer in time.
+    pub async fn holds_above(&self, replica: &NodeId, key: &str, after: u64) -> Option<bool> {
+        let paged = self
+            .lock()
+            .protos
+            .get(replica)
+            .is_some_and(|p| *p >= crate::peer::PROTO_REPLICA_READ_PAGED);
+        if paged {
+            // A page holds at least one entry when any remain, whatever its budget.
+            let (_, _, page, _) = self.read_page(replica, key, after, 1).await?;
+            return Some(page.iter().any(|entry| entry.offset > after));
+        }
+        let read = self.read_replica(replica, key).await?;
+        Some(read.entries.iter().any(|entry| entry.offset > after))
     }
 
     /// Ask `owner` to re-commit `key`'s committed log (ADR 0043 P1) — the
@@ -423,6 +639,120 @@ impl PeerReplicaTransport {
 
 #[async_trait]
 impl ReplicaTransport for PeerReplicaTransport {
+    fn linked(&self, replica: &NodeId) -> bool {
+        self.lock().followers.contains_key(replica)
+    }
+
+    fn link(&self, replica: &NodeId) -> Option<u64> {
+        let inner = self.lock();
+        (inner.followers.contains_key(replica))
+            .then(|| inner.links.get(replica).copied().unwrap_or(0))
+    }
+
+    /// No for a replica whose link is up below the version that carries the read
+    /// with facts ([`read_vouched_page`](Self::read_vouched_page) sends it nothing).
+    fn reads_facts(&self, replica: &NodeId) -> bool {
+        let inner = self.lock();
+        let below =
+            (inner.protos.get(replica)).is_none_or(|proto| *proto < crate::peer::PROTO_AGREED_SETS);
+        !(inner.followers.contains_key(replica) && below)
+    }
+
+    /// A group's keys with the copy's facts, assembled from pages: all or nothing, as
+    /// a read with facts is. Each page is asked for after the `next` of the one
+    /// before, and a page may hold no key and still say that more follow. A `next`
+    /// that does not lie after the cursor it was asked with fails the listing whole:
+    /// it would never end. A key that does not lie after that cursor is not taken.
+    /// What the pages say of the copy is taken at its least ([`CopyFacts::least`]).
+    async fn list_group(&self, replica: &NodeId, group: GroupId) -> Option<GroupListing> {
+        let mut after = String::new();
+        let mut keys: Vec<String> = Vec::new();
+        let mut facts: Option<CopyFacts> = None;
+        loop {
+            let page = self.group_keys_page(replica, group, &after).await?;
+            let said = CopyFacts {
+                filled: page.filled,
+                start: page.start,
+                stamp: page.stamp.into_iter().map(NodeId).collect(),
+            };
+            facts = Some(match facts {
+                None => said,
+                Some(seen) => seen.least(said),
+            });
+            keys.extend(page.keys.into_iter().filter(|key| *key > after));
+            match page.next {
+                None => break,
+                Some(next) if next > after => after = next,
+                Some(_) => return None,
+            }
+        }
+        let facts = facts.unwrap_or_default();
+        Some(GroupListing { keys, facts })
+    }
+
+    /// A read with the copy's facts, assembled from pages as a paged recovery read
+    /// is ([`read_replica_paged`](Self::read_replica_paged)): all or nothing. What
+    /// the pages say of the copy is taken at its least: filled and gap-free only if
+    /// every page said so, the highest start, and a stamp only if every page named
+    /// the same set. A copy that changed between two pages vouches for no more than
+    /// it did at either.
+    async fn read_vouched(
+        &self,
+        replica: &NodeId,
+        key: &str,
+    ) -> Option<crate::cluster_log::VouchedRead> {
+        let mut after = 0;
+        let mut entries: Vec<ReplicaEntryWire> = Vec::new();
+        let mut read = crate::cluster_log::ReplicaRead {
+            complete: true,
+            ..Default::default()
+        };
+        let mut facts: Option<CopyFacts> = None;
+        loop {
+            let page = self.read_vouched_page(replica, key, after).await?;
+            read.watermark = read.watermark.max(page.watermark);
+            read.complete &= page.gap_free;
+            let said = CopyFacts {
+                filled: page.filled,
+                start: page.start,
+                stamp: page.stamp.into_iter().map(NodeId).collect(),
+            };
+            facts = Some(match facts {
+                None => said,
+                Some(seen) => seen.least(said),
+            });
+            let progressed = page.entries.last().is_some_and(|e| e.offset > after);
+            for entry in page.entries {
+                if entry.offset > after {
+                    after = entry.offset;
+                    entries.push(entry);
+                }
+            }
+            if !page.more {
+                break;
+            }
+            // "More remain" and nothing new: the read fails whole, as a paged
+            // recovery read does.
+            if !progressed {
+                return None;
+            }
+        }
+        entries.retain(|e| e.offset > read.watermark);
+        read.entries = entries
+            .into_iter()
+            .map(|e| crate::cluster_log::EpochEntry {
+                epoch: e.epoch,
+                seq: e.seq,
+                offset: e.offset,
+                record: e.record,
+            })
+            .collect();
+        Some(crate::cluster_log::VouchedRead {
+            read,
+            facts: facts?,
+        })
+    }
+
     async fn deliver(&self, replica: &NodeId, epoch: Epoch, op: &ReplOp) -> bool {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -557,11 +887,12 @@ mod tests {
     use super::PeerReplicaTransport;
     use crate::cluster_log::{ReplOp, ReplicaState, ReplicaTransport};
     use crate::peer::{self, PeerMessage};
+    use crate::testlink::read_frame;
     use crate::NodeId;
     use bytes::BytesMut;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc;
 
     fn n(s: &str) -> NodeId {
@@ -642,21 +973,6 @@ mod tests {
                 }
             }
         });
-    }
-
-    async fn read_frame(
-        rh: &mut (impl tokio::io::AsyncRead + Unpin),
-        buf: &mut BytesMut,
-    ) -> Option<PeerMessage> {
-        loop {
-            if let Ok(Some(msg)) = peer::decode(buf) {
-                return Some(msg);
-            }
-            let n = rh.read_buf(buf).await.ok()?;
-            if n == 0 {
-                return None;
-            }
-        }
     }
 
     /// Connect a leader transport to one follower replica over a duplex link and
@@ -890,6 +1206,518 @@ mod tests {
             );
             transport.fail_node(&b);
             server.abort();
+        }
+    }
+
+    /// A replica that holds offsets 4 and 5 of "q/k" above a mark of 3, nothing of
+    /// "q/none", and of "q/low" only what is at or below the offset asked about. It
+    /// answers for no other key. `asked` gets each page request's offset and budget.
+    fn serve_offsets(
+        transport: Arc<PeerReplicaTransport>,
+        mut rx: mpsc::UnboundedReceiver<PeerMessage>,
+        asked: Arc<Mutex<Vec<(u64, u32)>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let entry = |offset| crate::peer::ReplicaEntryWire {
+            offset,
+            epoch: 1,
+            seq: offset,
+            record: b"m".to_vec(),
+        };
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    PeerMessage::ReplicaReadFrom {
+                        req_id,
+                        key,
+                        after,
+                        max_bytes,
+                    } => {
+                        asked.lock().unwrap().push((after, max_bytes));
+                        let held: Vec<_> = [4, 5].into_iter().filter(|o| *o > after).collect();
+                        let page: Vec<_> = held.iter().take(1).map(|o| entry(*o)).collect();
+                        match key.as_str() {
+                            "q/k" => {
+                                let more = held.len() > 1;
+                                transport.complete_read_chunk(req_id, 3, true, page, more);
+                            }
+                            "q/none" => {
+                                transport.complete_read_chunk(req_id, 0, true, Vec::new(), false);
+                            }
+                            // Not what was asked for: an entry at the offset.
+                            "q/low" => {
+                                let low = vec![entry(after)];
+                                transport.complete_read_chunk(req_id, 0, true, low, false);
+                            }
+                            _ => {}
+                        }
+                    }
+                    PeerMessage::ReplicaRead { req_id, key } => {
+                        let held = match key.as_str() {
+                            "q/k" => Some((3, vec![entry(4), entry(5)])),
+                            "q/none" => Some((0, Vec::new())),
+                            "q/low" => Some((0, vec![entry(2), entry(3)])),
+                            _ => None,
+                        };
+                        if let Some((mark, entries)) = held {
+                            transport.complete_read(req_id, mark, true, entries);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    /// Whether a replica holds an entry above an offset: one entry of a page from
+    /// there on a link that pages reads, the whole read on one that does not, and no
+    /// answer where there is no link or the replica does not reply.
+    #[tokio::test]
+    async fn what_a_replica_holds_above_an_offset_is_asked_by_one_small_page() {
+        for paged in [true, false] {
+            let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_millis(
+                100,
+            )));
+            let b = n("b");
+            let (tx, rx) = mpsc::unbounded_channel();
+            if paged {
+                transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_REPLICA_READ_PAGED);
+            } else {
+                transport.register(b.clone(), tx);
+            }
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let server = serve_offsets(transport.clone(), rx, asked.clone());
+            let cases = [
+                (&b, "q/k", 3, Some(true)),
+                (&b, "q/k", 4, Some(true)),
+                (&b, "q/k", 5, Some(false)),
+                (&b, "q/none", 3, Some(false)),
+                (&b, "q/low", 3, Some(false)),
+                // A key the replica does not answer for, and a node with no link.
+                (&b, "q/silent", 3, None),
+                (&n("c"), "q/k", 3, None),
+            ];
+            for (node, key, above, holds) in cases {
+                let said = transport.holds_above(node, key, above).await;
+                assert_eq!(said, holds, "{key} above {above}, paged={paged}");
+            }
+            if paged {
+                // From the offset asked about, and one entry's worth.
+                let asked = asked.lock().unwrap().clone();
+                assert_eq!(asked, [(3, 1), (4, 1), (5, 1), (3, 1), (3, 1), (3, 1)]);
+            }
+            transport.fail_node(&b);
+            server.abort();
+        }
+    }
+
+    /// A page of a group listing, with what it says of the copy.
+    fn listing_page(
+        keys: &[&str],
+        next: Option<&str>,
+        says: (bool, u64, &[&str]),
+    ) -> super::ListingPage {
+        let (filled, start, stamp) = says;
+        super::ListingPage {
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            next: next.map(str::to_owned),
+            filled,
+            start,
+            stamp: stamp.iter().map(|n| (*n).to_owned()).collect(),
+        }
+    }
+
+    type Listed = Option<crate::cluster_log::GroupListing>;
+
+    /// A listing of group 3 from a replica on a link at 17, answered page by page
+    /// with `pages`: the cursors it asked with, and what it gave.
+    async fn listed(pages: Vec<super::ListingPage>) -> (Vec<String>, Listed) {
+        let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_secs(30)));
+        let b = n("b");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        let listing = {
+            let (transport, b) = (transport.clone(), b.clone());
+            tokio::spawn(async move { transport.list_group(&b, 3).await })
+        };
+        let mut asked = Vec::new();
+        for page in pages {
+            let Some(PeerMessage::ReplicaGroupKeys {
+                req_id,
+                group,
+                after,
+                ..
+            }) = rx.recv().await
+            else {
+                panic!("a page was not asked for");
+            };
+            assert_eq!(group, 3);
+            asked.push(after);
+            transport.complete_group_keys(req_id, page);
+        }
+        let listing = listing.await.unwrap();
+        assert!(rx.try_recv().is_err(), "a page more was asked for");
+        (asked, listing)
+    }
+
+    /// A link below proto 17 is never sent a group listing: a build that does not
+    /// know the frame ends the link on it. The listing is "no answer" at once, and
+    /// nothing is on the channel.
+    #[tokio::test]
+    async fn a_link_below_17_is_never_sent_a_group_listing() {
+        for proto in [None, Some(crate::peer::PROTO_MAX)] {
+            let transport = PeerReplicaTransport::with_timeout(Duration::from_secs(30));
+            let b = n("b");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            match proto {
+                None => transport.register(b.clone(), tx),
+                Some(proto) => transport.register_with_proto(b.clone(), tx, proto),
+            }
+            let started = std::time::Instant::now();
+            assert!(transport.list_group(&b, 3).await.is_none(), "{proto:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "it waited for an answer"
+            );
+            assert!(rx.try_recv().is_err(), "{proto:?}: a frame went out");
+        }
+    }
+
+    /// The link's version is looked at for every page of a listing, with the sender
+    /// the page is asked on. The first page is answered; then the link goes down and
+    /// comes back below 17. The second page is not asked for, and the listing is "no
+    /// answer".
+    #[tokio::test]
+    async fn a_listing_whose_link_came_back_below_17_stops() {
+        let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_secs(30)));
+        let b = n("b");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        let listing = {
+            let (transport, b) = (transport.clone(), b.clone());
+            tokio::spawn(async move { transport.list_group(&b, 3).await })
+        };
+        let Some(PeerMessage::ReplicaGroupKeys { req_id, .. }) = rx.recv().await else {
+            panic!("the first page was not asked for");
+        };
+        // No turn is given up between these three: the listing wakes with its first
+        // page in hand and the link already back at the older version.
+        let page = listing_page(&["q/a"], Some("q/a"), (true, 0, &[]));
+        transport.complete_group_keys(req_id, page);
+        transport.fail_node(&b);
+        let (tx, mut again) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_MAX);
+        assert!(listing.await.unwrap().is_none());
+        assert!(
+            again.try_recv().is_err(),
+            "the link below 17 was sent a page"
+        );
+    }
+
+    /// A group listing fails with its link, at once.
+    #[tokio::test]
+    async fn a_group_listing_fails_with_its_link() {
+        let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_secs(30)));
+        let b = n("b");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        let listing = {
+            let (transport, b) = (transport.clone(), b.clone());
+            tokio::spawn(async move { transport.list_group(&b, 3).await })
+        };
+        assert!(rx.recv().await.is_some());
+        let started = std::time::Instant::now();
+        transport.fail_node(&b);
+        assert!(listing.await.unwrap().is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "it waited out the timeout"
+        );
+    }
+
+    /// A page without a key is followed by the next: a page walks rows that are no
+    /// keys too, and says where it stopped. Each page is asked for after the `next`
+    /// of the one before, the first after nothing. A key that does not lie after the
+    /// cursor its page was asked with is not taken.
+    #[tokio::test]
+    async fn a_page_without_a_key_is_followed_by_the_next() {
+        let says = (true, 2, &["a", "b"][..]);
+        let pages = vec![
+            listing_page(&["q/a"], Some("q/a"), says),
+            listing_page(&[], Some("q/b"), says),
+            listing_page(&["q/a", "q/c", "q/d"], None, says),
+        ];
+        let (asked, listing) = listed(pages).await;
+        assert_eq!(asked, ["", "q/a", "q/b"]);
+        let listing = listing.expect("a listing");
+        assert_eq!(listing.keys, ["q/a", "q/c", "q/d"]);
+        assert_eq!((listing.facts.filled, listing.facts.start), (true, 2));
+        assert_eq!(listing.facts.stamp, [n("a"), n("b")].into_iter().collect());
+    }
+
+    /// What the pages of a listing say of the copy is taken at its least: a copy that
+    /// was emptied between two pages vouches for no more than it did at either.
+    #[tokio::test]
+    async fn a_group_listing_takes_what_its_pages_say_of_the_copy_at_its_least() {
+        let pages = vec![
+            listing_page(&["q/a"], Some("q/a"), (true, 2, &["a", "b"])),
+            listing_page(&[], None, (false, 5, &["a"])),
+        ];
+        let (_, listing) = listed(pages).await;
+        let facts = listing.expect("a listing").facts;
+        assert_eq!((facts.filled, facts.start), (false, 5));
+        assert!(facts.stamp.is_empty(), "{:?}", facts.stamp);
+    }
+
+    /// A cursor that does not move fails the listing whole, where it would never
+    /// end: a `next` that is the cursor the page was asked with, one before it, and
+    /// an empty one on the first page.
+    #[tokio::test]
+    async fn a_cursor_that_does_not_move_fails_the_listing() {
+        let says = (true, 0, &[][..]);
+        let first = || listing_page(&["q/b"], Some("q/b"), says);
+        for stuck in ["q/b", "q/a"] {
+            let pages = vec![first(), listing_page(&["q/c"], Some(stuck), says)];
+            let (asked, listing) = listed(pages).await;
+            assert_eq!(asked, ["", "q/b"]);
+            assert!(listing.is_none(), "a next of {stuck} after q/b");
+        }
+        let (_, listing) = listed(vec![listing_page(&[], Some(""), says)]).await;
+        assert!(listing.is_none(), "an empty next on the first page");
+    }
+
+    /// A page of a read that carries the copy's facts, with what it says of the copy.
+    fn vouched_page(
+        offsets: &[u64],
+        more: bool,
+        says: (bool, bool, u64, &[&str]),
+    ) -> super::VouchedPage {
+        let (gap_free, filled, start, stamp) = says;
+        super::VouchedPage {
+            watermark: 0,
+            gap_free,
+            entries: offsets
+                .iter()
+                .map(|offset| crate::peer::ReplicaEntryWire {
+                    offset: *offset,
+                    epoch: 1,
+                    seq: *offset,
+                    record: b"m".to_vec(),
+                })
+                .collect(),
+            more,
+            filled,
+            start,
+            stamp: stamp.iter().map(|n| (*n).to_owned()).collect(),
+        }
+    }
+
+    /// A link below proto 17 is never sent the read that carries a copy's facts: a
+    /// build that does not know the frame ends the link on it. The read is "no
+    /// answer" at once, and nothing is on the channel.
+    #[tokio::test]
+    async fn a_link_below_17_is_never_sent_a_vouched_read() {
+        for proto in [None, Some(crate::peer::PROTO_MAX)] {
+            let transport = PeerReplicaTransport::with_timeout(Duration::from_secs(30));
+            let b = n("b");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            match proto {
+                None => transport.register(b.clone(), tx),
+                Some(proto) => transport.register_with_proto(b.clone(), tx, proto),
+            }
+            let started = std::time::Instant::now();
+            assert!(
+                transport.read_vouched(&b, "q/k").await.is_none(),
+                "{proto:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "it waited for an answer"
+            );
+            assert!(rx.try_recv().is_err(), "{proto:?}: a frame went out");
+        }
+    }
+
+    /// Whether a read with facts can be asked of a replica goes by its link as it
+    /// stands: no for a link below 17, also one registered without a version; yes for
+    /// one at 17; and a replica with no link is not ruled out, before or after one.
+    #[tokio::test]
+    async fn a_link_below_17_cannot_be_asked_for_the_facts() {
+        let transport = PeerReplicaTransport::with_timeout(Duration::from_secs(1));
+        let b = n("b");
+        assert!(transport.reads_facts(&b), "no link yet");
+        let below = crate::peer::PROTO_AGREED_SETS - 1;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, below);
+        assert!(!transport.reads_facts(&b), "a link at {below}");
+        let (tx, _rx_at) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        assert!(transport.reads_facts(&b), "a link at 17");
+        let (tx, _rx_plain) = mpsc::unbounded_channel();
+        transport.register(b.clone(), tx);
+        assert!(!transport.reads_facts(&b), "a link without a version");
+        transport.fail_node(&b);
+        assert!(transport.reads_facts(&b), "the link is gone");
+    }
+
+    /// Every registration of a link gets a count of its own, so that whoever keeps
+    /// what a node said can tell that the link it heard the node over was put
+    /// aside for a new one, also where it never saw the link gone: the hub
+    /// registers a new link over the old without failing the node first. A node
+    /// without a link has no count, and another node's registration leaves a
+    /// link's count as it is.
+    #[test]
+    fn a_link_registered_anew_has_another_count() {
+        let transport = PeerReplicaTransport::with_timeout(Duration::from_secs(1));
+        let (b, c) = (n("b"), n("c"));
+        assert_eq!(transport.link(&b), None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        transport.register(b.clone(), tx);
+        let first = transport.link(&b).expect("a link");
+        let (tx, _rx_c) = mpsc::unbounded_channel();
+        transport.register_with_proto(c.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        assert_eq!(transport.link(&b), Some(first));
+        assert!(transport.link(&c).is_some_and(|count| count != first));
+        let (tx, _rx_anew) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        let second = transport.link(&b).expect("a link");
+        assert_ne!(second, first);
+        transport.fail_node(&b);
+        assert_eq!(transport.link(&b), None);
+        assert!(!transport.linked(&b));
+        let (tx, _rx_back) = mpsc::unbounded_channel();
+        transport.register(b.clone(), tx);
+        let third = transport.link(&b).expect("a link");
+        assert!(third != first && third != second);
+    }
+
+    /// The link's version is looked at for every page, with the sender it is sent
+    /// on. A link that went down after the first page and came back below 17 is sent
+    /// no second page, and the read is "no answer".
+    #[tokio::test]
+    async fn a_vouched_read_whose_link_came_back_below_17_stops() {
+        let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_secs(30)));
+        let b = n("b");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        let read = {
+            let (transport, b) = (transport.clone(), b.clone());
+            tokio::spawn(async move { transport.read_vouched(&b, "q/k").await })
+        };
+        let Some(PeerMessage::ReplicaReadVouched { req_id, after, .. }) = rx.recv().await else {
+            panic!("the first page was not asked for");
+        };
+        assert_eq!(after, 0);
+        // The link goes down and comes back at the older version, and only then does
+        // the first page's answer arrive: late, for a request that has failed.
+        transport.fail_node(&b);
+        let (tx, mut again) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_MAX);
+        transport.complete_read_vouched(req_id, vouched_page(&[1], true, (true, true, 0, &[])));
+        assert!(read.await.unwrap().is_none());
+        assert!(
+            again.try_recv().is_err(),
+            "the link below 17 was sent a page"
+        );
+    }
+
+    /// A read that carries a copy's facts fails with its link, at once, and a page
+    /// that says more remain and brings nothing new fails it whole.
+    #[tokio::test]
+    async fn a_vouched_read_fails_with_its_link() {
+        let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_secs(30)));
+        let b = n("b");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        let spawn_read = |transport: &Arc<PeerReplicaTransport>| {
+            let (transport, b) = (transport.clone(), b.clone());
+            tokio::spawn(async move { transport.read_vouched(&b, "q/k").await })
+        };
+        let read = spawn_read(&transport);
+        assert!(rx.recv().await.is_some());
+        let started = std::time::Instant::now();
+        transport.fail_node(&b);
+        assert!(read.await.unwrap().is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "it waited out the timeout"
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+        let read = spawn_read(&transport);
+        for _ in 0..2 {
+            let Some(PeerMessage::ReplicaReadVouched { req_id, .. }) = rx.recv().await else {
+                panic!("a page was not asked for");
+            };
+            let page = vouched_page(&[1], true, (true, true, 0, &[]));
+            transport.complete_read_vouched(req_id, page);
+        }
+        assert!(
+            read.await.unwrap().is_none(),
+            "a page that brought nothing new"
+        );
+    }
+
+    /// What the pages of one read say of the copy is taken at its least. A copy can
+    /// change between two pages: it vouches for no more than it did at either.
+    #[tokio::test]
+    async fn a_vouched_read_takes_what_its_pages_say_of_the_copy_at_its_least() {
+        type Says<'a> = (bool, bool, u64, &'a [&'a str]);
+        let whole: Says = (true, true, 5, &["a", "b"]);
+        let gappy: Says = (false, true, 5, &["a", "b"]);
+        let unfilled: Says = (true, false, 5, &["a", "b"]);
+        let later: Says = (true, true, 9, &["a", "b"]);
+        let other: Says = (true, true, 5, &["a"]);
+        let cases: [(Says, Says, Says); 9] = [
+            (whole, whole, whole),
+            (whole, gappy, gappy),
+            (gappy, whole, gappy),
+            (whole, unfilled, unfilled),
+            (unfilled, whole, unfilled),
+            // Emptied in between: the start went up. It does not come down again.
+            (whole, later, later),
+            (later, whole, later),
+            // Another stamp on one page: no stamp.
+            (whole, other, (true, true, 5, &[])),
+            (other, whole, (true, true, 5, &[])),
+        ];
+        for (first, second, expected) in cases {
+            let transport = Arc::new(PeerReplicaTransport::with_timeout(Duration::from_secs(30)));
+            let b = n("b");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            transport.register_with_proto(b.clone(), tx, crate::peer::PROTO_AGREED_SETS);
+            let read = {
+                let (transport, b) = (transport.clone(), b.clone());
+                tokio::spawn(async move { transport.read_vouched(&b, "q/k").await })
+            };
+            let mut asked = Vec::new();
+            for (offsets, more, says) in [(&[1, 2][..], true, first), (&[3][..], false, second)] {
+                let Some(PeerMessage::ReplicaReadVouched {
+                    req_id, after, key, ..
+                }) = rx.recv().await
+                else {
+                    panic!("a page was not asked for");
+                };
+                assert_eq!(key, "q/k");
+                asked.push(after);
+                transport.complete_read_vouched(req_id, vouched_page(offsets, more, says));
+            }
+            assert_eq!(
+                asked,
+                [0, 2],
+                "each page from the last offset of the one before"
+            );
+            let got = read.await.unwrap().expect("a read");
+            let offsets: Vec<u64> = got.read.entries.iter().map(|e| e.offset).collect();
+            assert_eq!(offsets, [1, 2, 3]);
+            let stamp: Vec<&str> = got.facts.stamp.iter().map(|n| n.0.as_str()).collect();
+            let said = (
+                got.read.complete,
+                got.facts.filled,
+                got.facts.start,
+                &stamp[..],
+            );
+            assert_eq!(said, expected, "{first:?} then {second:?}");
         }
     }
 

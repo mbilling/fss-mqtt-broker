@@ -36,14 +36,14 @@ pub type LeaseRaft = openraft::Raft<LeaseConfig, LeaseStore>;
 /// fails with.
 pub type WriteError = RaftError<LeaseConfig, ClientWriteError<LeaseConfig>>;
 
-const HEARTBEAT_MS: u64 = 500;
-const ELECTION_TIMEOUT_MIN_MS: u64 = 1500;
+pub(crate) const HEARTBEAT_MS: u64 = 500;
+pub(crate) const ELECTION_TIMEOUT_MIN_MS: u64 = 1500;
 const ELECTION_TIMEOUT_MAX_MS: u64 = 3000;
 
 /// How long a write waits for this leader's lease (see [`leased`]): the longest
 /// election timeout, the time a quorum has to answer a leader before a follower
 /// campaigns against it.
-const LEASE_WAIT: Duration = Duration::from_millis(ELECTION_TIMEOUT_MAX_MS);
+pub(crate) const LEASE_WAIT: Duration = Duration::from_millis(ELECTION_TIMEOUT_MAX_MS);
 const LEASE_POLL: Duration = Duration::from_millis(20);
 
 /// Run a lease-group write, waiting out a leader that is not ready to take it yet.

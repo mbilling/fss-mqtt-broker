@@ -2615,6 +2615,8 @@ async fn start_hub(
                     config.durable.replicas,
                     replication_capable.clone(),
                 )),
+                // ADR 0094 D5 for this node's copies: off until that record's gate.
+                false,
             )
             .await;
         // Keep a plane clone for the health endpoint's lease-group readiness signal.

@@ -1232,6 +1232,12 @@ pub fn describe_readyz(r: Option<(bool, usize, bool)>) -> String {
 
 /// Read the retained value a fresh clean-session subscriber sees on `addr`.
 pub async fn retained_seen(addr: SocketAddr, client_id: &str, topic: &str) -> Option<Vec<u8>> {
+    retained_look(addr, client_id, topic).await.flatten()
+}
+
+/// [`retained_seen`], and `None` where the node did not serve the subscriber to the end:
+/// then nobody knows whether it retains something.
+async fn retained_look(addr: SocketAddr, client_id: &str, topic: &str) -> Option<Option<Vec<u8>>> {
     let (mut client, _) =
         common::Client::connect_v311_within(addr, client_id, true, Duration::from_secs(8)).await?;
     client.subscribe(1, topic, QoS::AtMostOnce).await;
@@ -1240,12 +1246,91 @@ pub async fn retained_seen(addr: SocketAddr, client_id: &str, topic: &str) -> Op
         let left = deadline.saturating_duration_since(Instant::now());
         match client.recv_bounded(left).await {
             common::Recv::Packet(Packet::Publish(p)) if p.topic == topic => {
-                return Some(p.payload.to_vec())
+                return Some(Some(p.payload.to_vec()))
             }
             common::Recv::Packet(_) => {}
-            common::Recv::Quiet | common::Recv::Closed => return None,
+            common::Recv::Quiet => return Some(None),
+            common::Recv::Closed => return None,
         }
     }
+}
+
+/// Retain `payload` on `topic` through `addr`, and wait for the ack that says it is
+/// durable. An empty one clears the topic. Tried again for up to a minute, as a client
+/// would while the cluster is changing under it.
+pub async fn retain_acked(addr: SocketAddr, topic: &str, payload: &[u8]) {
+    let within = Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while Instant::now() < deadline {
+        let id = format!("retainer-{topic}");
+        let Some((mut client, _)) =
+            common::Client::connect_v311_within(addr, &id, true, within).await
+        else {
+            // SETTLE(retain-acked-retry): a refused connection answers at once; this only
+            // keeps the bounded retry above from spinning.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        client
+            .publish_full(topic, payload, QoS::AtLeastOnce, true, Some(9))
+            .await;
+        while let common::Recv::Packet(packet) = client.recv_bounded(within).await {
+            if matches!(packet, Packet::PubAck(a) if a.pkid == 9) {
+                return;
+            }
+        }
+    }
+    panic!("{topic} was not retained through {addr} within a minute");
+}
+
+/// Clear every one of `topics` through `addr` on one connection, and wait for the acks.
+/// The cluster is expected to stay as it is meanwhile.
+pub async fn clear_many(addr: SocketAddr, topics: &[String]) {
+    let within = Duration::from_secs(30);
+    let (mut client, _) = common::Client::connect_v311_within(addr, "clear-many", true, within)
+        .await
+        .expect("the node takes connections");
+    for some in topics.chunks(50) {
+        for (topic, pkid) in some.iter().zip(1u16..) {
+            client
+                .publish_full(topic, b"", QoS::AtLeastOnce, true, Some(pkid))
+                .await;
+        }
+        let mut acked = 0;
+        while acked < some.len() {
+            match client.recv_bounded(within).await {
+                common::Recv::Packet(Packet::PubAck(_)) => acked += 1,
+                common::Recv::Packet(_) => {}
+                other => panic!(
+                    "{acked} of {} clears acknowledged, then {other:?}",
+                    some.len()
+                ),
+            }
+        }
+    }
+}
+
+/// Where a new subscriber is not given `expected`: `topic on node: what it got`. All are
+/// asked at once, since each has to wait out the silence of a topic that retains nothing.
+pub async fn retained_other_than(
+    nodes: &[ProcNode],
+    topics: &[String],
+    expected: Option<&[u8]>,
+) -> Vec<String> {
+    let looks = nodes.iter().flat_map(|node| {
+        topics.iter().map(move |topic| async move {
+            let id = format!("look-{}-{topic}", node.id);
+            let Some(seen) = retained_look(node.client_addr, &id, topic).await else {
+                return Some(format!("{topic} on {}: no answer", node.id));
+            };
+            (seen.as_deref() != expected).then(|| {
+                let seen = seen.map(|p| String::from_utf8_lossy(&p).into_owned());
+                format!("{topic} on {}: {seen:?}", node.id)
+            })
+        })
+    });
+    let seen = futures_util::future::join_all(looks).await;
+    seen.into_iter().flatten().collect()
 }
 
 /// Convergence budget for an ordinary formation: nodes form in seconds; a

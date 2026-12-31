@@ -137,6 +137,10 @@ pub const PROTO_MIN: u32 = 6;
 /// so a healthy cluster's frames are byte for byte proto 15's. A link below 16 is sent
 /// `Interest`, as before, and the receiver reads that as complete — which every older
 /// build meant by it.
+///
+/// Proto 17 ([`PROTO_AGREED_SETS`], ADR 0094) is defined and not offered: its frames
+/// are appended and decode, and this constant stays at 16 until the gate of that
+/// record raises it, so no link negotiates 17 and none carries them.
 pub const PROTO_MAX: u32 = 16;
 
 /// The peer-bus proto at which a build computes durable ownership over all admitted
@@ -203,6 +207,24 @@ pub const REFUSAL_SHARED_LANE_FULL: u16 = 4;
 /// reads as complete.
 pub const PROTO_INCOMPLETE_INTEREST: u32 = 16;
 
+/// The peer-bus proto at which a link carries the frames of agreed replica sets
+/// (ADR 0094): [`ReplicaReadVouched`](PeerMessage::ReplicaReadVouched) and
+/// [`ReplicaGroupKeys`](PeerMessage::ReplicaGroupKeys), each with its reply.
+/// It is one above [`PROTO_MAX`]: no build offers it yet, so no link negotiates it and
+/// the frames are sent nowhere. The gate of ADR 0094 D7 raises `PROTO_MAX` to it.
+pub const PROTO_AGREED_SETS: u32 = 17;
+
+/// The peer-bus proto from which a node knows the floors of the retained keyspace (the
+/// `f/` keys of ADR 0037 §4). It names no frame. A node below it starts a topic it let go
+/// of at offset 1, under the marks that a floor leaves on the topic's copies.
+pub const PROTO_RETAINED_FLOORS: u32 = 16;
+
+/// In the `qos` of a [`RetainedWireEntry`] that is a clear: its sender has held it since a
+/// member ran a release from before [`PROTO_RETAINED_FLOORS`], and does not keep it. That
+/// member may have started the topic over, at offsets below the clear's. Older releases do
+/// not look at the field of a clear.
+pub const CLEAR_NOT_KEPT: u8 = 1;
+
 /// The peer-bus proto at which a link carries rule state:
 /// [`StateKeys`](PeerMessage::StateKeys), [`StateDigest`](PeerMessage::StateDigest),
 /// [`StateWant`](PeerMessage::StateWant) and
@@ -267,7 +289,8 @@ pub struct RetainedWireEntry {
     pub topic: String,
     /// The retained payload; empty = committed clear (tombstone).
     pub payload: Vec<u8>,
-    /// The publish `QoS` as its 2-bit wire value.
+    /// The publish `QoS` as its 2-bit wire value. A clear has none, and carries
+    /// [`CLEAR_NOT_KEPT`] or `0` here.
     pub qos: u8,
     /// The lease epoch the value committed under (token high half); `0` with
     /// `offset 0` marks an uncommitted (durable-off) value.
@@ -1042,6 +1065,81 @@ pub enum PeerMessage {
         /// Every topic filter that has at least one subscriber the sender could read.
         filters: Vec<String>,
     },
+    // Proto 17 (ADR 0094). Appended. Sent only on a link that negotiated
+    // [`PROTO_AGREED_SETS`], which no build offers yet.
+    /// One page of a read that asks what the copy is, not what it thinks of itself:
+    /// `key`'s entries above offset `after`, as
+    /// [`ReplicaReadFrom`](Self::ReplicaReadFrom) gives them, with the facts the
+    /// reader judges the copy by. Answered with a
+    /// [`ReplicaReadVouchedChunk`](Self::ReplicaReadVouchedChunk).
+    ///
+    /// The older read frames carry a verdict, `complete`, that the answering node
+    /// forms by its own gossip. They stay as they are: a reader that is not armed
+    /// trusts that verdict, and must go on getting it.
+    ReplicaReadVouched {
+        /// Correlates this request with its reply on the same link.
+        req_id: u64,
+        /// The log (session key) to read.
+        key: String,
+        /// Read entries with offset strictly above this.
+        after: u64,
+        /// The page's record-byte budget.
+        max_bytes: u32,
+    },
+    /// The reply to a [`ReplicaReadVouched`](Self::ReplicaReadVouched): one page, and
+    /// what the copy is as of this page, all read under one lock of the copy.
+    ReplicaReadVouchedChunk {
+        /// The `req_id` of the request answered.
+        req_id: u64,
+        /// The copy's truncation low-water for the key.
+        watermark: u64,
+        /// Whether the key is gap-free on the copy. Nothing else: no stamp, no set.
+        gap_free: bool,
+        /// This page's entries, in offset order.
+        entries: Vec<ReplicaEntryWire>,
+        /// Whether entries remain above this page's last offset.
+        more: bool,
+        /// Whether the copy's store has its fences from the lease state and has kept
+        /// its rows since.
+        filled: bool,
+        /// The epoch from which the copy of the key's group stands.
+        start: u64,
+        /// The set the copy's caught-up stamp names for the group; empty without one.
+        stamp: Vec<String>,
+    },
+    /// Ask a replica for a page of the keys its copy holds of one placement group,
+    /// with what the copy is (ADR 0094 D4): for a holder that carries a group's keys
+    /// forward. The listing a key discovery asks for ([`ReplicaKeys`](Self::ReplicaKeys))
+    /// is of the whole store, in one frame, and says nothing of the copy.
+    ReplicaGroupKeys {
+        /// Correlates the reply with this request.
+        req_id: u64,
+        /// The placement group.
+        group: u64,
+        /// The cursor: the page holds keys after it, in key order. Empty for the
+        /// first page.
+        after: String,
+        /// About how many bytes of key text the page may walk.
+        max_bytes: u32,
+    },
+    /// The reply to a [`ReplicaGroupKeys`](Self::ReplicaGroupKeys): one page, and what
+    /// the copy is as of this page, all read under one lock of the copy.
+    ReplicaGroupKeysReply {
+        /// The `req_id` of the request answered.
+        req_id: u64,
+        /// This page's keys, in key order: every key with an entry or a truncation
+        /// mark above 0. A page may hold none and still be followed by more.
+        keys: Vec<String>,
+        /// The cursor for the next page; none when the group has no more.
+        next: Option<String>,
+        /// Whether the copy's store has its fences from the lease state and has kept
+        /// its rows since.
+        filled: bool,
+        /// The epoch from which the copy of the group stands.
+        start: u64,
+        /// The set the copy's caught-up stamp names for the group; empty without one.
+        stamp: Vec<String>,
+    },
 }
 
 impl PeerMessage {
@@ -1556,10 +1654,11 @@ mod tests {
     use super::{
         decode, encode, encode_legacy, negotiate_proto, ForwardVerdict, PeerCodecError,
         PeerMessage, ReplicaEntryWire, RetainedWireEntry, SharedGroupWire, SharedMemberWire,
-        WireAppProps, WireOrigin, MAX_FRAME, PROTO_FORWARD_REACHED, PROTO_INCOMPLETE_INTEREST,
-        PROTO_MAX, PROTO_MESSAGE_ORIGIN, PROTO_MIN, PROTO_OWNERSHIP_DOMAIN, PROTO_PUBLISH_ORIGIN,
-        PROTO_REPLICATION_FACTOR, PROTO_REPLICA_READ_PAGED, PROTO_RULE_STATE,
-        PROTO_SHARED_LANE_FULL, REFUSAL_SHARED_LANE_FULL, REFUSAL_SHARED_MEMBER_GONE, STATE_PARTS,
+        WireAppProps, WireOrigin, MAX_FRAME, PROTO_AGREED_SETS, PROTO_FORWARD_REACHED,
+        PROTO_INCOMPLETE_INTEREST, PROTO_MAX, PROTO_MESSAGE_ORIGIN, PROTO_MIN,
+        PROTO_OWNERSHIP_DOMAIN, PROTO_PUBLISH_ORIGIN, PROTO_REPLICATION_FACTOR,
+        PROTO_REPLICA_READ_PAGED, PROTO_RULE_STATE, PROTO_SHARED_LANE_FULL,
+        REFUSAL_SHARED_LANE_FULL, REFUSAL_SHARED_MEMBER_GONE, STATE_PARTS,
     };
     use bytes::BytesMut;
 
@@ -2421,6 +2520,114 @@ mod tests {
         assert_eq!(lane_full[..7], brownout[..7]);
         assert_eq!((brownout[7], lane_full[7]), (1, 4));
         assert_eq!(lane_full[8..], brownout[8..]);
+    }
+
+    /// Proto 17 (ADR 0094) appends the read that carries a copy's facts and its reply,
+    /// at 36 and 37, after `IncompleteInterest`: every older frame keeps its bytes.
+    /// A build that does not know them ends the link on either, so they are sent
+    /// only on a link that negotiated 17.
+    #[test]
+    fn the_vouched_read_is_appended_at_36_and_37() {
+        let ask = PeerMessage::ReplicaReadVouched {
+            req_id: 7,
+            key: "q/k".into(),
+            after: 3,
+            max_bytes: 4096,
+        };
+        let answer = PeerMessage::ReplicaReadVouchedChunk {
+            req_id: 7,
+            watermark: 3,
+            gap_free: true,
+            entries: vec![ReplicaEntryWire {
+                offset: 4,
+                epoch: 9,
+                seq: 2,
+                record: b"m".to_vec(),
+            }],
+            more: false,
+            filled: true,
+            start: 5,
+            stamp: vec!["a".into(), "b".into()],
+        };
+        roundtrip(&ask);
+        roundtrip(&answer);
+        let bytes = |frame: &PeerMessage| {
+            let mut out = Vec::new();
+            encode(frame, &mut out).unwrap();
+            out[4..].to_vec()
+        };
+        assert_eq!(bytes(&ask), [36, 7, 3, b'q', b'/', b'k', 3, 0x80, 0x20]);
+        assert_eq!(
+            bytes(&answer),
+            [37, 7, 3, 1, 1, 4, 9, 2, 1, b'm', 0, 1, 5, 2, 1, b'a', 1, b'b']
+        );
+        // The fuzz target's seed for it (`fuzz/seeds/peer_decode`) is the request.
+        let mut seed =
+            BytesMut::from(&include_bytes!("../fuzz/seeds/peer_decode/vouched_read.bin")[..]);
+        assert_eq!(decode(&mut seed).unwrap(), Some(ask));
+        assert!(seed.is_empty());
+    }
+
+    /// Proto 17 (ADR 0094) also appends the listing of a group's keys and its reply,
+    /// at 38 and 39, after the read that carries a copy's facts: every older frame
+    /// keeps its bytes. They are sent only on a link that negotiated 17.
+    #[test]
+    fn the_group_listing_is_appended_at_38_and_39() {
+        let ask = PeerMessage::ReplicaGroupKeys {
+            req_id: 7,
+            group: 3,
+            after: "q/k".into(),
+            max_bytes: 4096,
+        };
+        let answer = PeerMessage::ReplicaGroupKeysReply {
+            req_id: 7,
+            keys: vec!["q/a".into(), "q/b".into()],
+            next: Some("q/b".into()),
+            filled: true,
+            start: 5,
+            stamp: vec!["a".into(), "b".into()],
+        };
+        let last = PeerMessage::ReplicaGroupKeysReply {
+            req_id: 8,
+            keys: Vec::new(),
+            next: None,
+            filled: false,
+            start: 0,
+            stamp: Vec::new(),
+        };
+        let bytes = |frame: &PeerMessage| {
+            roundtrip(frame);
+            let mut out = Vec::new();
+            encode(frame, &mut out).unwrap();
+            out[4..].to_vec()
+        };
+        assert_eq!(bytes(&ask), [38, 7, 3, 3, b'q', b'/', b'k', 0x80, 0x20]);
+        let (a, b) = ([3, b'q', b'/', b'a'], [3, b'q', b'/', b'b']);
+        let mut expected = vec![39, 7, 2];
+        expected.extend(a.iter().chain(&b));
+        expected.push(1);
+        expected.extend(b);
+        expected.extend([1, 5, 2, 1, b'a', 1, b'b']);
+        assert_eq!(bytes(&answer), expected);
+        assert_eq!(bytes(&last), [39, 8, 0, 0, 0, 0, 0]);
+        // The fuzz target's seed for it (`fuzz/seeds/peer_decode`) is the request.
+        let mut seed =
+            BytesMut::from(&include_bytes!("../fuzz/seeds/peer_decode/group_keys.bin")[..]);
+        assert_eq!(decode(&mut seed).unwrap(), Some(ask));
+        assert!(seed.is_empty());
+    }
+
+    /// No build offers proto 17 yet: it is the version after the newest one a link
+    /// can negotiate, and a link with a node that offers it settles on 16.
+    #[test]
+    fn proto_17_is_not_offered_yet() {
+        assert_eq!(PROTO_AGREED_SETS, PROTO_MAX + 1);
+        let ours = (PROTO_MIN, PROTO_MAX);
+        assert_eq!(
+            negotiate_proto(ours, (PROTO_MIN, PROTO_AGREED_SETS)),
+            Some(16)
+        );
+        assert_eq!(negotiate_proto(ours, ours), Some(16));
     }
 
     /// Proto 16 (stress seed 6) appends one frame, `IncompleteInterest`, after

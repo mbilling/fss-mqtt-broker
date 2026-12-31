@@ -29,7 +29,8 @@
 //! and the persistent variant) plus a restart-recovery test.
 
 use crate::lease_raft::{
-    decode_state, encode_state, GroupId, LeaseConfig, LeaseMap, LeaseRecord, ReplicationRecord,
+    decode_state, encode_state, is_armed_bytes, GroupId, LeaseConfig, LeaseMap, LeaseRecord,
+    LeaseView, RaftNodeId, ReplicationRecord,
 };
 use futures_util::{Stream, TryStreamExt};
 use openraft::storage::{
@@ -82,6 +83,11 @@ const LEASE_MIGRATIONS: &[mqtt_storage::schema::MigrationStep] = &[];
 #[cfg(test)]
 const LEASE_MIGRATE_FLOOR: u32 = 1;
 
+/// The encoded size of the entries the store hands out for one replication RPC: half
+/// of what an RPC may be, which leaves the rest of the request, a vote and two log
+/// ids, far more room than it takes. One entry alone is handed out whatever its size.
+const REPLICATION_BATCH_BYTES: usize = crate::raft_mesh::MAX_RAFT_RPC / 2;
+
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta");
 
@@ -94,6 +100,28 @@ const K_SM: &str = "sm";
 const K_SNAP_META: &str = "snapshot_meta";
 const K_SNAP_DATA: &str = "snapshot_data";
 const K_SNAP_IDX: &str = "snapshot_idx";
+
+/// What a lease store holds that a release without ADR 0094 cannot read
+/// ([`LeaseStore::older_release_blockers`]). Such a release decodes the stored state
+/// and every log entry when it opens the store, and stops on one it does not know;
+/// the stored snapshot it keeps as bytes, and would ship to a follower.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OlderBlockers {
+    /// The applied state is armed.
+    pub state: bool,
+    /// The stored snapshot is of an armed state.
+    pub snapshot: bool,
+    /// Log entries that carry one of the requests ADR 0094 adds, applied or not.
+    pub entries: usize,
+}
+
+impl OlderBlockers {
+    /// Whether the store holds nothing of the kind.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// A built snapshot: its metadata and the serialized [`LeaseMap`] bytes.
 #[derive(Debug, Clone)]
@@ -166,6 +194,15 @@ impl LeaseStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An in-memory store whose applied state is `sm`: for a test that needs a lease
+    /// state without a lease group to commit it.
+    #[cfg(test)]
+    pub(crate) fn holding(sm: LeaseMap) -> Self {
+        let store = Self::new();
+        store.lock().sm = sm;
+        store
     }
 
     /// Inject a shared, runtime-toggleable per-commit delay (ADR 0026 test fault injection),
@@ -242,6 +279,136 @@ impl LeaseStore {
     #[must_use]
     pub fn replication(&self) -> ReplicationRecord {
         self.lock().sm.replication()
+    }
+
+    /// Whether the applied state holds agreed replica sets (ADR 0094).
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.lock().sm.is_armed()
+    }
+
+    /// `group` as the applied state has it: its lease, the replication record,
+    /// whether the state is armed, and when it is, the group's set, tenure and chain
+    /// with the names of their nodes. All of it from ONE applied state: an arming or
+    /// a disarming never falls between the parts.
+    #[must_use]
+    pub fn lease_view(&self, group: GroupId) -> LeaseView {
+        self.lock().sm.view(group)
+    }
+
+    /// [`lease_view`](Self::lease_view) with the version it has
+    /// ([`LeaseMap::version`]), from ONE applied state. Where the state is armed and
+    /// `known` says the caller holds what it made of that version, the version alone:
+    /// an armed view carries the group's set and chain, and a caller that asks at
+    /// every durable operation need not have them copied each time.
+    #[must_use]
+    pub fn lease_view_unless(
+        &self,
+        group: GroupId,
+        known: impl FnOnce(&crate::lease_raft::LeaseVersion) -> bool,
+    ) -> (crate::lease_raft::LeaseVersion, Option<LeaseView>) {
+        let guard = self.lock();
+        let version = guard.sm.version(group);
+        if version.2.is_some() && known(&version) {
+            return (version, None);
+        }
+        let view = guard.sm.view(group);
+        (version, Some(view))
+    }
+
+    /// Apply `request` to the applied state, as the lease group would.
+    #[cfg(test)]
+    pub(crate) fn apply(&self, request: &crate::lease_raft::LeaseRequest) {
+        self.lock().sm.apply(request);
+    }
+
+    /// The epoch `group`'s present tenure began at
+    /// ([`LeaseMap::tenure_start`]): what a copy refuses writes below.
+    #[must_use]
+    pub fn tenure_start(&self, group: GroupId) -> crate::lease::Epoch {
+        self.lock().sm.tenure_start(group)
+    }
+
+    /// `group`'s current lease with the epoch its holder's tenure began at
+    /// ([`LeaseMap::tenure_start`]), both from ONE applied state.
+    #[must_use]
+    pub fn lease_and_tenure(&self, group: GroupId) -> Option<(LeaseRecord, crate::lease::Epoch)> {
+        let guard = self.lock();
+        let lease = guard.sm.get(group)?;
+        Some((lease, guard.sm.tenure_start(group)))
+    }
+
+    /// Whether `node` has to keep its copy of `group` ([`LeaseMap::copy_wanted`]);
+    /// `None` when the applied state cannot say.
+    #[must_use]
+    pub fn copy_wanted(&self, group: GroupId, node: RaftNodeId) -> Option<bool> {
+        self.lock().sm.copy_wanted(group, node)
+    }
+
+    /// What the applied state says of `node` in `group` ([`LeaseMap::naming`]), from
+    /// ONE applied state.
+    #[must_use]
+    pub fn naming(&self, group: GroupId, node: RaftNodeId) -> crate::lease_raft::Naming {
+        self.lock().sm.naming(group, node)
+    }
+
+    /// `node`'s hold of `group` under agreed sets ([`LeaseMap::held`]), from ONE
+    /// applied state. It clones no set and no name: the carry's task asks it of every
+    /// group once a second.
+    #[must_use]
+    pub fn held(&self, group: GroupId, node: RaftNodeId) -> Option<crate::lease_raft::Held> {
+        self.lock().sm.held(group, node)
+    }
+
+    /// Every leased group with its agreed set, tenure and chain
+    /// ([`LeaseMap::agreed_groups`]), from ONE applied state; `None` when it is not
+    /// armed.
+    #[must_use]
+    pub fn agreed_groups(
+        &self,
+    ) -> Option<Vec<(GroupId, LeaseRecord, crate::lease_raft::AgreedLease)>> {
+        self.lock().sm.agreed_groups()
+    }
+
+    /// The name of every node the agreed sets and their chains mention. Empty when
+    /// the state is not armed.
+    #[must_use]
+    pub fn node_names(&self) -> BTreeMap<RaftNodeId, String> {
+        let guard = self.lock();
+        guard
+            .sm
+            .names()
+            .map(|(id, name)| (id, name.to_owned()))
+            .collect()
+    }
+
+    /// A copy of the applied state: one table to plan against.
+    #[must_use]
+    pub fn state(&self) -> LeaseMap {
+        self.lock().sm.clone()
+    }
+
+    /// What in this store a release without ADR 0094 cannot read. A disarming is
+    /// not enough to go back to such a release: the log still holds the requests,
+    /// the disarming among them, and the stored snapshot may be from when the state
+    /// was armed.
+    #[must_use]
+    pub fn older_release_blockers(&self) -> OlderBlockers {
+        let guard = self.lock();
+        let entries = guard.log.values();
+        OlderBlockers {
+            state: guard.sm.is_armed(),
+            snapshot: guard
+                .current_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| is_armed_bytes(&snapshot.data)),
+            entries: entries
+                .filter(|entry| match &entry.payload {
+                    EntryPayload::Normal(request) => request.is_agreed_sets(),
+                    _ => false,
+                })
+                .count(),
+        }
     }
 
     /// Durably apply a batch of mutations (one fsynced transaction), or a no-op when
@@ -385,6 +552,28 @@ impl RaftLogReader<LeaseConfig> for LeaseStore {
 
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
         Ok(self.lock().vote)
+    }
+
+    /// The entries of `[start, end)` to send a follower in one RPC: as many from the
+    /// front as stay under [`REPLICATION_BATCH_BYTES`] encoded, and always the first.
+    ///
+    /// openraft asks for up to 300 entries and bounds a batch by that count alone,
+    /// while the mesh refuses an RPC over [`MAX_RAFT_RPC`](crate::raft_mesh) at the
+    /// sender. A batch over that bound would fail, be read again as it is, and fail
+    /// again, and the follower would not catch up before the leader purged past it.
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
+        let inner = self.lock();
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for entry in inner.log.range(start..end).map(|(_, entry)| entry) {
+            // Measured, not encoded: this runs with the store's lock held.
+            bytes += postcard::experimental::serialized_size(entry).map_err(|e| io_err(pe(e)))?;
+            if bytes > REPLICATION_BATCH_BYTES && !batch.is_empty() {
+                break;
+            }
+            batch.push(entry.clone());
+        }
+        Ok(batch)
     }
 }
 
@@ -815,6 +1004,78 @@ mod tests {
         ]
     }
 
+    // The bytes mqttd 1.3 wrote for the lease table itself (the `sm` value, which is
+    // also a snapshot's body) at four stages, and for the four lease requests that
+    // `V13_ENTRIES` does not cover. From the 1.3.0 release's own code (commit 5c16308a),
+    // run on these values. To make them again: check that commit out, and in a test of
+    // this module there build the table as the test below does (an `Assign` of group 9
+    // to node 1, an `AssignMany` of (3, 2) and (200, 7), then `SetReplicas` 2,
+    // `BeginReplicaChange` 2 to 3 and `CommitReplicaChange` 3), printing the hex of
+    // `encode_state` after each stage and of `postcard::to_allocvec` of each request's
+    // entry at log ids (3, 1, 11..=14).
+    const V13_STATE_BARE: &str = "03030202090101c801070303";
+    const V13_STATE_FACTOR: &str = "03030202090101c801070303010200";
+    const V13_STATE_CHANGE: &str = "03030204090105c801070606010201020303";
+    const V13_STATE_COMMITTED: &str = "03030204090105c801070606010300";
+    const V13_REQUEST_ENTRIES: [&str; 4] = [
+        "03010b0101020302c80107",
+        "03010c010202",
+        "03010d01030203",
+        "03010e010403",
+    ];
+
+    /// The lease table and every lease request keep the bytes mqttd 1.3 wrote, in both
+    /// directions (ADR 0058). The table is what a node stores on every apply and ships
+    /// in a snapshot; the other tests of it compare the encoder with itself, so a field
+    /// added to the table or to a lease would pass them and change what a node of
+    /// either release reads. ADR 0094 adds to the lease state; whatever is not armed
+    /// has to leave these bytes as they are.
+    #[test]
+    fn the_lease_table_and_every_request_keep_the_1_3_bytes() {
+        use crate::lease_raft::{decode_state, encode_state, LeaseMap};
+        let many = || LeaseRequest::AssignMany {
+            assignments: vec![(3, 2), (200, 7)],
+        };
+        let requests = [
+            many(),
+            LeaseRequest::SetReplicas { r: 2 },
+            LeaseRequest::BeginReplicaChange { from: 2, to: 3 },
+            LeaseRequest::CommitReplicaChange { to: 3 },
+        ];
+
+        let mut table = LeaseMap::new();
+        table.apply(&LeaseRequest::Assign { group: 9, node: 1 });
+        table.apply(&many());
+        let stages = [
+            V13_STATE_BARE,
+            V13_STATE_FACTOR,
+            V13_STATE_CHANGE,
+            V13_STATE_COMMITTED,
+        ];
+        for (stage, golden) in stages.into_iter().enumerate() {
+            if stage > 0 {
+                table.apply(&requests[stage]);
+            }
+            assert_eq!(hex(&encode_state(&table).unwrap()), golden, "stage {stage}");
+            let read = decode_state(&unhex(golden)).unwrap();
+            assert_eq!(hex(&encode_state(&read).unwrap()), golden, "stage {stage}");
+            assert_eq!(read.replication(), table.replication(), "stage {stage}");
+            for group in [3, 9, 200] {
+                assert_eq!(read.get(group), table.get(group), "stage {stage}");
+            }
+            assert_eq!(read.high_epoch(), table.high_epoch(), "stage {stage}");
+        }
+
+        for ((request, golden), index) in requests.into_iter().zip(V13_REQUEST_ENTRIES).zip(11..) {
+            let entry = Entry {
+                log_id: log_id(3, 1, index),
+                payload: EntryPayload::Normal(request),
+            };
+            assert_eq!(hex(&postcard::to_allocvec(&entry).unwrap()), golden);
+            assert_eq!(de::<Entry>(&unhex(golden)).unwrap(), entry);
+        }
+    }
+
     /// Every value lease.redb holds reads back from the bytes mqttd 1.3 wrote, and is
     /// written as the same bytes (ADR 0058: one store, opened by either version during
     /// a rolling upgrade or a rollback).
@@ -901,6 +1162,321 @@ mod tests {
         // The next snapshot continues 1.3's count.
         store.build_snapshot().await?;
         assert_eq!(store.lock().snapshot_idx, 2);
+        Ok(())
+    }
+
+    /// Commit `request` at `index`: into the log and through the state machine.
+    async fn commit(store: &mut LeaseStore, index: u64, request: LeaseRequest) -> TestResult {
+        let entry = Entry {
+            log_id: log_id(3, 1, index),
+            payload: EntryPayload::Normal(request),
+        };
+        store.blocking_append([entry.clone()]).await?;
+        apply(store, vec![entry]).await?;
+        Ok(())
+    }
+
+    fn named(pairs: &[(u64, &str)]) -> Vec<(u64, String)> {
+        pairs
+            .iter()
+            .map(|(id, name)| (*id, (*name).to_owned()))
+            .collect()
+    }
+
+    /// The arming of the golden table (groups 3, 9 and 200 held by 2, 1 and 7; the
+    /// counter at 3).
+    fn arming() -> LeaseRequest {
+        LeaseRequest::Arm {
+            at: 3,
+            names: named(&[(1, "a"), (2, "b"), (7, "g")]),
+            sets: vec![(3, vec![2, 1]), (9, vec![1, 2]), (200, vec![7])],
+        }
+    }
+
+    /// The golden table, committed at indexes 1 and 2.
+    async fn golden_table(store: &mut LeaseStore) -> TestResult {
+        commit(store, 1, LeaseRequest::Assign { group: 9, node: 1 }).await?;
+        let many = LeaseRequest::AssignMany {
+            assignments: vec![(3, 2), (200, 7)],
+        };
+        commit(store, 2, many).await
+    }
+
+    /// The five lease requests as 1.3.0 has them, in its order.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    enum RequestOf13 {
+        Assign { group: u64, node: u64 },
+        AssignMany { assignments: Vec<(u64, u64)> },
+        SetReplicas { r: u8 },
+        BeginReplicaChange { from: u8, to: u8 },
+        CommitReplicaChange { to: u8 },
+    }
+
+    /// The requests ADR 0094 adds are appended variants, 5 to 8, with these bytes in
+    /// the log; a release without them does not decode one, so a log that holds one,
+    /// applied or refused, is a log that release does not open. The bytes are this
+    /// release's own and are frozen when 1.4.0 is.
+    #[test]
+    fn the_agreed_set_requests_have_their_own_entry_bytes() {
+        use crate::lease_raft::SetChange;
+        let requests = [
+            arming(),
+            LeaseRequest::Place {
+                names: named(&[(5, "e")]),
+                changes: vec![SetChange {
+                    group: 9,
+                    expect: 5,
+                    set: vec![1, 5],
+                }],
+            },
+            LeaseRequest::Seal {
+                seals: vec![(9, 7)],
+            },
+            LeaseRequest::Disarm { at: 7 },
+        ];
+        // The log id, the payload's tag, the variant, then the fields in their order.
+        let golden = [
+            // at 3; three names; three sets, each with its group.
+            [
+                "03010f0105",
+                "03",
+                "03010161020162070167",
+                "03",
+                "03020201",
+                "09020102",
+                "c8010107",
+            ]
+            .concat(),
+            ["0301100106", "01050165", "010905020105"].concat(),
+            ["0301110107", "010907"].concat(),
+            ["0301120108", "07"].concat(),
+        ];
+        for ((request, golden), index) in requests.into_iter().zip(golden).zip(15..) {
+            assert!(request.is_agreed_sets());
+            let entry = Entry {
+                log_id: log_id(3, 1, index),
+                payload: EntryPayload::Normal(request),
+            };
+            let bytes = postcard::to_allocvec(&entry).unwrap();
+            assert_eq!(hex(&bytes), golden);
+            assert_eq!(de::<Entry>(&bytes).unwrap(), entry);
+            // What follows the log id and the payload's tag is the request.
+            assert!(postcard::from_bytes::<RequestOf13>(&bytes[4..]).is_err());
+        }
+        for (golden, index) in V13_REQUEST_ENTRIES.into_iter().zip(11..) {
+            let bytes = unhex(golden);
+            let entry = de::<Entry>(&bytes).unwrap();
+            assert_eq!(entry.log_id, log_id(3, 1, index));
+            let EntryPayload::Normal(request) = entry.payload else {
+                panic!("a request")
+            };
+            assert!(!request.is_agreed_sets());
+            assert!(postcard::from_bytes::<RequestOf13>(&bytes[4..]).is_ok());
+        }
+    }
+
+    /// An armed state is what the store holds after a restart, and what a snapshot
+    /// carries to another node: the sets, the chains, the tenures and the names.
+    #[tokio::test]
+    async fn an_armed_state_survives_reopen_and_snapshot_install() -> TestResult {
+        use crate::lease_raft::SetChange;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("armed.redb");
+        let before = {
+            let mut store = LeaseStore::open(&path)?;
+            golden_table(&mut store).await?;
+            commit(&mut store, 3, arming()).await?;
+            let moved = LeaseRequest::Place {
+                names: named(&[(1, "a"), (5, "e")]),
+                changes: vec![SetChange {
+                    group: 9,
+                    expect: 5,
+                    set: vec![1, 5],
+                }],
+            };
+            commit(&mut store, 4, moved).await?;
+            assert!(store.is_armed());
+            assert_eq!(store.lease_view(9).agreed.unwrap().chain.len(), 2);
+            assert_eq!(store.tenure_start(9), 1);
+            assert_eq!(
+                store.copy_wanted(9, 5),
+                None,
+                "the entry from before stands"
+            );
+            store.state()
+        };
+
+        let mut store = LeaseStore::open(&path)?;
+        assert_eq!(store.state(), before, "survived reopen");
+        assert_eq!(store.lease_view(9), before.view(9));
+        assert_eq!(
+            store.node_names().into_keys().collect::<Vec<_>>(),
+            [1, 2, 5, 7]
+        );
+
+        let snapshot = store.build_snapshot().await?;
+        let mut other = LeaseStore::new();
+        assert!(!other.is_armed());
+        other
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await?;
+        assert_eq!(other.state(), before, "travelled in the snapshot");
+        assert_eq!(other.tenure_start(9), 1);
+        Ok(())
+    }
+
+    /// What a release without agreed sets cannot read in a store: an armed state, a
+    /// stored snapshot of one, and every log entry that carries one of the new
+    /// requests, a refused one too. A disarming clears the first and neither of the
+    /// others: they go with a new snapshot and a purge of the log.
+    #[tokio::test]
+    async fn a_store_says_what_a_release_without_agreed_sets_cannot_read() -> TestResult {
+        use super::OlderBlockers;
+        let blockers = |state, snapshot, entries| OlderBlockers {
+            state,
+            snapshot,
+            entries,
+        };
+        let mut store = LeaseStore::new();
+        golden_table(&mut store).await?;
+        store.build_snapshot().await?;
+        assert!(store.older_release_blockers().is_clear());
+
+        // An arming that names another counter does nothing, and is in the log.
+        let LeaseRequest::Arm { names, sets, .. } = arming() else {
+            unreachable!()
+        };
+        commit(&mut store, 3, LeaseRequest::Arm { at: 2, names, sets }).await?;
+        assert!(!store.is_armed());
+        assert_eq!(store.older_release_blockers(), blockers(false, false, 1));
+
+        commit(&mut store, 4, arming()).await?;
+        assert_eq!(store.older_release_blockers(), blockers(true, false, 2));
+        store.build_snapshot().await?;
+        assert_eq!(store.older_release_blockers(), blockers(true, true, 2));
+
+        let seals = vec![(3, 4), (9, 5), (200, 6)];
+        commit(&mut store, 5, LeaseRequest::Seal { seals }).await?;
+        commit(&mut store, 6, LeaseRequest::Disarm { at: 6 }).await?;
+        assert!(!store.is_armed());
+        assert_eq!(
+            store.older_release_blockers(),
+            blockers(false, true, 4),
+            "disarmed: the snapshot and the log are as they were"
+        );
+
+        store.build_snapshot().await?;
+        assert_eq!(store.older_release_blockers(), blockers(false, false, 4));
+        store.purge(log_id(3, 1, 6)).await?;
+        assert!(store.older_release_blockers().is_clear());
+        Ok(())
+    }
+
+    /// What the store hands out for one replication RPC is bounded by its bytes: a
+    /// prefix of the range that fits, never nothing, and the whole range when it is
+    /// small. Read on from where a batch ended, the range comes out whole and in order.
+    #[tokio::test]
+    async fn a_replication_read_is_bounded_by_bytes_and_never_empty() -> TestResult {
+        use super::REPLICATION_BATCH_BYTES;
+        use crate::lease_raft::SetChange;
+        // About 21 KiB an entry: a set change over every group at factor 7.
+        let wide = |groups: u64| LeaseRequest::Place {
+            names: Vec::new(),
+            changes: (0..groups)
+                .map(|group| SetChange {
+                    group,
+                    expect: u64::MAX,
+                    set: (0..7).map(|i| u64::MAX - i).collect(),
+                })
+                .collect(),
+        };
+        let mut store = LeaseStore::new();
+        let entries: Vec<Entry> = (1..=300)
+            .map(|index| Entry {
+                log_id: log_id(3, 1, index),
+                payload: EntryPayload::Normal(wide(256)),
+            })
+            .collect();
+        let size = |entries: &[Entry]| -> usize {
+            let encoded = entries
+                .iter()
+                .map(|e| postcard::to_allocvec(e).unwrap().len());
+            encoded.sum()
+        };
+        assert!(
+            size(&entries) > crate::raft_mesh::MAX_RAFT_RPC,
+            "the range fits one RPC"
+        );
+        store.blocking_append(entries.clone()).await?;
+
+        // What the store measures an entry by is the size the entry is sent at. The
+        // measure is from a part of postcard that its version promise does not cover.
+        let small = Entry {
+            log_id: log_id(3, 1, 301),
+            payload: EntryPayload::Blank,
+        };
+        // And where a length or a number goes from one byte to two: a name of 127
+        // and of 128 bytes, a log index of 127 and of 128.
+        let at_a_boundary = |index: u64, name: usize| Entry {
+            log_id: log_id(3, 1, index),
+            payload: EntryPayload::Normal(LeaseRequest::Place {
+                names: vec![(1, "n".repeat(name))],
+                changes: Vec::new(),
+            }),
+        };
+        let edges = [at_a_boundary(127, 127), at_a_boundary(128, 128)];
+        for entry in [&entries[0], &small, &edges[0], &edges[1]] {
+            assert_eq!(
+                postcard::experimental::serialized_size(entry).unwrap(),
+                postcard::to_allocvec(entry).unwrap().len()
+            );
+        }
+        let length = |entry: &Entry| postcard::to_allocvec(entry).unwrap().len();
+        assert_eq!(
+            length(&edges[1]),
+            length(&edges[0]) + 3,
+            "one more byte each, and the name's"
+        );
+
+        let mut next = 1;
+        let mut read = Vec::new();
+        while next <= 300 {
+            let batch = store.limited_get_log_entries(next, 301).await?;
+            assert!(!batch.is_empty(), "nothing from {next}");
+            assert!(
+                size(&batch) <= REPLICATION_BATCH_BYTES,
+                "a batch of {}",
+                size(&batch)
+            );
+            // And no shorter than it has to be: one entry more would not fit.
+            let more = batch.len() + 1;
+            let rest = &entries[usize::try_from(next).unwrap() - 1..];
+            assert!(rest.len() < more || size(&rest[..more]) > REPLICATION_BATCH_BYTES);
+            next += batch.len() as u64;
+            read.extend(batch);
+        }
+        assert!(
+            read == entries,
+            "the batches are not the range, whole and in order"
+        );
+        assert!(store.limited_get_log_entries(301, 301).await?.is_empty());
+
+        // A small range comes whole; an entry larger than the bound comes alone.
+        let small = store.limited_get_log_entries(5, 9).await?;
+        assert!(small == entries[4..8], "a small range did not come whole");
+        let huge = Entry {
+            log_id: log_id(3, 1, 301),
+            payload: EntryPayload::Normal(LeaseRequest::Place {
+                names: (0..30_000).map(|id| (id, "n".repeat(80))).collect(),
+                changes: Vec::new(),
+            }),
+        };
+        assert!(size(std::slice::from_ref(&huge)) > REPLICATION_BATCH_BYTES);
+        store.blocking_append([huge]).await?;
+        let alone = store.limited_get_log_entries(301, 302).await?;
+        let ids: Vec<_> = alone.iter().map(|entry| entry.log_id).collect();
+        assert_eq!(ids, [log_id(3, 1, 301)]);
         Ok(())
     }
 }

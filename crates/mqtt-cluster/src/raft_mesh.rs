@@ -55,6 +55,14 @@ type RaftNodeId = u64;
 /// tighter bound reflects the actual content — `LeaseMap` snapshots and
 /// append-entries batches are KiB-scale, so 4 MiB is generous headroom, not a
 /// ceiling anyone should meet.
+///
+/// That holds for the requests proposed today. The set changes of ADR 0094 are
+/// larger, about 20 KiB for one over every group at factor 7, and openraft bounds an
+/// append-entries batch by its count of entries, 300, not by its bytes. A batch over
+/// this bound fails at the sender and would be read and sent again as it is, so the
+/// lease store hands out no more entries for one RPC than fit half of it
+/// (`LeaseStore::limited_get_log_entries`). One entry over the bound still cannot be
+/// sent: whoever proposes a request keeps it far below.
 pub(crate) const MAX_RAFT_RPC: usize = 4 * 1024 * 1024;
 
 /// How long a sender waits before it retries an unreachable node: openraft 0.9's
@@ -277,8 +285,22 @@ impl MeshRaftNetwork {
         }
     }
 
-    /// Send an RPC to `target` and await its reply payload.
-    async fn send(&self, target: RaftNodeId, req: &RpcRequest) -> Result<RpcReply, SendFail> {
+    /// Send an RPC to `target` and await its reply payload, for `deadline` at the most.
+    ///
+    /// A request has a deadline because a reply can fail to come while nothing fails
+    /// the link: the peer hangs with its link up, or the link was replaced with the
+    /// request on it, and the hub registers the newer link without failing what was
+    /// sent on the older. The library sends a peer nothing more while one request to it
+    /// is out, so without a deadline that leader's replication to the peer stood still.
+    /// openraft 0.9 ended a request itself, at this deadline; 0.10 leaves it to the
+    /// transport ([`RPCOption::hard_ttl`]). A reply that comes after the deadline finds
+    /// no request and is dropped. `None` for a request that is bounded elsewhere.
+    async fn send(
+        &self,
+        target: RaftNodeId,
+        req: &RpcRequest,
+        deadline: Option<Duration>,
+    ) -> Result<RpcReply, SendFail> {
         let payload = postcard::to_allocvec(req).map_err(|e| SendFail::Codec(e.to_string()))?;
         // Sender-side bound (mirrors peer::encode's rationale): an oversized
         // payload fails here instead of being rejected by the receiver.
@@ -309,7 +331,15 @@ impl MeshRaftNetwork {
                 return Err(SendFail::Unreachable);
             }
         }
-        let bytes = reply_rx.await.map_err(|_| SendFail::Unreachable)?;
+        let Some(deadline) = deadline else {
+            let bytes = reply_rx.await.map_err(|_| SendFail::Unreachable)?;
+            return strict_decode(&bytes).map_err(SendFail::Codec);
+        };
+        let Ok(answer) = tokio::time::timeout(deadline, reply_rx).await else {
+            self.lock().pending.remove(&req_id);
+            return Err(SendFail::Late(deadline));
+        };
+        let bytes = answer.map_err(|_| SendFail::Unreachable)?;
         strict_decode(&bytes).map_err(SendFail::Codec)
     }
 }
@@ -319,6 +349,8 @@ impl MeshRaftNetwork {
 enum SendFail {
     Unreachable,
     Codec(String),
+    /// No reply within the request's deadline.
+    Late(Duration),
 }
 
 fn unreachable<E: std::error::Error>(target: RaftNodeId) -> RPCError<LeaseConfig, E> {
@@ -335,6 +367,13 @@ fn map_fail<E: std::error::Error>(target: RaftNodeId, fail: SendFail) -> RPCErro
     match fail {
         SendFail::Unreachable => unreachable(target),
         SendFail::Codec(m) => net_err(&m),
+        // A network error and not `Unreachable`: the library sends again at once, and
+        // backs off ([`RETRY_BACKOFF`]) only after more than ten failures in a row.
+        // The deadline itself paces the retries to a peer that answers nothing,
+        // beside the heartbeat's own request.
+        SendFail::Late(deadline) => net_err(&format!(
+            "raft node {target} gave no reply within {deadline:?}"
+        )),
     }
 }
 
@@ -370,12 +409,13 @@ impl RaftNetwork<LeaseConfig> for MeshConn {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<LeaseConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<AppendEntriesResponse<LeaseConfig>, RPCError<LeaseConfig, RaftError<LeaseConfig>>>
     {
+        let deadline = Some(option.hard_ttl());
         match self
             .net
-            .send(self.target, &RpcRequest::AppendEntries(rpc))
+            .send(self.target, &RpcRequest::AppendEntries(rpc), deadline)
             .await
         {
             Ok(RpcReply::AppendEntries(r)) => Ok(r),
@@ -393,9 +433,10 @@ impl RaftNetwork<LeaseConfig> for MeshConn {
         InstallSnapshotResponse<LeaseConfig>,
         RPCError<LeaseConfig, RaftError<LeaseConfig, InstallSnapshotError>>,
     > {
+        // The adapter ends a snapshot chunk at its own deadline.
         match self
             .net
-            .send(self.target, &RpcRequest::InstallSnapshot(rpc))
+            .send(self.target, &RpcRequest::InstallSnapshot(rpc), None)
             .await
         {
             Ok(RpcReply::InstallSnapshot(r)) => Ok(r),
@@ -408,11 +449,12 @@ impl RaftNetwork<LeaseConfig> for MeshConn {
     async fn vote(
         &mut self,
         rpc: VoteRequest<LeaseConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<VoteResponse<LeaseConfig>, RPCError<LeaseConfig, RaftError<LeaseConfig>>> {
+        let deadline = Some(option.hard_ttl());
         match self
             .net
-            .send(self.target, &RpcRequest::Vote(rpc.into()))
+            .send(self.target, &RpcRequest::Vote(rpc.into()), deadline)
             .await
         {
             Ok(RpcReply::Vote(r)) => Ok(r),
@@ -460,6 +502,7 @@ mod tests {
     use crate::lease_raft::{LeaseConfig, LeaseRecord, LeaseRequest};
     use crate::lease_store::LeaseStore;
     use crate::peer::{self, PeerMessage};
+    use crate::testlink::read_frame;
     use bytes::BytesMut;
     use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
     use openraft::type_config::alias::EntryOf;
@@ -469,7 +512,7 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc;
 
     type NodeId = u64;
@@ -603,20 +646,6 @@ mod tests {
         assert_eq!(rpc.leadership_transfer_from, None);
     }
 
-    async fn read_frame(
-        rh: &mut (impl tokio::io::AsyncRead + Unpin),
-        buf: &mut BytesMut,
-    ) -> Option<PeerMessage> {
-        loop {
-            if let Ok(Some(msg)) = peer::decode(buf) {
-                return Some(msg);
-            }
-            if rh.read_buf(buf).await.ok()? == 0 {
-                return None;
-            }
-        }
-    }
-
     /// Wire a node's link to one peer: drain its outbound channel to the wire, and
     /// on the inbound side dispatch `RaftRpc` requests to the local raft (replying
     /// via the same outbound) and route `RaftRpcReply` back into the network.
@@ -667,6 +696,62 @@ mod tests {
 
     fn members(ids: &[NodeId]) -> BTreeMap<NodeId, BasicNode> {
         ids.iter().map(|id| (*id, BasicNode::default())).collect()
+    }
+
+    /// A request whose reply never comes ends at its deadline, and is forgotten. The
+    /// peer's link is up and takes the frame, and nothing answers: a peer that hangs,
+    /// or a link that was replaced with the request on it. A reply that comes late is
+    /// then no one's. Without a deadline the leader's replication to that peer stood
+    /// still for as long as nothing failed the link: the library sends the peer
+    /// nothing more while one request is out, and since openraft 0.10 it no longer
+    /// ends a request itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_gets_no_reply_ends_at_its_deadline() {
+        use super::{MeshConn, RaftNetwork};
+        use openraft::network::RPCOption;
+        let net = MeshRaftNetwork::new();
+        let (silent, mut taken) = tokio::sync::mpsc::unbounded_channel();
+        net.register(2, silent);
+        let mut conn = MeshConn {
+            target: 2,
+            net: net.clone(),
+        };
+        let mut append = None;
+        let mut vote = None;
+        for (_, request) in requests() {
+            match request {
+                RpcRequest::AppendEntries(rpc) => append = Some(rpc),
+                RpcRequest::Vote(rpc) => vote = Some(rpc),
+                RpcRequest::InstallSnapshot(_) => {}
+            }
+        }
+        let deadline = Duration::from_millis(500);
+        let option = RPCOption::new(deadline);
+
+        let begun = tokio::time::Instant::now();
+        let sent = conn.append_entries(append.expect("an append"), option.clone());
+        let answer = tokio::time::timeout(Duration::from_mins(1), sent)
+            .await
+            .expect("an append with no reply never ended");
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(begun.elapsed(), deadline);
+        // The frame went out, and the request is not waited for any more: its late
+        // reply finds nothing.
+        let Some(PeerMessage::RaftRpc { req_id, .. }) = taken.recv().await else {
+            panic!("the append was not sent");
+        };
+        assert!(net.lock().pending.is_empty());
+        net.complete_reply(req_id, Vec::new());
+
+        // A vote request ends the same way.
+        let begun = tokio::time::Instant::now();
+        let sent = conn.vote(vote.expect("a vote request").into(), option);
+        let answer = tokio::time::timeout(Duration::from_mins(1), sent)
+            .await
+            .expect("a vote request with no reply never ended");
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(begun.elapsed(), deadline);
+        assert!(net.lock().pending.is_empty());
     }
 
     /// The mesh milestone: two openraft nodes, each driving the other only through
@@ -777,6 +862,77 @@ mod tests {
         for group in 0..3 {
             assert_eq!(store2.current_lease(group).map(|l| l.holder), Some(1));
         }
+
+        raft1.shutdown().await.unwrap();
+        raft2.shutdown().await.unwrap();
+    }
+
+    /// A member that is far behind is sent the log in batches that fit one RPC.
+    /// openraft bounds a batch by its count of entries, 300, and the set changes of
+    /// ADR 0094 run to about 20 KiB each: 300 of them are over the 4 MiB an RPC may
+    /// be. Such a batch fails at the sender and would be read and sent again as it is,
+    /// for good. The lease store hands out no more than fits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_far_behind_large_entries_catches_up_over_the_wire() {
+        use crate::lease_raft::SetChange;
+        const WAIT: Option<Duration> = Some(Duration::from_secs(15));
+        let net1 = MeshRaftNetwork::new();
+        let net2 = MeshRaftNetwork::new();
+        let (raft1, _store1) = start(net1.clone(), 1).await;
+        raft1.initialize(members(&[1])).await.unwrap();
+        raft1
+            .wait(WAIT)
+            .state(ServerState::Leader, "node 1 leads alone")
+            .await
+            .unwrap();
+
+        // A set change over every group at factor 7, with the longest ids. The state
+        // is not armed, so it changes nothing; it is in the log all the same.
+        let wide = LeaseRequest::Place {
+            names: Vec::new(),
+            changes: (0..256)
+                .map(|group| SetChange {
+                    group,
+                    expect: u64::MAX,
+                    set: (0..7).map(|i| u64::MAX - i).collect(),
+                })
+                .collect(),
+        };
+        let one = postcard::to_allocvec(&wide).unwrap().len();
+        assert!(
+            one * 300 > super::MAX_RAFT_RPC,
+            "300 of {one} bytes fit one RPC"
+        );
+        let mut last = None;
+        for _ in 0..300 {
+            let resp = crate::lease_group::propose(&raft1, wide.clone())
+                .await
+                .unwrap();
+            last = Some(resp.log_id);
+        }
+        let last = last.unwrap();
+
+        let (raft2, _store2) = start(net2.clone(), 2).await;
+        let (io1, io2) = tokio::io::duplex(256 * 1024);
+        let (out1_tx, out1_rx) = mpsc::unbounded_channel();
+        let (out2_tx, out2_rx) = mpsc::unbounded_channel();
+        net1.register(2, out1_tx.clone());
+        net2.register(1, out2_tx.clone());
+        spawn_link(raft1.clone(), net1.clone(), io1, out1_tx, out1_rx);
+        spawn_link(raft2.clone(), net2.clone(), io2, out2_tx, out2_rx);
+
+        let joined = raft1.add_learner(2, BasicNode::default(), true);
+        let joined = tokio::time::timeout(Duration::from_secs(30), joined).await;
+        assert!(
+            joined.is_ok(),
+            "the learner never caught up: its first batch did not fit"
+        );
+        joined.unwrap().unwrap();
+        raft2
+            .wait(WAIT)
+            .applied_index_at_least(Some(last.index), "the learner has the whole log")
+            .await
+            .unwrap();
 
         raft1.shutdown().await.unwrap();
         raft2.shutdown().await.unwrap();

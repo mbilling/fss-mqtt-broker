@@ -29,7 +29,10 @@ Regenerate with `scripts/check-test-hygiene.py --write`.
 The **reach** column is why a helper cannot launder a wait: a `settle(ms)` helper with one
 marker would otherwise vouch for any number of waits at any number of call sites, and the
 census could not even state their magnitudes. The call-site count is derived, so adding a
-caller changes this file and the gate fails until it is regenerated and re-read.
+caller changes this file and the gate fails until it is regenerated and re-read. A helper
+that is a method of a trait implementation is named with its trait: where the trait is the
+broker's, the code under test calls it in every test that mounts the type, and the count
+beside it is only of the tests that call it by name.
 
 | site | test | slug | wait | reach |
 | --- | --- | --- | --- | --- |
@@ -37,31 +40,51 @@ caller changes this file and the gate fails until it is regenerated and re-read.
 | `crates/mqtt-bridge/tests/engine.rs` | `a_message_spooled_while_its_side_connects_is_not_stranded_in_the_spool` | `bridge-connect-stream` | 1ms | in the test itself |
 | `crates/mqtt-bridge/tests/engine.rs` | `messages_published_while_the_bridge_restarts_cross_after_it` | `bridge-restart-gap` | 300ms | in the test itself |
 | `crates/mqtt-bridge/tests/engine.rs` | `a_local_session_found_gone_on_reconnect_is_counted` | `bridge-session-expiry` | 3s | in the test itself |
-| `crates/mqtt-cluster/src/cluster_log.rs` | `deliver` | `local-tier-slow-followers` | 400ms | helper, 17 call site(s) |
+| `crates/mqtt-cluster/src/cluster_log.rs` | `a_fence_raised_while_a_batch_is_written_does_not_fall` | `fence-raise-waits` | 200ms | in the test itself |
+| `crates/mqtt-cluster/src/cluster_log.rs` | `a_copy_deleted_while_a_batch_is_written_stays_deleted_or_whole` | `copy-delete-waits` | 200ms | in the test itself |
+| `crates/mqtt-cluster/src/cluster_log.rs` | `deliver` | `local-tier-slow-followers` | 400ms | helper, a method of `ReplicaTransport`, reached through the trait; 6 call site(s) by name |
+| `crates/mqtt-cluster/src/cluster_log.rs` | `a_write_decided_while_a_purge_runs_lands_whole_or_not_at_all` | `purge-waits-for-batch` | 200ms | in the test itself |
 | `crates/mqtt-cluster/src/cluster_log.rs` | `pipelined_appends_overlap_and_commit_in_offset_order` | `pipelined-commit-holdback` | 100ms | in the test itself |
 | `crates/mqtt-cluster/src/cluster_log.rs` | `overlap_starts_the_fan_out_before_the_local_write_is_durable` | `serial-fan-out` | 100ms | in the test itself |
+| `crates/mqtt-cluster/src/cluster_store/tests/retire.rs` | `a_replica_set_that_changes_during_a_first_write_does_not_repeat_a_token` | `first-write-at-the-turn` | 100ms | in the test itself |
+| `crates/mqtt-cluster/src/cluster_store/tests/retire.rs` | `a_replica_set_that_changes_while_a_clear_goes_does_not_keep_the_clear` | `reap-at-the-turn` | 100ms | in the test itself |
+| `crates/mqtt-cluster/src/durable_node.rs` | `an_armed_single_node_seals_every_group_by_itself_and_then_rests` | `planner-rests-settled` | PLAN_TICK | in the test itself |
 | `crates/mqtt-cluster/src/durable_node.rs` | `a_founded_factor_is_adopted_and_outlives_a_different_setting` | `founded-factor-holds` | 100ms | in the test itself |
+| `crates/mqtt-cluster/src/durable_node/cut.rs` | `clients` | `cut-clients` | 1s | helper, 3 call site(s) |
+| `crates/mqtt-cluster/src/durable_node/cut.rs` | `a_dead_holder` | `cut-dead-holder-rests` | PLAN_TICK | helper, 2 call site(s) |
+| `crates/mqtt-cluster/src/durable_node/cut.rs` | `an_absent_member` | `cut-absent-met` | PLAN_TICK | helper, 2 call site(s) |
+| `crates/mqtt-cluster/src/durable_node/cut.rs` | `a_member_that_lost_its_stores` | `cut-lost-stores-no-more` | PLAN_TICK | helper, 2 call site(s) |
+| `crates/mqtt-cluster/src/durable_node/cut.rs` | `a_holder_that_stops_before_the_new_epoch` | `cut-holder-stops-unread` | PLAN_TICK | helper, 2 call site(s) |
+| `crates/mqtt-cluster/src/durable_node/cut.rs` | `a_leaving_node_drains` | `cut-leaver-drained-rests` | PLAN_TICK | helper, 2 call site(s) |
+| `crates/mqtt-cluster/src/durable_plane.rs` | `a_restarted_node_that_hears_no_leader_stays_barred` | `no-leader-no-lift` | 500ms | in the test itself |
+| `crates/mqtt-cluster/src/lease_membership.rs` | `fed_after_losing_its_log` | `start-over-withdrawn` | 1s | helper, 2 call site(s) |
+| `crates/mqtt-cluster/src/testlink.rs` | `the_lease_group_can_be_cut_while_the_copies_are_not` | `testlink-leases-lost` | 1s | in the test itself |
 | `crates/mqttd/src/admission.rs` | `the_penalty_decays_back_to_admission` | `admission-penalty-decay` | 120ms | in the test itself |
 | `crates/mqttd/src/http_auth.rs` | `the_cache_expires_and_is_bounded` | `http-auth-cache-ttl` | 80ms | in the test itself |
-| `crates/mqttd/src/hub/mod.rs` | `enqueue_with_expiry` | `append-hold` | 10ms | helper, 8 call site(s) |
-| `crates/mqttd/src/hub/mod.rs` | `enqueue_with_expiry` | `write-delay` | ? | helper, 8 call site(s) |
-| `crates/mqttd/src/hub/mod.rs` | `reserve_packet_ids` | `reserve-hold` | 10ms | helper, 11 call site(s) |
+| `crates/mqttd/src/hub/mod.rs` | `enqueue_with_expiry` | `append-hold` | 10ms | helper, a method of `SessionStore`, reached through the trait; 4 call site(s) by name |
+| `crates/mqttd/src/hub/mod.rs` | `enqueue_with_expiry` | `write-delay` | ? | helper, a method of `SessionStore`, reached through the trait; 4 call site(s) by name |
+| `crates/mqttd/src/hub/mod.rs` | `reserve_packet_ids` | `reserve-hold` | 10ms | helper, a method of `SessionStore`, reached through the trait; 4 call site(s) by name |
 | `crates/mqttd/src/hub/mod.rs` | `publisher_wait` | `subscriber-ack-delay` | ? | helper, 4 call site(s) |
 | `crates/mqttd/src/hub/mod.rs` | `successor_hub` | `successor-scan-cadence` | EXPIRY_RECONCILE_EVERY | helper, 3 call site(s) |
-| `crates/mqttd/src/hub/mod.rs` | `enqueue_with_expiry` | `store-slow-first-enqueue` | ? | helper, 8 call site(s) |
+| `crates/mqttd/src/hub/mod.rs` | `enqueue_with_expiry` | `store-slow-first-enqueue` | ? | helper, a method of `SessionStore`, reached through the trait; 4 call site(s) by name |
 | `crates/mqttd/src/hub/mod.rs` | `an_uncongested_relaxed_forward_is_answered_at_submit` | `early-verdict-uniqueness` | 100ms | in the test itself |
 | `crates/mqttd/src/hub/mod.rs` | `the_durability_property_is_inert_without_the_operator_opt_in` | `inert-property-negative-window` | 300ms | in the test itself |
 | `crates/mqttd/src/hub/tests/cluster_shards.rs` | `the_sessions_gauge_counts_every_shard` | `shard-gauges-hold` | 400ms | in the test itself |
 | `crates/mqttd/src/hub/tests/elision_behind.rs` | `a_write_in_flight_on_t` | `elision-behind-record` | 30ms | helper, 3 call site(s) |
 | `crates/mqttd/src/hub/tests/elision_late_ack.rs` | `pub_ack_after` | `elision-late-puback` | ? | helper, 1 call site(s) |
 | `crates/mqttd/src/hub/tests/elision_late_ack.rs` | `late_pubacks_into_a_shared_group_lose_nothing_a_publisher_was_acked_for` | `elision-late-ack-pacing` | 1ms | in the test itself |
+| `crates/mqttd/src/hub/tests/retained_reap.rs` | `pass` | `retained-reap-ticks` | SESSION_SWEEP_INTERVAL | helper, 32 call site(s) |
+| `crates/mqttd/src/hub/tests/retained_warm.rs` | `get` | `retained-log-read` | READ | helper, a method of `DurableRetained`, reached through the trait; 1 call site(s) by name |
 | `crates/mqttd/src/peer.rs` | `wait_ns` | `peer-write-wait-hold` | ? | helper, 2 call site(s) |
 | `crates/mqttd/src/reload.rs` | `committed_config_never_returns_a_rejected_candidate` | `committed-config-reader-blocks` | 50ms | in the test itself |
 | `crates/mqttd/tests/backup_restore.rs` | `sigusr2_on_a_node_with_no_backup_dir_is_a_no_op_not_a_death` | `sigusr2-default-disposition-is-death` | 600ms | in the test itself |
 | `crates/mqttd/tests/cluster.rs` | `retained_mqtt5_properties_replay_from_any_nodes_cache` | `cluster-sever-eof-props` | 400ms | in the test itself |
 | `crates/mqttd/tests/cluster.rs` | `divergent_retained_writes_across_a_partition_converge_after_heal` | `cluster-sever-eof-divergent` | 400ms | in the test itself |
+| `crates/mqttd/tests/cluster_upgrade.rs` | `let_go_and_retain` | `roll-clears-counted` | 3s | helper, 2 call site(s) |
+| `crates/mqttd/tests/cluster_upgrade.rs` | `cleared_topics_can_be_retained_again_at_every_stage_of_a_roll` | `roll-last-handshake` | 3s | in the test itself |
+| `crates/mqttd/tests/cluster_upgrade.rs` | `cleared_topics_can_be_retained_again_at_every_stage_of_a_roll` | `roll-clears-kept` | ? | in the test itself |
 | `crates/mqttd/tests/common/mod.rs` | `send_fragmented` | `wire-fragment-gap` | ? | helper, 1 call site(s) |
-| `crates/mqttd/tests/common/mod.rs` | `all_sessions` | `scan-hold` | 20ms | helper, 7 call site(s) |
+| `crates/mqttd/tests/common/mod.rs` | `all_sessions` | `scan-hold` | 20ms | helper, a method of `SessionStore`, reached through the trait; 1 call site(s) by name |
 | `crates/mqttd/tests/durable_bench.rs` | `run_arm` | `bench-offline-detach` | 500ms | helper, 1 call site(s) |
 | `crates/mqttd/tests/durable_bench.rs` | `durable_path_floor` | `bench-inter-arm-quiesce` | 2s | in the test itself |
 | `crates/mqttd/tests/durable_sessions.rs` | `lease_group_forms_and_is_stable_under_slow_durable_commits` | `lease-term-stability-window` | 5s | in the test itself |
@@ -82,6 +105,8 @@ caller changes this file and the gate fails until it is regenerated and re-read.
 | `crates/mqttd/tests/replication_pause.rs` | `measure` | `pause-warm` | WARM | helper, 5 call site(s) |
 | `crates/mqttd/tests/replication_pause.rs` | `measure` | `pause-suspend` | SUSPEND | helper, 5 call site(s) |
 | `crates/mqttd/tests/replication_pause.rs` | `measure` | `pause-after-crash` | OBSERVE | helper, 5 call site(s) |
+| `crates/mqttd/tests/retained_return_proc.rs` | `settles_on` | `retained-return-second-round` | ROUND | helper, 7 call site(s) |
+| `crates/mqttd/tests/retained_return_proc.rs` | `cleared_while_one_is_away` | `retained-return-away` | ROUND | helper, 4 call site(s) |
 | `crates/mqttd/tests/swim_formation_proc.rs` | `a_broker_stopped_for_two_seconds_is_declared_dead_by_no_one` | `swim-stop-two-seconds` | STOP | in the test itself |
 | `crates/mqttd/tests/swim_formation_proc.rs` | `stop_the_prober_on_its_last_probe` | `swim-prober-stop` | PROBER_STOP | helper, 1 call site(s) |
 | `crates/mqttd/tests/v5_protocol.rs` | `v5_a_will_is_cancelled_by_a_reconnect_inside_the_delay` | `v5-will-delay-cancel-inside-window` | 400ms | in the test itself |

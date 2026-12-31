@@ -92,11 +92,45 @@ struct DurableNode {
 }
 
 impl DurableNode {
-    /// Crash this node: abort all its tasks so peers see it die.
-    fn kill(&self) {
+    /// Crash this node: abort all its tasks so peers see it die, and stop its member
+    /// of the lease group, as the stress suite's nodes do.
+    ///
+    /// That member is not a task of ours to abort: the library runs it in tasks of
+    /// its own. Left running it goes on believing it leads. It reaches nobody here,
+    /// since the links a node dials end with its dialer, which is aborted, but a
+    /// stopped node should not be half a node.
+    ///
+    /// What still is: a link another node dialled to this one is served by a task
+    /// the listener spawned and gave no handle for, so it cannot be aborted from
+    /// here, and through it this node's plane would still answer for its copies. The
+    /// other nodes end such a link when gossip buries this one.
+    async fn kill(&self) {
         for a in &self.aborts {
             a.abort();
         }
+        let stopped = tokio::time::timeout(Duration::from_secs(30), self.plane.raft().shutdown());
+        assert!(
+            stopped.await.is_ok(),
+            "{}: its member of the lease group did not stop",
+            self.node_id.0
+        );
+    }
+
+    /// What this node's member of the lease group says of itself, for a failure's
+    /// message.
+    fn lease_group_view(&self) -> String {
+        let view = mqtt_cluster::lease_membership::raft_view(self.plane.raft());
+        let ack_age =
+            (self.plane.quorum_ack_age_ms()).map_or_else(|| "-".to_owned(), |ms| format!("{ms}ms"));
+        format!(
+            "{}: leads={} voters={} nodes={} changing={} unfinished={} quorum-ack-age={ack_age}",
+            self.node_id.0,
+            view.is_leader,
+            view.voters.len(),
+            view.nodes.len(),
+            view.changing,
+            view.unfinished.is_some()
+        )
     }
 }
 
@@ -153,6 +187,7 @@ async fn start_durable_node_capped(
         None,                     // in-memory store: no shard layout to choose (ADR 0076 T2)
         common::replica_store(),  // MQTTD_REPLICA_STORE (ADR 0078)
         Some(common::founding()), // MQTTD_REPLICAS (ADR 0080)
+        false,                    // ADR 0094 D5: off until its gate
     )
     .await;
     let plane_observer = plane.clone();
@@ -620,7 +655,7 @@ async fn a_persistent_client_resumes_its_session_on_the_new_owner_after_takeover
     }
 
     // Kill the owner; the survivors drop it and reassign the group to a survivor.
-    owner_node.kill();
+    owner_node.kill().await;
     let survivors: Vec<&&DurableNode> = nodes.iter().filter(|n| n.node_id != owner).collect();
     wait_until(Duration::from_secs(20), || {
         survivors
@@ -731,7 +766,7 @@ async fn a_queued_message_is_replayed_to_the_client_after_takeover() {
     }
 
     // Kill the owner; the survivors reassign the group to a survivor.
-    owner_node.kill();
+    owner_node.kill().await;
     let survivors: Vec<&&DurableNode> = nodes.iter().filter(|n| n.node_id != owner).collect();
     wait_until(Duration::from_secs(20), || {
         survivors
@@ -828,7 +863,7 @@ async fn qos2_inbound_dedup_survives_owner_takeover() {
     }
 
     // Kill the owner; a survivor takes over the group.
-    owner_node.kill();
+    owner_node.kill().await;
     let survivors: Vec<&&DurableNode> = nodes.iter().filter(|n| n.node_id != owner).collect();
     wait_until(Duration::from_secs(20), || {
         survivors
@@ -924,7 +959,7 @@ async fn a_replica_serves_the_session_after_the_owner_dies() {
     // Kill the owner. The two survivors detect it dead (SWIM), drop it from
     // placement, re-elect the lease leader if needed, and reassign the client's
     // group to a surviving replica at a **new epoch** (fencing the dead owner).
-    owner_node.kill();
+    owner_node.kill().await;
     let survivors: Vec<&&DurableNode> = nodes.iter().filter(|n| n.node_id != owner).collect();
     wait_until(Duration::from_secs(20), || {
         survivors
@@ -946,14 +981,19 @@ async fn a_replica_serves_the_session_after_the_owner_dies() {
     // A deterministic simulation harness (ADR 0024-T7) would remove the wall-clock margin.
     let deadline = Instant::now() + Duration::from_mins(2);
     let pending = loop {
-        if let Ok(p) = new_owner_node.store.pending(&client, 0, 100).await {
+        let got = new_owner_node.store.pending(&client, 0, 100).await;
+        if let Ok(p) = &got {
             if !p.is_empty() {
-                break p;
+                break got.unwrap();
             }
         }
         assert!(
             Instant::now() < deadline,
-            "the surviving replica never recovered the session after takeover"
+            "the surviving replica never recovered the session after takeover: {} answers \
+             {:?}; the lease group: {}",
+            new_owner.0,
+            got.map(|p| p.len()),
+            nodes.map(DurableNode::lease_group_view).join("; ")
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
@@ -1088,7 +1128,8 @@ async fn a_bounded_voter_cluster_owns_every_session_on_a_voter_and_survives_fail
         .iter()
         .find(|n| n.node_id == victim_out)
         .unwrap()
-        .kill();
+        .kill()
+        .await;
     wait_until(Duration::from_secs(25), || {
         nodes
             .iter()
@@ -1104,7 +1145,8 @@ async fn a_bounded_voter_cluster_owns_every_session_on_a_voter_and_survives_fail
         .iter()
         .find(|n| n.node_id == victim_in_r)
         .unwrap()
-        .kill();
+        .kill()
+        .await;
     let survivors: Vec<&&DurableNode> = nodes
         .iter()
         .filter(|n| n.node_id != victim_out && n.node_id != victim_in_r)
