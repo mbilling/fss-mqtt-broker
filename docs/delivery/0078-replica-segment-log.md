@@ -104,3 +104,11 @@ frontmatter above · this file is the plan, progress log, and changelog.
   has a zero tail, since a directory an older build left can have one and opens;
   a count or a health flag for a store that is closed, which is with the gauges
   of ADR 0094's task T10.
+- 2026-12-31 — Three small points of the last review of pull request 1293,
+  which was merged with them open. A disk that fills under the segment being
+  prepared in the background is remembered as one that fills at the roll: the
+  roll makes a small segment at once and does not try a whole one on the write
+  path first. A test makes the background thread's disk full. A batch that
+  could not be cleared from its segment is logged once at error level, with
+  what stops and what to look at, where it was a warning; the refusals after it
+  are the caller's to log. And the ADR says how the size grows after a drop.

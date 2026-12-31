@@ -317,7 +317,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `two_bridge_instances_do_not_duplicate_forwarding`
 - `two_partitioned_instances_deliver_each_inbound_message_exactly_once`
 
-## `crates/mqtt-cluster/src/lib.rs` — 1149 test(s)
+## `crates/mqtt-cluster/src/lib.rs` — 1150 test(s)
 
 - `cluster_identity::tests::a_failed_write_names_the_id_file_and_leaves_no_temporary`
 - `cluster_identity::tests::a_founder_mints_once_and_reloads_stably`
@@ -1289,6 +1289,7 @@ runs it, and `--check-results` fails if the ignored set in an actual run differs
 - `segment_log::tests::a_batch_that_was_refused_is_not_read_back_behind_a_shorter_one`
 - `segment_log::tests::a_clearing_whose_flush_failed_is_done_again_from_the_zeros`
 - `segment_log::tests::a_directory_that_cannot_be_flushed_closes_the_log_to_writes`
+- `segment_log::tests::a_disk_that_fills_under_the_prepared_segment_gets_a_small_one_at_once`
 - `segment_log::tests::a_disk_without_room_for_a_whole_segment_gets_a_small_one`
 - `segment_log::tests::a_drop_whose_directory_cannot_be_flushed_closes_the_log_to_writes`
 - `segment_log::tests::a_first_segment_cut_short_while_zeroing_is_filled_out`

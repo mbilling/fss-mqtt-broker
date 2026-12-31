@@ -187,7 +187,10 @@ head restates. Since 1.4.0:
 - Where the disk has no room for a whole segment, a roll makes one of the first
   size. The log then takes the removals that give room back. It asks for no
   larger segment until it has dropped one: the attempt that fails fills the disk
-  for a moment, for every store on it, and is not made at every roll.
+  for a moment, for every store on it, and is not made at every roll. That holds
+  also where the disk filled under the segment being prepared in the background.
+  After a drop the size grows as a new log's does, doubling from the small
+  segment at each roll, and not to a whole segment at once.
 - An open flushes the active segment and the directory before it returns.
 
 Every state these rules leave is one a 1.3.0 binary opens: no new file name, no new

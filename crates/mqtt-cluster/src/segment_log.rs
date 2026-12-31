@@ -599,9 +599,17 @@ impl SegmentLog {
             Some(Ok(Err(e))) => {
                 // The zeroing below retries it and surfaces a real failure.
                 tracing::warn!(error = %e, "preparing the next segment in the background failed");
+                // A disk without room shows there first. It is remembered as when
+                // it shows here, and no whole segment is tried again at this roll.
+                self.cramped |= is_full(&e);
                 None
             }
             _ => None,
+        };
+        let room = if self.cramped {
+            room.min(FIRST_SEGMENT_BYTES.min(self.segment_bytes))
+        } else {
+            room
         };
         let spare = match prepared {
             Some(spare) => spare,
@@ -632,9 +640,7 @@ impl SegmentLog {
         let path = self.dir.join(SPARE_NAME);
         let least = FIRST_SEGMENT_BYTES.min(self.segment_bytes);
         match make_spare(&path, room.saturating_add(head), false) {
-            Err(LogError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::StorageFull && room > least =>
-            {
+            Err(full) if is_full(&full) && room > least => {
                 tracing::warn!(
                     dir = %self.dir.display(),
                     "no room for a whole segment of the replica log; small ones are made until segments are dropped"
@@ -662,10 +668,19 @@ impl SegmentLog {
         // takes a spare that is somewhat off ([`spare_fits`]).
         let head = self.head_bytes.max(self.head_hint);
         let bytes = self.next_bytes().saturating_add(head);
+        #[cfg(test)]
+        let full = fault::spare_is_full();
         // No thread (resource exhaustion) just means the roll zeroes inline.
         self.spare = std::thread::Builder::new()
             .name("segment-zero".into())
-            .spawn(move || make_spare(&path, bytes, true))
+            .spawn(move || {
+                #[cfg(test)]
+                if full {
+                    let full = std::io::ErrorKind::StorageFull;
+                    return Err(io("zeroing the next segment")(full.into()));
+                }
+                make_spare(&path, bytes, true)
+            })
             .ok();
     }
 
@@ -829,7 +844,14 @@ impl SegmentLog {
             // Once at once, so that a batch that was refused is seldom still in
             // the file when the process ends. The next write tries it again first.
             if let Err(again) = self.settle() {
-                tracing::warn!(error = %again, "a failed batch is still in its segment; writes wait for it to be cleared");
+                // Once for this batch. Every later write tries the clearing again
+                // and is refused with its failure, which the caller logs.
+                tracing::error!(
+                    dir = %self.dir.display(),
+                    error = %again,
+                    "a batch that failed could not be cleared from its segment of the replica log: \
+                     this store takes no write until it can be. Check the disk"
+                );
             }
             return Err(e);
         }
@@ -929,6 +951,11 @@ fn spare_fits(spare: u64, room: u64, head: u64) -> bool {
     let least = head.saturating_add(room / 2);
     let most = head.saturating_add(room.saturating_mul(2));
     (least..=most).contains(&spare)
+}
+
+/// Whether the failure says the disk has no room.
+fn is_full(e: &LogError) -> bool {
+    matches!(e, LogError::Io { source, .. } if source.kind() == std::io::ErrorKind::StorageFull)
 }
 
 /// A file of `bytes` zeros under `path`, flushed: a segment before it has its
@@ -1105,6 +1132,7 @@ pub(crate) mod fault {
         static STEPS: Cell<u32> = const { Cell::new(0) };
         static FIRED: RefCell<Vec<Step>> = const { RefCell::new(Vec::new()) };
         static NO_SPARE: Cell<bool> = const { Cell::new(false) };
+        static SPARE_FULL: Cell<bool> = const { Cell::new(false) };
     }
 
     /// No segment is prepared ahead by a log of this thread, so that every roll
@@ -1115,6 +1143,16 @@ pub(crate) mod fault {
 
     pub(super) fn spares_off() -> bool {
         NO_SPARE.with(Cell::get)
+    }
+
+    /// The next segment that a log of this thread prepares ahead finds the disk
+    /// without room, once: the background thread has no plan of its own.
+    pub(crate) fn spare_full() {
+        SPARE_FULL.with(|f| f.set(true));
+    }
+
+    pub(super) fn spare_is_full() -> bool {
+        SPARE_FULL.with(Cell::take)
     }
 
     /// The steps that were failed since the last [`clear`], in order. A write
@@ -1162,6 +1200,7 @@ pub(crate) mod fault {
         STEPS.with(|s| s.set(0));
         FIRED.with(|f| f.borrow_mut().clear());
         NO_SPARE.with(|n| n.set(false));
+        SPARE_FULL.with(|f| f.set(false));
     }
 
     /// How many steps this thread came to since the last [`clear`].
@@ -2021,6 +2060,35 @@ mod tests {
         log.roll(&head).unwrap();
         let last = log.segments().last().map(|s| len(&s.path));
         assert_eq!(last, Some(2 * mib + SegmentLog::encoded_len(&head)));
+    }
+
+    /// The disk fills while the next segment is being prepared in the background.
+    /// The roll makes a small one at once, and does not try a whole one again on
+    /// the write path first: that attempt would fill the disk a second time.
+    #[test]
+    fn a_disk_that_fills_under_the_prepared_segment_gets_a_small_one_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let _faults = fault::scope();
+        let mib = FIRST_SEGMENT_BYTES;
+        let (mut log, _, _) = open(dir.path(), 8 * mib);
+        fault::clear();
+        fault::spare_full();
+        let p = payload(1, 64 << 10);
+        while !log.would_roll(SegmentLog::encoded_len(&[(DATA, &p)])) {
+            log.append(&[(DATA, &p)]).unwrap();
+        }
+        let head: [(u8, &[u8]); 1] = [(HEAD, b"head")];
+        log.roll(&head).unwrap();
+        let small = mib + SegmentLog::encoded_len(&head);
+        assert_eq!(len(&log.segments()[1].path), small, "a whole one was tried");
+        assert_eq!(fault::fired(), [], "no step of this thread was failed");
+        // And the next one is as small, prepared ahead at that size.
+        log.append_here(&[(DATA, &p)]).unwrap();
+        while !log.would_roll(SegmentLog::encoded_len(&[(DATA, &p)])) {
+            log.append(&[(DATA, &p)]).unwrap();
+        }
+        log.roll(&head).unwrap();
+        assert_eq!(len(&log.segments()[2].path), small);
     }
 
     /// A new log whose first segment cannot be made, flushed or named has no
